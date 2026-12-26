@@ -163,6 +163,13 @@ test('finishedDiffLines gives the passed, failed and not-run forms, and the base
   assert.ok(notRun.some((l) => /^not run: /.test(l)));
 });
 
+test('verdictOf: a covering test pass is basis tests, a confirmed command is basis command, otherwise inconclusive with a reason', () => {
+  assert.deepEqual(c.verdictOf(PASS(['a.test.js'])), { verdict: 'passed', basis: 'tests' });
+  assert.deepEqual(c.verdictOf({ ran: true, result: 'inconclusive', tests: { ran: [], passed: false }, commands: [{ exitCode: 0 }] }), { verdict: 'passed', basis: 'command' });
+  assert.deepEqual(c.verdictOf({ ran: true, result: 'inconclusive', tests: { ran: [], passed: null }, commands: [] }), { verdict: 'inconclusive', basis: 'inconclusive', reason: 'noTestRan' });
+  assert.deepEqual(c.verdictOf(undefined), { verdict: 'inconclusive', basis: 'inconclusive', reason: 'notRun' });
+});
+
 test('buildVerdictPrompt puts the finished-diff block above the grounding source for passed, failed and not-run', () => {
   const { buildVerdictPrompt } = require('./review-task.js');
   const base = { title: 't', domain: 'default', source: 'adhoc', adhocResolution: 'implemented', planResponse: 'p', implementResponse: 'i' };

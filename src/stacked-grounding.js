@@ -154,4 +154,4 @@ function repairTargetGone(task, repoRoot) {
   }
 }
 
-module.exports = { repairTargetGone, resolveGroundingRef, readFileAtRef, grepAtRef, resolveAtRef };
+module.exports = { repairTargetGone, resolveGroundingRef, readFileAtRef, grepAtRef, resolveAtRef, tickCacheKey };

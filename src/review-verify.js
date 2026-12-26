@@ -270,6 +270,14 @@ function hostPythonProbe(pythonBin, repoRoot) {
 // message individually (first failure's message stays intact), and append a marker to each capped
 // message stating how many characters were dropped. The caller parses the FULL output before any
 // MAX_OUTPUT_CHARS cap and then runs this on the parsed failures so no test name is lost to truncation.
+// The one cut for stored text: keep the first maxChars characters and append a marker saying how many were dropped.
+// Non-strings and text within the limit come back unchanged. capFailureMessages (reason text) and the test-name writes both use it.
+function cutText(text, maxChars) {
+  if (typeof text !== 'string' || text.length <= maxChars) return text;
+  const dropped = text.length - maxChars;
+  return text.slice(0, maxChars) + `\n[Gate output truncated: ${dropped} characters dropped]`;
+}
+
 function capFailureMessages(failures, maxChars) {
   if (!Array.isArray(failures) || failures.length === 0) return failures;
   const result = [];
@@ -282,16 +290,7 @@ function capFailureMessages(failures, maxChars) {
       result.push({ ...f, message: f.message });   // first failure: message kept intact
     } else {
       const msg = f.message || '';
-      if (msg.length > maxChars) {
-        const kept = msg.slice(0, maxChars);
-        const dropped = msg.length - maxChars;
-        result.push({
-          ...f,
-          message: kept + `\n[Gate output truncated: ${dropped} characters dropped]`,
-        });
-      } else {
-        result.push({ ...f, message: msg });
-      }
+      result.push({ ...f, message: cutText(msg, maxChars) });
     }
   }
   return result;
@@ -959,7 +958,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             else if (b.exitCode !== 0) {
               const baseNames = f.s.parse(b.fullOutput || b.output);
               const fresh = f.names.filter((n) => !baseNames.includes(n));
-              result.tests.preexisting = [...(result.tests.preexisting || []), ...f.names.filter((n) => baseNames.includes(n))];
+              result.tests.preexisting = [...(result.tests.preexisting || []), ...f.names.filter((n) => baseNames.includes(n)).map((n) => cutText(n, MAX_OUTPUT_CHARS))];
               attributable = (baseNames.length && fresh.length) ? fresh : null;   // base fails with no nameable test = a whole-suite/env failure: not the diff's doing
               // Every test that fails WITH the diff is named and fails identically on the base: the diff introduced nothing. The rest of that file ran and passed,
               // so this is NOT unattributable -- it is a clean result with listed pre-existing failures (2026-10-08: agentic-draft-common.test.js has one test that
@@ -982,7 +981,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
                 continue;
               }
             }
-            result.tests.failures.push(...attributable);
+            result.tests.failures.push(...attributable.map((n) => cutText(n, MAX_OUTPUT_CHARS)));
             if (f.dependent) result.tests.passed = false;
             result.tests.raw = f.raw;
             failures.push(`covering ${f.s.label} tests failed`);

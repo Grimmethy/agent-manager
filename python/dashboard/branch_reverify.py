@@ -59,11 +59,21 @@ class Age:
 
 class Reasons:
     @staticmethod
+    def marker(b):
+        """The fresh-check marker text when the row carries it (a string set by branch_verdicts.enrich_branches_with_verdicts for a clean branch past the
+        behind limit), else None. A dict left in `reverify` by an earlier scan, or any other string, is not the marker."""
+        from branch_verdicts import REVERIFY_BEHIND_TEXT  # lazy: branch_verdicts imports this module
+        value = b.get("reverify") if isinstance(b, dict) else None
+        return value if isinstance(value, str) and value == REVERIFY_BEHIND_TEXT else None
+
+    @staticmethod
     def of(b, now=None, env=None):
-        """Why this branch's 'merge' verdict is not trustworthy now, as card reasons; [] for a fresh mergeable one or any non-merge verdict."""
+        """Why this branch is not trustworthy now, as card reasons; [] for a fresh mergeable one or a non-merge verdict without the fresh-check marker.
+        A row carrying the marker (no stored verdict: a clean branch too far behind) gets the marker text, so it lands in Needs re-verify."""
+        mark = Reasons.marker(b)
         if not isinstance(b, dict) or b.get("verdict") != "merge" or b.get("stale"):
-            return []
-        main, (max_behind, max_hours), reasons = b.get("mainBranch") or "master", Limits.reverify(env), []
+            return [mark] if mark else []
+        main, (max_behind, max_hours), reasons = b.get("mainBranch") or "master", Limits.reverify(env), [mark] if mark else []
         if b.get("willConflict") is True:
             reasons.append(f"conflicts with {main} now")
         behind, age = b.get("behind"), Age.hours(b.get("verifiedAt"), now)
@@ -100,8 +110,9 @@ class Demotion:
         Runs under the same flock as record_verdict so a concurrent write cannot lose this demotion."""
         import branch_verdicts as bv
         main, files = b.get("mainBranch") or "master", [f for f in (b.get("conflictFiles") or []) if f]
-        reasons = ["conflicts with " + main + (" on: " + ", ".join(files) if files else ""),
-                   f"the earlier {existing.get('source') or 'unknown'} merge verdict ({existing.get('verifiedAt') or 'unknown time'}) no longer applies: {main} moved"]
+        # Stored reasons go through normalize_reasons so a count that changes on every merge never lands in the record.
+        reasons = bv.normalize_reasons(["conflicts with " + main + (" on: " + ", ".join(files) if files else ""),
+                                        f"the earlier {existing.get('source') or 'unknown'} merge verdict ({existing.get('verifiedAt') or 'unknown time'}) no longer applies: {main} moved"])
         record = {"verdict": "needs-work", "reasons": reasons, "source": "deterministic", "verifiedAt": bv._now_iso(), "supersedes": dict(existing)}
 
         def _apply(verdicts):
@@ -158,7 +169,7 @@ def demote_or_restore(queue_dir, repo_root, branch, sha, existing, b, run_git, h
 
 
 def annotate_reverify(branches, now=None, env=None):
-    """Mutates `branches`: verdictAgeHours (when verifiedAt is known), reverify {reasons, verdictAgeHours} for a 'merge' branch with reasons, duplicateOf."""
+    """Mutates `branches`: verdictAgeHours (when verifiedAt is known), reverify {reasons, verdictAgeHours} for a 'merge' or fresh-check-marked branch with reasons, duplicateOf."""
     dupes = Dupes.find(branches)
     for b in branches:
         age = Age.hours(b.get("verifiedAt"), now)

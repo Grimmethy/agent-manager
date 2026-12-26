@@ -236,9 +236,10 @@ function hasNewStateFile(diff, changedFiles) {
   });
 }
 
+// A quoted string with no digit names a kind, not a number, so it is not a limit.
 // Check if a diff introduces a new limit or timeout constant.
 function hasNewLimitTimeout(diff) {
-  return /\b(?:MAX_|MIN_|TIMEOUT_|LIMIT_|THRESHOLD_|CAP_)\w+\s*=/i.test(diff) ||
+  return /\b(?:MAX_|MIN_|TIMEOUT_|LIMIT_|THRESHOLD_|CAP_)\w+[ \t]*=(?![ \t]*(?:'[^'\n\d]*'|"[^"\n\d]*"|`[^`\n\d]*`)[ \t]*;?[ \t]*(?:\r?\n|$))/i.test(diff) ||
          /\b(?:setTimeout|setInterval|sleep|delay)\s*\([^)]*\d+\s*(?:ms|毫秒)/i.test(diff);
 }
 

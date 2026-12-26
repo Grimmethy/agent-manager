@@ -4,7 +4,7 @@
 //
 // The pages are committed in a scratch worktree on an agent/ branch of the repo, pushed to its existing remote `origin`, and given a
 // finished task record, so the existing branch checks and the merger land them. A live checkout is never written. Pages equal to
-// main make no branch, so merging an index branch starts nothing new. While an earlier index branch waits, no second one is made.
+// main make no branch, so merging an index branch starts nothing new. An earlier index branch still waiting does not hold a new one back; only a rejected one does.
 
 const fs = require('fs');
 const path = require('path');
@@ -28,7 +28,34 @@ function git(cwd, args) {
   return done.stdout.trim();
 }
 
+// Like git, but keeps stdout exactly as git wrote it (no trim), so a stored diff equals `git diff` byte for byte.
+function gitRaw(cwd, args) {
+  const done = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (done.error || done.status !== 0) throw new Error(`git ${args[0]} failed: ${String((done.error && done.error.message) || done.stderr).trim().slice(0, 300)}`);
+  return done.stdout;
+}
+
 const merged = (repoRoot, sha, ref) => spawnSync('git', ['-C', repoRoot, 'merge-base', '--is-ancestor', sha, ref]).status === 0;
+
+// Stores rawDiff (base...sha, untrimmed) on the waiting branch's task record. A record that already has rawDiff is left alone;
+// a missing record is written the way publish writes one. Git failure throws, so the caller answers with its failure reason.
+function backfillDiff(repoRoot, base, waiting, repoName, pipelineDir, at) {
+  const id = waiting.branch.slice('agent/'.length);
+  const file = path.join(pipelineDir, 'queue', 'done', `${id}.json`);
+  const record = fs.existsSync(file) ? state.readJson(file, null) : null;
+  if (record && typeof record.rawDiff === 'string') return;
+  git(repoRoot, ['fetch', '-q', 'origin', waiting.branch]);
+  const range = `refs/remotes/origin/${base}...${waiting.sha}`;
+  const rawDiff = gitRaw(repoRoot, ['diff', range]);
+  if (!record) {
+    const pages = git(repoRoot, ['diff', '--name-only', range]).split('\n').filter(Boolean);
+    writeRecord(pipelineDir, repoRoot, id, repoName, pages, at, rawDiff);
+    return;
+  }
+  record.rawDiff = rawDiff;
+  record.history = [...(record.history || []), { stage: 'diff-recorded', at, detail: `rawDiff set from agent/${id} (backfill)` }];
+  state.writeJson(file, record);
+}
 
 // An earlier index branch that is still not on main, with the verdict recorded for it: { branch, sha, verdict } or null.
 function waitingBranch(repoRoot, repoName, base, pipelineDir) {
@@ -44,7 +71,7 @@ function waitingBranch(repoRoot, repoName, base, pipelineDir) {
   return null;
 }
 
-function writeRecord(pipelineDir, repoRoot, id, repoName, pages, at) {
+function writeRecord(pipelineDir, repoRoot, id, repoName, pages, at, rawDiff) {
   const record = {
     id,
     domain: 'adhoc',
@@ -56,6 +83,7 @@ function writeRecord(pipelineDir, repoRoot, id, repoName, pages, at) {
     terminalDisposition: 'pending-merge',
     createdAt: at,
     history: [{ stage: 'published', at, detail: `pushed branch agent/${id}` }],
+    rawDiff,
   };
   state.writeJson(path.join(pipelineDir, 'queue', 'done', `${id}.json`), record);
 }
@@ -91,7 +119,8 @@ function publishPages(repoRoot, pages, options = {}) {
     git(repoRoot, ['fetch', '-q', 'origin', base]);
     const waiting = waitingBranch(repoRoot, namePart(repoName), base, options.pipelineDir);
     if (waiting && REJECTED.includes(waiting.verdict)) return { ok: false, reason: `the earlier index branch ${waiting.branch} was rejected (${waiting.verdict})` };
-    if (waiting) return { ok: true, action: 'waiting', branch: waiting.branch };
+    // An earlier unmerged index branch without a rejection no longer holds publishing: its record is backfilled and this call makes its own branch.
+    if (waiting) backfillDiff(repoRoot, base, waiting, repoName, options.pipelineDir, new Date(stamp).toISOString());
 
     const id = `${branchPrefix(namePart(repoName)).slice('agent/'.length)}${stamp}`;
     const work = path.join(state.stateDir(env), 'worktrees');
@@ -112,8 +141,10 @@ function publishPages(repoRoot, pages, options = {}) {
     const changed = git(worktree, ['diff', '--cached', '--name-only']).split('\n').filter(Boolean);
     if (!changed.length) return { ok: true, action: 'none' };
     git(worktree, ['commit', '-q', '-m', commitMessage(repoName)]);
+    // The diff of the commit about to be pushed; if git cannot give it, nothing is pushed.
+    const rawDiff = gitRaw(repoRoot, ['diff', `refs/remotes/origin/${base}...${git(worktree, ['rev-parse', 'HEAD'])}`]);
     git(worktree, ['push', '-q', 'origin', `HEAD:refs/heads/agent/${id}`]);
-    writeRecord(options.pipelineDir, repoRoot, id, repoName, changed, new Date(stamp).toISOString());
+    writeRecord(options.pipelineDir, repoRoot, id, repoName, changed, new Date(stamp).toISOString(), rawDiff);
     return { ok: true, action: 'published', branch: `agent/${id}` };
   } catch (e) {
     return { ok: false, reason: `the index branch was not made: ${e.message}` };

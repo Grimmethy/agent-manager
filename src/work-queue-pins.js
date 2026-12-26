@@ -29,8 +29,21 @@ function pinsPath(env) {
 
 const validNumber = (n) => Number.isInteger(n) && n >= 1;
 
+// The order file the unpin records compare against (the overseer writes it; read here only).
+function orderFilePath(env) {
+  return String(env.AGENT_MANAGER_ORDER_FILE || '').trim() || path.join(env.HOME || os.homedir(), '.local', 'state', 'agent-manager', 'work-queue-order.json');
+}
+
+const orderMtime = (env) => {
+  try { return fs.statSync(orderFilePath(env)).mtimeMs; } catch { return null; }
+};
+
+function writeEntries(env, entries) {
+  writeAtomicSync(pinsPath(env), `${JSON.stringify(entries, null, 2)}\n`);
+}
+
 // No file = no pins. A file that cannot be read as a list is an error: a write on top of it would lose the owner's pins.
-function readPins(env) {
+function readEntries(env) {
   const file = pinsPath(env);
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch (e) {
@@ -40,25 +53,40 @@ function readPins(env) {
   let list;
   try { list = JSON.parse(text); } catch { list = null; }
   if (!Array.isArray(list)) throw new PinError(500, `the pins file is corrupted (${path.basename(file)} is not a list)`);
-  return list.filter((p) => p && typeof p.id === 'string' && SAFE_ID.test(p.id) && validNumber(p.number));
+  return list.filter((p) => p && typeof p.id === 'string' && SAFE_ID.test(p.id) && (p.unpinned === true || validNumber(p.number)));
+}
+
+// The owner's live pins (unpin records left by removePin are not pins).
+function readPins(env) {
+  return readEntries(env).filter((p) => !p.unpinned);
+}
+
+// The unpin records, by id: {id, unpinned: true, wasNumber, orderMtimeAtUnpin}. A pin set again for the id drops its record.
+function readUnpinRecords(env) {
+  const out = {};
+  for (const p of readEntries(env)) if (p.unpinned === true) out[p.id] = p;
+  return out;
 }
 
 function setPin(env, { id, number, note } = {}, now = new Date()) {
   if (typeof id !== 'string' || !SAFE_ID.test(id)) throw new PinError(400, 'id must be a task id or a feature name');
   const n = typeof number === 'string' && /^\s*\d+\s*$/.test(number) ? Number(number) : number;
   if (!validNumber(n)) throw new PinError(400, 'number must be a positive whole number');
-  const pins = readPins(env).filter((p) => p.id !== id);
-  pins.push({ id, number: n, note: typeof note === 'string' ? note.trim() : '', at: now.toISOString() });
-  writeAtomicSync(pinsPath(env), `${JSON.stringify(pins, null, 2)}\n`);
-  return pins;
+  const entries = readEntries(env).filter((p) => p.id !== id);
+  entries.push({ id, number: n, note: typeof note === 'string' ? note.trim() : '', at: now.toISOString() });
+  writeEntries(env, entries);
+  return entries.filter((p) => !p.unpinned);
 }
 
 function removePin(env, { id } = {}) {
   if (typeof id !== 'string' || !SAFE_ID.test(id)) throw new PinError(400, 'id must be a task id or a feature name');
-  const had = readPins(env);
-  const pins = had.filter((p) => p.id !== id);
-  if (pins.length !== had.length) writeAtomicSync(pinsPath(env), `${JSON.stringify(pins, null, 2)}\n`);
-  return pins;
+  const entries = readEntries(env);
+  const pin = entries.find((p) => !p.unpinned && p.id === id);
+  if (!pin) return entries.filter((p) => !p.unpinned);
+  const next = entries.filter((p) => p.id !== id);
+  next.push({ id, unpinned: true, wasNumber: pin.number, orderMtimeAtUnpin: orderMtime(env) });
+  writeEntries(env, next);
+  return next.filter((p) => !p.unpinned);
 }
 
 const childSuffix = (row) => {
@@ -71,7 +99,7 @@ const childSuffix = (row) => {
 // not name is a task that is still open: it then joins the list at its number. -> the rows in pinned order, the pinned ones carrying `pinned` (the number) and
 // `pinNote`. Rows that had numbers are numbered again. Without a pin that applies, the rows come back as they are. Running it on its own output changes nothing.
 function applyPins(rows, pins, { exists = () => false } = {}) {
-  const byId = new Map((pins || []).map((p) => [p.id, p]));
+  const byId = new Map((pins || []).filter((p) => !p.unpinned).map((p) => [p.id, p]));
   if (!byId.size) return rows;
   const named = new Set(rows.map((r) => r && r.id));
   const added = [...byId.values()].filter((p) => !named.has(p.id) && exists(p.id))
@@ -179,4 +207,4 @@ function cli({ stdin = () => fs.readFileSync(0, 'utf8'), out = (s) => process.st
 
 if (require.main === module) cli();
 
-module.exports = { pinsPath, readPins, setPin, removePin, applyPins, orderDispatch, cli, PinError };
+module.exports = { pinsPath, readPins, readUnpinRecords, setPin, removePin, applyPins, orderDispatch, cli, PinError };

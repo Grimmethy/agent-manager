@@ -63,6 +63,36 @@ test('printed-and-read marker: a name read back but never printed stays flagged'
   assert.ok(hit);
   assert.equal(hit.type, 'ungrounded-field');
 });
+// --- printed-marker reader: newline splits shell parts, cut previews, last-attempt gate reader ---
+const { extractRecordedPrintMarkers, recordedPrintMarkersForGate } = require('./fact-checker.js');
+
+test('extractRecordedPrintMarkers: a newline splits parts, so a $( on a later line does not erase an earlier line marker', () => {
+  const cmd = 'echo "ALPHA_ONE"\necho "BETA_TWO" $(date)';
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd)], ['ALPHA_ONE']);
+});
+
+test('extractRecordedPrintMarkers: echo and printf markers on two newline-joined lines are both read', () => {
+  const cmd = 'echo "ALPHA_ONE"\nprintf "BETA_TWO %s\\n" 3';
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd)].sort(), ['ALPHA_ONE', 'BETA_TWO']);
+});
+
+test('extractRecordedPrintMarkers: a cut preview ignores its unfinished last part', () => {
+  const cmd = 'echo "ALPHA_ONE"\necho "BETA_TW';
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd, { cut: true })], ['ALPHA_ONE']);
+});
+
+test('recordedPrintMarkersForGate: reads only the last attempt run_bash calls, the prints list first, and never read_file calls', () => {
+  const task = { draftAttempts: [
+    { tiers: [{ toolCalls: { calls: [{ tool: 'run_bash', prints: ['OLD_ONE'] }] } }] },
+    { tiers: [{ toolCalls: { calls: [
+      { tool: 'run_bash', prints: ['NEW_ONE', 'NEW_ONE'] },
+      { tool: 'run_bash', preview: 'echo "NEW_TWO"\necho "NEW_ONE"' },
+      { tool: 'read_file', preview: 'echo "READ_ONLY_X"' },
+    ] } }] },
+  ] };
+  assert.deepEqual([...recordedPrintMarkersForGate(task)].sort(), ['NEW_ONE', 'NEW_TWO']);
+});
+
 const { extractDiffCreateTargets, checkFilePaths, extractFilePaths, checkDraft, resolveAgainstRepo, findByBasename, extractCreateModeTargets, checkCommitClaims, extractClaimedCommits, checkGroundedValues, checkFileLineCitations, checkRevertsAPriorFix, checkCompletionClaimsInNote, getCompletionClaimDismissals, stripVendoredDiffSections } = require('./fact-checker.js');
 
 // Real git repo fixture with exactly one real commit -- needed to test checkCommitClaims
@@ -2077,4 +2107,19 @@ test('gate: a saved prints list is used in place of the preview', () => {
 test('gate: a record without commands is still refused; a missing task is still refused', () => {
   assert.ok(gateFlagged(GATE_DRAFT, { draftAttempts: [{ tiers: [{}] }] }).some((d) => d.includes('COMPILE_OK')));
   assert.ok(gateFlagged(GATE_DRAFT, undefined).some((d) => d.includes('COMPILE_OK')));
+});
+
+test('gate: a two-line command that echoes one word and greps MADE_UP leaves MADE_UP refused (newline is not read as an echo argument)', () => {
+  const { summariseToolCalls } = require('./draft-attempt-record.js');
+  const log = [{ tool: 'run_bash', args: { command: 'echo start\ngrep -rn MADE_UP src' }, result: {} }];
+  const task = gateTask(summariseToolCalls(log).calls);
+  const draft = 'The grep shows MADE_UP is present in src.';
+  assert.ok(gateFlagged(draft, task).some((d) => d.includes('MADE_UP')));
+});
+
+test('gate: a two-line command that echoes COMPILE_OK excuses COMPILE_OK', () => {
+  const { summariseToolCalls } = require('./draft-attempt-record.js');
+  const log = [{ tool: 'run_bash', args: { command: 'echo start\necho COMPILE_OK' }, result: {} }];
+  const task = gateTask(summariseToolCalls(log).calls);
+  assert.ok(!gateFlagged(GATE_DRAFT, task).some((d) => d.includes('COMPILE_OK')));
 });

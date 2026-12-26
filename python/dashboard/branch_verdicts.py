@@ -44,6 +44,15 @@ _TASK_DIRS = ("pending", "review", "approved", "blocked", "done", "needs-clarifi
 # Same trailer app.py's _TASK_TRAILER_RE reads: apply-task.js stamps "Task: <id> (...)" on every commit it makes.
 _TASK_TRAILER_RE = re.compile(r"^Task:\s*(\S+)", re.MULTILINE)
 _CONFLICT_RE = re.compile(r"^CONFLICT \([^)]+\):.*\bin (.+)$", re.MULTILINE)
+_BEHIND_COUNT_RE = re.compile(r"\b\d+ commits? behind\b")
+_VERIFIED_AGE_RE = re.compile(r"\bverified \S+( h| days)? ago\b")
+BEHIND_LIMIT = 50
+REVERIFY_BEHIND_TEXT = "behind master past the limit; needs a fresh check on today's master"
+
+
+def normalize_reasons(reasons):
+    """The reasons without the counts that change on every merge, so two verdicts that differ only in a count compare equal."""
+    return [_VERIFIED_AGE_RE.sub("verified ago", _BEHIND_COUNT_RE.sub("commits behind", r)) for r in (reasons or [])]
 
 
 class VerdictReadbackError(RuntimeError):
@@ -124,6 +133,11 @@ def _emit_verdict_event(queue_dir, branch, sha, verdict, source):
         logger.warning("queue-events: verdict_recorded not journaled for %s: %s", branch, exc)
 
 
+def _is_protected(rec):
+    # A person's verdict (chat/manual source) or an owner decision is never pruned by age, so it cannot silently vanish when newer heads are recorded.
+    return rec.get('owner_decision') is True or rec.get('source') in HUMAN_SOURCES
+
+
 def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
     # Persist a verdict for (branch, sha). Returns (record, written).
     # A standing verdict that refuses this one (a deterministic or worker verdict against a person's) comes back with written False: nothing is written and nothing is announced.
@@ -142,6 +156,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         per_branch = verdicts.setdefault(branch, {})
         existing = per_branch.get(sha)
         _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason)
+        # An owner's hold (owner_decision set) is never replaced by a merge from a non-human source: a drain or worker cannot merge over the owner's hold.
+        if existing and existing.get('owner_decision') is True and verdict == 'merge' and source not in HUMAN_SOURCES:
+            raise VerdictSupersedeRefused(existing)
         if existing and ((source == 'deterministic' and existing.get('source') != 'deterministic') or (source == 'worker' and existing.get('source') in HUMAN_SOURCES)):
             out['record'], out['written'] = existing, False
             return False
@@ -149,9 +166,10 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         owner_decision = verdict in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
         record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
         per_branch[sha] = record
-        if len(per_branch) > _KEEP_SHAS:
-            for old in sorted(per_branch, key=lambda s: per_branch[s].get('verifiedAt', ''))[:-_KEEP_SHAS]:
-                del per_branch[old]
+        # Only unprotected (non-human) records count toward _KEEP_SHAS and are pruned oldest-first. Human holds are kept regardless of count, so the store can grow past _KEEP_SHAS for human-owned heads (deliberate trade-off).
+        unprotected = sorted((s for s in per_branch if not _is_protected(per_branch[s])), key=lambda s: per_branch[s].get('verifiedAt', ''))
+        for old in unprotected[:max(0, len(unprotected) - _KEEP_SHAS)]:
+            del per_branch[old]
         out['record'], out['written'] = record, True
         return True
 
@@ -331,22 +349,23 @@ def _check_redundant_snapshot(run_git, repo_root, main_branch, branch):
     return ("discard", [f"snapshot of {ROLLING_BRANCH}, zero unique lines"])
 
 
-def _check_conflicts(run_git, repo_root, main_branch, branch):
+def _check_conflicts(run_git, repo_root, main_branch, branch, past_limit=False):
     # `merge-tree --write-tree` exits 1 on conflicts, which _run_git raises on -- the detail carries the output.
     ok, out = _git_out(run_git, ["merge-tree", "--write-tree", "--name-only", f"origin/{main_branch}", f"origin/{branch}"], repo_root)
     if ok:
         return None
     files = sorted(set(_CONFLICT_RE.findall(out)))
     if not files:
-        return None  # no actual conflict markers found -- the check itself failed (not a real conflict) -- never report that as one
+        # No conflict markers: the check itself failed. Never report that as a conflict; past the behind limit say that it could not run.
+        return ("needs-work", [f"merge test with {main_branch} could not run"]) if past_limit else None
     return ("needs-work", ["conflicts with " + main_branch + " on: " + (", ".join(files))])
 
 
-def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reasons=()):
+def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reasons=(), past_limit=False):
     """(verdict|None, reasons). Never returns "merge". None means nothing decisive found (stays grey).
 
     Order matters: a branch already on master or a pure snapshot is a discard even if it would also conflict.
-    `extra_reasons` are warnings the caller already computed (stale-vs-master, sibling conflicts); they turn a
+    `extra_reasons` are warnings the caller already computed (sibling conflicts); they turn a
     quiet branch yellow but never override a discard.
     """
     for check in (_check_already_on_main, _check_redundant_snapshot):
@@ -361,7 +380,7 @@ def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reas
     inert = branch_redundancy.check_inert_additions(run_git, repo_root, main_branch, branch)
     if inert:
         reasons.extend(inert[1])
-    conflict = _check_conflicts(run_git, repo_root, main_branch, branch)
+    conflict = _check_conflicts(run_git, repo_root, main_branch, branch, past_limit)
     if conflict:
         reasons.extend(conflict[1])
     reasons.extend(r for r in extra_reasons if r)
@@ -426,12 +445,11 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
                 extra = []
                 if b.get("hubSiblingConflicts"):
                     extra.append("would conflict with unmerged hub sibling(s): " + ", ".join(b["hubSiblingConflicts"]))
-                if isinstance(b.get("behind"), int) and b["behind"] > 50:
-                    extra.append(f"stale vs {b.get('mainBranch', 'master')}: {b['behind']} commits behind")
+                past_limit = isinstance(b.get("behind"), int) and b["behind"] > BEHIND_LIMIT
                 verdict, reasons = branch_redundancy.merge_results(
-                    run_deterministic_checks(repo_root, b.get("mainBranch") or "master", branch, run_git, extra), alternatives.get(branch))
+                    run_deterministic_checks(repo_root, b.get("mainBranch") or "master", branch, run_git, extra, past_limit), alternatives.get(branch))
                 if verdict:
-                    unchanged = existing and existing.get("verdict") == verdict and existing.get("reasons") == reasons
+                    unchanged = existing and existing.get("verdict") == verdict and normalize_reasons(existing.get("reasons")) == normalize_reasons(reasons)
                     if not unchanged:
                         record, written = record_verdict(queue_dir, branch, sha, verdict, reasons, "deterministic")
                         if written:
@@ -448,6 +466,8 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
                 elif existing is not None:
                     clear_verdict(queue_dir, branch, sha)
                     verdicts = load_verdicts(queue_dir)
+                if past_limit and not verdict:
+                    b["reverify"] = REVERIFY_BEHIND_TEXT  # on the row: a clean branch has no stored verdict; branch_reverify.Reasons.of reads it
         except (ValueError, OSError, RuntimeError) as exc:
             logger.warning("Deterministic verdict check failed for %s (non-fatal): %s", branch, exc)
         b.update(get_verdict(queue_dir, branch, sha, verdicts))

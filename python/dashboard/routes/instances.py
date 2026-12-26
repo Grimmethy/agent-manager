@@ -91,7 +91,8 @@ def api_instances():
                 # Is the daemon behind a stale heartbeat still running? The Workers tab says "idle, waiting" for a live one and "dead" for a gone one. None when not stale.
                 "processAlive": _heartbeat_owner_alive(data) if age is not None and age > threshold else None,
             })
-    # Fill in a placeholder "offline" card for every daemon launch.sh would normally start
+    # Fill in a placeholder "offline" card for every daemon this machine would normally start: its own lanes from the lane registry
+    # (_expected_instance_ids), plus the reviewers and the watchdog only when an active repo root is set.
     # but that has no (fresh-enough) heartbeat file on disk -- previously the Workers tab
     # went entirely blank ("No instances found -- is the pipeline running?") whenever the
     # pipeline was stopped from a clean state, instead of showing operators which workers

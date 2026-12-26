@@ -168,4 +168,11 @@ console.log('All tests passed!');
     assertA.ok(out.includes(GREP + '=2'));
     assertA.equal(out.split('_EXIT=').length - 1, 1);
   });
+
+  aliasTest('exit alias: stage-less grep run with exit 3 emits GREP_EXIT=3', () => {
+    const stageless = { attempt: 1, tiers: [{ toolCallLog: [{ tool: 'run_bash', args: { command: 'grep -n "x" src/a.js' }, result: { exitCode: 3, stdout: '', stderr: '' } }] }] };
+    const out = renderOut([stageless]).join('\n');
+    assertA.ok(out.includes(GREP + '=3'), out);
+    assertA.ok(out.includes('exit_code=3'));
+  });
 }

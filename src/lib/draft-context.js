@@ -373,6 +373,34 @@ async function redoUncoveredSplit(task, ctx, split) {
 }
 
 const { noSplitReason } = require('./no-split-correction.js');
+const { detectNoSplitDirective } = require('./no-split-directive.js');
+const { foldDraftSplit, isVerificationOnlyPiece } = require('./tests-only-fold.js');
+
+// Apply-point refusal for a "Do NOT split" task (the split block of runPreliminaryDecomposeGate). A split is never applied while the task text forbids one:
+// the draft is refused, recorded in history with the directive's line, and the task goes to the lane whole. The refusals are counted from the task's own
+// history (no new field); at MAX_LOCAL_REJECT_RETRIES the owner is asked through the existing needsClarification path. Nothing is rejected or archived.
+const NO_SPLIT_REFUSAL_RE = /adhoc: decompose draft refused --/;
+
+// -> { line } when the task text forbids a split, else null. A failure to read the text fails closed (treated as forbidden).
+function decomposeDraftRefusal(task) {
+  try {
+    const directive = detectNoSplitDirective(task.promptContext?.rawText);
+    return directive.forbidden ? { line: directive.line } : null;
+  } catch {
+    return { line: 'unknown' };
+  }
+}
+
+// Records the refusal. -> false (build the task whole) or, at the limit, a needs-clarification verdict for the owner.
+function refuseDecomposeDraft(task, { line }) {
+  const { MAX_LOCAL_REJECT_RETRIES } = require('../reject-retry-check.js');
+  const count = (task.history || []).filter((h) => h && NO_SPLIT_REFUSAL_RE.test(h.detail || '')).length + 1;
+  appendHistoryEvent(task, 'implement-started', `adhoc: decompose draft refused -- Do NOT split at line ${line} (refusal ${count}/${MAX_LOCAL_REJECT_RETRIES})`);
+  if (count < MAX_LOCAL_REJECT_RETRIES) return false;
+  task.needsClarification = { reason: 'design-decision', openQuestions: 'The request says Do NOT split, but the size check keeps proposing a split. How should this be built?' };
+  appendHistoryEvent(task, 'needs-clarification', 'the request says Do NOT split and the lane cannot do it whole');
+  return { succeeded: true, blocked: false, needsClarification: true };
+}
 
 async function runPreliminaryDecomposeGate(task, ctx) {
   const preliminaryDecomposeEnabled = process.env.AGENT_MANAGER_PRELIMINARY_DECOMPOSE !== 'false';
@@ -382,6 +410,13 @@ async function runPreliminaryDecomposeGate(task, ctx) {
   // HUB1138-01: a confirmed-atomic leaf is skipped FIRST, before any other decision, and the skip is recorded on the task history so a wrong skip can be found later.
   if (isLeafTask(task)) {
     appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check skipped -- leaf-lock (${task.id})`);
+    return false;
+  }
+  // A "Do NOT split" line in the task text is the person's own instruction to build it whole: skip the preliminary size check and record the skip, like leaf-lock.
+  const noSplit = detectNoSplitDirective(task.promptContext?.rawText);
+  if (noSplit.forbidden) {
+    appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check skipped -- do-not-split (line ${noSplit.line})`);
+    delete task.redoSplit;
     return false;
   }
   // A split that review rejected is redone once with the reviewers' reasons (reject-retry-check sets redoSplit), instead of building the
@@ -436,8 +471,16 @@ async function runPreliminaryDecomposeGate(task, ctx) {
       appendHistoryEvent(task, 'needs-clarification', 'the size check cannot cut this request without a decision');
       return { succeeded: true, blocked: false, needsClarification: true };
     }
-    if (split && split.subTasks.length >= 2) {
-      const finalSplit = await redoUncoveredSplit(task, ctx, split);
+    // Tests-only pieces fold into the code piece they test BEFORE the split is counted (tests-only-fold.js, the same rule apply uses after review;
+    // a second fold changes nothing). One code piece left: the split is dropped and the task is built whole, tests included. Two or more: the reviewer is shown the folded pieces.
+    const folded = split ? foldDraftSplit(split.subTasks, isVerificationOnlyPiece) : null;
+    const foldedToOne = !!folded && folded.dropped > 0 && folded.pieces.length < 2;
+    if (foldedToOne) appendHistoryEvent(task, 'implement-started', 'split dropped: one code piece after folding its tests');
+    const pieces = folded && folded.dropped > 0 && !foldedToOne ? folded.pieces : (split ? split.subTasks : []);
+    if (!foldedToOne && split && pieces.length >= 2) {
+      const refusal = decomposeDraftRefusal(task);
+      if (refusal) return refuseDecomposeDraft(task, refusal);
+      const finalSplit = await redoUncoveredSplit(task, ctx, { ...split, subTasks: pieces });
       appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check -> decompose (${finalSplit.subTasks.length} pieces${units ? ', from the plan units' : ''})`);
       task.adhocResolution = 'decompose';
       task.subTaskProposals = finalSplit.subTasks;
@@ -654,6 +697,8 @@ module.exports = {
   PER_CALL_LOCKED_PASSES,
   runStalenessFastpath,
   runPreliminaryDecomposeGate,
+  decomposeDraftRefusal,
+  refuseDecomposeDraft,
   draftAdhocBranch,
   draftResearchBranch,
   runUiVisibilityFastpath,

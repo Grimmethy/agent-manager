@@ -20,15 +20,18 @@ const LIMIT = 25;
 const statePath = (pipelineDir) => path.join(pipelineDir, 'queue', 'abandoned-recheck-state.json');
 // Returns null only for a genuinely missing file. Any other failure (I/O or permission error, truncated or corrupt JSON)
 // is logged with its path and error class before returning null, so it is never silent.
-const readJson = (p) => {
-  try { return JSON.parse(fs.readFileSync(p, 'utf8')); }
+// Tri-state read: { kind: 'ok', value } | { kind: 'missing' } | { kind: 'unreadable', error }. An unknown result must never be treated as settled.
+const readJsonResult = (p) => {
+  try { return { kind: 'ok', value: JSON.parse(fs.readFileSync(p, 'utf8')) }; }
   catch (err) {
-    if (err && err.code === 'ENOENT') return null;
+    if (err && err.code === 'ENOENT') return { kind: 'missing' };
     const kind = err instanceof SyntaxError ? 'parse-error' : ((err && err.code) || (err && err.name) || 'read-error');
     console.warn(`abandoned-recheck: could not read ${p} (${kind}): ${err && err.message}`);
-    return null;
+    return { kind: 'unreadable', error: err && err.message };
   }
 };
+// Thin wrapper: the parsed value, or null for a missing or unreadable file.
+const readJson = (p) => { const r = readJsonResult(p); return r.kind === 'ok' ? r.value : null; };
 
 function loadState(pipelineDir) {
   const file = statePath(pipelineDir);
@@ -61,7 +64,10 @@ function scanForAbandoned(doneDir, st) {
     let mtime = 0;
     try { mtime = fs.statSync(path.join(doneDir, f)).mtimeMs; } catch { continue; }
     if (since && mtime < since && !known.has(id)) continue;
-    const rec = readJson(path.join(doneDir, f));
+    const read = readJsonResult(path.join(doneDir, f));
+    // Unreadable (not missing): the disposition is unknown, so keep the id tracked; it is re-read next scan because it is now in known.
+    if (read.kind === 'unreadable') { known.add(id); continue; }
+    const rec = read.kind === 'ok' ? read.value : null;
     if (rec && rec.terminalDisposition === 'abandoned') known.add(id);
     else known.delete(id);
   }
@@ -86,7 +92,10 @@ function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Dat
     .sort((a, b) => (Date.parse(st.checked[a]) || 0) - (Date.parse(st.checked[b]) || 0)).slice(0, limit);
   for (const id of due) {
     const file = path.join(doneDir, `${id}.json`);
-    const record = readJson(file);
+    const read = readJsonResult(file);
+    // Unreadable: keep the id tracked and stamp checked so the TTL limits retries to one per ttlMs. Not counted as rechecked.
+    if (read.kind === 'unreadable') { st.checked[id] = new Date(now).toISOString(); continue; }
+    const record = read.kind === 'ok' ? read.value : null;
     if (!record || record.terminalDisposition !== 'abandoned') { st.abandoned = st.abandoned.filter((x) => x !== id); continue; }
     try {
       out.rechecked += 1;
@@ -122,4 +131,4 @@ function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Dat
   return out;
 }
 
-module.exports = { recheckAbandoned, scanForAbandoned, loadState, readJson, TTL_MS };
+module.exports = { recheckAbandoned, scanForAbandoned, loadState, readJson, readJsonResult, TTL_MS };

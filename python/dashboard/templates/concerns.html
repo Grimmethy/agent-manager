@@ -41,6 +41,10 @@
 </details>
 <div id="list">Loading...</div>
 <button type="button" id="refresh">Refresh</button>
+<section class="rules" aria-labelledby="rules-title">
+  <h2 id="rules-title">Learned rules</h2>
+  <div id="rules-body">Loading...</div>
+</section>
 <script>
 (function () {
   'use strict';
@@ -209,7 +213,90 @@
       .then(function () { button.disabled = false; });
   });
   document.getElementById('refresh').addEventListener('click', load);
+  var rulesBox = document.getElementById('rules-body');
+  function ruleStateText(status) {
+    if (status === 'active') return 'active';
+    if (status === 'awaiting-owner') return 'waiting for you';
+    return 'off';
+  }
+  function itemText(item) {
+    return String(item.title || item.text || item.quote || item.id || 'item');
+  }
+  function section(title, items, render) {
+    rulesBox.appendChild(el('h3', title));
+    if (!items.length) {
+      rulesBox.appendChild(el('p', 'none yet', 'meta'));
+      return;
+    }
+    items.forEach(function (item) { rulesBox.appendChild(render(item)); });
+  }
+  function undoControl(rule) {
+    var wrap = el('div');
+    var undo = el('button', 'Undo');
+    undo.type = 'button';
+    undo.addEventListener('click', function () {
+      wrap.textContent = '';
+      var error = el('p', undefined, 'error');
+      error.hidden = true;
+      var yes = el('button', 'Confirm: switch this rule off');
+      yes.type = 'button';
+      var no = el('button', 'Cancel');
+      no.type = 'button';
+      no.addEventListener('click', function () { wrap.textContent = ''; wrap.appendChild(undo); });
+      yes.addEventListener('click', function () {
+        yes.disabled = true;
+        no.disabled = true;
+        request('/api/ceo-rules/' + encodeURIComponent(rule.id) + '/off', {}).then(loadRules)
+          .catch(function (e) {
+            error.textContent = 'Could not switch it off: ' + e.message;
+            error.hidden = false;
+            yes.disabled = false;
+            no.disabled = false;
+          });
+      });
+      wrap.appendChild(el('p', 'Switch this rule off?', 'meta'));
+      wrap.appendChild(yes);
+      wrap.appendChild(no);
+      wrap.appendChild(error);
+    });
+    wrap.appendChild(undo);
+    return wrap;
+  }
+  function ruleCard(rule) {
+    if (rule.error) return el('div', 'Could not read ' + (rule.file || 'a rule file') + ': ' + rule.error, 'card error');
+    var box = el('div', undefined, 'card');
+    box.appendChild(el('strong', rule.reason || 'Learned rule'));
+    box.appendChild(el('div', '"' + (rule.quote || '') + '"', 'body'));
+    box.appendChild(el('div', [rule.date, rule.place].filter(Boolean).join(' · '), 'meta'));
+    box.appendChild(el('div', 'Moves: ' + ((rule.slugs || []).join(', ') || 'nothing listed'), 'meta'));
+    box.appendChild(el('div', 'State: ' + ruleStateText(rule.status), 'meta'));
+    if (rule.appliesWhen) box.appendChild(el('div', 'Applies when: ' + rule.appliesWhen, 'meta'));
+    if (rule.status === 'active' || rule.status === 'awaiting-owner') box.appendChild(undoControl(rule));
+    return box;
+  }
+  function plainRow(item) {
+    if (item.error) return el('div', 'Could not read ' + (item.file || 'a record') + ': ' + item.error, 'card error');
+    return el('div', itemText(item), 'card');
+  }
+  function showRulesFailure(message) {
+    rulesBox.textContent = '';
+    rulesBox.appendChild(el('p', 'The learned rules could not be read: ' + message, 'error'));
+    var again = el('button', 'Try again');
+    again.type = 'button';
+    again.addEventListener('click', loadRules);
+    rulesBox.appendChild(again);
+  }
+  function loadRules() {
+    rulesBox.textContent = 'Loading...';
+    return request('/api/ceo-rules').then(function (json) {
+      rulesBox.textContent = '';
+      section('Rules', json.rules || [], ruleCard);
+      section('Drafts to review', json.drafts || [], plainRow);
+      section('Unresolved remarks', json.unresolved || [], plainRow);
+    }).catch(function (e) { showRulesFailure(e.message); });
+  }
   load();
+  loadRules();
 }());
 </script>
 </body>

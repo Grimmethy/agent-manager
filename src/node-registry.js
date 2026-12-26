@@ -33,6 +33,8 @@
 // before and has gone stale. It is called after every heartbeat, so a heartbeat from any node (wok heartbeats too) checks all the others: an event, not a
 // polling loop. A node that never sent a heartbeat, and a node that is off, raise nothing.
 //
+// registerNode refuses to write when an existing nodes.json or nodes-tokens.json cannot be parsed: it throws with the file path and leaves both files untouched.
+//
 // CLI (the dashboard's GET /api/nodes shells out to `list`):
 //   node src/node-registry.js register <id> [--address <ip>] [--cores <n>] [--ram-gb <n>] [--gpu <text>] [--providers <a,b>] [--cap <n>] [--rotate]
 //   node src/node-registry.js list
@@ -101,6 +103,22 @@ function readNodeRecord(id, env = process.env) {
 const loadNodes = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes.json'));
 const loadTokens = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes-tokens.json'));
 
+// Strict map read for registerNode: a missing file gives {}. A file that exists but cannot be read or parsed, or is not a JSON object, throws with its path and
+// no file contents (the tokens file holds secrets), so the write that follows can never replace it. Unlike readMap it never turns an error into an empty map.
+function readMapStrict(file) {
+  let parsed;
+  try {
+    parsed = readNodesFileStrict(file);
+  } catch (e) {
+    throw new Error(`${file} exists but cannot be read or parsed as JSON; refusing to overwrite it. Fix or restore the file by hand, then retry.`);
+  }
+  if (parsed === null) return {};
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${file} is not a JSON object; refusing to overwrite it. Fix or restore the file by hand, then retry.`);
+  return parsed;
+}
+const loadNodesStrict = (env = process.env) => readMapStrict(path.join(nodesDir(env), 'nodes.json'));
+const loadTokensStrict = (env = process.env) => readMapStrict(path.join(nodesDir(env), 'nodes-tokens.json'));
+
 function saveNodes(nodes, env = process.env) {
   fs.mkdirSync(nodesDir(env), { recursive: true });
   writeJsonAtomicSync(path.join(nodesDir(env), 'nodes.json'), nodes);
@@ -157,8 +175,9 @@ const isBlank = (v) => v === undefined || v === null || (typeof v === 'string' &
 // existing node's details keeps its token and returns token null.
 function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
   if (!isValidNodeId(spec.id)) throw new Error(`invalid node id ${JSON.stringify(spec.id)} (lowercase letters, digits and dashes, at most 31 characters)`);
-  const nodes = loadNodes(env);
-  const tokens = loadTokens(env);
+  // Strict reads: a corrupt nodes or tokens file throws here, before any write, instead of being replaced by an empty map.
+  const nodes = loadNodesStrict(env);
+  const tokens = loadTokensStrict(env);
   const previous = nodes[spec.id] || {};
   const providers = Array.isArray(spec.allowedProviders) ? spec.allowedProviders.map(String) : [];
   const capabilities = normalizeCapabilities(spec.capabilities, previous.capabilities);
@@ -299,6 +318,10 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   if (Array.isArray(payload.blocked) && payload.blocked.every((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH)) {
     updated.blocked = payload.blocked.slice(0, MAX_HELD_ID_LENGTH);
   } else { delete updated.blocked; }
+  // Intake bind status (docs/agents/nodes.md): stored only when it is one of the two contract values; otherwise the record's previous intake is kept (the spread above).
+  if (payload.intake && typeof payload.intake === 'object' && ['listening', 'bind-failed'].includes(payload.intake.status)) {
+    updated.intake = { status: payload.intake.status };
+  }
   nodes[payload.id] = updated;
   saveNodes(nodes, env);
   return { ...updated, previousBehindSince: record.behindSince || null, previousSkillsBehindSince: record.skillsBehindSince || null };

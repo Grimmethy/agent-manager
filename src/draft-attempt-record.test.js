@@ -470,7 +470,7 @@ test('summariseToolCalls saves prints from the FULL run_bash command, past the 1
   assert.deepEqual(s.calls[0].prints, ['GREP_EXIT']);
 });
 
-test('summariseToolCalls leaves the prints key off a run_bash call that prints no markers', () => {
+test('summariseToolCalls saves an empty prints list on a run_bash call that prints no markers', () => {
   const s = summariseToolCalls([{ tool: 'run_bash', args: { command: 'python3 x.py && grep -n foo bar.js' }, result: {} }]);
-  assert.equal('prints' in s.calls[0], false);
+  assert.deepEqual(s.calls[0].prints, []);
 });
