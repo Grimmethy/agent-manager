@@ -21,7 +21,7 @@ const path = require('path');
 const { registerTaskSource } = require('./task-source-registry.js');
 const { registerScriptHandler } = require('./script-handler-registry.js');
 const { appendHistoryEvent } = require('./task-history.js');
-const { readChain, nextHolder, isOwnerOnly } = require('./chain.js');
+const { readChain, roleOf, nextHolder, isOwnerOnly } = require('./chain.js');
 const questions = require('./question.js');
 const { KINDS, NEVER_AUTO, classifyQuestion } = require('./grill/question-kinds.js');
 const { isTrusted, recordCheck } = require('./question-trust.js');
@@ -43,7 +43,7 @@ function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
   const dir = set || (env.HOME ? path.join(env.HOME, '.claude', 'skills') : '');
   if (!dir) throw new Error('question worker: no role page folder (set QUESTION_ROLE_SKILLS_DIR or HOME)');
-  return path.join(dir, role, 'SKILL.md');
+  return path.join(dir, roleOf(role), 'SKILL.md'); // an entry's own developer reads the developer page
 }
 
 // A missing page is an error: a manager answering without its page would be answering from nothing.
