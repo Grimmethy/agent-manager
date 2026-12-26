@@ -997,7 +997,10 @@ borrow_critical_from_project() {
 # the borrow lines: the seeding block's lock fd is opened inside a `{ exec ...; } 2>/dev/null` group so the silence does not stay on the whole worker.
 declare -A DISPATCH_SKIP_UNTIL=()                                              # task id -> epoch until which this lane passes over that dispatch entry (FF-12)
 DISPATCH_QUEUE_STALE=''                                                        # '' = not yet seen, 'yes' = in a stale episode, 'no' = fresh (FF-13)
+# dispatch_claim_tick [urgent]: with 'urgent' only a pinned or critical entry is taken (src/dispatch-claim.js urgentOnly).
 dispatch_claim_tick() {
+  local urgent_only=false
+  [[ "${1:-}" != urgent ]] || urgent_only=true
   [[ "${AGENT_MANAGER_DISPATCH_CLAIM:-on}" != "off" ]] || return 1
   dispatch_queue_fresh || return 1
   local pin_file="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${INSTANCE_ID}.json"
@@ -1017,7 +1020,7 @@ dispatch_claim_tick() {
   while :; do
     skip_csv=''
     for id in "${!DISPATCH_SKIP_UNTIL[@]}"; do skip_csv+="${skip_csv:+,}${id}"; done
-    entry="$(AGENT_MANAGER_DISPATCH_SKIP="$skip_csv" node "${SCRIPT_DIR}/dispatch-claim.js" "$INSTANCE_ID" "$lane_type" 2>>"$LOG_FILE")" || entry=""
+    entry="$(AGENT_MANAGER_DISPATCH_SKIP="$skip_csv" AGENT_MANAGER_DISPATCH_URGENT_ONLY="$urgent_only" node "${SCRIPT_DIR}/dispatch-claim.js" "$INSTANCE_ID" "$lane_type" 2>>"$LOG_FILE")" || entry=""
     [[ -n "$entry" ]] || return 1
     task_id="$(printf '%s' "$entry" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.taskId||"")}catch(e){}' 2>/dev/null)"
     [[ -n "$task_id" ]] || return 1
@@ -1071,6 +1074,16 @@ dispatch_claim_tick() {
     if (( rc != 0 )); then printf '[worker-%s] dispatch tick in %s exited %s (continuing with the home tick)\n' "$INSTANCE_ID" "$target" "$rc"; fi
     return 1
   done
+}
+
+# A waiting critical or pinned task goes before an ordinary review (owner 2026-12-22: a waiting critical task gets the next available lane). Seen 2026-12-26: with
+# LANE_DOES_REVIEW on, a lane did 24 reviews in an hour and started one build while seven pinned steps waited, because every waiting review came first.
+# Asked only when home review/ holds a file; with none, the ordinary dispatch step below is reached at once. A critical draft in home review/ still goes first:
+# reviewing it is the shorter way to finish critical work. Returns 0 when an urgent entry was worked (the caller ends the tick).
+urgent_before_review_tick() {
+  compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
+  if node -e 'const {pickCriticalReview}=require(process.argv[1]);const p=process.argv[2];process.exit(pickCriticalReview(p,process.argv[3],{projects:[{pipelineDir:p}]})?0:1)' "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE"; then return 1; fi
+  dispatch_claim_tick urgent
 }
 
 # FF-13: 0 when the dispatch queue is fresh, 1 when stale. Logs once when a stale episode starts and once when it ends.
@@ -1274,6 +1287,8 @@ while :; do                                                                     
     sleep "${ORC_TICK_SECS:-30}"
     continue
   fi
+
+  if ! "$ONCE" && ! "$PREMIUM_ONLY" && urgent_before_review_tick; then end_of_tick_pause; continue; fi   # a pinned or critical task before an ordinary review
 
   # Cloud agents review before they draft (cloud_take_review, scripts/agent-manager-common.sh): when queue/review/ holds an item no live reviewer has claimed, this cloud lane
   # reviews ONE item and ends the tick; when every waiting review is already claimed (or there is none) it goes on to draft. A premium-only borrowed tick never reviews.
