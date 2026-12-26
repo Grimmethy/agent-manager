@@ -505,6 +505,11 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
     return 0;
   }
   if (cmd === 'clear') {
+    // Stops before anything is read or written: without a pipeline folder the list cannot be found, and a clear would remove the item and then fail on the log write.
+    if (!pipelineDir) {
+      print({ ok: false, cleared: null, error: 'clear needs the pipeline folder: set AGENT_MANAGER_PIPELINE_DIR and run clear again. Nothing was cleared.' });
+      return 2;
+    }
     // cleared = the item removed (or null), remaining = every item still listed after the clear.
     const r = clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined, setBy);
     print({ ok: r.ok, cleared: r.cleared, remaining: readCriticalList(pipelineDir) });

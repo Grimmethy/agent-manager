@@ -392,6 +392,22 @@ test('command line: clear <id> keeps the others, reports the removed one and wha
   assert.deepEqual(run('status').out.items.map((i) => i.id), ['adhoc-a-1', 'adhoc-c-3']);
 }));
 
+test('command line: clear <id> with no pipeline folder set exits 2, names AGENT_MANAGER_PIPELINE_DIR and changes nothing', () => withInstances((dir) => {
+  const cli = path.join(__dirname, 'critical-state.js');
+  assert.equal(cs.setCritical(owner('task', 'adhoc-keep-1'), dir, NOW).ok, true);
+  const env = { ...process.env, AGENT_MANAGER_INSTANCES_DIR: dir };
+  delete env.AGENT_MANAGER_PIPELINE_DIR;
+  delete env.AGENT_MANAGER_REPO_ROOT;
+  const file = path.join(dir, cs.FILE_NAME);
+  const before = fs.readFileSync(file);
+  const r = spawnSync(process.execPath, [cli, 'clear', 'adhoc-keep-1'], { env, encoding: 'utf8' });
+  assert.equal(r.status, 2);
+  const out = JSON.parse(r.stdout.trim().split('\n').pop());
+  assert.equal(out.ok, false);
+  assert.match(out.error, /AGENT_MANAGER_PIPELINE_DIR/);
+  assert.deepEqual(fs.readFileSync(file), before, 'the list file is byte-for-byte unchanged');
+}));
+
 test('cli status: empty state is { ok, critical: null, items: [], suggestions: [] } with keys in that order', () => withInstances((dir) => {
   let printed = '';
   assert.equal(cs.cli(['status'], { out: (s) => { printed += s; }, pipelineDir: dir }), 0);
