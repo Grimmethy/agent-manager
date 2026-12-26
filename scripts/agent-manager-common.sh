@@ -933,58 +933,50 @@ check_instance_liveness() {
   local hb_path="${INSTANCES_DIR}/${instance_id}.json"
   [[ -f "$hb_path" ]] || return 0
 
-  # Pure PID liveness -- NOT heartbeat freshness. Confirmed live 2026-08-22: the original
-  # version of this function ALSO required the recorded heartbeat to be within
-  # tick_secs*3 (90s at the default 30s tick) of now, on top of the pid being confirmed
-  # alive via kill(pid,0) -- but write_heartbeat_file only fires at "queued"/"working"/
-  # "idle" TRANSITIONS, not continuously while a real call is in flight, and a real
-  # draft/review call can legitimately sit in "working" for minutes (adhoc's own
-  # ADHOC_TIMEOUT_MS allows up to 900s) without ever touching its heartbeat again. That
-  # 90s staleness requirement made this gate WRONGLY treat a process that was still
-  # genuinely alive and mid a normal-length real call as gone, letting a second live
-  # process start under the SAME instanceId -- confirmed live: two worker-reasoning and
-  # two reviewer processes running simultaneously, each independently claiming from the
-  # same drafting/<instance>/ folder, which is exactly the fragmented "6 tasks partially
-  # drafted instead of one at a time" symptom this was supposed to prevent in the first
-  # place. If the recorded pid is confirmed alive, that alone is sufficient reason to
-  # refuse a duplicate start here -- deciding whether an alive-but-stuck process should be
-  # killed and replaced is dead-process-check.js's own, more careful job (its
-  # WORKER_ZOMBIE_THRESHOLD_SECONDS=1200 is deliberately calibrated above the real
-  # worst-case call chain, and it SIGKILLs the old pid before spawning a replacement,
-  # never leaving two alive at once) -- this function racing ahead with its own,
-  # shorter-fused staleness opinion is exactly what caused the duplication.
-  local other_pid
-  other_pid="$(node -e '
+  # Already claimed by live pid check (2026-08-22, Grimmethy: the p40 has 2 tasks running on it and the
+  # gtx is idle -- root-caused live): this bash daemon is the ONLY writer of
+  # daemonPid, always its own stable dollar-dollar pid -- see src/heartbeat.js for
+  # why plain pid (overwritten by a spawned child process own pid while a real
+  # call is in flight) is not safe for check_instance_liveness to trust as owner
+  # identity. Uses checkLaneOwner (src/pid-check.js) to verify the recorded owner
+  # process is still the lane's own -- a stale heartbeat after a reboot can name a
+  # pid another program now holds, which would otherwise refuse the lane to start
+  # (confirmed live: instances/worker-cloud2.json held pid and daemonPid 1031, status
+  # 'stopped', from before the reboot; after it, pid 1031 was 'node bin/cloud-providers.js',
+  # another program; the lane refused to start, 601 restarts by its unit). 'gone' lets
+  # the lane start; 'alive' or 'unknown' refuses as before. Keeps the existing comment
+  # about two daemons for one lane.
+  local owner
+  owner="$(node -e '
+    const { checkLaneOwner } = require("'"$PACKAGE_SRC_DIR"'/pid-check.js");
     const fs = require("fs");
     const [hbPath, myPid] = process.argv.slice(1);
     let hb;
-    try { hb = JSON.parse(fs.readFileSync(hbPath, "utf8")); } catch { process.exit(0); }
-    // daemonPid (2026-09-07 -- see write_heartbeat_file/src/heartbeat.js for the full
-    // incident): the STABLE identity of the daemon itself, not whichever process
-    // (daemon or a spawned child) most recently wrote a heartbeat -- plain `pid` gets
-    // clobbered with a spawned child own process.pid for the entire duration of a real
-    // call, so checking it here let a second daemon start the moment the previous
-    // child exited but before the real daemon looped back to its own next "idle" write
-    // (confirmed live: every worker-* lane running two processes at once). Falls back
-    // to `pid` only for a heartbeat file written before this field existed -- self
-    // heals on that instance next heartbeat write either way.
+    // A half-written file (power cut), or one that names no process, claims nothing: the lane starts and writes a new one.
+    try { hb = JSON.parse(fs.readFileSync(hbPath, "utf8")); } catch { console.log("gone"); process.exit(0); }
     const ownerPid = hb && (hb.daemonPid != null ? hb.daemonPid : hb.pid);
-    if (!hb || !ownerPid || String(ownerPid) === myPid) process.exit(0);
-    let alive = true;
-    try { process.kill(ownerPid, 0); } catch { alive = false; }
-    if (!alive) process.exit(0);
-    // Still alive -- print its pid (stdout) and signal via exit 1.
-    console.log(ownerPid);
-    process.exit(1);
-  ' "$hb_path" "$$")"
-  local rc=$?
+    if (!ownerPid || String(ownerPid) === myPid) { console.log("gone"); process.exit(0); }
+    const result = checkLaneOwner({
+      pid: hb.pid,
+      daemonPid: hb.daemonPid,
+      lastHeartbeat: hb.lastHeartbeat,
+      startedAt: hb.startedAt,
+      laneScript: hb.laneScript,
+      laneId: hb.instanceId,
+    });
+    console.log(result);
+  ' "$hb_path" "$$")" || owner="unknown"
+  # Strip whitespace/newlines from the result
+  owner="${owner#"${owner%%[![:space:]]*}"}"
+  owner="${owner%"${owner##*[![:space:]]}"}"
 
-  if [[ $rc -ne 0 ]]; then
-    printf '[%s] refusing to start: instances/%s.json is already claimed by live pid %s -- exiting instead of duplicating it. If that process is actually gone (e.g. the machine crashed without cleanup), delete %s and retry.\n' \
-      "$instance_id" "$instance_id" "$other_pid" "$hb_path" >&2
-    return 1
+  if [[ "$owner" == "gone" ]]; then
+    return 0
   fi
-  return 0
+  # 'alive' or 'unknown' -- refuse duplicate
+  printf '[%s] refusing to start: instances/%s.json is already claimed by %s pid -- exiting instead of duplicating it. If that process is actually gone (e.g. the machine crashed without cleanup), delete %s and retry.\n' \
+    "$instance_id" "$instance_id" "$owner" "$hb_path" >&2
+  return 1
 }
 
 # reload_lane_rules [instance_id] -> re-reads this lane's taskClasses and reviewer daemon from src/lanes.js --env (one node spawn), so a lanes.json

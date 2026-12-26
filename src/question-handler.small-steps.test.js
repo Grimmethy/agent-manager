@@ -23,7 +23,7 @@ function scratch(prefix) {
 
 function pages() {
   const dir = scratch('small-steps-pages-');
-  for (const role of ['dev-manager', 'principles', 'developer']) {
+  for (const role of ['dev-manager', 'ceo', 'principles', 'developer']) {
     fs.mkdirSync(path.join(dir, role));
     fs.writeFileSync(path.join(dir, role, 'SKILL.md'), `# ${role}\nPAGE\n`);
   }
@@ -102,6 +102,52 @@ test('a second stall after a small-step action goes to the default model, not th
   assert.strictEqual(claudeSeen.length, 1);
   assert.strictEqual(claudeSeen[0].model, process.env.STALLED_CRITICAL_MODEL || 'sonnet');
   assert.notStrictEqual(claudeSeen[0].model, process.env.STALLED_CRITICAL_BACKUP_MODEL || 'opus');
+});
+
+// FF-13: the CEO takes a stalled case through the same rules and small steps.
+const STEP_NONE = JSON.stringify({ action: 'none', reason: 'the page is already set' });
+
+function ceoSetup(replies, kind) {
+  const s = setup(replies);
+  s.task.question.holder = 'ceo';
+  if (kind) s.task.question.kind = kind;
+  return s;
+}
+
+test('FF-13: a stall the CEO holds is settled by the steps with no claude call', async () => {
+  const { task, ctx, seen, claudeSeen } = ceoSetup([STEP_CAUSE, STEP_ACTION, STEP_TEXT]);
+  await handleQuestion(task, ctx);
+  assert.strictEqual(seen.length, 3, 'the three steps run on the lane provider');
+  assert.strictEqual(claudeSeen.length, 0, 'no claude call for a stall the steps settle');
+  assert.strictEqual(task.question.usageLog.length, 3, 'a usage entry per step');
+  assert.ok(task.question.usageLog.every((u) => u.by === 'ceo' && u.model === 'local-model'), 'each step names the ceo and the lane model');
+  assert.strictEqual(task.question.answer.by, 'ceo (steps: local-model)');
+});
+
+test('FF-13: an owner-only kind held by the CEO goes to the owner before any small step runs', async () => {
+  const { task, ctx, seen, claudeSeen } = ceoSetup([STEP_CAUSE, STEP_ACTION, STEP_TEXT], 'money');
+  await handleQuestion(task, ctx);
+  assert.strictEqual(seen.length, 0, 'no small step runs');
+  assert.strictEqual(claudeSeen.length, 0, 'no claude call');
+  assert.notStrictEqual(task.question.holder, 'ceo', 'the owner holds it now');
+});
+
+test('FF-13: the CEO action none closes the question with its reason and changes nothing on the task', async () => {
+  const { task, ctx, seen, claudeSeen } = ceoSetup([STEP_CAUSE, STEP_NONE]);
+  const out = await handleQuestion(task, ctx);
+  assert.strictEqual(seen.length, 2, 'the cause and action steps run; the text step does not');
+  assert.strictEqual(claudeSeen.length, 0, 'no claude call');
+  assert.strictEqual(task.question.state, 'answered');
+  assert.match(JSON.stringify(task.question), /the page is already set/);
+  assert.strictEqual(out.outcome, 'answered');
+});
+
+test('FF-13: a failed small step runs the CEO present read for the same question', async () => {
+  const { task, ctx, claudeSeen } = ceoSetup([STEP_CAUSE, STEP_ACTION, BAD_REPLY]);
+  await handleQuestion(task, ctx);
+  assert.strictEqual(claudeSeen.length, 1, 'the present read runs once');
+  assert.match(claudeSeen[0].prompt, /=== WHAT THE SMALL STEPS FOUND ===/);
+  assert.match(claudeSeen[0].prompt, /Which port should the page use\?/);
 });
 
 // FF-11: a step the small model missed is kept as a case once the bigger model settled it.

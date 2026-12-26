@@ -35,6 +35,15 @@ test('the prompt lines name every category with its meaning', () => {
   for (const n of cat.NAMES) assert.ok(text.includes(n), n);
 });
 
+test('promptLines with no argument offers every word; with a word list it offers only those', () => {
+  const all = cat.promptLines().join('\n');
+  for (const n of cat.NAMES) assert.ok(all.includes(`  ${n}: `), n);
+  const split = cat.promptLines(['plan-gap', 'beyond-the-item', 'other']);
+  assert.equal(split.filter((l) => /^  [a-z-]+: /.test(l)).length, 3);
+  assert.ok(split.some((l) => l.startsWith('  plan-gap: ')));
+  assert.ok(!split.some((l) => l.startsWith('  code-defect: ')));
+});
+
 test('a reply is read for its category: known, unknown, missing, not JSON', () => {
   assert.deepEqual(cat.categoryOfResponse(JSON.stringify({ category: 'code-defect' })), { given: true, category: 'code-defect' });
   assert.deepEqual(cat.categoryOfResponse(JSON.stringify({ category: 'Code-Defect ' })), { given: true, category: 'code-defect' });
