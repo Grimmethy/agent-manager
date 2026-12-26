@@ -28,7 +28,7 @@
 // The manager worker is question-handler.js; local-worker.sh runs `release` once when a lane starts.
 //
 // CLI (JSON on stdout): node question.js file '<json>' | list | answer '<json>' | up '<json>' | close '<json>' | release | settle <record file>
-//   file {fromRole, chatId, title, body}   answer {id, by, answer}   up {id, by, reason, recommendation}   close {id, by, reason}
+//   file {fromRole, chatId, title, body, entry}   answer {id, by, answer}   up {id, by, reason, recommendation}   close {id, by, reason}
 // The pipeline dir is AGENT_MANAGER_PIPELINE_DIR, else this checkout.
 
 const crypto = require('crypto');
@@ -36,7 +36,7 @@ const fs = require('fs');
 const path = require('path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
-const { nextHolder, hasManagerLine } = require('./chain.js');
+const { nextHolder, holderFor, hasManagerLine } = require('./chain.js');
 const concerns = require('./concern.js');
 const notify = require('./question-notify.js');
 
@@ -218,11 +218,14 @@ function place(pipelineDir, record, fromFile, opts = {}) {
   return target;
 }
 
-function fileQuestion({ fromRole, chatId, title, body, stalledTask } = {}, opts = {}) {
+// entry: the slug of the Feature Forge entry the question belongs to. A handler's question then starts with that entry's own developer.
+function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry } = {}, opts = {}) {
   const pipelineDir = opts.pipelineDir || defaultPipelineDir();
   const now = new Date().toISOString();
   const from = need(fromRole, 'fromRole');
-  const holder = nextHolder(from);
+  const asked = entry === undefined || entry === null ? '' : String(entry).trim();
+  const slugOk = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(asked);
+  const holder = holderFor(from, slugOk ? asked : '');
   if (!holder) throw new Error('question: the owner has nobody to ask');
   const slug = need(title, 'title').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'untitled';
   const record = {
@@ -245,6 +248,8 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask } = {}, opts 
   appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
   // A role with no line in src/chain.json falls back to the ceo silently; the gap is recorded on this same write.
   if (!hasManagerLine(from)) appendHistoryEvent(record, 'chain-gap', `no manager line for ${from}; routed to ${holder}`);
+  if (slugOk) record.question.entry = asked;
+  if (asked && !slugOk) appendHistoryEvent(record, 'entry-refused', `not an entry slug: ${asked.slice(0, 80)}; the general holder has it`);
   place(pipelineDir, record, null, opts);
   return record;
 }
@@ -504,7 +509,7 @@ function restall(questionId, { stage, reason, ...snapshot } = {}, bodyText, opts
       const newStage = need(stage, 'stage');
       const newReason = need(reason, 'reason');
       const newBody = need(bodyText, 'body');
-      const holder = nextHolder(q.fromRole);
+      const holder = holderFor(q.fromRole, q.entry);
       if (!holder) return { ok: false, reason: 'nobody above to ask' };
       const now = new Date().toISOString();
       const oldBody = text(record.promptContext && record.promptContext.rawText).replace(/\s+/g, ' ');
