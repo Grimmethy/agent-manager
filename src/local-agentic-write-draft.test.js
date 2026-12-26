@@ -1398,6 +1398,9 @@ test('not-run widening: not run, not checked and unverified list lines are found
   assert.equal(couldNotCheckLines('Acceptance:\n1. x -- y -- not run\n2. x -- not checked yet\n3. unverified: parser\n').length, 3);
   assert.equal(couldNotCheckLines('Acceptance:\n1. not run: needs network\n').length, 0);
   assert.equal(couldNotCheckLines('Some text: not run here, no list marker\n').length, 0);
+assert.equal(couldNotCheckLines('Acceptance:\n1. the server list shows held rows -- node --test x.test.js -- could not check -- no time\n').length, 1);
+assert.equal(couldNotCheckLines('Acceptance:\n1. run the check -- node --test x.test.js -- could not check -- no network\n').length, 0);
+assert.equal(couldNotCheckLines('Acceptance:\n1. live dashboard row shows -- not run -- no time\n2. server list -- unverified\n').length, 2);
 });
 
 test('fails-before route: the follow-up note and the implement prompt name git show HEAD and never a git write', () => {
