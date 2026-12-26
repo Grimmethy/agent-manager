@@ -922,3 +922,66 @@ test('when the first clone fails, the next task of the same repo is still writte
   await settle();
   assert.deepEqual([h.written('t-a'), h.written('t-c')], [false, true]);
 });
+
+// --- pull state file (pull.stateFile in the nodes config) ---
+
+test('give-up writes the gave-up record with four fields to pull.stateFile', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-state-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'pull-state.json');
+  const cfg = nodesConfigWith(t, { nodes: {}, pull: { giveUpAfterFailures: 2, stateFile } });
+  const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim', AGENT_MANAGER_NODES_CONFIG: cfg });
+  const state = makeState();
+  const deps = { now: clock().now, log: noLog, fetch: async () => ({ ok: false, status: 503 }) };
+  await pullOnce({ env, deps, state });
+  await pullOnce({ env, deps, state });
+  const record = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.deepEqual(Object.keys(record).sort(), ['failures', 'lastFailureReason', 'since', 'state']);
+  assert.equal(record.state, 'gave-up');
+  assert.equal(record.since, state.gaveUpSince);
+  assert.equal(record.failures, 2);
+  assert.match(record.lastFailureReason, /HTTP 503/);
+});
+
+test('a successful resume rewrites the state file as ok and keeps the since of the give-up', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-state-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'pull-state.json');
+  const markerFile = path.join(dir, 'ok.marker');
+  fs.writeFileSync(markerFile, 'ok\n');
+  const cfg = nodesConfigWith(t, { nodes: {}, pull: { giveUpAfterFailures: 1, stateFile }, heartbeat: { okMarker: markerFile } });
+  const { env } = setup(t);
+  const server = await claimServer(t, [{ status: 503, body: { ok: false } }, { body: { ok: true, task: null, retryAfterSec: 0 } }]);
+  const c = clock();
+  const timers = fakeTimers();
+  const watched = [];
+  const daemon = startDaemon({
+    env: { ...env, AGENT_MANAGER_CLAIM_URL: server.url, AGENT_MANAGER_NODES_CONFIG: cfg },
+    deps: {
+      now: c.now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, log: noLog,
+      watch: (dir2, cb) => { watched.push(cb); return { close() {}, on() {} }; },
+    },
+  });
+  t.after(() => daemon.stop());
+  const readState = () => (fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : null);
+  let given = null;
+  for (let i = 0; i < 100 && !(given && given.state === 'gave-up'); i += 1) { await pause(20); given = readState(); }
+  assert.equal(given.state, 'gave-up');
+  assert.ok(watched.length >= 1, 'the marker watcher is armed once the daemon has given up');
+  for (const cb of watched) cb();
+  let ok = null;
+  for (let i = 0; i < 100 && !(ok && ok.state === 'ok'); i += 1) { await pause(20); ok = readState(); }
+  assert.deepEqual(ok, { state: 'ok', since: given.since, lastFailureReason: null, failures: 0 });
+});
+
+test('with pull.stateFile unset, give-up and resume write no state file', async (t) => {
+  const cfg = nodesConfigWith(t, { nodes: {}, pull: { giveUpAfterFailures: 1 } });
+  const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim', AGENT_MANAGER_NODES_CONFIG: cfg });
+  const state = makeState();
+  const failing = { now: clock().now, log: noLog, fetch: async () => ({ ok: false, status: 503 }) };
+  await pullOnce({ env, deps: failing, state });
+  assert.equal(state.gaveUp, true);
+  const healthy = { now: clock().now, log: noLog, ensureRepo: async () => {}, fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, task: null, retryAfterSec: 0 }) }) };
+  await pullOnce({ env, deps: healthy, state, resume: true });
+  assert.deepEqual(fs.readdirSync(path.dirname(cfg)), ['nodes.json']);
+});
