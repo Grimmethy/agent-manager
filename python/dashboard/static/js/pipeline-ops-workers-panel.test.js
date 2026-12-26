@@ -160,6 +160,33 @@ test('open: the history lists the recent decisions with the time, outcome, key, 
   assert.match(buildOpen('scout', live({ recent: [{ at: null, key: 'a', outcome: null, mode: 'on', result: null, reason: null }] })), /· no outcome · a/);
 });
 
+const reportOf = (over = {}) => ({ state: 'ok', ageS: 7200, decided: 4, pass: 3, pending: 1, topCauses: [], causeCount: 0, topGroups: [], groupCount: 0, hasGroups: false, topScores: [], scoreCount: 0, scoreDropped: 0, hasScores: false, scoreLine: null, wouldPass: 0, unreadable: 0, ...over });
+
+test('the first-pass report: ok has no stale or unreadable text, stale says how old, missing and unknown states say so, and the score line needs both figures', () => {
+  const card = (report) => buildOpen('scout', live({ report }));
+  const ok = card(reportOf());
+  assert.match(ok, /First pass 75% \(3 of 4 code builds, 1 pending\)/);
+  assert.doesNotMatch(ok, /stale/);
+  assert.doesNotMatch(ok, /report unreadable/);
+  assert.doesNotMatch(ok, /no report</);
+  assert.doesNotMatch(ok, /Answer scores/);
+  assert.match(ok, /No score yet\./);
+  const stale = card(reportOf({ state: 'stale', ageS: 200000 }));
+  assert.match(stale, /stale<\/span> report written 2d 7h ago/);
+  assert.match(stale, /First pass 75%/);
+  assert.doesNotMatch(stale, /report unreadable/);
+  const missing = card(reportOf({ state: 'missing' }));
+  assert.match(missing, /no report<\/span> No report has been written yet\./);
+  assert.doesNotMatch(missing, /First pass/);
+  const bogus = card(reportOf({ state: 'bogus' }));
+  assert.match(bogus, /report unreadable<\/span> The report file cannot be read\./);
+  assert.doesNotMatch(bogus, /First pass/);
+  const partial = card(reportOf({ hasScores: true, scoreLine: { share: 0.5 } }));
+  assert.match(partial, /Answer scores\. Line not set/);
+  const full = card(reportOf({ hasScores: true, scoreLine: { share: 0.5, checks: 4 } }));
+  assert.match(full, /Answer scores\. Line: 50% of at least 4 checks/);
+});
+
 test('cards are expanded one by one', () => {
   const ctx = load();
   vm.runInContext('poWorkerExpanded.scout = true', ctx);
