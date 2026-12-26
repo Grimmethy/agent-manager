@@ -106,6 +106,8 @@ async function runOnMerge(repoRoot, options = {}) {
     row.neutralized = (built.neutralized || []).length;
     if (row.neutralized) row.neutralizedFiles = built.neutralized;
     for (const f of built.failed) problems.push(`page not generated: ${f.path || 'all'}: ${f.reason}`);
+    // The files whose model call failed (describe.js marks them status 'failed'), for the roll-out's per-repo count.
+    row.failedFiles = (built.missing || []).filter((m) => m && m.status === 'failed').length;
     if (built.missing.length) problems.push(`${built.missing.length} description(s) missing, first ${built.missing[0].path}: ${built.missing[0].reason}`);
     let pages = built.changed;
     try {
