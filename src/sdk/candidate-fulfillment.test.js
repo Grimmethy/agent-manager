@@ -14,6 +14,40 @@ const { test } = require('node:test');
 const { windowFetchedFileContent } = require('./candidate-fulfillment.js');
 const { selectAnchorHits, collectAnchorHits } = require('./lib/file-grounding.js');
 
+// Bare-identifier fallback anchoring (step 1 of 3): a prose-only section that names a rare identifier, with no backticks and no Snippet: block, is still anchored.
+test('windowFetchedFileContent: a bare rare identifier named in prose (no backticks) anchors a strong window when it occurs twice in a 20 KB file', () => {
+  const padding = 'x'.repeat(10000);
+  const content = `${padding}\nsome_rare_function();\n${padding}\nsome_rare_function();\n${padding}`;
+  const section = 'Problem:\nThe some_rare_function helper drops errors.\n\nSolution:\nFix it.';
+  const result = windowFetchedFileContent(content, section);
+  assert.equal(result.confidence, 'strong');
+  assert.match(result.text, /some_rare_function/);
+});
+
+test('windowFetchedFileContent: a section whose only bare tokens are function, the and value yields none', () => {
+  const content = 'y'.repeat(20000);
+  const section = 'Problem:\nThe function must return a value of the data type.\n\nSolution:\nFix it.';
+  const result = windowFetchedFileContent(content, section);
+  assert.equal(result.confidence, 'none');
+});
+
+test('windowFetchedFileContent: a real Snippet: block wins at rank 0 over a bare identifier named in the same section', () => {
+  const padding = 'x'.repeat(9000);
+  const content = `${padding}\nfunction realTarget() { return 1; }\n${padding}\nsome_rare_function();\n${padding}`;
+  const section = [
+    'Files: foo.js',
+    'Snippet:',
+    '```',
+    'function realTarget() { return 1; }',
+    '```',
+    '',
+    'Problem:\nThe some_rare_function call is wrong.',
+  ].join('\n');
+  const result = windowFetchedFileContent(content, section, 2000);
+  assert.equal(result.usedSnippetFuzzyMatch, true);
+  assert.match(result.text, /realTarget/);
+});
+
 test('windowFetchedFileContent: content under the cap is returned unchanged with strong confidence', () => {
   const content = 'small content, well under the cap';
   const result = windowFetchedFileContent(content, 'Problem:\n`whatever`', 2000);
@@ -88,7 +122,7 @@ test('windowFetchedFileContent: zero anchors at all falls back to flat truncatio
 // were dropped, leaving only unrelated/false-positive matches spread across the whole
 // budget as if confident. After this fix, a too-common symbol still anchors (weakly) and
 // is never treated as confident enough to justify the multi-region path.
-test('windowFetchedFileContent: AC-111 regression -- stale Snippet + all-too-common symbols degrade to weak, not silent false confidence', () => {
+test('windowFetchedFileContent: AC-111 regression -- stale Snippet + all-too-common symbols never fake confidence (a real bare identifier anchors instead)', () => {
   const commonLine = 'logger.info("noop")\n';
   const content = commonLine.repeat(50)
     + 'def handle_request():\n    pass\n'
@@ -107,9 +141,12 @@ test('windowFetchedFileContent: AC-111 regression -- stale Snippet + all-too-com
   const result = windowFetchedFileContent(content, section, 1000);
 
   assert.equal(result.usedSnippetFuzzyMatch, false, 'the stale Snippet must not fuzzy-match the current file');
-  assert.equal(result.confidence, 'weak');
-  assert.equal(result.anchorCount, 1, 'only ONE weak anchor, never a multi-region spread across too-common hits');
-  assert.match(result.text, /LOW-CONFIDENCE GROUNDING/);
+  // Bare-identifier fallback (step 1 of 3): `handle_request` is named in the prose and occurs once in the file, so it is a real rank-1 anchor and the window is strong.
+  // The stale Snippet still contributes nothing (usedSnippetFuzzyMatch is false above), and the too-common `logger.info` never widens the window into a multi-region spread.
+  assert.equal(result.confidence, 'strong');
+  assert.equal(result.anchorCount, 1, 'one anchor (handle_request), never a multi-region spread across too-common hits');
+  assert.match(result.text, /handle_request/);
+  assert.doesNotMatch(result.text, /LOW-CONFIDENCE GROUNDING/);
 });
 
 test('collectAnchorHits: a too-common symbol is still returned (rank 3), not dropped outright', () => {
