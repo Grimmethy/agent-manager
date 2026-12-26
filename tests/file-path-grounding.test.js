@@ -124,3 +124,15 @@ test('hasFabricatedFilePath: returns false when all paths found', () => {
   };
   assert.equal(hasFabricatedFilePath(task), false);
 });
+
+test('extractFilePaths: keeps a longer extension whole (.jsx, .json)', () => {
+  assert.deepEqual(extractFilePaths('Open src/foo.jsx and config/app.json'), ['src/foo.jsx', 'config/app.json']);
+});
+
+test('extractFilePaths: keeps hyphenated path segments whole', () => {
+  assert.deepEqual(extractFilePaths('Edit my-app/src/foo-bar.js now'), ['my-app/src/foo-bar.js']);
+});
+
+test('extractFilePaths: keeps backslash-separated paths whole', () => {
+  assert.deepEqual(extractFilePaths('Edit src\\foo.js now'), ['src\\foo.js']);
+});
