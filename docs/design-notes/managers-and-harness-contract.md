@@ -17,7 +17,7 @@ The 39 entries of `plugins.json` were read (`registerPath`, `url`, `process`, `t
 
 That is 17 + 7 + 7 + 8 = 39. The task text says "4 are wikiforge on port 7421": four entries share the port; a fifth wikiforge entry (`content-pipeline`) has no URL.
 
-Two entries have no companion process: `mailroom` (its URL is a Tailscale address, `100.96.112.78:7464`, so it runs on another machine) and `pf-loops` (watchdog scripts only, no tab and no URL). A manager must therefore support an entry that is an external URL with no process, and an entry that has no tab.
+Two entries have no companion process: `mailroom` (its URL is a Tailscale address, `192.0.2.10:7464`, so it runs on another machine) and `pf-loops` (watchdog scripts only, no tab and no URL). A manager must therefore support an entry that is an external URL with no process, and an entry that has no tab.
 
 ## 3. Every way a forge or business app touches AM today
 
