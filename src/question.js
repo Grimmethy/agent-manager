@@ -250,6 +250,9 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry } = {}
   if (stalledTask && typeof stalledTask === 'object') {
     const { id, project, stage, reason, critical, folder, lastHistoryAt } = stalledTask;
     record.question.stalledTask = { id, project, stage, reason, critical };
+    // topFeature is kept only when true, rank only when it is a whole number; any other value is left out.
+    if (stalledTask.topFeature === true) record.question.stalledTask.topFeature = true;
+    if (Number.isInteger(stalledTask.rank)) record.question.stalledTask.rank = stalledTask.rank;
     // The task's folder and the time of its last history entry when the question was asked; the claim checks them (stalledTaskMovedOn).
     Object.assign(record.question.stalledTask, snapshotOf({ folder, lastHistoryAt }));
   }

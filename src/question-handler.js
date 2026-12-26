@@ -214,7 +214,7 @@ const FOUND_CHARS = 1500;
 
 function stalledCritical(q) {
   const s = q.stalledTask;
-  return s && s.critical === true ? s : null;
+  return s && (s.critical === true || s.topFeature === true) ? s : null;
 }
 
 function found(value) {
