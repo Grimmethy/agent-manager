@@ -226,6 +226,52 @@ test('the Turn on/off button posts to the worker route, toasts a failure, and th
   assert.equal(redraws, 203);
 });
 
+test('the merger card renders the batch block in each marker state', () => {
+  // none marker: 'No batch yet'
+  const none = build('merger', live({ name: 'merger', batch: { state: 'none' } }));
+  assert.match(none, /No batch yet/);
+  assert.doesNotMatch(none, /cannot be read/);
+  assert.doesNotMatch(none, /in:/);
+
+  // error marker: exactly one div (one visible line) saying the ledger cannot be read
+  const ctx = load();
+  const error = vm.runInContext(`poWorkerBatchSection(${JSON.stringify({ state: 'error' })})`, ctx);
+  assert.match(error, /The ledger cannot be read/);
+  const errorDivs = (error.match(/<div[^>]*>/g) || []).length;
+  assert.equal(errorDivs, 1, 'error block should be exactly one div, got ' + errorDivs);
+
+  // ok marker: counts, reason, clean runs, and wrapping style
+  const okPayload = live({
+    name: 'merger',
+    batch: {
+      state: 'ok',
+      mode: 'merge',
+      time: '2026-12-26T00:00:00Z',
+      inCount: 3,
+      titles: ['title-a', 'title-b'],
+      outs: [
+        { branch: 'a/very-long-branch-name-that-needs-to-wrap', reason: 'conflict' },
+        { branch: 'b/another-one', reason: 'stale' },
+      ],
+      cleanRuns: 2,
+    },
+  });
+  const ok = build('merger', okPayload);
+  assert.match(ok, /in: 3/);
+  assert.match(ok, /out: 2/);
+  assert.match(ok, /a\/very-long-branch-name-that-needs-to-wrap/);
+  assert.match(ok, /conflict/);
+  assert.match(ok, /clean runs: 2/);
+  assert.match(ok, /overflow-wrap:anywhere/);
+  assert.match(ok, /word-break:break-word/);
+
+  // other workers do not get a batch block
+  const scout = build('scout', live());
+  assert.doesNotMatch(scout, /No batch yet/);
+  assert.doesNotMatch(scout, /The ledger cannot be read/);
+  assert.doesNotMatch(scout, /in:/);
+});
+
 test('workers-tab.js fetches, renders and wires the cards, app.py registers the route and index.html loads the script after the context panel', () => {
   const tab = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
   assert.match(tab, /fetchJson\('\/api\/pipeline-ops-workers'\)\.catch\(\(\) => null\)/);
