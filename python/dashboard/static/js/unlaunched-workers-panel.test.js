@@ -110,6 +110,6 @@ test('wiring: script loaded after cloud-spend-panel.js; renderWorkers fetches on
   const index = fs.readFileSync(path.join(root, 'templates', 'index.html'), 'utf8');
   assert.ok(index.indexOf('unlaunched-workers-panel.js') > index.indexOf('cloud-spend-panel.js'));
   const tab = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
-  assert.match(tab, /if \(!isPoll && typeof refreshUnlaunchedCard === 'function'\) refreshUnlaunchedCard\(\);/);
+  assert.match(tab, /if \(opening && typeof refreshUnlaunchedCard === 'function'\) refreshUnlaunchedCard\(\);/);
   assert.match(tab, /renderUnlaunchedSection\(\)/);
 });

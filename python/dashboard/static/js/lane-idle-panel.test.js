@@ -99,7 +99,19 @@ test('refreshDeveloperCasesLine fetches once, fills the line on the page and is 
 
 test('the Workers tab shows the line and fetches it only when the tab is opened, not on the poll', () => {
   const src = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
-  assert.match(src, /if \(!isPoll && typeof refreshDeveloperCasesLine === 'function'\) refreshDeveloperCasesLine\(\);/);
+  assert.match(src, /if \(opening && typeof refreshDeveloperCasesLine === 'function'\) refreshDeveloperCasesLine\(\);/);
   assert.equal(src.match(/refreshDeveloperCasesLine\(\)/g).length, 1);
   assert.match(src, /\? renderDeveloperCasesLine\(\) : ''/);
+});
+
+test('what loads when the Workers tab opens: the first render after opening and every action redraw, never the poll; leaving the tab arms it again', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
+  const part = src.slice(src.indexOf('let workersOpenLoaded'), src.indexOf('async function renderWorkers(isPoll)'));
+  const c = require('node:vm').createContext({});
+  require('node:vm').runInContext(part, c);
+  assert.deepEqual([true, true, true, false, true].map((poll) => c.workersOpening(poll)), [true, false, false, true, false]);
+  c.workersTabLeft();
+  assert.deepEqual([true, true].map((poll) => c.workersOpening(poll)), [true, false]);
+  const main = fs.readFileSync(path.join(__dirname, 'branches-joblist-hardware-tabs.js'), 'utf8');
+  assert.match(main.slice(main.indexOf('async function renderMain()')), /if \(activeTab !== 'workers' && typeof workersTabLeft === 'function'\) workersTabLeft\(\);/);
 });
