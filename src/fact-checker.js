@@ -1115,6 +1115,10 @@ const THROWN_FIRST_ARG_RE = /\b(?:throw|raise)\s+(?:new\s+)?[A-Za-z_$][\w$.]*\(\
 const COMMENT_LINE_RE = /^\+\s*(?:\/\/|#|\/\*|\*)/;
 // err.code = 'NAME' (an error object's code). A comparison (err.code === 'NAME') has a second '=' and does not match.
 const ERR_CODE_ASSIGN_RE = /\berr(?:or)?\.code\s*=\s*['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/;
+// 2026-12-26 (SAW FF-6: `+    e.code = 'LEDGER_MISSING';` was blocked ungrounded-field): any receiver's `.code = 'NAME'` (a whole added statement, not a comparison: `(?!=)` rejects `==`/`===`)
+// and an object-literal `code: 'NAME'` that starts its added line. Anchored to the line start so prose, a string or a trailing comment never defines a name.
+const ERR_CODE_PROPERTY_RE = /^\+\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.code\s*=(?!=)\s*['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]\s*;?\s*$/;
+const ERR_CODE_OBJECT_RE = /^\+\s*code\s*:\s*['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]\s*,?\s*$/;
 const DRAFT_TEST_PATH_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/|(?:^|\/)tests?\/|(?:^|\/)test_[^/]*\.py$|_test\.py$/;
 // Error-code names on the added lines: only a throw/raise line's code argument and an err.code assignment count. Comments and other { code: X } properties do not.
 function errorCodeCandidates(lines, file) {
@@ -1122,7 +1126,7 @@ function errorCodeCandidates(lines, file) {
   const throwLines = lines.filter((l) => !COMMENT_LINE_RE.test(l) && /\b(?:throw|raise)\b/.test(l));
   for (const n of errorCodeNames(throwLines, file)) out.add(n);
   if (!DRAFT_TEST_PATH_RE.test(file)) {
-    for (const l of lines) { if (COMMENT_LINE_RE.test(l)) continue; const m = ERR_CODE_ASSIGN_RE.exec(l); if (m) out.add(m[1]); }
+    for (const l of lines) { if (COMMENT_LINE_RE.test(l)) continue; const m = ERR_CODE_ASSIGN_RE.exec(l) || ERR_CODE_PROPERTY_RE.exec(l) || ERR_CODE_OBJECT_RE.exec(l); if (m) out.add(m[1]); }
   }
   return out;
 }
