@@ -1,0 +1,170 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const { onBranchMerged, runOnMerge, fileFriction, inScope } = require('./on-merge.js');
+const { tempDir, git, put, makeRepo, fakeWikilink, fakeChecker } = require('./fixture.js');
+
+const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
+
+function world(t) {
+  const dir = tempDir(t, 'onmerge');
+  const origin = path.join(dir, 'origin.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+  const repo = makeRepo(path.join(dir, 'sample'), { 'a.js': 'a\n', 'docs/index/sample.md': '# m\n' });
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@example.invalid');
+  git(repo, 'remote', 'add', 'origin', origin);
+  git(repo, 'push', '-q', 'origin', 'main');
+  git(repo, 'fetch', '-q', 'origin');
+  const pipelineDir = path.join(dir, 'pipeline');
+  // The friction queue is the projects list entry of this checkout.
+  const own = path.join(dir, 'own');
+  put(own, { 'task-domains.json': '{"adhoc":{}}' });
+  const projects = path.join(dir, 'projects.json');
+  fs.writeFileSync(projects, JSON.stringify([{ repoRoot: PACKAGE_ROOT, pipelineDir: own, domainsPath: path.join(own, 'task-domains.json') }]));
+  const env = {
+    WIKI_INDEX_STATE_DIR: path.join(dir, 'state'), AGENT_MANAGER_PIPELINE_DIR: pipelineDir, AGENT_MANAGER_PROJECTS_PATH: projects, WIKILINK_BIN: fakeWikilink(dir), ...fakeChecker(dir),
+  };
+  const call = async () => ({ response: 'Does a thing.' });
+  const options = { env, pipelineDir, call, repos: [{ name: 'sample', repoRoot: repo }] };
+  return { dir, repo, pipelineDir, own, env, options };
+}
+const filed = (w) => { try { return fs.readdirSync(path.join(w.own, 'queue', 'adhoc')); } catch { return []; } };
+const heads = (w) => git(w.repo, 'ls-remote', '--heads', 'origin').trim().split('\n').length;
+
+test('only this checkout or a repo with index pages is indexed, and off does nothing', async (t) => {
+  const w = world(t);
+  assert.strictEqual(inScope(PACKAGE_ROOT), true);
+  assert.strictEqual(inScope(w.repo), true);
+  const bare = makeRepo(path.join(w.dir, 'bare'), { a: 'a' });
+  assert.deepStrictEqual(await onBranchMerged(bare, w.options), { action: 'skipped', reason: 'the repo has no index pages yet' });
+  assert.strictEqual((await onBranchMerged(w.repo, { ...w.options, env: { ...w.env, WIKI_INDEX: 'off' } })).action, 'skipped');
+  assert.ok(!fs.existsSync(w.env.WIKI_INDEX_STATE_DIR));
+});
+
+test('dry run generates and counts, publishes nothing and files nothing', async (t) => {
+  const w = world(t);
+  const out = await onBranchMerged(w.repo, w.options);
+  const row = out.rows[0];
+  assert.deepStrictEqual([out.action, row.mode, row.clean, row.reach.state], ['ran', 'dry-run', true, 'checked']);
+  assert.ok(row.changed > 0 && !row.published);
+  assert.strictEqual(heads(w), 1);
+  assert.ok(fs.readFileSync(path.join(w.env.WIKI_INDEX_STATE_DIR, 'on-merge.log'), 'utf8').includes('"clean":true'));
+  const bad = await onBranchMerged(w.repo, { ...w.options, call: async () => ({ response: '' }), env: { ...w.env, WIKI_INDEX_STATE_DIR: path.join(w.dir, 'state2') } });
+  assert.deepStrictEqual([bad.rows[0].clean, bad.rows[0].wouldFile], [false, true]);
+  assert.deepStrictEqual(filed(w), []);
+});
+
+test('on publishes the pages; a missing description files one premium task, not repeated while open', async (t) => {
+  const w = world(t);
+  const env = { ...w.env, WIKI_INDEX: 'on' };
+  const failing = { ...w.options, env, call: async () => ({ response: '' }) };
+  const first = (await onBranchMerged(w.repo, failing)).rows[0];
+  assert.strictEqual(first.published.action, 'published');
+  assert.strictEqual(filed(w).length, 1);
+  const task = JSON.parse(fs.readFileSync(path.join(w.own, 'queue', 'adhoc', filed(w)[0]), 'utf8'));
+  assert.deepStrictEqual([task.premiumPriority, task.kind], [true, 'friction']);
+  assert.ok(!task.promptContext.rawText.includes('sample') && !task.title.includes('sample'), 'another repo is not named in the task');
+  const second = (await onBranchMerged(w.repo, failing)).rows[0];
+  assert.deepStrictEqual(second.friction, { open: true });
+  assert.strictEqual(filed(w).length, 1);
+});
+
+test('a step that throws files the task and leaves the counts as they were', async (t) => {
+  const w = world(t);
+  const env = { ...w.env, WIKI_INDEX: 'on' };
+  const row = await runOnMerge(w.repo, { ...w.options, env, generate: async () => { throw new Error('planted'); } });
+  assert.match(row.problems[0], /a step failed: planted/);
+  assert.ok(row.friction.filed);
+  assert.strictEqual(row.reach, undefined);
+  assert.ok(!fs.existsSync(path.join(w.env.WIKI_INDEX_STATE_DIR, 'reach.json')));
+});
+
+test('the task for this repo carries the reasons', (t) => {
+  const w = world(t);
+  const out = fileFriction(PACKAGE_ROOT, ['page not generated: x: planted reason'], w.env);
+  const task = JSON.parse(fs.readFileSync(path.join(w.own, 'queue', 'adhoc', `${out.filed}.json`), 'utf8'));
+  assert.match(task.promptContext.rawText, /planted reason/);
+});
+
+test('the sweep gets its own process at once, with the pipeline folder for the arbiter', async (t) => {
+  const w = world(t);
+  const spawned = [];
+  const spawn = (cmd, args, options) => { spawned.push([cmd, args, options]); return { on() {}, unref() {} }; };
+  assert.deepStrictEqual(await onBranchMerged(w.repo, { ...w.options, detach: true, spawn }), { action: 'started' });
+  assert.deepStrictEqual(spawned[0][1].slice(1), [w.repo, '--pipeline-dir', w.pipelineDir]);
+  assert.deepStrictEqual([spawned[0][2].detached, spawned[0][2].env.AGENT_MANAGER_PIPELINE_DIR], [true, w.pipelineDir]);
+});
+
+test('a merge during a run is run after it; a lock of a process that is gone is taken over', async (t) => {
+  const w = world(t);
+  let runs = 0;
+  let during = null;
+  const generate = async () => {
+    runs += 1;
+    if (runs === 1) during = await onBranchMerged(w.repo, { ...w.options, generate, alive: () => true });
+    return { changed: [], failed: [], missing: [] };
+  };
+  const out = await onBranchMerged(w.repo, { ...w.options, generate, alive: () => true });
+  assert.deepStrictEqual([during.action, runs, out.rows.length], ['queued', 2, 2]);
+  fs.writeFileSync(path.join(w.env.WIKI_INDEX_STATE_DIR, 'on-merge-sample.lock'), '999999999');
+  assert.strictEqual((await onBranchMerged(w.repo, { ...w.options, generate })).action, 'ran');
+});
+
+const MAP = 'docs/agents/codebase-map.md';
+
+test('a merge in a repo without a map writes one on the same branch and records which repos have none', async (t) => {
+  const w = world(t);
+  const env = { ...w.env, WIKI_INDEX: 'on' };
+  const row = (await onBranchMerged(w.repo, { ...w.options, env })).rows[0];
+  assert.deepStrictEqual([row.clean, row.mapWritten, row.published.action], [true, true, 'published'], JSON.stringify(row));
+  git(w.repo, 'fetch', '-q', 'origin');
+  assert.ok(git(w.repo, 'show', `origin/${row.published.branch}:${MAP}`).includes('[[doc/index/sample-root]]'));
+  const status = JSON.parse(fs.readFileSync(path.join(env.WIKI_INDEX_STATE_DIR, 'map-status.json'), 'utf8'));
+  assert.deepStrictEqual(status.repos.map((r) => [r.name, r.hasMap]), [['sample', false]]);
+});
+
+test('a map that cannot be written files the task, and the pages still go out', async (t) => {
+  const w = world(t);
+  const env = { ...w.env, WIKI_INDEX: 'on' };
+  const thrown = await runOnMerge(w.repo, { ...w.options, env, writeMap: async () => { throw new Error('planted map'); } });
+  assert.match(thrown.problems[0], /the codebase map was not written: planted map/);
+  assert.deepStrictEqual([thrown.published.action, !!thrown.friction.filed], ['published', true]);
+  const refused = await runOnMerge(w.repo, { ...w.options, env, writeMap: async () => ({ ok: false, written: false, reason: 'no plan' }) });
+  assert.match(refused.problems[0], /no plan/);
+});
+
+test('a detached run keeps the arbiter in this checkout instances folder', async (t) => {
+  const w = world(t);
+  const spawned = [];
+  const spawn = (cmd, args, options) => { spawned.push(options.env); return { on() {}, unref() {} }; };
+  await onBranchMerged(w.repo, { ...w.options, detach: true, spawn });
+  assert.strictEqual(spawned[0].AGENT_MANAGER_INSTANCES_DIR, path.join(PACKAGE_ROOT, 'instances'));
+});
+
+test('a detached run does no git work in the caller: the status page and the scope check belong to the new process', async (t) => {
+  const w = world(t);
+  const spawn = () => ({ on() {}, unref() {} });
+  // With an origin that cannot be reached any fetch in the caller would fail loudly or hang; the folder does not even exist here.
+  const refresh = () => { throw new Error('the caller must not refresh'); };
+  assert.deepStrictEqual(await onBranchMerged(path.join(w.repo, 'not-there'), { ...w.options, detach: true, spawn, refresh }), { action: 'started' });
+});
+
+test('the status page is refreshed by one run at a time; a merge meanwhile makes the running one read again', (t) => {
+  const w = world(t);
+  const { refreshOneAtATime } = require('./on-merge.js');
+  const lock = path.join(w.env.WIKI_INDEX_STATE_DIR, 'feature-status.lock');
+  fs.mkdirSync(w.env.WIKI_INDEX_STATE_DIR, { recursive: true });
+  fs.writeFileSync(lock, '4242');
+  let runs = 0;
+  assert.deepStrictEqual(refreshOneAtATime(w.env, { alive: () => true, refresh: () => { runs += 1; } }), { queued: true });
+  assert.strictEqual(runs, 0);
+  const refresh = () => { runs += 1; if (runs === 1) fs.writeFileSync(`${lock}.again`, ''); return { ok: true }; };
+  assert.deepStrictEqual(refreshOneAtATime(w.env, { alive: () => false, refresh }), { ok: true });   // the holder is gone: taken over, and the mark left meanwhile is honoured
+  assert.strictEqual(runs, 2);
+  assert.ok(!fs.existsSync(lock) && !fs.existsSync(`${lock}.again`));
+});

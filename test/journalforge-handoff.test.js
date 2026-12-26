@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Tests for the JournalForge keep-and-resurface handoff. The fake receiver runs in a
 // separate process because the handoff uses spawnSync, which blocks this process's event loop.
 const { test, after } = require('node:test');

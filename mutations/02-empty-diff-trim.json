@@ -1,0 +1,8 @@
+[
+  {
+    "name": "M2: remove trim check from empty-diff guard",
+    "file": "src/lib/verification-patch-precheck.js",
+    "find": "if (!String(diff || '').trim()) return { kind: 'patch-empty', detail: 'the diff is empty' };",
+    "replace": "if (false) return { kind: 'patch-empty', detail: 'the diff is empty' };"
+  }
+]

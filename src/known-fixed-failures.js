@@ -451,6 +451,59 @@ const KNOWN_FIXED = [
       } catch { return false; }
     },
   },
+  {
+    // 2026-12-20: tasks parked on 'missing Principles section' after a plan pass that was fed an earlier attempt's plan: the copy cut at the
+    // attempt record's cap (its Principles section and CRITERIA: block gone) or the roll the gate had already rejected. Re-admits only those;
+    // a task whose plan was a first-time stub has a different cause and keeps waiting.
+    id: 'missing-principles-reused-plan',
+    fixedIn: 'agent-manager (bestPriorPlan reuses only a whole, accepted plan; a finished plan lacking only the section is asked for the section alone, 2026-12-20)',
+    description: 'a task parked in needs-clarification for a missing Principles section whose last plan was seeded from, or reused, a prior attempt\'s plan',
+    dirs: ['needs-clarification'],
+    applies: (task) => {
+      if (!task || !task.needsClarification || task.needsClarification.reason !== 'missing Principles section') return false;
+      const last = [...(Array.isArray(task.history) ? task.history : [])].reverse().find((h) => h && h.stage === 'plan-done');
+      return !!last && /seeded from a prior plan|reused a prior attempt's plan/.test(String(last.detail));
+    },
+  },
+  {
+    // 2026-12-20: a deep-dive draft citing a dotted name absent from the fetched files (e.g. `mock.timers`) was blocked at once and failed the
+    // same way on every retry. The check stays strict; implement-critique.js now gives the draft ONE correction attempt naming the cited
+    // names before it blocks (src/lib/grounding-correction.js). Re-admits only the block message that check produces for a cited name.
+    id: 'ungrounded-cited-name-correction-attempt',
+    fixedIn: 'agent-manager (one correction attempt before an ungrounded draft is blocked, 2026-12-20)',
+    description: 'a draft blocked for citing a name that is absent from the fetched files, before the draft had a correction attempt',
+    dirs: ['blocked', 'needs-clarification'],
+    // The three stuck deep-dive tasks (openhands-29/36/42) are source 'manual' and sit in needs-clarification as 'design-decision': that label was the
+    // lane's refusal after the ungrounded block (the block text is in priorRejectionFeedback), so the entry opts out of the design-question guard.
+    mislabeledAsDesign: true,
+    applies: (task) => !!task
+      && /Ungrounded draft: the draft cites `[^`\n]+`, but (?:that name does not appear anywhere|neither that path nor its final segment)/.test(failureText(task)),
+  },
+  {
+    // 2026-12-22: script lanes (worker-tuner / worker-uiconf, provider 'script') ran reviews against an OLLAMA_URL that is not a model server (GPU broker,
+    // dashboard): every vote failed 'Ollama HTTP 404' and the task was blocked as 'review call failed N times in a row' although the work was fine. Script
+    // lanes no longer review (lane_take_review / pickClaimableTasks) and such a 404 is held, not counted (src/review-call-failure.js). Re-admits only that
+    // block; a 404 that is Ollama saying the model is not pulled is a real failure and stays parked.
+    id: 'review-404-from-non-model-url',
+    fixedIn: 'agent-manager (script lanes never review; a review 404 from a non-model URL is held in review, 2026-12-22)',
+    description: 'a task blocked after its review calls failed with "Ollama HTTP 404" because the reviewer inherited a script lane OLLAMA_URL that is not a model server',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => {
+      const t = failureText(task);
+      if (!/review call failed \d+ times in a row/.test(t)) return false;
+      try { return require('./review-call-failure.js').classifyReviewFailure(t, '').counts === false; } catch { return false; }
+    },
+  },
+  {
+    // 2026-12-24: a draft call that hit an apparent infra outage and did not clear after its retries was parked in blocked/ or needs-clarification/ and never
+    // retried on its own. The sweep requeues it once to pending/ (the outage is gone), guarded by requeuedForFixes so it is never requeued twice for this entry.
+    id: 'draft-infra-outage-requeue-exhausted',
+    fixedIn: 'agent-manager (infra-outage draft failures are requeued once the lane is healthy again, 2026-12-24)',
+    description: 'a draft call failed on an apparent infra outage that did not clear after its retries, so the task was parked without a real drafting failure',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => !!task && typeof task.blockedReason === 'string'
+      && /^draft call failed on an apparent infra outage that did not clear even after/.test(task.blockedReason),
+  },
 ];
 
 // Pure helper: does this entry apply to the given scope? Defaults to 'parked' when the entry has no appliesScope.

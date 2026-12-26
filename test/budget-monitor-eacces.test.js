@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression test: a permission-denied subdirectory under the projects dir must not make
 // listJsonlFiles() or isBudgetHealthy() throw. The walk fails open and returns the

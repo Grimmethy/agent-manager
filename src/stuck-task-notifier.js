@@ -67,13 +67,61 @@ function seenKey(queueDir, id, mtimeMs) {
   return `${queueDir}|${id}|${mtimeMs}`;
 }
 
-// ---- Core scan ----
+// ---- Dependents map builder ----
+// Scans every task in the given states across all queueDirs and returns a Map of
+// dependency (task id or hub id) -> count of tasks that list it as a prerequisite.
+// Used to populate dependentsIndex on each stuck-task payload.
+
+function buildDependentsMap(queueDirs, statesToScan) {
+  const map = new Map();
+  for (const queueDir of queueDirs) {
+    for (const state of statesToScan) {
+      const dir = path.join(queueDir, state);
+      let files;
+      try {
+        files = fs.readdirSync(dir).filter((n) => n.endsWith(JSON_EXT));
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        const fullPath = path.join(dir, file);
+        let task;
+        try {
+          const raw = fs.readFileSync(fullPath, 'utf8');
+          task = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        } catch {
+          continue;
+        }
+        if (!task || typeof task !== 'object') continue;
+        if (Array.isArray(task.dependsOn)) {
+          for (const dep of task.dependsOn) {
+            if (typeof dep === 'string' && dep) {
+              map.set(dep, (map.get(dep) || 0) + 1);
+            }
+          }
+        }
+        if (Array.isArray(task.prerequisiteHubs)) {
+          for (const hub of task.prerequisiteHubs) {
+            if (typeof hub === 'string' && hub) {
+              map.set(hub, (map.get(hub) || 0) + 1);
+            }
+          }
+        }
+      }
+    }
+  }
+  return map;
+}
 
 async function scanOnce({ queueDirs, seenPath, notifyFn, readTask }) {
   const entries = loadSeen(seenPath);
   const isNewInstall = !fs.existsSync(seenPath);
   let notified = 0;
   const pending = []; // {queueDir, state, id, mtimeMs} -- retry on timeout / resend
+
+  // Build dependents map: for each stuck task, count how many tasks depend on it.
+  const allStates = ['pending', 'review', 'approved', 'blocked', 'done', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'adhoc'];
+  const dependentsMap = buildDependentsMap(queueDirs, allStates);
 
   for (const queueDir of queueDirs) {
     for (const state of STATES) {
@@ -130,7 +178,8 @@ async function scanOnce({ queueDirs, seenPath, notifyFn, readTask }) {
           text = String(task.question).slice(0, TEXT_CAP);
         }
 
-        pending.push({ queueDir, state, id, mtimeMs, key, title: displayTitle, text });
+        const dependentsIndex = dependentsMap.get(id) || 0;
+        pending.push({ queueDir, state, id, mtimeMs, key, title: displayTitle, text, dependentsIndex });
       }
     }
   }

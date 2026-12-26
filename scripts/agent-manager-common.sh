@@ -85,23 +85,6 @@ effective_local_model() {
   esac
 }
 
-# Manual "pause Claude" kill switch (2026-08-25 -- see src/claude-pause.js's own header
-# for the full rationale: a checkbox in the Workers tab, distinct from budget-monitor.js's
-# real rate-limit detection, so a human can proactively stop Claude spend before actually
-# hitting their weekly cap). Prints "true" (and only "true") when paused; empty otherwise,
-# same boolean-via-stdout convention get_model_override above already uses.
-get_claude_paused() {
-  local settings_path="${PACKAGE_SRC_DIR}/../dashboard-settings.json"
-  [[ -f "$settings_path" ]] || return 0
-  node -e '
-    try {
-      const fs = require("fs");
-      const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      if (d.claudePaused === true) process.stdout.write("true");
-    } catch (e) {}
-  ' "$settings_path"
-}
-
 # gpu_broker_url -> prints the base URL of the service that answers POST /api/gpu/yield (no trailing slash). First non-empty wins:
 # AGENT_MANAGER_GPU_BROKER_URL, AGENT_MANAGER_PROMPTFORGE_URL, PROMPTFORGE_URL, then http://localhost:7430 (PromptForge's own default).
 # Shell twin of gpuBrokerUrl() in src/gpu-guard.js; scripts/gpu-broker-url.test.js pins that the two agree. Used by scripts/launch.sh.
@@ -176,10 +159,97 @@ worker_switch_message() {
 # `review-runner.sh reviewer-<gpu> --once` under this worker's own env (OLLAMA_URL = the lane's gateway, LOCAL_MODEL = its model): --once reviews one item and exits 10 when it
 # did, 0 when it found nothing; the runner's per-item claim already keeps two workers off one item. AGENT_MANAGER_CLOUD_REVIEW_RUNNER overrides the runner path (tests).
 # No timer or loop here: the caller's tick is the trigger.
+# cloud_settle_pin <instance_id> -> a cloud lane that has a pin record asks src/pinned-lane-cli.js to settle it: when the pinned task has left the lane the lane is switched
+# off and its gateway stopped within one tick, instead of waiting for the watchdog tick (which can run long). Only a worker-cloud / worker-cloudN instance WITH a record
+# spawns node; every other tick is one file test. A failure is ignored: the watchdog settles too.
+cloud_settle_pin() {
+  local id="${1:-}"
+  [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 0
+  [[ -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] || return 0
+  local here out rc
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if out="$(node "${here}/../src/pinned-lane-cli.js" settle 2>&1)"; then
+    return 0
+  fi
+  rc=$?
+  printf 'pin settle failed for %s: %s; lane left on, retrying next tick\n' "$id" "$out" >&2
+  return 0
+}
+
+# lane_take_review <instance_id> -> the same one-item review as cloud_take_review, for a NON-cloud worker lane, only when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true'
+# (merge reviewers into workers, FF-2/2a: a lane does a review as one of its tasks, through the claim-safe `review-runner.sh reviewer-<gpu> --once`, the same code path and
+# vote output as today's reviewer daemon). Exit 0 when it reviewed an item (the caller ends the tick), 1 when it did nothing. With the switch off, for a cloud lane (it has its
+# own cloud_take_review) or for any id that is not a worker-<gpu> lane it returns 1 at once and spawns nothing. AGENT_MANAGER_LANE_REVIEW_RUNNER overrides the runner (tests).
+# No timer or loop here: the caller's tick is the trigger.
+lane_take_review() {
+  local id="${1:-}"
+  [[ "${AGENT_MANAGER_LANE_DOES_REVIEW:-}" == "true" && "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick does its one task, never a review
+  # A script lane (provider 'script', src/lanes.js sets AGENT_MANAGER_LANE_PROVIDER=script) never reviews: its OLLAMA_URL is the service its script talks to
+  # (GPU broker, dashboard), not a model server, so every vote failed 'Ollama HTTP 404' and blocked the task (2026-12-19, worker-tuner / worker-uiconf).
+  # cloud_take_review needs no such guard: its id test only admits worker-cloud / worker-cloudN.
+  [[ "${AGENT_MANAGER_LANE_PROVIDER:-}" != "script" ]] || return 1
+  [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 1
+  [[ ! "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
+  compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  node "${here}/../src/review-unclaimed.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" >/dev/null 2>&1 || return 1
+  local runner="${AGENT_MANAGER_LANE_REVIEW_RUNNER:-${here}/review-runner.sh}"
+  write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
+  local rc=0
+  bash "$runner" "reviewer-${id#worker-}" --once || rc=$?
+  [[ $rc -eq 10 ]]
+}
+
+# cloud_take_critical_review <instance_id> -> exit 0 when this free cloud lane just reviewed an unclaimed CRITICAL item waiting in ANOTHER registered project (src/critical-review-pick.js;
+# critical = the critical list's task, feature piece or chain step), run as review-runner.sh reviewer-<gpu> --once in that project's env the way review-runner.sh borrows. 1 otherwise.
+# No node spawn at all when there is no critical list file. No timer: the caller's tick is the trigger.
+cloud_take_critical_review() {
+  local id="${1:-}" here state_dir pick pipe name
+  state_dir="${AGENT_MANAGER_CRITICAL_STATE_DIR:-${AGENT_MANAGER_INSTANCES_DIR:-${PIPELINE_DIR:-}/instances}}"
+  [[ -f "${state_dir}/critical-state.json" ]] || return 1
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  pick="$(node "${here}/../src/critical-review-pick.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" 2>/dev/null)" || return 1
+  [[ "$pick" == *$'\t'* ]] || return 1
+  pipe="${pick%%$'\t'*}"; name="${pick#*$'\t'}"
+  local env_args=()
+  mapfile -t env_args < <(node "${here}/../src/pool-projects.js" --env-args "$pipe" "${INSTANCES_DIR:-${PIPELINE_DIR:-}/instances}" 2>/dev/null)
+  (( ${#env_args[@]} > 0 )) || return 1
+  # Make it the oldest item of that project so the runner picks it first.
+  touch -d '@1' "${pipe}/queue/review/${name}" 2>/dev/null || true
+  local runner="${AGENT_MANAGER_CLOUD_REVIEW_RUNNER:-${here}/review-runner.sh}"
+  write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
+  local rc=0
+  env "${env_args[@]}" bash "$runner" "reviewer-${id#worker-}" --once || rc=$?
+  [[ $rc -eq 10 ]]
+}
+
 cloud_take_review() {
   local id="${1:-}"
   [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
   [[ "${LANE_RULES_CLOUD_REVIEWS:-true}" != "false" ]] || return 1
+  # Critical first, from any project (a lane with a pin record does only its pinned task, so it skips this).
+  if [[ ! -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] && cloud_take_critical_review "$id"; then
+    return 0
+  fi
+  # A lane switched on for ONE pinned task (src/pinned-lane.js, pin record in the pinned-lanes dir) does that task only: it must not spend the lane on reviews first.
+  # Exception: a pin whose kind is 'review' (src/pinned-lane.js writes kind='review' when pinning from queue/review/) IS a review pin: the lane claims and reviews exactly that item before any other review, even when AGENT_MANAGER_LANE_DOES_REVIEW is unset. Drafting pins (kind unset or 'drafting') still skip.
+  local pin_file="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json"
+  if [[ -f "$pin_file" ]]; then
+    local pin_kind pinned_task_id
+    pin_kind="$(node -e "const p=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(p.kind||'');" "$pin_file" 2>/dev/null)" || pin_kind=""
+    if [[ "$pin_kind" == "review" ]]; then
+      pinned_task_id="$(node -e "const p=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(p.taskId||'');" "$pin_file" 2>/dev/null)" || pinned_task_id=""
+      if [[ -n "$pinned_task_id" && -f "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/${pinned_task_id}.json" ]]; then
+        # Make the pinned item the oldest so the runner picks it first: "claim and review exactly that item before any other review".
+        touch -t "$(date -r "$pin_file" +%Y%m%d%H%M.%S 2>/dev/null || date +%Y%m%d%H%M.%S)" "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/${pinned_task_id}.json" 2>/dev/null || true
+      else
+        return 1
+      fi
+    else
+      return 1
+    fi
+  fi
   compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
   local here
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -195,6 +265,10 @@ cloud_take_review() {
 # worker-cloudN instance is ever asked; every other worker returns 1 at once. With no dial file (today's state) it returns 1 without spawning node. With a file it asks
 # `node src/cloud-dial.js is-off <id>` only when the dial file or lanes.json is newer than a per-instance stamp, and otherwise reuses the last answer (CLOUD_DIAL_LAST), so
 # a steady dial costs no spawn per tick. Any node failure counts as NOT off (a broken dial must never stall the swarm). No timer or loop: the caller's tick is the trigger.
+# A PINNED lane runs past the dial (the pin feature, src/pinned-lane.js, switches a lane on for one task, and the node lane feeder pins stamped tasks to node lanes): when the
+# lane has a pin record and `node src/cloud-dial.js is-off-unless-pinned <id>` answers 2 (off, but its pin is waiting or working), the lane is NOT turned off this tick. While a pin
+# record exists the cached answer is ignored (a pin made after an 'off' was cached must not be hidden) and the last answer is cleared when the lane runs on a pin, so the first tick
+# after the pin is settled asks the dial again. A lane with no pin record behaves exactly as before.
 cloud_dial_off() {
   local id="${1:-}"
   [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
@@ -203,12 +277,20 @@ cloud_dial_off() {
   dial="${AGENT_MANAGER_CLOUD_DIAL_PATH:-${HOME}/.local/state/agent-manager/cloud-dial.json}"
   lanes="${AGENT_MANAGER_LANES_PATH:-${here}/../lanes.json}"
   stamp="${CLOUD_DIAL_STAMP:-${TEMP_DIR:-/tmp}/cloud-dial-${id}.stamp}"
+  local pinfile="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json"
   if [[ ! -f "$dial" ]]; then CLOUD_DIAL_LAST=""; return 1; fi
-  if [[ -n "${CLOUD_DIAL_LAST:-}" && ! "$dial" -nt "$stamp" && ! "$lanes" -nt "$stamp" ]]; then
+  if [[ ! -f "$pinfile" && -n "${CLOUD_DIAL_LAST:-}" && ! "$dial" -nt "$stamp" && ! "$lanes" -nt "$stamp" ]]; then
     [[ "$CLOUD_DIAL_LAST" == "off" ]]; return
   fi
   touch "$stamp" 2>/dev/null || true
-  if node "${here}/../src/cloud-dial.js" is-off "$id" >/dev/null 2>&1; then CLOUD_DIAL_LAST="off"; return 0; fi
+  if node "${here}/../src/cloud-dial.js" is-off "$id" >/dev/null 2>&1; then
+    if [[ -f "$pinfile" ]]; then
+      local pin_rc=0
+      node "${here}/../src/cloud-dial.js" is-off-unless-pinned "$id" >/dev/null 2>&1 || pin_rc=$?
+      if (( pin_rc == 2 )); then CLOUD_DIAL_LAST=""; return 1; fi
+    fi
+    CLOUD_DIAL_LAST="off"; return 0
+  fi
   CLOUD_DIAL_LAST="on"; return 1
 }
 
@@ -411,6 +493,55 @@ mem_pressure_high() {
 # elsewhere in these scripts, so there's no risk of collision.
 SINGLE_FLIGHT_LOCK_FD=200
 
+# Holder record (src/endpoint-lock-holder.js owns the format: <lockfile>.holder.json). Bash only calls it; every helper fails open so a
+# record problem never fails an acquired lock.
+_sf_holder_js() {
+  printf '%s/endpoint-lock-holder.js' "${PACKAGE_SRC_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../src}"
+}
+
+# single_flight_holder_write <lockfile>: records lane (AGENT_MANAGER_INSTANCE_ID), task (AGENT_MANAGER_TASK_ID, else AGENT_MANAGER_TASK), since and the endpoint key.
+single_flight_holder_write() {
+  local lockfile="$1"
+  node -e '
+    const path = require("path");
+    const h = require(process.argv[1]);
+    const { localOllamaLockKey } = require(path.join(path.dirname(process.argv[1]), "lib", "ollama-lock-key.js"));
+    h.writeHolder(process.argv[2], {
+      lane: process.env.AGENT_MANAGER_INSTANCE_ID || "unknown",
+      task: process.env.AGENT_MANAGER_TASK_ID || process.env.AGENT_MANAGER_TASK || "unknown",
+      since: new Date().toISOString(),
+      endpointKey: localOllamaLockKey(process.env),
+    });
+  ' "$(_sf_holder_js)" "$lockfile" 2>/dev/null || printf '[single-flight] could not write holder record for %s\n' "$lockfile" >&2
+  return 0
+}
+
+# single_flight_holder_report <lockfile>: prints who holds the lock, from the record.
+single_flight_holder_report() {
+  local line
+  line="$(node -e '
+    const r = require(process.argv[1]).readHolder(process.argv[2]);
+    if (!r) { console.log("holder unknown"); process.exit(0); }
+    console.log("held by lane=" + r.lane + " task=" + r.task + " since=" + r.since + " endpoint=" + r.endpointKey + " stale=" + r.stale);
+  ' "$(_sf_holder_js)" "$1" 2>/dev/null)" || line="holder unknown"
+  printf '[single-flight] %s\n' "${line:-holder unknown}" >&2
+  return 0
+}
+
+# single_flight_holder_probe_release <lockfile> <url>: one probe of the holder's own endpoint. On connection refused the record is marked stale
+# (and kept) and the flock is released so a dead endpoint does not block other lanes; returns 1 then, else 0.
+single_flight_holder_probe_release() {
+  local out
+  out="$(node -e '
+    require(process.argv[1]).probeHolderEndpoint(process.argv[2], process.argv[3]).then((r) => console.log(r.refused ? "refused" : "ok"), () => console.log("ok"));
+  ' "$(_sf_holder_js)" "$1" "$2" 2>/dev/null)" || return 0
+  if [[ "$out" == "refused" ]]; then
+    eval "exec ${SINGLE_FLIGHT_LOCK_FD}>&-" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
 acquire_single_flight_lock() {
   # 2026-08-24 (Grimmethy: "move the user interaction to the highest priority possible...
   # no matter what other tasks may be in queue, if a user interaction shows up, it's
@@ -528,9 +659,9 @@ acquire_single_flight_lock() {
 
     # Am I at the head of the line?
     local head
-    head="$(ls "$queue_dir" 2>/dev/null | grep -E '^[0-9]{20}\.' | LC_ALL=C sort | head -n1)"
+    head="$(am_single_flight_head "$queue_dir")"
     if [[ -n "$head" && "$head" != "$ticket_name" ]]; then
-      sleep 0.5
+      sleep 0.5  # poll-ok: queue poll cadence (re-reads the head each tick), not a retry loop
       continue
     fi
 
@@ -557,8 +688,50 @@ acquire_single_flight_lock() {
     # first added for).
     eval "exec ${SINGLE_FLIGHT_LOCK_FD}>&-" 2>/dev/null || true
     printf '[single-flight] lock acquisition timed out after %ss waiting for lock '\''%s'\'' (never reached the head of the FIFO queue)\n' "$timeout_secs" "${key:-(default)}" >&2
+    single_flight_holder_report "$lockfile"
     return 1
   fi
+  single_flight_holder_write "$lockfile"
+  # The holder checks its own endpoint once (only when OLLAMA_URL is set): a refused endpoint marks the record stale and frees the flock.
+  if [[ -n "${OLLAMA_URL:-}" ]] && ! single_flight_holder_probe_release "$lockfile" "$OLLAMA_URL"; then
+    printf '[single-flight] endpoint %s refused; holder marked stale and lock released\n' "$OLLAMA_URL" >&2
+    return 1
+  fi
+  return 0
+}
+
+# am_single_flight_head <qdir> -> prints the head ticket name of a single-flight queue, or nothing when the queue is empty. The head is the lowest rank, then the
+# oldest name, over names matching ^[0-9]{20}\. ; a ticket whose rank text is empty, unreadable or non-integer counts as rank 2. Other copy of this rule: queueHead(qdir)
+# in src/single-flight-lock.js (the reference) -- keep the two in step. Builtins only, no forks per tick: nullglob and LC_ALL are saved and restored.
+am_single_flight_head() {
+  local qdir="$1" f base text rank sign t
+  local best="" best_rank=0
+  local had_lc="${LC_ALL+set}" old_lc="${LC_ALL-}" saved_nullglob
+  saved_nullglob="$(shopt -p nullglob)"
+  shopt -s nullglob
+  LC_ALL=C
+  for f in "$qdir"/*; do
+    base="${f##*/}"
+    [[ "$base" =~ ^[0-9]{20}\. ]] || continue
+    text=""
+    if [[ -r "$f" ]]; then
+      { text="$(<"$f")"; } 2>/dev/null || text=""
+    fi
+    text="${text#"${text%%[![:space:]]*}"}"
+    text="${text%"${text##*[![:space:]]}"}"
+    rank=2
+    if [[ "$text" =~ ^[+-]?[0-9]+$ ]]; then
+      sign=""; t="$text"
+      if [[ "$t" == -* ]]; then sign="-"; t="${t#-}"; elif [[ "$t" == +* ]]; then t="${t#+}"; fi
+      rank=$(( ${sign}10#${t} ))
+    fi
+    if [[ -z "$best" ]] || (( rank < best_rank )) || { (( rank == best_rank )) && [[ "$base" < "$best" ]]; }; then
+      best="$base"; best_rank="$rank"
+    fi
+  done
+  eval "$saved_nullglob"
+  if [[ -n "$had_lc" ]]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+  [[ -z "$best" ]] || printf '%s\n' "$best"
   return 0
 }
 
@@ -656,15 +829,25 @@ test_review_rejection() {
 # tracker (Workers tab).
 write_heartbeat_file() {
   local instance_id="$1" status="$2" model="${3:-}" task_id="${4:-}" pass="${5:-}" started_at="${6:-}"
+  # Approved currentPass values -- must match APPROVED_PASS_SET in src/heartbeat.js (HUB1142).
+  if [[ -n "$pass" ]]; then
+    case "$pass" in
+      plan|implement|critique|review|apply|revise|harness-search|local-agentic|ram|gpu-session|model-warmup|endpoint-unreachable|draft|dial|site-in-use|planlimit|orient|plan-critique|implement-retry|decompose-check|candidate-premise|deep-dive-grounding|local-agentic-write) ;;
+      *) echo "write_heartbeat_file: unapproved currentPass \"$pass\"" >&2; return 1 ;;
+    esac
+  fi
   local hb_path="${INSTANCES_DIR}/${instance_id}.json"
+  local hb_js="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/src/heartbeat.js"
   mkdir -p "$INSTANCES_DIR"
   node -e '
     const fs = require("fs");
-    const [hbPath, instanceId, status, model, taskId, pass, startedAt, pid] = process.argv.slice(1);
+    const [hbPath, instanceId, status, model, taskId, pass, startedAt, pid, ledgerDir, hbJs] = process.argv.slice(1);
+    let prevStatus;
     const now = new Date().toISOString();
     let stateSince = now;
     try {
       const prev = JSON.parse(fs.readFileSync(hbPath, "utf8"));
+      prevStatus = prev.status;
       const prevKey = `${prev.status}|${prev.currentPass || ""}|${prev.currentTaskId || ""}`;
       const key = `${status}|${pass}|${taskId}`;
       if (prevKey === key && prev.stateSince && String(prev.pid) === pid) stateSince = prev.stateSince;
@@ -687,7 +870,14 @@ write_heartbeat_file() {
     // Borrowed-project label (docs/design-notes/idle-pool-borrowing.md): set only while this lane runs a task of another suite project.
     if (process.env.AGENT_MANAGER_BORROWING_FROM) hb.project = process.env.AGENT_MANAGER_BORROWING_FROM;
     fs.writeFileSync(hbPath, JSON.stringify(hb, null, 2));
-  ' "$hb_path" "$instance_id" "$status" "$model" "$task_id" "$pass" "$started_at" "${AGENT_MANAGER_DAEMON_PID:-$$}"
+    // Lane state ledger (FF-5): append one row on a real status change, reusing src/heartbeat.js appendLaneStateRow. A failed require or append never fails the heartbeat write.
+    if (ledgerDir && hbJs && (prevStatus === undefined || prevStatus !== status)) {
+      try {
+        const { appendLaneStateRow } = require(hbJs);
+        appendLaneStateRow(ledgerDir, { at: now, lane: instanceId, status, taskId: taskId || null, pass: pass || null });
+      } catch (e) { process.stderr.write("lane-state ledger append skipped: " + e.message + "\n"); }
+    }
+  ' "$hb_path" "$instance_id" "$status" "$model" "$task_id" "$pass" "$started_at" "${AGENT_MANAGER_DAEMON_PID:-$$}" "$INSTANCES_DIR" "$hb_js"
 }
 
 # Startup liveness check -- adapted from taskmesh's dead-worker detection
@@ -723,17 +913,6 @@ write_heartbeat_file() {
 # failing here must never block the tick" rule gpu-guard.js's own header documents --
 # this is a budget hint, not a correctness gate.
 check_budget_healthy() {
-  # Manual pause (2026-08-25 -- see get_claude_paused's own comment) short-circuits
-  # BEFORE the real rate-limit check: a deliberate "don't spend tokens right now" must
-  # win regardless of whether Claude Code's own transcripts say there's still headroom
-  # left -- that's the whole point of a proactive pause versus a reactive rate-limit
-  # detector. Every existing caller of this function (the plan-call budget-aware
-  # override, worker-reasoning's own whole-tick gate, review-runner.sh's per-item gate)
-  # gets pause support for free from this one chokepoint.
-  if [[ "$(get_claude_paused)" == "true" ]]; then
-    echo "Claude use is manually paused from the Workers tab"
-    return 1
-  fi
   local budget_script="${PACKAGE_SRC_DIR}/../budget-monitor.js"
   [[ -f "$budget_script" ]] || return 0
   node -e '
@@ -754,58 +933,50 @@ check_instance_liveness() {
   local hb_path="${INSTANCES_DIR}/${instance_id}.json"
   [[ -f "$hb_path" ]] || return 0
 
-  # Pure PID liveness -- NOT heartbeat freshness. Confirmed live 2026-08-22: the original
-  # version of this function ALSO required the recorded heartbeat to be within
-  # tick_secs*3 (90s at the default 30s tick) of now, on top of the pid being confirmed
-  # alive via kill(pid,0) -- but write_heartbeat_file only fires at "queued"/"working"/
-  # "idle" TRANSITIONS, not continuously while a real call is in flight, and a real
-  # draft/review call can legitimately sit in "working" for minutes (adhoc's own
-  # ADHOC_TIMEOUT_MS allows up to 900s) without ever touching its heartbeat again. That
-  # 90s staleness requirement made this gate WRONGLY treat a process that was still
-  # genuinely alive and mid a normal-length real call as gone, letting a second live
-  # process start under the SAME instanceId -- confirmed live: two worker-reasoning and
-  # two reviewer processes running simultaneously, each independently claiming from the
-  # same drafting/<instance>/ folder, which is exactly the fragmented "6 tasks partially
-  # drafted instead of one at a time" symptom this was supposed to prevent in the first
-  # place. If the recorded pid is confirmed alive, that alone is sufficient reason to
-  # refuse a duplicate start here -- deciding whether an alive-but-stuck process should be
-  # killed and replaced is dead-process-check.js's own, more careful job (its
-  # WORKER_ZOMBIE_THRESHOLD_SECONDS=1200 is deliberately calibrated above the real
-  # worst-case call chain, and it SIGKILLs the old pid before spawning a replacement,
-  # never leaving two alive at once) -- this function racing ahead with its own,
-  # shorter-fused staleness opinion is exactly what caused the duplication.
-  local other_pid
-  other_pid="$(node -e '
+  # Already claimed by live pid check (2026-08-22, Grimmethy: the p40 has 2 tasks running on it and the
+  # gtx is idle -- root-caused live): this bash daemon is the ONLY writer of
+  # daemonPid, always its own stable dollar-dollar pid -- see src/heartbeat.js for
+  # why plain pid (overwritten by a spawned child process own pid while a real
+  # call is in flight) is not safe for check_instance_liveness to trust as owner
+  # identity. Uses checkLaneOwner (src/pid-check.js) to verify the recorded owner
+  # process is still the lane's own -- a stale heartbeat after a reboot can name a
+  # pid another program now holds, which would otherwise refuse the lane to start
+  # (confirmed live: instances/worker-cloud2.json held pid and daemonPid 1031, status
+  # 'stopped', from before the reboot; after it, pid 1031 was 'node bin/cloud-providers.js',
+  # another program; the lane refused to start, 601 restarts by its unit). 'gone' lets
+  # the lane start; 'alive' or 'unknown' refuses as before. Keeps the existing comment
+  # about two daemons for one lane.
+  local owner
+  owner="$(node -e '
+    const { checkLaneOwner } = require("'"$PACKAGE_SRC_DIR"'/pid-check.js");
     const fs = require("fs");
     const [hbPath, myPid] = process.argv.slice(1);
     let hb;
-    try { hb = JSON.parse(fs.readFileSync(hbPath, "utf8")); } catch { process.exit(0); }
-    // daemonPid (2026-09-07 -- see write_heartbeat_file/src/heartbeat.js for the full
-    // incident): the STABLE identity of the daemon itself, not whichever process
-    // (daemon or a spawned child) most recently wrote a heartbeat -- plain `pid` gets
-    // clobbered with a spawned child own process.pid for the entire duration of a real
-    // call, so checking it here let a second daemon start the moment the previous
-    // child exited but before the real daemon looped back to its own next "idle" write
-    // (confirmed live: every worker-* lane running two processes at once). Falls back
-    // to `pid` only for a heartbeat file written before this field existed -- self
-    // heals on that instance next heartbeat write either way.
+    // A half-written file (power cut), or one that names no process, claims nothing: the lane starts and writes a new one.
+    try { hb = JSON.parse(fs.readFileSync(hbPath, "utf8")); } catch { console.log("gone"); process.exit(0); }
     const ownerPid = hb && (hb.daemonPid != null ? hb.daemonPid : hb.pid);
-    if (!hb || !ownerPid || String(ownerPid) === myPid) process.exit(0);
-    let alive = true;
-    try { process.kill(ownerPid, 0); } catch { alive = false; }
-    if (!alive) process.exit(0);
-    // Still alive -- print its pid (stdout) and signal via exit 1.
-    console.log(ownerPid);
-    process.exit(1);
-  ' "$hb_path" "$$")"
-  local rc=$?
+    if (!ownerPid || String(ownerPid) === myPid) { console.log("gone"); process.exit(0); }
+    const result = checkLaneOwner({
+      pid: hb.pid,
+      daemonPid: hb.daemonPid,
+      lastHeartbeat: hb.lastHeartbeat,
+      startedAt: hb.startedAt,
+      laneScript: hb.laneScript,
+      laneId: hb.instanceId,
+    });
+    console.log(result);
+  ' "$hb_path" "$$")" || owner="unknown"
+  # Strip whitespace/newlines from the result
+  owner="${owner#"${owner%%[![:space:]]*}"}"
+  owner="${owner%"${owner##*[![:space:]]}"}"
 
-  if [[ $rc -ne 0 ]]; then
-    printf '[%s] refusing to start: instances/%s.json is already claimed by live pid %s -- exiting instead of duplicating it. If that process is actually gone (e.g. the machine crashed without cleanup), delete %s and retry.\n' \
-      "$instance_id" "$instance_id" "$other_pid" "$hb_path" >&2
-    return 1
+  if [[ "$owner" == "gone" ]]; then
+    return 0
   fi
-  return 0
+  # 'alive' or 'unknown' -- refuse duplicate
+  printf '[%s] refusing to start: instances/%s.json is already claimed by %s pid -- exiting instead of duplicating it. If that process is actually gone (e.g. the machine crashed without cleanup), delete %s and retry.\n' \
+    "$instance_id" "$instance_id" "$owner" "$hb_path" >&2
+  return 1
 }
 
 # reload_lane_rules [instance_id] -> re-reads this lane's taskClasses and reviewer daemon from src/lanes.js --env (one node spawn), so a lanes.json

@@ -1,0 +1,63 @@
+'use strict';
+
+// How the pieces of a split are linked (owner 2026-12-13: a split is a chain of separate tasks, not a hub on one shared branch).
+// Each step has its own branch and depends on the step before it, so it is claimed only after that step is merged into main. A shared
+// branch is kept only when the task being split is itself a piece of a hub that already has one: open hubs finish as they were built.
+
+function stepNote(step, total) {
+  return `\n\nStep ${step} of ${total} of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last.`;
+}
+
+// Links one piece record. `prevId` is the step before it (null for the first). Returns true when the piece is a separate step.
+function linkPiece(record, { nested, branch, seq, total, step, steps, prevId }) {
+  if (prevId) record.dependsOn = [prevId];
+  if (nested) {
+    record.stacked = { branch, seq, total };
+    return false;
+  }
+  // Before a closing `Files:` line, which stays the last line of the step's text.
+  record.promptContext.rawText = record.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => stepNote(step, steps) + (files || ''));
+  return true;
+}
+
+// The record of a split task whose steps are separate: the coordinator counts a step only once it is merged (`decomposeHub`).
+function markSeparate(parentTask) {
+  if (parentTask) parentTask.decomposeHub = true;
+}
+
+// A split leaves no hub at all (owner 2026-12-13, "every hub counts"): the earlier steps are filed as ordinary tasks and the split task's own
+// record becomes the last step, so whoever follows that id keeps following it, and it is merged only when the whole chain is. That holds for a
+// request and for a step or piece that is split again. The exceptions already belong to a hub: a piece on a hub's shared branch, a record that
+// is itself a hub, and a file-decompose parent (`mode`).
+function cutsIntoChain(task) {
+  return !!task && !task.stacked && !task.decomposeHub && !task.mode;
+}
+
+// The fields of the request's record that outlive the cut. Everything a draft or a review wrote is dropped: the last step is drafted fresh.
+const KEPT = ['id', 'domain', 'source', 'title', 'promptContext', 'history', 'premiumPriority', 'featureSlug', 'humanQueued', 'createdAt', 'autoDecomposeCount'];
+
+// Turns the request's record into the last step. `piece` is the record queueSubTasks wrote for that step.
+function becomeLastStep(task, piece, siblingIds = []) {
+  // The whole-feature criteria the request carried are kept aside for the record; the step gets only its own.
+  const oldCriteria = task.acceptanceCriteria;
+  const oldPromptCriteria = task.promptContext && task.promptContext.acceptanceCriteria;
+  for (const key of Object.keys(task)) if (!KEPT.includes(key)) delete task[key];
+  const replaced = oldCriteria || oldPromptCriteria;
+  if (replaced) task.acceptanceCriteriaReplaced = replaced;
+  const ownCriteria = piece.promptContext.acceptanceCriteria;
+  const siblings = siblingIds.length ? siblingIds.join(', ') : 'none named';
+  const gap = ownCriteria ? '' : '\n\nPlan gap: the plan gives this step no acceptance lines of its own; judge it against its Files line and its own text.';
+  task.promptContext = {
+    ...task.promptContext,
+    // Before a closing `Files:` line, which stays the last line of the step's text.
+    rawText: piece.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${files || ''}`),
+    acceptanceCriteria: ownCriteria || [],
+  };
+  if (piece.dependsOn) task.dependsOn = piece.dependsOn;
+  task.acceptanceCriteria = piece.acceptanceCriteria || [];
+  if (piece.prerequisiteHubs) task.prerequisiteHubs = piece.prerequisiteHubs;
+  if (piece.autoDecomposeCount) task.autoDecomposeCount = piece.autoDecomposeCount; // one level deeper, so re-splits stay bounded
+  task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
+}
+
+module.exports = { becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote };

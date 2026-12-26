@@ -22,6 +22,7 @@ const { destinationDir, freshShape } = require('./fix-signature-sweep.js');
 const { parseFabricatedPaths, resolveCitedFileAtMain } = require('./candidate-path-grounding.js');
 const { readJsonSafe } = require('./task-anywhere.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
+const { isDesignDecisionReason } = require('./nc-reasons.js');
 
 const ENTRY = {
   id: 'fabricated-path-exists-on-main',
@@ -53,7 +54,8 @@ function sweepFabricatedPathRecheck({ pipelineDir, repoRoot, mainBranch = 'main'
       summary.checked += 1;
 
       const already = Array.isArray(task.requeuedForFixes) && task.requeuedForFixes.includes(ENTRY.id);
-      const design = task.needsClarification && task.needsClarification.reason === 'design-decision';
+      // reason: 'design-decision' (now handled by isDesignDecisionReason from nc-reasons)
+      const design = task.needsClarification && isDesignDecisionReason(task.needsClarification.reason);
       const exhausted = Array.isArray(task.history) && task.history.some((h) => (h.stage || h.status) === 'exhausted');
       const hasBranch = Array.isArray(task.history) && task.history.some((h) => h && h.stage === 'applied');
       if (already || (design && !exhausted) || hasBranch) { summary.skipped += 1; continue; }

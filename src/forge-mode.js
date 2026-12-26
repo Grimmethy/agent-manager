@@ -45,20 +45,54 @@ function readings(env = process.env) {
   return { availMB, io };
 }
 
+// 2026-12-15: who is producing the I/O pressure right now, so a refusal names its cause instead of only the number. Two samples of every readable
+// /proc/<pid>/io (read_bytes + write_bytes, real disk traffic) one second apart; the busiest few, with the pipeline's own processes marked.
+// Returns [] when nothing could be read. Nothing is paused or waited on here: the refusal just says what it saw.
+const PIPELINE_PROC = /agent-manager|queue-watcher|overseer|local-worker|review-runner|apply-task|feature-source|shepherd/i;
+function ioSample(proc) {
+  const out = new Map();
+  let pids = [];
+  try { pids = fs.readdirSync(proc).filter((n) => /^\d+$/.test(n)); } catch { return out; }
+  for (const pid of pids) {
+    try {
+      const t = fs.readFileSync(path.join(proc, pid, 'io'), 'utf8');
+      const r = /^read_bytes:\s*(\d+)/m.exec(t); const w = /^write_bytes:\s*(\d+)/m.exec(t);
+      if (!r || !w) continue;
+      out.set(pid, Number(r[1]) + Number(w[1]));
+    } catch { /* gone or not readable */ }
+  }
+  return out;
+}
+async function ioHolders(io, n = 3, windowMs = 1000) {
+  const proc = io.env.FORGE_MODE_PROC || '/proc';
+  const a = ioSample(proc);
+  await io.sleep(windowMs);
+  const b = ioSample(proc);
+  const rows = [];
+  for (const [pid, after] of b) {
+    if (!a.has(pid) || after <= a.get(pid)) continue;
+    let comm = pid; let cmd = '';
+    try { comm = fs.readFileSync(path.join(proc, pid, 'comm'), 'utf8').trim() || pid; } catch { /* keep pid */ }
+    try { cmd = fs.readFileSync(path.join(proc, pid, 'cmdline'), 'utf8').replace(/\0/g, ' '); } catch { /* none */ }
+    rows.push({ pid, comm, mbps: (after - a.get(pid)) / 1048576 / (windowMs / 1000), pipeline: PIPELINE_PROC.test(`${comm} ${cmd}`) });
+  }
+  return rows.sort((x, y) => y.mbps - x.mbps).slice(0, n).map((r) => `${r.comm} (pid ${r.pid}) ${r.mbps.toFixed(1)} MB/s${r.pipeline ? ' [pipeline]' : ''}`);
+}
+
 function topRss(exec, n = 5) {
   const r = exec('ps', ['-eo', 'rss=,comm=', '--sort=-rss']);
   return String(r.stdout || '').split('\n').filter(Boolean).slice(0, n).map((l) => { const [rss, ...c] = l.trim().split(/\s+/); return `${c.join(' ')} ${(Number(rss) / 1024).toFixed(0)} MB`; });
 }
 
 // -> { ok, reasons[], top[] }. plannedFreeMB: what the planned steps will give back (the VM when it goes, the models PromptForge evicts).
-function preflight({ availMB, io, plannedFreeMB = 0, minAvailMB = MIN_AVAIL_MB, maxIo = MAX_IO_SOME10, top = [], counted = null }) {
+function preflight({ availMB, io, plannedFreeMB = 0, minAvailMB = MIN_AVAIL_MB, maxIo = MAX_IO_SOME10, top = [], counted = null, ioTop = [] }) {
   const reasons = [];
   if (availMB === null || availMB === undefined) reasons.push('MemAvailable is unreadable');
   else if (availMB + plannedFreeMB < minAvailMB) {
     const c = counted ? ` (VM ${Math.round(counted.vmMB)} MB + resident models ${Math.round(counted.modelsMB)} MB${counted.modelsError ? `; models not counted, ${counted.modelsError}` : ''})` : '';
     reasons.push(`MemAvailable ${Math.round(availMB)} MB + ${Math.round(plannedFreeMB)} MB freed by the plan = ${Math.round(availMB + plannedFreeMB)} MB, under the ${minAvailMB} MB needed${c}`);
   }
-  if (io !== null && io !== undefined && io >= maxIo) reasons.push(`I/O pressure (some, 10 s) is ${io}%, the limit is under ${maxIo}%`);
+  if (io !== null && io !== undefined && io >= maxIo) reasons.push(`I/O pressure (some, 10 s) is ${io}%, the limit is under ${maxIo}%${ioTop.length ? `; producing it now: ${ioTop.join(', ')}` : ''}`);
   return { ok: reasons.length === 0, reasons, top };
 }
 
@@ -131,7 +165,8 @@ async function on({ vm = 'keep' } = {}, io = realIo()) {
   const vmMB = vmRunning ? Number(env.FORGE_MODE_VM_MB || 4300) : 0;
   const mm = await modelsReading(io);
   const planned = vmMB + mm.modelsMB;
-  const pre = preflight({ ...rd, plannedFreeMB: planned, top: topRss(io.exec), counted: { vmMB, modelsMB: mm.modelsMB, modelsError: mm.modelsError } });
+  const ioTop = rd.io !== null && rd.io !== undefined && rd.io >= MAX_IO_SOME10 ? await ioHolders(io) : [];
+  const pre = preflight({ ...rd, plannedFreeMB: planned, top: topRss(io.exec), ioTop, counted: { vmMB, modelsMB: mm.modelsMB, modelsError: mm.modelsError } });
   if (!pre.ok) {
     io.log(`refused: ${pre.reasons.join('; ')}`);
     if (pre.top.length) io.log(`holding memory: ${pre.top.join(', ')}`);
@@ -195,7 +230,7 @@ async function status(io = realIo()) {
   const mm = await modelsReading(io);
   const age = st ? Math.max(0, Math.round((io.now() - Date.parse(st.since)) / 60000)) : null;
   return { paused: !!st, since: st ? st.since : null, ageMin: age, expiresInMin: st ? Math.max(0, MAX_AGE_MIN - age) : null, vm: { domain: domain(env), state: vmState(io), shutDownByForgeMode: !!(st && st.vmShutDown) },
-    gpuSession: { active: !!(g.json && g.json.active), reachable: g.status === 200 }, memAvailMB: rd.availMB === null ? null : Math.round(rd.availMB), ioSome10: rd.io, modelsMB: Math.round(mm.modelsMB), modelsError: mm.modelsError, top: topRss(io.exec, 3) };
+    gpuSession: { active: !!(g.json && g.json.active), reachable: g.status === 200 }, memAvailMB: rd.availMB === null ? null : Math.round(rd.availMB), ioSome10: rd.io, modelsMB: Math.round(mm.modelsMB), modelsError: mm.modelsError, top: topRss(io.exec, 3), ioTop: rd.io !== null && rd.io !== undefined && rd.io >= MAX_IO_SOME10 ? await ioHolders(io) : [] };
 }
 
 async function expire(io = realIo()) {

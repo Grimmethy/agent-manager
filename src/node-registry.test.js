@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -14,6 +15,31 @@ function setup(extra = {}) {
   return { dir, env: { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: dir, ...extra } };
 }
 const spec = (over = {}) => ({ id: 'grimm', address: '192.168.40.83', cores: 4, ramGb: 15, gpu: 'RX 580', allowedProviders: ['claude-haiku'], concurrencyCap: 3, ...over });
+
+const { registerNodeProbed } = require('./node-registry.js');
+
+test('registration probes the node first: an unreachable node persists nothing', async () => {
+  const { env, dir } = setup();
+  const probeDown = async () => { throw new Error('connect ECONNREFUSED'); };
+  await assert.rejects(registerNodeProbed(spec(), env, { fetch: probeDown }), /nothing was registered/);
+  assert.equal(fs.existsSync(path.join(dir, 'nodes.json')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'nodes-tokens.json')), false);
+});
+
+test('a node whose health route answers an HTTP error persists nothing', async () => {
+  const { env, dir } = setup();
+  await assert.rejects(registerNodeProbed(spec(), env, { fetch: async () => ({ ok: false, status: 503 }) }), /HTTP 503/);
+  assert.equal(fs.existsSync(path.join(dir, 'nodes.json')), false);
+});
+
+test('a successful probe of the health route registers the node and returns its token', async () => {
+  const { env } = setup();
+  const probed = [];
+  const out = await registerNodeProbed(spec(), env, { fetch: async (url) => { probed.push(url); return { ok: true, status: 200 }; } });
+  assert.deepEqual(probed, ['http://192.168.40.83:7450/health']);
+  assert.match(out.token, /^[0-9a-f]{48}$/);
+  assert.equal(loadNodes(env).grimm.address, '192.168.40.83');
+});
 
 test('the directory defaults to the global state under HOME and the override wins; the stale limit defaults to 5 minutes', () => {
   assert.equal(nodesDir({ HOME: '/home/x' }), '/home/x/.local/state/agent-manager/nodes');
@@ -46,6 +72,27 @@ test('registerNode stores the record, makes a token once, and keeps the token wh
   assert.equal(loadTokens(env).grimm, first.token);
 });
 
+test('re-registering keeps the heartbeat-owned fields, capabilities and the behind clocks, and still takes the new details', () => {
+  const { env, dir } = setup();
+  registerNode(spec({ capabilities: { reviewCapable: true } }), env);
+  recordHeartbeat({ id: 'grimm', state: 'off', load: 2, freeRamGb: 6, paused: true }, env, T0);
+  const file = path.join(dir, 'nodes.json');
+  const seeded = JSON.parse(fs.readFileSync(file, 'utf8'));
+  seeded.grimm.behindSince = '2026-11-11T11:00:00.000Z';
+  seeded.grimm.behindNotified = '2026-11-11T11:30:00.000Z';
+  fs.writeFileSync(file, JSON.stringify(seeded));
+  const { record } = registerNode(spec({ cores: 8 }), env);
+  assert.equal(record.cores, 8);
+  assert.equal(record.lastSeen, '2026-11-11T12:00:00.000Z');
+  assert.equal(record.state, 'off');
+  assert.equal(record.load, 2);
+  assert.equal(record.freeRamGb, 6);
+  assert.equal(record.paused, true);
+  assert.equal(record.capabilities.reviewCapable, 'true');
+  assert.equal(record.behindSince, '2026-11-11T11:00:00.000Z');
+  assert.equal(record.behindNotified, '2026-11-11T11:30:00.000Z');
+});
+
 test('rotate makes a new token; the token never appears in nodes.json', () => {
   const { env, dir } = setup();
   const a = registerNode(spec(), env);
@@ -53,6 +100,27 @@ test('rotate makes a new token; the token never appears in nodes.json', () => {
   assert.notEqual(b.token, a.token);
   assert.equal(loadTokens(env).grimm, b.token);
   assert.ok(!fs.readFileSync(path.join(dir, 'nodes.json'), 'utf8').includes(b.token));
+});
+
+test('a corrupt nodes.json makes registerNode throw and leaves the file bytes unchanged', () => {
+  const { env, dir } = setup();
+  const file = path.join(dir, 'nodes.json');
+  fs.writeFileSync(file, '{');
+  assert.throws(() => registerNode(spec(), env), (e) => e.message.includes(file));
+  assert.equal(fs.readFileSync(file, 'utf8'), '{');
+  assert.equal(fs.existsSync(path.join(dir, 'nodes-tokens.json')), false);
+});
+
+test('a corrupt nodes-tokens.json makes registerNode throw, leaves both files unchanged, and the error holds no token', () => {
+  const { env, dir } = setup();
+  const { token } = registerNode(spec(), env);
+  const tokensFile = path.join(dir, 'nodes-tokens.json');
+  fs.writeFileSync(tokensFile, `{"grimm": "${token}"`);
+  const tokensBefore = fs.readFileSync(tokensFile, 'utf8');
+  const nodesBefore = fs.readFileSync(path.join(dir, 'nodes.json'), 'utf8');
+  assert.throws(() => registerNode(spec({ id: 'wok' }), env), (e) => e.message.includes(tokensFile) && !e.message.includes(token));
+  assert.equal(fs.readFileSync(tokensFile, 'utf8'), tokensBefore);
+  assert.equal(fs.readFileSync(path.join(dir, 'nodes.json'), 'utf8'), nodesBefore);
 });
 
 test('the token file is private to the owner (mode 600)', () => {
@@ -128,6 +196,31 @@ test('recordHeartbeat stores null for an array or String object wrapping a valid
   assert.equal(recordHeartbeat({ id: 'grimm', codeSha: [sha] }, env, T0).codeSha, null);
   // eslint-disable-next-line no-new-wrappers
   assert.equal(recordHeartbeat({ id: 'grimm', codeSha: new String(sha) }, env, T0).codeSha, null);
+});
+
+test('recordHeartbeat stores a valid 40-hex loadedSha and listNodes shows it', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  const sha = 'd'.repeat(40);
+  recordHeartbeat({ id: 'grimm', loadedSha: sha }, env, T0);
+  assert.equal(listNodes(env, T0).find((n) => n.id === 'grimm').loadedSha, sha);
+  assert.equal(loadNodes(env).grimm.loadedSha, sha);
+});
+
+test('recordHeartbeat stores null for an uppercase, 39-character, 41-character, numeric, array or object loadedSha', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  const sha = 'd'.repeat(40);
+  for (const bad of ['D'.repeat(40), 'd'.repeat(39), 'd'.repeat(41), 123, [sha], {}]) {
+    assert.equal(recordHeartbeat({ id: 'grimm', loadedSha: bad }, env, T0).loadedSha, null, String(bad));
+  }
+});
+
+test('a heartbeat without a loadedSha key clears a previously stored one', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  recordHeartbeat({ id: 'grimm', loadedSha: 'e'.repeat(40) }, env, T0);
+  assert.equal(recordHeartbeat({ id: 'grimm' }, env, T0 + MIN).loadedSha, null);
 });
 
 test('a heartbeat without a codeSha key clears a previously stored one', () => {
@@ -343,4 +436,35 @@ test('behindSince: a node that reports no codeSha is never stamped, even when wo
   recordHeartbeat({ id: 'grimm' }, s.env, T0);
   recordHeartbeat({ id: 'grimm', codeSha: 'not-hex' }, s.env, T0 + MIN);
   assert.equal('behindSince' in loadNodes(s.env).grimm, false);
+});
+
+// Escalation lanes (owner 2026-12-09): the node's report and, from it and the record's concurrencyCap, how many more carries fit now.
+test('recordHeartbeat stores the escalation report and escalationFree = min(cap - in flight, free lanes); no or a bad report drops both', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  let rec = recordHeartbeat({ id: 'grimm', escalation: { inFlight: 1, freeLanes: 5 } }, env, T0);
+  assert.deepEqual([rec.escalation, rec.escalationFree], [{ inFlight: 1, freeLanes: 5 }, 2]);
+  assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 1 } }, env, T0).escalationFree, 1);
+  assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 4, freeLanes: 3 } }, env, T0).escalationFree, 0);
+  assert.equal(loadNodes(env).grimm.escalationFree, 0);
+  for (const bad of [undefined, null, 'x', { inFlight: -1, freeLanes: 2 }, { inFlight: 1 }, { inFlight: 1.5, freeLanes: 2 }]) {
+    rec = recordHeartbeat({ id: 'grimm', escalation: bad }, env, T0);
+    assert.equal('escalation' in rec || 'escalationFree' in rec, false, JSON.stringify(bad));
+    assert.equal('escalationFree' in loadNodes(env).grimm, false);
+  }
+  const { env: env2 } = setup();
+  registerNode(spec({ concurrencyCap: undefined }), env2);
+  assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4 } }, env2, T0).escalationFree, 0, 'no cap, no room');
+});
+
+test('a plan-limit marker in the escalation report leaves no room for a carry and is kept on the record; it clears with the next report without one', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  let rec = recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4, planLimit: { window: 'five-hour', resetsAt: '2026-12-10T05:00:00Z', message: 'x'.repeat(500) } } }, env, T0);
+  assert.equal(rec.escalationFree, 0);
+  assert.deepEqual(rec.escalation, { inFlight: 0, freeLanes: 4, planLimit: { window: 'five-hour', resetsAt: '2026-12-10T05:00:00Z' } });
+  rec = recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4, planLimit: null } }, env, T0);
+  assert.equal(rec.escalationFree, 3);
+  assert.deepEqual(rec.escalation, { inFlight: 0, freeLanes: 4 });
+  for (const junk of ['spent', ['x'], 7]) assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4, planLimit: junk } }, env, T0).escalationFree, 3, JSON.stringify(junk));
 });

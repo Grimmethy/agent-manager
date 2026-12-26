@@ -145,6 +145,15 @@ function taskCommitOnMain(git, repoRoot, mainBranch, taskId) {
   return '';
 }
 
+// Does origin have this branch right now? Asks the remote itself (ls-remote --heads), not the
+// local refs/remotes/origin copy, which only knows what the last fetch saw. Each output line is
+// '<sha>' tab 'refs/heads/<name>', so an exact match on the second column is the test. A git
+// call that throws propagates to the caller.
+function remoteHasBranch(git, repoRoot, branch) {
+  const out = git(repoRoot, ['ls-remote', '--heads', 'origin', branch]);
+  return String(out || '').split('\n').some((line) => line.trim().split(/\s+/)[1] === `refs/heads/${branch}`);
+}
+
 function branchAheadCount(git, repoRoot, mainBranch, branch) {
   for (const ref of [`origin/${branch}`, branch]) {
     const exists = git(repoRoot, ['rev-parse', '--verify', '--quiet', ref]);
@@ -250,152 +259,187 @@ function stackedSiblingLost(git, repoRoot, mainBranch, branch, record) {
 // Pass a `ctx` from buildShipContext() to resolve a whole sweep with zero per-record git
 // calls (the fast path). Without it, falls back to a direct git probe per id (fine for a
 // single record, e.g. from the dashboard right after a merge).
-function resolveDisposition(record, { repoRoot, git = realGit, mainBranch: mainOverride, ctx, allowReopenFrom, pipelineDir } = {}) {
-  if (!record || typeof record !== 'object') return null;
-  const history = record.history;
-  const applied = lastAppliedEvent(history);
-  if (!applied) return null; // never applied -- blocked/needs-clarification in done, not this sweep's job
+// Shared per-call state for the resolveDisposition stages. Pure: it only copies the caller's inputs,
+// so every git call stays inside a stage, at the point it always ran.
+function buildResolveState({ record, repoRoot, git, mainOverride, ctx, allowReopenFrom, pipelineDir }) {
+  return { record, repoRoot, git, mainOverride, ctx, allowReopenFrom, pipelineDir, applied: null, detail: '', taskId: '', mainBranch: '' };
+}
 
-  const tail = lastEvent(history);
-  if (tail && STABLE_TERMINAL_STAGES.has(tail.stage)
-      && !(allowReopenFrom && allowReopenFrom.has(tail.stage))) {
-    return null; // already closed (unless the caller explicitly asked to re-resolve this stage)
+// Stage contract: a stage returns null to pass to the next stage, or { result } to stop.
+// result is the { stage, detail } to append, or null for nothing to do.
+// The stages run in the order the checks have always run (see STAGES).
+
+// Guard: the record must be an object with an applied event, and must not already be closed
+// (unless allowReopenFrom names its tail stage). A pending-merge tail IS re-resolved.
+function guardStage(state) {
+  const record = state.record;
+  if (!record || typeof record !== 'object') return { result: null };
+  state.applied = lastAppliedEvent(record.history);
+  if (!state.applied) return { result: null }; // never applied -- blocked/needs-clarification in done, not this sweep's job
+  const tail = lastEvent(record.history);
+  if (tail && STABLE_TERMINAL_STAGES.has(tail.stage) && !(state.allowReopenFrom && state.allowReopenFrom.has(tail.stage))) {
+    return { result: null }; // already closed (unless the caller explicitly asked to re-resolve this stage)
   }
-  // A 'pending-merge' tail IS re-resolved (the branch may have been merged since).
+  return null;
+}
 
-  const detail = String(applied.detail || '').trim();
-  const taskId = record.id || '';
-  const mainBranch = (ctx && ctx.mainBranch) || mainOverride || (repoRoot ? detectDefaultBranch(repoRoot) : 'master');
+// Derives the apply detail, the task id and the main branch (ctx, then the override, then the repo default).
+function prepareStage(state) {
+  state.detail = String(state.applied.detail || '').trim();
+  state.taskId = state.record.id || '';
+  state.mainBranch = (state.ctx && state.ctx.mainBranch) || state.mainOverride || (state.repoRoot ? detectDefaultBranch(state.repoRoot) : 'master');
+  return null;
+}
 
-  // 0. Structured triage outcome, stamped by a *_review source's apply(). The authoritative
-  //    signal -- a dismissed review never has code on <main>, so this wins over every git
-  //    check below. `genuine` deliberately falls through (a candidate was filed; it becomes
-  //    `merged`/`filed`/`applied-direct` by the normal path, and can still ship later).
-  const rd = String(record.reviewDisposition || '').trim();
+// Step 0: a structured triage outcome stamped by a *_review apply. Authoritative: a dismissed review never has
+// code on <main>, so it wins over every git check. 'genuine' passes through (a candidate was filed).
+function reviewDispositionStage(state) {
+  const detail = state.detail;
+  const rd = String(state.record.reviewDisposition || '').trim();
   if (rd === 'dismissed') {
-    return { stage: 'dismissed', detail: `review dismissed a scanner false positive${detail ? `: ${detail}` : ''}`.slice(0, 200) };
+    return { result: { stage: 'dismissed', detail: `review dismissed a scanner false positive${detail ? `: ${detail}` : ''}`.slice(0, 200) } };
   }
   if (rd === 'inconclusive') {
-    return { stage: 'noop', detail: `review reached a verdict but produced nothing: ${detail || '(no detail)'}`.slice(0, 200) };
+    return { result: { stage: 'noop', detail: `review reached a verdict but produced nothing: ${detail || '(no detail)'}`.slice(0, 200) } };
   }
+  return null;
+}
 
-  // 1. Definitively on origin/<main>?
-  if (taskId) {
-    const sha = ctx
-      ? (ctx.onMainIds.get(taskId) || '')
-      : (repoRoot ? taskCommitOnMain(git, repoRoot, mainBranch, taskId) : '');
-    if (sha) {
-      return { stage: 'merged', detail: `on origin/${mainBranch} @ ${sha.slice(0, 12)} (commit-trailer)` };
+// Step 1: the task's commit trailer is on origin/<main> -> merged. Passes through when it is not.
+function trailerStage(state) {
+  const { taskId, ctx, repoRoot, git, mainBranch } = state;
+  if (!taskId) return null;
+  const sha = ctx ? (ctx.onMainIds.get(taskId) || '') : (repoRoot ? taskCommitOnMain(git, repoRoot, mainBranch, taskId) : '');
+  if (!sha) return null;
+  return { result: { stage: 'merged', detail: `on origin/${mainBranch} @ ${sha.slice(0, 12)} (commit-trailer)` } };
+}
+
+// Step 2: a directToMain apply whose trailer could not be located -> applied-direct.
+function directToMainStage(state) {
+  if (!DIRECT_RE.test(state.detail)) return null;
+  return { result: { stage: 'applied-direct', detail: `directToMain apply: ${state.detail}`.slice(0, 200) } };
+}
+
+// Step 3: an agent branch (the stacked shared branch, or the one named in the apply detail) is still around.
+// Ahead of main -> pending-merge, or superseded/abandoned for a stacked sibling whose change is gone;
+// fully contained -> merged; no branch -> passes through.
+function branchStage(state) {
+  const { taskId, detail, ctx, repoRoot, git, mainBranch, record } = state;
+  if (!taskId) return null;
+  const detailBranch = (detail.match(/\bagent\/[A-Za-z0-9._\/-]+/) || [])[0];
+  const realBranch = (record.stacked && record.stacked.branch) || detailBranch;
+  const branchKey = realBranch ? realBranch.replace(/^agent\//, '') : taskId;
+  const branchLabel = realBranch || `agent/${taskId}`;
+  let exists = false;
+  let ahead = 0;
+  if (ctx) {
+    exists = ctx.branchAhead.has(branchKey);
+    ahead = ctx.branchAhead.get(branchKey) || 0;
+  } else if (repoRoot) {
+    ({ exists, ahead } = branchAheadCount(git, repoRoot, mainBranch, branchLabel));
+  }
+  if (exists && ahead > 0) {
+    const lost = realBranch && record.stacked ? stackedSiblingLost(git, repoRoot, mainBranch, realBranch.replace(/^origin\//, ''), record) : null;
+    if (lost && lost.onMain) {
+      return { result: { stage: 'superseded', detail: `${branchLabel} exists but no longer carries this task's change; ${lost.onMain.present} of ${lost.onMain.checked} distinctive added lines are already on ${mainBranch}` } };
     }
-  }
-
-  // 2. directToMain source that says it committed straight to main, trailer not locatable
-  //    (batch commit older than the current message format, or origin not fetched).
-  if (DIRECT_RE.test(detail)) {
-    return { stage: 'applied-direct', detail: `directToMain apply: ${detail}`.slice(0, 200) };
-  }
-
-  // 3. An agent/<id> branch still around? A stacked file-decompose sub-task (see
-  //    file-decompose-to-hub.js) shares ONE branch across its whole move sequence --
-  //    record.stacked.branch, e.g. "agent/decompose-<plan-slug>" -- NOT agent/<own id>.
-  //    2026-09-08, root-caused live: this fell straight through to the 'abandoned'
-  //    verdict below for a real, still-open, reviewed stacked sub-task, because
-  //    buildShipContext's branchAhead map is keyed by the REAL branch name (shared
-  //    across the whole stack), which never matches an individual sub-task's own id --
-  //    `ctx.branchAhead.has(taskId)` was structurally guaranteed false for every stacked
-  //    sub-task that ever existed, not just this one. Prefer the real branch name when
-  //    the record carries one; fall back to agent/<taskId> for a normal (non-stacked)
-  //    apply, unchanged from before.
-  if (taskId) {
-    // A gated triage-batch task shares ONE rolling branch (agent/triage-queue), named in its apply
-    // note -- not agent/<own id>. Same shape as the stacked case above.
-    const detailBranch = (detail.match(/\bagent\/[A-Za-z0-9._\/-]+/) || [])[0];
-    const realBranch = (record.stacked && record.stacked.branch) || detailBranch;
-    const branchKey = realBranch ? realBranch.replace(/^agent\//, '') : taskId;
-    const branchLabel = realBranch || `agent/${taskId}`;
-    let exists = false;
-    let ahead = 0;
-    if (ctx) {
-      exists = ctx.branchAhead.has(branchKey);
-      ahead = ctx.branchAhead.get(branchKey) || 0;
-    } else if (repoRoot) {
-      ({ exists, ahead } = branchAheadCount(git, repoRoot, mainBranch, branchLabel));
+    if (lost) {
+      return { result: { stage: 'abandoned', detail: `${branchLabel} exists but carries none of this task's change (${lost.present} of ${lost.checked} distinctive added lines present): its commit was lost from the shared branch, and it is not on ${mainBranch}` } };
     }
-    if (exists && ahead > 0) {
-      const lost = realBranch && record.stacked ? stackedSiblingLost(git, repoRoot, mainBranch, realBranch.replace(/^origin\//, ''), record) : null;
-      if (lost && lost.onMain) {
-        return { stage: 'superseded', detail: `${branchLabel} exists but no longer carries this task's change; ${lost.onMain.present} of ${lost.onMain.checked} distinctive added lines are already on ${mainBranch}` };
-      }
-      if (lost) {
-        return { stage: 'abandoned', detail: `${branchLabel} exists but carries none of this task's change (${lost.present} of ${lost.checked} distinctive added lines present): its commit was lost from the shared branch, and it is not on ${mainBranch}` };
-      }
-      return { stage: 'pending-merge', detail: `${branchLabel} is ${ahead} commit(s) ahead of ${mainBranch}, not merged` };
-    }
-    if (exists && ahead === 0) {
-      return { stage: 'merged', detail: `${branchLabel} fully contained in ${mainBranch} (branch not ahead)` };
-    }
+    return { result: { stage: 'pending-merge', detail: `${branchLabel} is ${ahead} commit(s) ahead of ${mainBranch}, not merged` } };
   }
-
-  // 4. The apply wrote a doc / note -- nothing to merge.
-  if (FILED_RE.test(detail)) {
-    return { stage: 'filed', detail: `apply wrote a doc/note: ${detail}`.slice(0, 200) };
+  if (exists && ahead === 0) {
+    return { result: { stage: 'merged', detail: `${branchLabel} fully contained in ${mainBranch} (branch not ahead)` } };
   }
+  return null;
+}
 
-  // 4a. pipeline_debrief's own apply -- see DEBRIEF_ARCHIVED_RE above. Archiving a window
-  //     of done/ tasks and filing Now-What findings is real terminal work, not a no-op.
-  if (DEBRIEF_ARCHIVED_RE.test(detail)) {
-    return { stage: 'filed', detail: `debrief archived its window + filed its findings: ${detail}`.slice(0, 200) };
-  }
+// Step 4: the apply wrote a doc or note -> filed.
+function filedStage(state) {
+  if (!FILED_RE.test(state.detail)) return null;
+  return { result: { stage: 'filed', detail: `apply wrote a doc/note: ${state.detail}`.slice(0, 200) } };
+}
 
-  // 4b. Records with no structured reviewDisposition (older plugin build, or a historical
-  //     backfill): a *_review whose verdict text reads "FALSE POSITIVE" is a clean dismissal,
-  //     not a bare no-op. For these records the verdict lives in implementResponse/
-  //     planResponse, not the apply detail (which is a generic "no candidates ..."). Gated to
-  //     triage-review sources so a stray "not a false positive" in some adhoc diff can't trip
-  //     it. Must run BEFORE NOOP_RE -- NOOP_RE also matches "false positive".
+// Step 4a: pipeline_debrief's own apply archived a window and filed its findings: real terminal work.
+function debriefStage(state) {
+  if (!DEBRIEF_ARCHIVED_RE.test(state.detail)) return null;
+  return { result: { stage: 'filed', detail: `debrief archived its window + filed its findings: ${state.detail}`.slice(0, 200) } };
+}
+
+// Step 4b: a *_review record with no structured reviewDisposition whose verdict text reads as a false
+// positive -> dismissed. Must run before the no-op stage, since NOOP_RE also matches false positive.
+function dismissedBackfillStage(state) {
+  const record = state.record;
   const isReviewSource = /_review(_digest)?$/.test(String(record.source || ''));
-  if (isReviewSource) {
-    const verdictText = `${detail}\n${record.implementResponse || ''}\n${record.planResponse || record.lastGoodPlan || ''}`;
-    if (DISMISSED_RE.test(verdictText)) {
-      return { stage: 'dismissed', detail: `${record.source} verdict: false-positive dismissal`.slice(0, 200) };
+  if (!isReviewSource) return null;
+  const verdictText = `${state.detail}\n${record.implementResponse || ''}\n${record.planResponse || record.lastGoodPlan || ''}`;
+  if (!DISMISSED_RE.test(verdictText)) return null;
+  return { result: { stage: 'dismissed', detail: `${record.source} verdict: false-positive dismissal`.slice(0, 200) } };
+}
+
+// Step 5: the apply was an explicit no-op verdict -> noop.
+function noopStage(state) {
+  if (!isNoopApplyDetail(state.detail)) return null;
+  return { result: { stage: 'noop', detail: `no-op verdict: ${state.detail}`.slice(0, 200) } };
+}
+
+// Step 6: the apply names an agent branch that is gone and not on main, so the work was lost (the loud one).
+// Softened first: the task's diff already on main -> superseded; the branch on origin after all -> pending-merge.
+function lostBranchStage(state) {
+  const { detail, git, repoRoot, mainBranch, record, pipelineDir, taskId } = state;
+  if (!BRANCH_DETAIL_RE.test(detail)) return null;
+  const landed = diffAlreadyOnMain(git, repoRoot, mainBranch, record.rawDiff);
+  if (landed) {
+    return { result: { stage: 'superseded', detail: `applied to ${detail} -- branch gone, but ${landed.present} of ${landed.checked} distinctive added lines (${landed.files} file(s)) are already on ${mainBranch}: the work landed another way`.slice(0, 240) } };
+  }
+  const removal = pipelineDir
+    ? [record.stacked && record.stacked.branch, detail.split(/\s/)[0]].filter(Boolean).map((b) => lastRemoval(pipelineDir, b)).find(Boolean) || null
+    : null;
+  const why = removal
+    ? `removed ${String(removal.at || '').slice(0, 10)} by ${removal.actor || 'unknown'} (${removal.cause}${removal.detail ? `: ${removal.detail}` : ''})`
+    : 'no removal recorded -- deleted outside the pipeline';
+  if (repoRoot) {
+    const branchName = detail.split(/\s/)[0];
+    let onOrigin;
+    try {
+      onOrigin = remoteHasBranch(git, repoRoot, branchName);
+    } catch (e) {
+      console.error(`[task-disposition] ls-remote origin ${branchName} failed for ${taskId} -- no terminal stage this pass, will retry on the next sweep: ${e && e.message ? e.message : e}`);
+      return { result: null };
+    }
+    if (onOrigin) {
+      return { result: { stage: 'pending-merge', detail: `applied to ${detail} -- not in the local view, but ls-remote shows it on origin (pushed after the last fetch)`.slice(0, 240) } };
     }
   }
+  return { result: { stage: 'abandoned', detail: `applied to ${detail} -- branch gone, not on ${mainBranch}: work lost; ${why}`.slice(0, 320) } };
+}
 
-  // 5. The apply was an explicit no-op verdict.
-  if (isNoopApplyDetail(detail)) {
-    // "verdict", not "apply": noop is a triage/verdict outcome, not a change application. Records written before 2026-10-01 say "no-op apply"; nothing matches on the text.
-    return { stage: 'noop', detail: `no-op verdict: ${detail}`.slice(0, 200) };
+// Step 7: unclassifiable outcome -> the apply-outcome classifier, record an apply history event, return its stage.
+// Always terminal, so it is the last stage.
+function classifyStage(state) {
+  const classified = classifyApplyOutcome({ task: state.record, detail: state.detail, taskId: state.taskId, mainBranch: state.mainBranch, shipCtx: state.ctx, applied: state.applied });
+  appendHistoryEvent(state.record, 'apply', classified.detail);
+  return { result: { stage: classified.stage, detail: classified.detail } };
+}
+
+// The resolveDisposition stages in their original order. Stages run lazily: a later stage
+// makes no git call unless every earlier stage passed.
+const STAGES = [
+  guardStage, prepareStage, reviewDispositionStage, trailerStage, directToMainStage, branchStage,
+  filedStage, debriefStage, dismissedBackfillStage, noopStage, lostBranchStage, classifyStage,
+];
+
+// Runs the stages in order and returns the first terminal result.
+function runStages(stages, state) {
+  for (const stage of stages) {
+    const step = stage(state);
+    if (step) return step.result;
   }
+  return null;
+}
 
-  // 6. The apply detail names an agent/<id> branch, but it is gone AND not on <main>:
-  //    the work was lost. The loud one.
-  //    Two facts soften the bare verdict (2026-09-21, throughput analysis: 20 tasks read "work lost", and of five checked by content three had their whole
-  //    diff on master already): (a) the task's own recorded diff may already be on <main> -- landed another way (a sibling task, a re-do, a squash merge
-  //    with no trailer) -- which is `superseded`, not lost; (b) branch-removal-ledger.js may know why the branch was deleted.
-  if (BRANCH_DETAIL_RE.test(detail)) {
-    const landed = diffAlreadyOnMain(git, repoRoot, mainBranch, record.rawDiff);
-    if (landed) {
-      return {
-        stage: 'superseded',
-        detail: `applied to ${detail} -- branch gone, but ${landed.present} of ${landed.checked} distinctive added lines (${landed.files} file(s)) are already on ${mainBranch}: the work landed another way`.slice(0, 240),
-      };
-    }
-    // A stacked sub-task's branch is the SHARED one on record.stacked.branch, which may differ from the branch its apply detail names (same resolution as step 3): try both.
-    const removal = pipelineDir
-      ? [record.stacked && record.stacked.branch, detail.split(/\s/)[0]].filter(Boolean).map((b) => lastRemoval(pipelineDir, b)).find(Boolean) || null
-      : null;
-    const why = removal
-      ? `removed ${String(removal.at || '').slice(0, 10)} by ${removal.actor || 'unknown'} (${removal.cause}${removal.detail ? `: ${removal.detail}` : ''})`
-      : 'no removal recorded -- deleted outside the pipeline';
-    return { stage: 'abandoned', detail: `applied to ${detail} -- branch gone, not on ${mainBranch}: work lost; ${why}`.slice(0, 320) };
-  }
-
-  // 7. Unclassifiable apply outcome from a non-branch source -- delegate to the
-  //    apply-outcome classifier, record a 'apply' history event, then return the
-  //    classified terminal stage.
-  const classified = classifyApplyOutcome({ task: record, detail, taskId, mainBranch, shipCtx: ctx, applied });
-  appendHistoryEvent(record, 'apply', classified.detail);
-  return { stage: classified.stage, detail: classified.detail };
+function resolveDisposition(record, { repoRoot, git = realGit, mainBranch: mainOverride, ctx, allowReopenFrom, pipelineDir } = {}) {
+  return runStages(STAGES, buildResolveState({ record, repoRoot, git, mainOverride, ctx, allowReopenFrom, pipelineDir }));
 }
 
 module.exports = { diffPresence, stackedSiblingLost, diffAlreadyOnMain, resolveDisposition, buildShipContext, TERMINAL_STAGES, STABLE_TERMINAL_STAGES, lastAppliedEvent, taskCommitOnMain, isNoopApplyDetail, realGit };

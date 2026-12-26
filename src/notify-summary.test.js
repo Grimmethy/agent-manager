@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -6,6 +7,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { buildSummary, runDaily, localDate, summaryHour } = require('./notify-summary.js');
+const { pinTimezone } = require('../test/helpers/pin-timezone.js');
+
+pinTimezone('UTC');
 
 const HOUR = 60 * 60 * 1000;
 

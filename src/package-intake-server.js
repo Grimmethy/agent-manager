@@ -34,13 +34,20 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const { verifyToken, loadNodes } = require('./node-registry.js');
-const { validatePackage, RECORD_PACKAGE_VERSION, isStopRecord } = require('./review-package.js');
+const crypto = require('crypto');
+const { verifyToken, loadNodes, reviewCapableMode } = require('./node-registry.js');
+const { validatePackage, RECORD_PACKAGE_VERSION, isStopRecord, isRecordedResult, scrub } = require('./review-package.js');
 const { findRecordFile } = require('./lend-task.js');
 const { leaseFor, returnLease, recordEvent } = require('./lease-ledger.js');
+const { hasLiveDispatchClaim } = require('./dispatch-hold.js');
+const { removeTaskFromQueue } = require('../scripts/dispatch-cleanup.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { notify } = require('./notify.js');
 const { normalizeIp, bearer, TASK_ID_RE } = require('./node-intake-server.js');
+const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
+const { storeNodeReview, onPrimaryVerdict } = require('./node-review-ledger.js');
+const { duplicateGate } = require('./local-tool-task-tools.js');
+const { queueAdhocTask } = require('./queue-adhoc-task.js');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -120,7 +127,7 @@ function storePackage(pipelineDir, pkg) {
 }
 
 // The leased original on wok (queue/pending or queue/adhoc, the file named after the task id), or null when it is missing or is not that task's record.
-// extraDirs are the other pipelines the registry hands tasks out of (AGENT_MANAGER_NODE_PIPELINE_DIRS): the original may sit in any of them, the draft always lands in pipelineDir's queue/review.
+// extraDirs are the other pipelines the registry hands tasks out of (nodePipelineDirs, the shared resolver): the original may sit in any of them, the draft always lands in pipelineDir's queue/review.
 function findOriginal(pipelineDir, taskId, extraDirs = []) {
   for (const dir of [pipelineDir, ...extraDirs]) {
     const file = findRecordFile(dir, taskId);
@@ -132,15 +139,35 @@ function findOriginal(pipelineDir, taskId, extraDirs = []) {
   return null;
 }
 
-// AGENT_MANAGER_NODE_PIPELINE_DIRS: a comma separated list of pipeline directories (blanks and empty entries dropped).
+// The pipeline an original record sits in: <pipeline>/queue/<sub>/<name>.json. The draft is filed in THAT pipeline, so a task of another project (grillbot, cloud-providers, pipeline-ops) is reviewed and
+// applied where it belongs, not in the intake server's own pipeline. Falls back to the given pipeline when the path does not have that shape.
+function pipelineOfOriginal(originalFile, fallback) {
+  const queueDir = path.dirname(path.dirname(originalFile));
+  return path.basename(queueDir) === 'queue' ? path.dirname(queueDir) : fallback;
+}
+
+// The pipelines the original record may sit in: the same resolver the claim side lends from (src/node-pipeline-dirs.js), so an unset list means every
+// registered project, the word all means every registered project, and a receive can never refuse a task the claim could lend.
 function nodePipelineDirs(env) {
-  return String(env.AGENT_MANAGER_NODE_PIPELINE_DIRS || '').split(',').map((d) => d.trim()).filter((d) => d.length > 0);
+  return resolveNodePipelineDirs({ env, registryPath: String(env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || '').trim() || undefined });
 }
 
 // Files the node's drafted record in wok's queue/review/ under the original's file name, then removes the original (write first, so a crash never loses the task).
 // A STOP record (isStopRecord: the node stopped on an open question, no diff) is filed in queue/needs-clarification/ instead, keeps its needsClarification and
 // adhocResolution, gets no needs-review status and a node-stop-received history entry naming the node and the reason.
 function replaceWithDraft(pipelineDir, originalFile, pkg, atMs) {
+  if (isRecordedResult(pkg.record)) {
+    // A recorded result (terminalDisposition 'recorded', no diff): nothing to review, so it closes in queue/done/ with the handler's detail as its history line.
+    const closed = { ...pkg.record, fromNode: pkg.nodeId };
+    delete closed.leasedTo;
+    const detail = typeof pkg.handlerDetail === 'string' ? pkg.handlerDetail : `recorded on ${pkg.nodeId}`;
+    closed.history = [...(Array.isArray(closed.history) ? closed.history : []), { stage: 'node-result-recorded', at: new Date(atMs).toISOString(), detail }];
+    const doneDir = path.join(pipelineDir, 'queue', 'done');
+    fs.mkdirSync(doneDir, { recursive: true });
+    writeJsonAtomicSync(path.join(doneDir, path.basename(originalFile)), closed);
+    fs.unlinkSync(originalFile);
+    return;
+  }
   const stop = isStopRecord(pkg.record);
   const draft = stop ? { ...pkg.record, fromNode: pkg.nodeId } : { ...pkg.record, fromNode: pkg.nodeId, status: 'needs-review' };
   delete draft.leasedTo;
@@ -153,6 +180,135 @@ function replaceWithDraft(pipelineDir, originalFile, pkg, atMs) {
   fs.mkdirSync(dir, { recursive: true });
   writeJsonAtomicSync(path.join(dir, path.basename(originalFile)), draft);
   fs.unlinkSync(originalFile);
+}
+
+// Compute sha256 of a string or buffer, returning the hex digest.
+function sha256Hex(input) {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+// Parse `+++ b/<path>` lines from a unified diff to find touched files.
+function parseTouchedFiles(rawDiff) {
+  if (typeof rawDiff !== 'string') return [];
+  const seen = new Set();
+  const out = [];
+  for (const line of rawDiff.split('\n')) {
+    const m = /^\+\+\+ b\/([^\s]+)/.exec(line);
+    if (m && !seen.has(m[1])) { seen.add(m[1]); out.push(m[1]); }
+  }
+  return out;
+}
+
+// Validate the shape of a node review payload: taskId (string), diffSha (hex 64), claims (object), and derivedFacts (object).
+function validateNodeReview(nodeReview) {
+  if (!nodeReview || typeof nodeReview !== 'object') return 'nodeReview is not an object';
+  if (typeof nodeReview.taskId !== 'string' || nodeReview.taskId.length === 0) return 'nodeReview.taskId must be a non-empty string';
+  if (typeof nodeReview.diffSha !== 'string' || !/^[0-9a-f]{64}$/.test(nodeReview.diffSha)) return 'nodeReview.diffSha must be a 64-char hex string';
+  if (!nodeReview.claims || typeof nodeReview.claims !== 'object') return 'nodeReview.claims must be an object';
+  if (!nodeReview.derivedFacts || typeof nodeReview.derivedFacts !== 'object') return 'nodeReview.derivedFacts must be an object';
+  return '';
+}
+
+// Build the review prompt string from derived facts. The prompt is what a reviewer reads; it must contain no votes, no reasons, and no verification text (blindness).
+function buildReviewPrompt(taskId, touchedFiles, hasTests, codeSha, baseSha, diffSha) {
+  const parts = [`Task ${taskId}`];
+  if (touchedFiles && touchedFiles.length) parts.push(`touched: ${touchedFiles.join(', ')}`);
+  if (hasTests) parts.push('covering tests present');
+  else parts.push('no covering tests detected');
+  if (codeSha) parts.push(`code sha: ${codeSha}`);
+  if (baseSha) parts.push(`base sha: ${baseSha}`);
+  parts.push(`diff sha: ${diffSha}`);
+  return parts.join('; ') + '.';
+}
+
+// Check whether a git object exists via `git cat-file -e`. Returns true only on success (exit 0).
+function gitObjectExists(gitDir, sha) {
+  if (!sha || typeof sha !== 'string') return false;
+  try {
+    const { execFileSync } = require('child_process');
+    execFileSync('git', ['cat-file', '-e', sha], { cwd: gitDir, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Take a shadow node review: strip it from the package, validate, compute derived facts, and store on the ledger.
+// Returns { ok: true, prompt } on success or { ok: false, reason } on failure.
+function takeShadowReview(pipelineDir, pkg) {
+  const record = pkg && pkg.record;
+  const rawDiff = record && typeof record.rawDiff === 'string' ? record.rawDiff : '';
+  const diffSha = sha256Hex(rawDiff);
+  const nodeReview = pkg.nodeReview;
+  const shapeErr = validateNodeReview(nodeReview);
+  if (shapeErr) {
+    console.error(`package-intake: node review shape invalid: ${shapeErr}`);
+    return { ok: false, reason: shapeErr };
+  }
+  if (nodeReview.diffSha !== diffSha) {
+    console.error(`package-intake: node review diffSha mismatch (got ${nodeReview.diffSha}, expected ${diffSha})`);
+    return { ok: false, reason: 'diffSha mismatch' };
+  }
+  // Strip nodeReview from the package so it never lands in the stored record.
+  delete pkg.nodeReview;
+  // Compute derived facts.
+  const touchedFiles = parseTouchedFiles(rawDiff);
+  const codeSha = record && typeof record.codeSha === 'string' ? record.codeSha : null;
+  const baseSha = record && typeof record.baseSha === 'string' ? record.baseSha : null;
+  const hasTests = Array.isArray(touchedFiles) && touchedFiles.some((f) => /(^|\/)test[^/]*\.test\.(js|ts|py|mjs)$/.test(f));
+  const claims = nodeReview.claims || {};
+  const derivedFacts = { touchedFiles, hasTests, codeSha, baseSha };
+  const stored = storeNodeReview(pipelineDir, pkg.taskId, { claims, derivedFacts, diffSha, submittedAt: new Date().toISOString() });
+  if (!stored) return { ok: false, reason: 'storeNodeReview failed' };
+  // If a primary verdict already exists for this diffSha, append a ledger line.
+  if (record && typeof record.primaryVerdict === 'string') {
+    onPrimaryVerdict(pipelineDir, pkg.taskId, diffSha, record.primaryVerdict, record.primaryReasons);
+  }
+  const prompt = buildReviewPrompt(pkg.taskId, touchedFiles, hasTests, codeSha, baseSha, diffSha);
+  return { ok: true, prompt };
+}
+
+// A filing (kind 'filing', POST /package): a node asks the primary to queue a task it found. It needs a non-empty title (400). A duplicate of an existing task
+// (duplicateGate on the primary's own pipeline) answers 200 with the matched id and queues nothing. Otherwise queueAdhocTask writes the task (premium priority
+// inherited from the record's premiumSetBy, when set) and answers 200 with its id. A filing never touches the lease, the node-packages store or the review queue.
+// The id of a live task (queue/adhoc or queue/pending) whose title equals this filing's title, ignoring case and surrounding space, or null.
+// duplicateGate scores the title and the id, so a same-title filing can score under its threshold; this exact-title check closes that gap.
+function sameTitleTask(pipelineDir, title) {
+  const wanted = title.trim().toLowerCase();
+  for (const sub of ['adhoc', 'pending']) {
+    const dir = path.join(pipelineDir, 'queue', sub);
+    let names;
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const data = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+        if (typeof data.title === 'string' && typeof data.id === 'string' && data.title.trim().toLowerCase() === wanted) return data.id;
+      } catch { /* an unreadable file is not a match */ }
+    }
+  }
+  return null;
+}
+
+function fileFiling(res, pkg, pipelineDir, env) {
+  const title = typeof pkg.title === 'string' ? pkg.title.trim() : '';
+  if (!title) return send(res, 400, { ok: false, error: 'a filing needs a non-empty title' });
+  const description = typeof pkg.description === 'string' ? pkg.description : '';
+  const premiumSetBy = pkg.record && typeof pkg.record.premiumSetBy === 'string' ? pkg.record.premiumSetBy : undefined;
+  let dismissed = null;
+  const sameTitle = sameTitleTask(pipelineDir, title);
+  if (sameTitle) dismissed = { dismissedAsDuplicateOf: sameTitle };
+  else try { dismissed = duplicateGate(pipelineDir, title, description); } catch (e) { console.warn(`package-intake: duplicate gate failed, queueing anyway: ${e.message}`); }
+  if (dismissed) return send(res, 200, { ok: true, taskId: dismissed.dismissedAsDuplicateOf, dismissedAsDuplicateOf: dismissed.dismissedAsDuplicateOf });
+  try {
+    const { record } = queueAdhocTask(
+      { title, promptContext: { rawText: description, raisedFrom: `node:${pkg.nodeId}` }, premiumPriority: Boolean(premiumSetBy), premiumSetBy },
+      { pipelineDir, domainsPath: String(env.AGENT_MANAGER_DOMAINS_PATH || '').trim() || path.join(pipelineDir, 'task-domains.json') },
+    );
+    return send(res, 200, { ok: true, taskId: record.id });
+  } catch (e) {
+    return send(res, 500, { ok: false, error: `failed to queue filing: ${e.message}` });
+  }
 }
 
 function createServer({ env = process.env, now = () => Date.now(), send: sendNotice = notify } = {}) {
@@ -196,15 +352,32 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
       if (registered && registered.address && normalizeIp(req.socket.remoteAddress) !== registered.address) {
         return send(res, 403, { ok: false, error: 'request does not come from the registered address' });
       }
+      if (pkg.kind === 'filing') return fileFiling(res, pkg, pipelineDir, env);
       const why = refusal(pkg);
       if (why) return send(res, 400, { ok: false, error: why });
       const lease = leaseFor(pkg.taskId, env);
-      if (!lease || lease.nodeId !== nodeId) return send(res, 409, { ok: false, error: 'no lease for this task on this node' });
+      // A node holds its task through a lent lease, or through a LIVE dispatch-queue claim (no lease row by design, src/dispatch-hold.js); anything else is refused.
+      const holdsLease = Boolean(lease) && lease.nodeId === nodeId;
+      if (!holdsLease && !hasLiveDispatchClaim(pkg.taskId, nodeId, { env, now: now() })) return send(res, 409, { ok: false, error: 'no lease for this task on this node' });
 
-      const original = pkg.version === RECORD_PACKAGE_VERSION ? findOriginal(pipelineDir, pkg.taskId, nodePipelineDirs(env)) : null;
-      if (pkg.version === RECORD_PACKAGE_VERSION && !original) return send(res, 409, { ok: false, error: 'no original record for this task' });
+      const extraDirs = nodePipelineDirs(env);
+      const original = pkg.version === RECORD_PACKAGE_VERSION ? findOriginal(pipelineDir, pkg.taskId, extraDirs) : null;
+      if (pkg.version === RECORD_PACKAGE_VERSION && !original) return send(res, 409, { ok: false, error: 'no original record for this task', searched: [pipelineDir, ...extraDirs] });
+      // Step 4 of 5: split nodeReview at intake. Mode off -> byte-identical to today. Mode shadow -> strip nodeReview, validate, compute derived facts, store on ledger.
+      const registry = loadNodes(env);
+      const nodeReviewMode = reviewCapableMode(registry, nodeId);
+      if (nodeReviewMode === 'shadow' && pkg.nodeReview) {
+        const result = takeShadowReview(pipelineDir, pkg);
+        if (!result.ok) {
+          // Failure is non-fatal: the draft is still accepted through storePackage below.
+        }
+      }
       storePackage(pipelineDir, pkg);
-      if (original) replaceWithDraft(pipelineDir, original, pkg, now());
+      if (original) {
+        replaceWithDraft(pipelineOfOriginal(original, pipelineDir), original, pkg, now());
+        // The task has left the draft lane: its dispatch-queue entry goes, as it does when a wok lane finishes (scripts/local-worker.sh). Never fails the intake.
+        try { removeTaskFromQueue(pkg.taskId); } catch (e) { console.error(`package-intake: dispatch-queue cleanup failed for ${pkg.taskId}: ${e.message}`); }
+      }
       returnLease(pkg.taskId, { now: now(), env });
       const stopped = pkg.version === RECORD_PACKAGE_VERSION && isStopRecord(pkg.record);
       if (stopped) recordEvent(pkg.taskId, 'blocked', { now: now(), env });
@@ -234,4 +407,4 @@ if (require.main === module) {
   server.listen(port, host, () => process.stdout.write(`package intake listening on ${host}:${port}\n`));
 }
 
-module.exports = { createServer, refusal, storePackage, findOriginal, nodePipelineDirs, replaceWithDraft, MAX_BODY_BYTES };
+module.exports = { createServer, refusal, storePackage, findOriginal, nodePipelineDirs, pipelineOfOriginal, replaceWithDraft, MAX_BODY_BYTES, validateNodeReview, buildReviewPrompt, takeShadowReview };

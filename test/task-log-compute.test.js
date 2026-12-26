@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0280-04: the committed-at-apply per-task log carries a `compute` rollup only when one is given; without it the record is unchanged.
 // Temp directories only.

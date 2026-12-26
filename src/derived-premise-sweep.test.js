@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // derived-premise-sweep.js: retires derived_task findings that are deterministically dead, before a lane drafts them. No model.
 // Run: node --test src/derived-premise-sweep.test.js

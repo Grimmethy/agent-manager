@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The advisory checks moved out of runReview (roadmap P6.2). The existing review-task tests cover each check's behaviour; these tests cover what the move
 // can break silently: the call site must hand every injected finder and the repo root through, the exports must be the same functions, and no import cycle.

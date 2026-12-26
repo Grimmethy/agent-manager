@@ -86,7 +86,9 @@ async function dryRunDraft(task, opts = {}) {
 
   let result = null;
   const lastJson = outcome.stdout.trim().split('\n').reverse().find((l) => l.trim().startsWith('{'));
-  try { result = lastJson ? JSON.parse(lastJson) : null; } catch (_) { result = null; }
+  let parseError = null;
+  if (!lastJson) parseError = 'no JSON line on stdout';
+  try { result = lastJson ? JSON.parse(lastJson) : null; } catch (err) { result = null; parseError = String((err && err.message) || err); }
   let after = null;
   try { after = JSON.parse(fs.readFileSync(taskPath, 'utf8')); } catch (_) { after = null; }
   fs.rmSync(scratch, { recursive: true, force: true });
@@ -99,6 +101,8 @@ async function dryRunDraft(task, opts = {}) {
     durationMs: Date.now() - started,
     exitCode: outcome.code,
     stderrTail: outcome.stderr,
+    stdoutTail: outcome.stdout.slice(-4000),
+    parseError,
     lane: { id: lane.id, model: opts.model || (lane.env && lane.env.LOCAL_MODEL) || lane.model || null, tier: lane.tier ?? null },
   };
 }
@@ -116,6 +120,7 @@ if (require.main === module) {
     .then((r) => {
       console.log(JSON.stringify({ ok: r.ok, result: r.result, lane: r.lane, durationMs: r.durationMs, exitCode: r.exitCode }, null, 2));
       if (r.task) console.log(`--- plan (${(r.task.planResponse || '').length} chars)\n${(r.task.planResponse || '').slice(0, 1500)}\n--- implement (${(r.task.implementResponse || '').length} chars)\n${(r.task.implementResponse || '').slice(0, 1500)}`);
+      if (r.parseError) console.error(`parse error: ${r.parseError}\nstdout tail:\n${r.stdoutTail}`);
       if (!r.ok && r.stderrTail) console.error(r.stderrTail.slice(-800));
     })
     .catch((e) => { console.error(e.message); process.exit(1); });

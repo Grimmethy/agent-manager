@@ -132,5 +132,59 @@ class PipelineRunningTest(unittest.TestCase):
         self.assertTrue(body["stoppable"])
 
 
+class ApplyFieldsStatusTest(unittest.TestCase):
+    """GET /api/pipeline/status reports applyMode and applyRepoRoot for the active project's registry entry."""
+
+    BASE_KEYS = {"activeRepoRoot", "running", "drains", "registeredProjects", "parseFailures",
+                 "stoppable", "includeApply", "skipPush"}
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "repo"
+        self.root.mkdir()
+        self.inst = Path(self._tmp.name) / "instances"
+        self.inst.mkdir()
+        for target, kwargs in [
+            ("instances_dir", {"return_value": self.inst}),
+            ("_pipeline_daemon_pids", {"return_value": []}),
+            ("worker_lane_ids", {"return_value": ["worker-3090"]}),
+            ("get_active_repo_root", {"return_value": str(self.root)}),
+        ]:
+            p = mock.patch.object(app, target, **kwargs)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _status(self, entries):
+        with mock.patch.object(app, "read_project_registry", return_value=entries):
+            return app.app.test_client().get("/api/pipeline/status").get_json()
+
+    def _entry(self, **extra):
+        return {"repoRoot": str(self.root), "pipelineDir": str(self.root / "queue"),
+                "domainsPath": str(self.root / "task-domains.json"), "label": "repo", **extra}
+
+    def test_dedicated_registry_value_reports_dedicated(self):
+        body = self._status([self._entry(applyMode="dedicated")])
+        self.assertEqual(body["applyMode"], "dedicated")
+
+    def test_any_other_or_absent_value_reports_in_place(self):
+        for value in ["in-place", "Dedicated", " dedicated", ""]:
+            with self.subTest(applyMode=value):
+                body = self._status([self._entry(applyMode=value)])
+                self.assertEqual(body["applyMode"], "in-place")
+        self.assertEqual(self._status([self._entry()])["applyMode"], "in-place")
+
+    def test_applyRepoRoot_is_reported_as_the_hand_set_string(self):
+        body = self._status([self._entry(applyRepoRoot="/data/apply-clone")])
+        self.assertEqual(body["applyRepoRoot"], "/data/apply-clone")
+
+    def test_applyRepoRoot_is_empty_when_registry_has_none(self):
+        self.assertEqual(self._status([self._entry()])["applyRepoRoot"], "")
+
+    def test_key_set_is_base_plus_the_two_apply_fields(self):
+        body = self._status([self._entry(applyMode="dedicated", applyRepoRoot="/data/apply-clone")])
+        self.assertEqual(set(body), self.BASE_KEYS | {"applyMode", "applyRepoRoot"})
+
+
 if __name__ == "__main__":
     unittest.main()

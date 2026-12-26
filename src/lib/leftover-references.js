@@ -44,6 +44,52 @@ const PY_EXT_RE = /\.py$/i;
 const IDENT = '[A-Za-z_$][\\w$]*';
 const IDENT_RE = /^[A-Za-z_$][\w$]*$/;
 
+// The language a file is checked as: 'py', 'js', or null (other files are never leftover-checked).
+function langOf(file) {
+  if (PY_EXT_RE.test(file)) return 'py';
+  if (JS_EXT_RE.test(file)) return 'js';
+  return null;
+}
+
+// Same-length copy of text with comment text and string/docstring CONTENTS blanked to spaces (quotes and newlines kept), so a
+// name that only appears in prose, a comment or a string is not a use. Python: #, single/double-quoted and triple-quoted
+// strings and docstrings. JS: // and /* */ comments, single/double-quoted strings and template literals (regex literals are
+// not special-cased).
+function stripCode(text, lang) {
+  const src = String(text);
+  const out = src.split('');
+  const n = src.length;
+  const blank = (a, b) => { for (let k = a; k < b; k++) if (out[k] !== '\n') out[k] = ' '; };
+  const quoteAt = (i) => {
+    const c = src[i];
+    if (c !== '\'' && c !== '"' && c !== '`') return null;
+    if (lang === 'py' && src.startsWith(c.repeat(3), i)) return c.repeat(3);
+    return c;
+  };
+  let i = 0;
+  while (i < n) {
+    const c = src[i];
+    if (lang === 'py' && c === '#') { let j = src.indexOf('\n', i); if (j < 0) j = n; blank(i, j); i = j; continue; }
+    if (lang === 'js' && c === '/' && src[i + 1] === '/') { let j = src.indexOf('\n', i); if (j < 0) j = n; blank(i, j); i = j; continue; }
+    if (lang === 'js' && c === '/' && src[i + 1] === '*') { let j = src.indexOf('*/', i + 2); j = j < 0 ? n : j + 2; blank(i, j); i = j; continue; }
+    const q = lang ? quoteAt(i) : null;
+    if (q) {
+      let j = i + q.length;
+      while (j < n && !src.startsWith(q, j)) {
+        if (src[j] === '\\') { j += 2; continue; }
+        if (q.length === 1 && q !== '`' && src[j] === '\n') break;
+        j++;
+      }
+      const close = Math.min(j, n);
+      blank(i + q.length, close);
+      i = close < n && src.startsWith(q, close) ? close + q.length : close;
+      continue;
+    }
+    i++;
+  }
+  return out.join('');
+}
+
 // ---- diff parsing -----------------------------------------------------------------------------------------------
 
 // { file -> { removed: [line...], added: [line...] } }. Header lines (---/+++) are skipped.
@@ -168,8 +214,9 @@ function removedDeclarations(byFile) {
     for (const d of declaredNames(f.file, f.removed.join('\n'))) {
       if (!usableName(d.name)) continue;
       if (d.kind === 'param' ? redeclaredParams.has(d.name) : redeclared.has(d.name)) continue;
-      const key = `${d.kind}:${d.name}`;
-      const e = removed.get(key) || { name: d.name, kind: d.kind, files: new Set(), exported: false, fns: new Set() };
+      const lang = langOf(f.file);
+      const key = `${lang}:${d.kind}:${d.name}`;
+      const e = removed.get(key) || { name: d.name, kind: d.kind, lang, files: new Set(), exported: false, fns: new Set() };
       e.files.add(f.file);
       if (d.fn) e.fns.add(d.fn);
       e.exported = e.exported || d.exported;
@@ -201,16 +248,18 @@ function remainingReferences(entry, byFile, grepBase) {
     if (declaredNames(h.file, h.text).some((d) => d.name === entry.name && d.kind === entry.kind)) declaringElsewhere.add(h.file);
   }
   for (const h of baseHits) {
+    if (langOf(h.file) !== entry.lang) continue;
     const gone = removedLeft.get(h.file);
     const t = h.text.trim();
     if (gone && gone.get(t) > 0) { gone.set(t, gone.get(t) - 1); continue; }
-    if (COMMENT_LINE_RE.test(h.text) || h.text.length > MINIFIED_LINE_LEN || !matches(h.text)) continue;
+    if (COMMENT_LINE_RE.test(h.text) || h.text.length > MINIFIED_LINE_LEN || !matches(h.code ?? h.text)) continue;
     hits.push({ file: h.file, line: h.line, text: t });
   }
   for (const f of byFile.values()) {
-    if (f.deleted) continue;
-    for (const l of f.added) {
-      if (!COMMENT_LINE_RE.test(l) && matches(l) && !declaredNames(f.file, l).some((d) => d.name === entry.name)) {
+    if (f.deleted || langOf(f.file) !== entry.lang) continue;
+    const code = stripCode(f.added.join('\n'), entry.lang).split('\n');
+    for (const [idx, l] of f.added.entries()) {
+      if (!COMMENT_LINE_RE.test(l) && matches(code[idx] ?? l) && !declaredNames(f.file, l).some((d) => d.name === entry.name)) {
         hits.push({ file: f.file, line: null, text: l.trim(), fromDiff: true });
       }
     }
@@ -291,6 +340,19 @@ const CODE_PATHSPECS = ['*.js', '*.mjs', '*.cjs', '*.jsx', '*.ts', '*.tsx', '*.p
 
 // Word-boundary hits for `name` at HEAD of `cwd` (the draft is staged, not committed, so HEAD is the base tree).
 function makeGrepBase(runGit, cwd) {
+  // Each base-tree file split into lines with comments and string/docstring contents blanked (one git show per file).
+  const stripped = new Map();
+  const codeLine = (file, line, text) => {
+    const lang = langOf(file);
+    if (!lang) return text;
+    if (!stripped.has(file)) {
+      let src = null;
+      try { src = String(runGit(['show', `HEAD:${file}`], cwd)); } catch { src = null; }
+      stripped.set(file, src === null ? null : stripCode(src, lang).split('\n'));
+    }
+    const lines = stripped.get(file);
+    return lines && lines[line - 1] !== undefined ? lines[line - 1] : text;
+  };
   return (name) => {
     let out;
     try {
@@ -299,7 +361,7 @@ function makeGrepBase(runGit, cwd) {
     const hits = [];
     for (const row of String(out).split('\n')) {
       const m = row.match(/^HEAD:(.+?):(\d+):(.*)$/);
-      if (m) hits.push({ file: m[1], line: Number(m[2]), text: m[3] });
+      if (m) hits.push({ file: m[1], line: Number(m[2]), text: m[3], code: codeLine(m[1], Number(m[2]), m[3]) });
     }
     return hits;
   };

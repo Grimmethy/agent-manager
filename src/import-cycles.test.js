@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The import-cycle ratchet (scripts/import-cycles.js): a new cycle, a grown cycle and any static cycle fail; a shrunk cycle must be recorded with --shrink so the
 // allowlist only gets smaller. The scenarios run on temporary trees; the last test runs the real check on this repository.

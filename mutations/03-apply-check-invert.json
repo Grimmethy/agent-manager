@@ -1,0 +1,8 @@
+[
+  {
+    "name": "M3: invert status test on apply-check result",
+    "file": "src/lib/verification-patch-precheck.js",
+    "find": "if (!r || !r.ok) return { kind: 'patch-apply-failed'",
+    "replace": "if (r && r.ok) return { kind: 'patch-apply-failed'"
+  }
+]

@@ -22,6 +22,8 @@
 //   node src/cloud-dial.js mode <manual|auto>
 //   node src/cloud-dial.js is-off <laneId>     exit 0 when the lane is off, 1 otherwise; prints nothing. Lane ids come from src/lanes.js getLanes()
 //                                              filtered to enabled cloud lanes.
+//   node src/cloud-dial.js is-off-unless-pinned <laneId>  exit 0 when off with no waiting/working pin (or on error), 1 when not off, 2 when off with a pin.
+//                                              Honours LOCAL_WORKER_PIN_ONLY=1 to count only a waiting pin (not a working one).
 //   node src/cloud-dial.js status              JSON {count, mode, setAt, setBy, lanes: [{id, rank, off}]}: the state plus every enabled cloud lane in lane order, so the dashboard
 //                                              never re-implements the order or the off rule (feature cloud-agent-pool, FF-3c).
 
@@ -29,6 +31,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
+const { waitingOrWorkingPin, pinsDir } = require('./pinned-lane.js');
+
+function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
 
 const MODES = ['manual', 'auto'];
 const LANE_RE = /^(?:worker-)?cloud(\d*)$/;
@@ -112,7 +117,9 @@ function defaultCloudLaneIds(env = process.env) {
 }
 
 // Is this cloud lane turned off by the dial? Fails open (see the header).
-function isLaneOff(laneId, env = process.env, cloudLaneIds = undefined) {
+function isLaneOff(laneId, env = process.env, cloudLaneIds = undefined, opts = {}) {
+  // A pinned lane (a live pin exists for it, see src/pinned-lane.js) is exempt from the dial and is never reported off by it.
+  if (opts && opts.pinned === true) return false;
   try {
     const { count } = read(env);
     if (count === null) return false;
@@ -144,7 +151,34 @@ if (require.main === module) {
     else if (cmd === 'unset') console.log(JSON.stringify(unset('cli')));
     else if (cmd === 'mode') console.log(JSON.stringify(setMode(arg, 'cli')));
     else if (cmd === 'is-off') process.exit(isLaneOff(arg) ? 0 : 1);
-    else { console.error('usage: cloud-dial.js get | status | set <n> | unset | mode <manual|auto> | is-off <laneId>'); process.exit(2); }
+    else if (cmd === 'is-off-unless-pinned') {
+      const laneId = process.argv[3];
+      if (!laneId) { console.error('usage: cloud-dial.js is-off-unless-pinned <laneId>'); process.exit(2); }
+      try {
+        const off = isLaneOff(laneId);
+        if (!off) { process.exit(1); }
+        const pin = waitingOrWorkingPin(laneId);
+        if (pin) {
+          const pinOnly = String(process.env.LOCAL_WORKER_PIN_ONLY || '').trim() === '1';
+          if (pinOnly) {
+            // Only count the pin if the task is waiting (in pending for this lane), not already working.
+            const pinFile = path.join(pinsDir(), `${laneId}.json`);
+            let pinned;
+            try { pinned = JSON.parse(fs.readFileSync(pinFile, 'utf8')); } catch { pinned = null; }
+            if (!pinned) { process.exit(0); }
+            const pending = readJson(path.join(pinned.queueDir, 'pending', `${pinned.taskId}.json`));
+            if (pending && pending.pinnedWorker === laneId) { process.exit(2); }
+            process.exit(0);
+          } else {
+            process.exit(2);
+          }
+        }
+        process.exit(0);
+      } catch (e) {
+        process.exit(0);
+      }
+    }
+    else { console.error('usage: cloud-dial.js get | status | set <n> | unset | mode <manual|auto> | is-off <laneId> | is-off-unless-pinned <laneId>'); process.exit(2); }
   } catch (e) {
     console.error(e.message);
     process.exit(1);

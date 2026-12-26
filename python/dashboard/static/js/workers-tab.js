@@ -39,27 +39,35 @@ async function setWorkerTask(instanceId, taskId, taskTitle, sourceLane) {
   if (!confirm(msg)) {
     return;
   }
-  await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ taskId }),
-  });
-  // Back to the type picker for this card's next assignment, rather than staying
-  // drilled into whatever type was just used -- the confirm() above already gated
-  // this on the operator actually going through with it (a decline returns before
-  // this point and leaves the drill-down as-is, so re-picking another task of the
-  // same type doesn't require re-choosing the type too).
-  delete selectedWorkerTaskType[instanceId];
+  // Optimistic marker: snapshot the prior state so a failed request can roll it back.
+  const hadPending = Object.prototype.hasOwnProperty.call(pendingWorkerAssign, instanceId);
+  const prevPending = pendingWorkerAssign[instanceId];
+  const hadChosen = Object.prototype.hasOwnProperty.call(selectedWorkerTaskType, instanceId);
+  const prevChosen = selectedWorkerTaskType[instanceId];
   pendingWorkerAssign[instanceId] = taskId;
   await renderWorkers();
-}
-
-async function setClaudePaused(paused) {
-  await fetch('/api/claude-pause', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ paused }),
-  });
+  try {
+    const resp = await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId }),
+    });
+    if (!resp.ok) {
+      throw new Error(`assign-task failed: ${resp.status} ${resp.statusText}`);
+    }
+  } catch (e) {
+    if (hadPending) pendingWorkerAssign[instanceId] = prevPending;
+    else delete pendingWorkerAssign[instanceId];
+    if (hadChosen) selectedWorkerTaskType[instanceId] = prevChosen;
+    else delete selectedWorkerTaskType[instanceId];
+    await renderWorkers();
+    alert(`Assign failed: ${e.message}`);
+    return;
+  }
+  // Back to the type picker for this card's next assignment, rather than staying
+  // drilled into whatever type was just used. Cleared only on success, so a failed
+  // assign leaves the drill-down exactly as the operator had it.
+  delete selectedWorkerTaskType[instanceId];
   await renderWorkers();
 }
 
@@ -191,15 +199,11 @@ async function refreshNewestCompletedTasks() {
   }
 }
 
-// The Workers tab's top bar: the view toggle and the Pause Claude checkbox (moved out of renderWorkers to keep it under its size-ratchet cap).
+// The Workers tab's top bar: the view toggle (moved out of renderWorkers to keep it under its size-ratchet cap).
 function buildWorkersFilterBarHtml(workerModels) {
   return `
     <div class="worker-filter-bar" style="margin-bottom:12px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px">
       ${typeof workersViewToggleHtml === 'function' ? workersViewToggleHtml('cards') : '<div></div>'}
-      <label style="display:flex; align-items:center; gap:8px; font-size:12px; cursor:pointer" title="Stops every automated Claude call pipeline-wide (worker-reasoning's plan pass, adhoc/research's implement calls, review votes) until unchecked -- preserves your subscription's token budget.">
-        <input type="checkbox" id="claude-pause-toggle" style="margin:0" ${workerModels.claudePaused ? 'checked' : ''}>
-        Pause Claude (preserve subscription tokens)
-      </label>
     </div>
   `;
 }
@@ -217,12 +221,120 @@ function buildWorkersFilterBarHtml(workerModels) {
 // so the UI reflects what the operator just did -- only the poll-driven call (isPoll
 // === true) is skipped, and only when focus is currently inside one of this tab's own
 // selects, i.e. the operator is actively mid-choice. The next 5s tick tries again.
+// Price refresh card (HUB1192 · 5/5): renders the refresh maintenance card
+// with last run, pages read, items changed, dead links, diff link (when
+// present), a "Run now" button, and a text-only reminder. The reminder has no
+// start handler -- the operator clicks "Run now" deliberately.
+function renderRefreshCardSection(refreshCard) {
+  if (!refreshCard || typeof refreshCard !== 'object') return '';
+  const card = refreshCard;
+  const lastRun = card.lastRun;
+  const lastRunHtml = lastRun
+    ? `<div class="meta"><strong>Last run:</strong> ${escapeHtml(lastRun.runId || 'unknown')} · ${escapeHtml(lastRun.resultsFile || '')}</div>`
+    : '<div class="meta"><strong>Last run:</strong> none</div>';
+  const statsHtml = `<div class="meta">Pages read: ${card.pagesRead ?? 0} · Items changed: ${card.itemsChanged ?? 0} · Dead links: ${card.deadLinks ?? 0}</div>`;
+  const linkHtml = card.link
+    ? `<div class="meta"><strong>Diff:</strong> <a href="${escapeAttr(card.link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(card.link)}</a> · ${escapeHtml(card.linkStatus || '')}</div>`
+    : `<div class="meta"><strong>Diff:</strong> <em>${escapeHtml(card.linkStatus || 'open item')}</em> (no diff screen yet)</div>`;
+  const reminderHtml = card.reminder
+    ? `<div class="meta" style="color:var(--warn);font-weight:600">${escapeHtml(card.reminder)}</div>`
+    : '';
+  return `<div class="worker-card" data-instance-id="price-refresh-card" style="border-left:4px solid var(--ok)">
+    <div class="row">
+      <span class="id">Price refresh maintenance</span>
+      <div class="badge-col">
+        <span class="badge ok">maintenance</span>
+      </div>
+    </div>
+    ${lastRunHtml}
+    ${statsHtml}
+    ${linkHtml}
+    ${reminderHtml}
+    <div class="row" style="margin-top:8px">
+      <button class="btn btn-primary" onclick="event.stopPropagation(); runPriceRefreshNow()" title="Start one price-refresh run. Owner-only action.">Run now</button>
+    </div>
+  </div>`;
+}
+
+async function runPriceRefreshNow() {
+  try {
+    const resp = await fetch('/api/price-refresh/run-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    if (!resp.ok) {
+      const text = await resp.text();
+      alert(`Run failed: ${resp.status} ${resp.statusText}\n${text}`);
+      return;
+    }
+    const data = await resp.json();
+    alert(`Run started: ${data.runId || 'ok'}`);
+    await renderWorkers();
+  } catch (e) {
+    alert(`Run failed: ${e.message}`);
+  }
+}
+
+// A lane's assign-task list arrived (worker-assignable-loader.js). If its picker is still open, refresh the options in place
+// (a redraw would close a native picker); otherwise redraw the tab so the picker shows the list.
+function onWorkerAssignableLoaded(id) {
+  const main = document.getElementById('main');
+  const sel = main && Array.from(main.querySelectorAll('.worker-type-select[data-instance-id]')).find((s) => s.dataset.instanceId === id);
+  if (sel && document.activeElement === sel) {
+    const st = workerAssignableState(id);
+    const chosen = selectedWorkerTaskType[id] || '';
+    const tmp = document.createElement('div');
+    tmp.innerHTML = buildTaskPickerHtml({ instanceId: id }, st.items, chosen, st.failed, st.loading);
+    const fresh = tmp.querySelector('.worker-type-select');
+    if (fresh) { sel.innerHTML = fresh.innerHTML; sel.value = chosen; }
+    return;
+  }
+  renderWorkers();
+}
+
+// Fills the Workers view's #critical-lines-container (written in renderWorkers' main.innerHTML). No-op when the view has no container.
+function paintCriticalLines(lines, numbers) {
+  const container = document.getElementById('critical-lines-container');
+  if (!container) return;
+  if (typeof renderCriticalLines === 'function') renderCriticalLines(container, lines, undefined, numbers);
+  else container.textContent = lines.join('\n');
+}
+
+// Opening the tab goes through renderMain(), which passes isPoll = true like the poll does, so what loads "when the tab opens" asks here: true for an action's redraw and
+// for the first render since the tab was opened (renderMain() calls workersTabLeft() whenever another tab is drawn).
+let workersOpenLoaded = false;
+function workersOpening(isPoll) {
+  const opening = !isPoll || !workersOpenLoaded;
+  workersOpenLoaded = true;
+  return opening;
+}
+function workersTabLeft() { workersOpenLoaded = false; }
+
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
+  // FF-28: critical-lines banner -- top of the Workers tab. The fetch happens here; the DOM write is deferred to criticalPaint(), which runs after the view markup is built (the container does not exist yet at this point).
+  let criticalPaint = () => {};
+  try {
+    const crit = await fetchJson('/api/critical');
+    if (!crit || !Array.isArray(crit.items)) throw new Error('unreadable /api/critical response');
+    const items = crit.items;
+    const claims = (crit && Array.isArray(crit.claims)) ? crit.claims : [];
+    const lines = typeof criticalLines === 'function' ? criticalLines(items, claims) : ['Critical: unavailable'];
+    // The number in front of each line is the server's position (1 = oldest setAt); the same filter as criticalLines (a falsy item is skipped).
+    const numbers = items.filter(Boolean).map((it, i) => (it.position || i + 1));
+    criticalPaint = () => paintCriticalLines(lines, numbers);
+  } catch (e) {
+    criticalPaint = () => paintCriticalLines(['Critical: unavailable'], []);
+  }
   if (typeof workersViewMode === 'function' && workersViewMode() === 'graph') { await renderGraphView(document.getElementById('main'), isPoll); return; }
   if (isPoll) {
     const active = document.activeElement;
     if (active && (active.classList.contains('worker-type-select') || active.classList.contains('worker-task-select'))) {
+      return;
+    }
+    // The operator is in the Cloud agents panel (cloud-dial-panel.js): refresh only its values, never redraw the tab under the input.
+    if (typeof cloudDialHasFocus === 'function' && cloudDialHasFocus(active)) {
+      await refreshCloudDialOnly();
       return;
     }
     // Top up the completed-tasks log with anything newer than what's already loaded --
@@ -239,7 +351,16 @@ async function renderWorkers(isPoll) {
   // call-level data (review-task.js's majorityVote never calls recordCall, see that
   // route's own docstring) so it keeps the existing terminal-state recent-tasks view.
   const expandedIsWorker = !!(expandedWorkerId && expandedWorkerId.startsWith('worker'));
-  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers] = await Promise.all([
+  // Owner-holds strip (owner-holds-strip.js): fetched only on a non-poll render; the 5s poll reuses the last result.
+  const opening = workersOpening(isPoll);
+  if (opening) await refreshOwnerHoldsStrip();
+  // Unlaunched-workers card (unlaunched-workers-panel.js): fetched once per non-poll render (the tab opening), never on the poll; not awaited.
+  if (opening && typeof refreshUnlaunchedCard === 'function') refreshUnlaunchedCard();
+  if (opening && typeof refreshDeveloperCasesLine === 'function') refreshDeveloperCasesLine();   // developer solve rate (lane-idle-panel.js): same rule
+  // Stranded sources banner (stranded-sources-banner.js): started on a non-poll render, NOT awaited (the route can take tens of seconds); it fills its slot when it answers.
+  if (opening && typeof refreshStrandedSources === 'function') refreshStrandedSources();
+  const ownerHoldsStrip = getOwnerHoldsStripHtml();
+  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard, cloudDial, undeliverableCard] = await Promise.all([
     fetchJson('/api/instances'),
     fetchJson('/api/worker-models'),
     fetchJson('/api/models/cost-summary'),
@@ -262,7 +383,18 @@ async function renderWorkers(isPoll) {
     fetchJson('/api/context-worker/impact').catch(() => null),
     // Pipeline-ops worker cards (pipeline-ops-workers-panel.js): fail soft the same way.
     fetchJson('/api/pipeline-ops-workers').catch(() => null),
+    // GPU session state (forge mode) so a stale card can say why it is yielding: fail soft, any failure counts as no session.
+    fetchJson('/api/pipeline/forge-mode').catch(() => null),
+    // Lane idle meter (lane-idle-panel.js): fail soft, a failed fetch shows the one-line error.
+    fetchJson('/api/lanes/idle?days=7').catch(() => null),
+    // Price refresh card (HUB1192 · 5/5): fail soft, a failed fetch hides the card.
+    fetchJson('/api/price-refresh/card').catch(() => null),
+    // Cloud agents dial (cloud-dial-panel.js): fail soft, a failed fetch hides the panel.
+    fetchJson('/api/cloud-dial').catch(() => null),
+    // Undeliverable-records card of this node (src/node-undeliverable-card.js): fail soft; rides the existing refresh, no timer.
+    fetchJson('/api/nodes/undeliverable').catch(() => null),
   ]);
+  const gpuSessionActive = !!(forgeMode && forgeMode.gpuSession && forgeMode.gpuSession.active);
   // Candidate list for each worker's own "assign task" override dropdown (2026-09-07
   // follow-up, Grimmethy after live-testing the override: "the only tasks I have
   // access to... are pipeline debrief tasks. The task I want, autodecomp, is in
@@ -272,18 +404,17 @@ async function renderWorkers(isPoll) {
   // surfaces tasks already claimed by other lanes (queue/drafting/<lane>/), not just
   // queue/pending/ -- a plain worker-model-style shared list can't express either of
   // those. Fetched only for worker-* instances (canAssignTask), in parallel.
+  // Since task ...-1796124166626 the lists are NOT fetched here: a lane's list is fetched when its picker is opened
+  // (worker-assignable-loader.js); a render only reads what was last loaded.
   const assignableByInstance = {};
-  let assignableFetchFailed = false;
-  await Promise.all(instances.filter(canAssignTask).map(async (inst) => {
-    try {
-      const r = await fetchJson(`/api/instances/${encodeURIComponent(inst.instanceId)}/assignable-tasks`);
-      assignableByInstance[inst.instanceId] = r.items || [];
-    } catch (e) {
-      console.warn(`[core-ui] Failed to fetch assignable-tasks for instance ${inst.instanceId}`, e);
-      assignableFetchFailed = true;
-      assignableByInstance[inst.instanceId] = [];
-    }
-  }));
+  const assignableFetchFailedIds = new Set();
+  const assignableLoadingIds = new Set();
+  instances.filter(canAssignTask).forEach((inst) => {
+    const st = workerAssignableState(inst.instanceId);
+    assignableByInstance[inst.instanceId] = st.items;
+    if (st.failed) assignableFetchFailedIds.add(inst.instanceId);
+    if (st.loading) assignableLoadingIds.add(inst.instanceId);
+  });
   const overrides = workerModels.overrides || {};
   // Per-instance cumulative estimated API cost (2026-08-23, "Where else would it make
   // sense to track it?" -> Workers tab): AGENT_MANAGER_INSTANCE_ID is stamped onto every
@@ -293,6 +424,15 @@ async function renderWorkers(isPoll) {
   const costByInstance = Object.fromEntries((costSummary.byInstance || []).map((i) => [i.instanceId, i.totalCost]));
   const main = document.getElementById('main');
   const fetchedAt = Date.now();
+  // Rank-sync indicator (HUB1168 4/4): exactly one /api/feature-rank fetch per render, fail soft.
+  let rankSyncText = '';
+  try {
+    const rankMap = await fetchJson('/api/feature-rank');
+    if (rankMap && rankMap.synced === false) rankSyncText = `rank not synced (${rankMap.reason})`;
+  } catch (e) {
+    rankSyncText = 'rank not synced (unavailable)';
+  }
+  const rankSyncHtml = rankSyncText ? '<div class="meta">' + escapeHtml(rankSyncText) + '</div>' : '';
   instances.forEach(i => { i._fetchedAtMs = fetchedAt; });
   instancesForTimers = instances;
   // Clear the optimistic pending-assign marker the moment real data confirms it --
@@ -308,9 +448,11 @@ async function renderWorkers(isPoll) {
     }
   });
   // Nothing shown has changed since the last draw (only ages): a poll/event-driven redraw would rebuild the same page, so leave it alone (workers-render-signature.js).
-  const renderSignature = !assignableFetchFailed && typeof workersRenderSignature === 'function' ? workersRenderSignature(
-    { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, assignableByInstance },
-    { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
+  const renderSignature = typeof workersRenderSignature === 'function' ? workersRenderSignature(
+    { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, laneIdle, refreshCard, assignableByInstance, rankSync: rankSyncText, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
+    { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null, stop: (typeof workerStopUi !== 'undefined' ? workerStopUi : null) }) : '';
+  // The dial panel updates its own values in place (only when they changed), so it never forces a full redraw (entry workers-tab-stutter).
+  if (typeof updateCloudDialPanel === 'function') updateCloudDialPanel(cloudDial);
   if (typeof workersCanSkipRender === 'function' && workersCanSkipRender(renderSignature, isPoll, main)) return;
   const filterBar = buildWorkersFilterBarHtml(workerModels);
   const shown = instances;
@@ -322,19 +464,30 @@ async function renderWorkers(isPoll) {
   // can push #main well past one screen, and a poll landing mid-scroll would otherwise
   // silently reset the operator back to the top every 5s.
   const scrollY = window.scrollY;
-  main.innerHTML = filterBar + (shown.length === 0
+  main.innerHTML = ownerHoldsStrip + ((undeliverableCard && (undeliverableCard.count || undeliverableCard.unreadable) && undeliverableCard.html) || '') + (typeof getStrandedSourcesSlotHtml === 'function' ? getStrandedSourcesSlotHtml() : '') + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + '<div id="critical-lines-container" class="critical-lines"></div>' + (shown.length === 0
     ? '<div class="empty">No workers match this filter.</div>'
     : shown.map(inst => `
     <div class="worker-card clickable${typeof workerCardOffClass === 'function' ? workerCardOffClass(inst) : ''}" data-instance-id="${escapeAttr(inst.instanceId)}">
       <div class="row">
         <span class="id">${inst.instanceId}</span>
+        ${typeof workerMachineBadgeHtml === 'function' ? workerMachineBadgeHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
         ${buildWorkerModelSelectHtml(inst, workerModels, overrides)}
-        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '') : ''}
+        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '', assignableFetchFailedIds.has(inst.instanceId), assignableLoadingIds.has(inst.instanceId)) : ''}
         <div class="badge-col">
-          <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? 'STALE' : statusLabel(inst.status)}</span>
-          ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
-          <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
-          ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst) : ''}
+          ${sitePauseInfo(inst) ? `
+            <span class="badge site-paused" title="Paused: property forager website in use">paused: site in use</span>
+            <span class="site-pause-info">
+              <span class="since">since ${sitePauseInfo(inst).since}</span>
+              <span class="resumes">${sitePauseInfo(inst).resumeText}</span>
+            </span>
+          ` : `
+            <span class="badge ${inst.stale ? workerStaleBadge(inst, gpuSessionActive).cls : statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleBadge(inst, gpuSessionActive).label : statusLabel(inst.status, inst.currentPass)}</span>
+            ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
+            <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
+            ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
+            ${typeof buildWorkerRestartHtml === 'function' ? buildWorkerRestartHtml(inst) : ''}
+            ${typeof buildWorkerStopHtml === 'function' ? buildWorkerStopHtml(inst) : ''}
+          `}
         </div>
       </div>
       <div class="meta">
@@ -342,6 +495,7 @@ async function renderWorkers(isPoll) {
         ${inst.currentTaskId && inst.projectLabel ? ' · <span class="badge ' + (inst.borrowed ? 'warn' : 'idle') + '" title="' + (inst.borrowed ? 'Borrowed: this lane is idle in the active project and is working a task of ' + escapeAttr(inst.projectLabel) + ' (idle-pool borrowing)' : 'This task belongs to the active project') + '">📁 ' + escapeHtml(inst.projectLabel) + (inst.borrowed ? ' (borrowed)' : '') + '</span>' : ''}
         ${inst.currentTaskId && inst.hub ? ' · <span class="badge ok" title="This task belongs to hub ' + escapeAttr(inst.hub.label) + '" style="font-weight:700">🗂 ' + escapeHtml(hubTag(inst.hub)) + '</span>' : ''}
         ${inst.currentTaskId ? ' · working on <strong><a href="#" data-open-task-anywhere="' + escapeAttr(inst.currentTaskId) + '">' + escapeHtml(inst.currentTaskId) + '</a></strong>' + (inst.currentPass ? ' (' + escapeHtml(inst.currentPass) + ')' : '') + ' · ' + trajectoryLinkHtml(inst.currentTaskId) : ''}
+        ${strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId, processAlive: inst.processAlive }) ? ' · <span class="badge warn">' + escapeHtml(strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId, processAlive: inst.processAlive })) + '</span>' : ''}
         ${pendingWorkerAssign[inst.instanceId] ? ' · <strong>📌 pinned, waiting for ' + escapeAttr(inst.instanceId) + ' to pick it up…</strong>' : ''}
         ${costByInstance[inst.instanceId] ? ' · ' + fmtUsd(costByInstance[inst.instanceId]) + ' est. API cost' : ''}
       </div>
@@ -351,8 +505,10 @@ async function renderWorkers(isPoll) {
         ${recentTasks ? (recentTasks.runs ? renderRunLogList(recentTasks.runs) : renderRecentTasksList(recentTasks.tasks || [])) : '<div class="meta">Loading…</div>'}
       </div>` : ''}
     </div>
-  `).join('')) + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
+  `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderDeveloperCasesLine === 'function' ? renderDeveloperCasesLine() : '') + (typeof renderUnlaunchedSection === 'function' ? renderUnlaunchedSection() : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof cloudDialHostHtml === 'function' ? cloudDialHostHtml() : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
+  criticalPaint();
   if (typeof rememberWorkersSignature === 'function' && renderSignature) rememberWorkersSignature(renderSignature);
+  if (typeof mountCloudDialPanel === 'function') mountCloudDialPanel(main.querySelector('#cloud-dial-host'), cloudDial);
   window.scrollTo(0, scrollY);
   setupCompletedTasksObserver();
   if (!completedTasksLog.length && !completedTasksLoading && !completedTasksExhausted) {
@@ -372,14 +528,11 @@ async function renderWorkers(isPoll) {
   if (typeof wireContextWorkerExpand === 'function') wireContextWorkerExpand(main, renderWorkers);
   if (typeof wirePipelineOpsWorkerSwitch === 'function') wirePipelineOpsWorkerSwitch(main);
   if (typeof wirePipelineOpsWorkerExpand === 'function') wirePipelineOpsWorkerExpand(main, renderWorkers);
-  const claudePauseToggle = main.querySelector('#claude-pause-toggle');
-  if (claudePauseToggle) {
-    claudePauseToggle.onchange = (e) => setClaudePaused(e.target.checked);
-  }
   main.querySelectorAll('.worker-model-select').forEach((sel) => {
     sel.onclick = (e) => e.stopPropagation();
     sel.onchange = (e) => { e.stopPropagation(); setWorkerModel(sel.dataset.instanceId, sel.value); };
   });
+  if (typeof wireWorkerAssignableOpen === 'function') wireWorkerAssignableOpen(main, fetchJson, onWorkerAssignableLoaded);
   main.querySelectorAll('.worker-type-select').forEach((sel) => {
     sel.onclick = (e) => e.stopPropagation();
     sel.onchange = (e) => {

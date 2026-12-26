@@ -84,5 +84,33 @@ class TestSummarizeHub(unittest.TestCase):
             self.assertEqual(app._hub_child_phase({"status": status}), phase, status)
 
 
+class TestPieceReadyToMerge(unittest.TestCase):
+    def test_piece_with_merged_prerequisite_is_ready(self):
+        h = app._summarize_hub(hub([
+            {"id": "a", "status": "merged", "phase": "merged"},
+            {"id": "b", "status": "pending-merge", "phase": "built", "dependsOn": ["a"]},
+            {"id": "c", "status": "in-progress", "phase": "open"},
+        ], integrationGate={"status": "passed"}), "coordinating")
+        by = {s["id"]: s for s in h["subTasks"]}
+        self.assertTrue(by["b"]["readyToMerge"])
+        self.assertFalse(h["readyToMerge"])
+
+    def test_piece_with_unmerged_prerequisite_is_not_ready(self):
+        h = app._summarize_hub(hub([
+            {"id": "a", "status": "pending-merge", "phase": "built"},
+            {"id": "b", "status": "pending-merge", "phase": "built", "dependsOn": ["a"]},
+            {"id": "c", "status": "pending-merge", "phase": "built", "dependsOn": ["missing"]},
+        ], integrationGate={"status": "passed"}), "coordinating")
+        by = {s["id"]: s for s in h["subTasks"]}
+        self.assertTrue(by["a"]["readyToMerge"])
+        self.assertFalse(by["b"]["readyToMerge"])
+        self.assertFalse(by["c"]["readyToMerge"])
+
+    def test_single_branch_hub_level_value_unchanged(self):
+        subs = [{"id": "a", "status": "pending-merge", "phase": "built"}]
+        self.assertTrue(app._summarize_hub(hub(subs, branch="agent/x"), "coordinating")["readyToMerge"])
+        self.assertFalse(app._summarize_hub(hub(subs + [{"id": "b", "phase": "open"}], branch="agent/x"), "coordinating")["readyToMerge"])
+
+
 if __name__ == "__main__":
     unittest.main()

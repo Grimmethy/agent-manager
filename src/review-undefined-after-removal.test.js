@@ -27,6 +27,54 @@ const read = (map) => (file) => (Object.prototype.hasOwnProperty.call(map, file)
 const find = (args, files = { 'src/db.js': BASE }) => findUndefinedAfterRemoval({ readBase: read(files), ...args });
 const names = (r) => r.uses.map((u) => u.name);
 
+// ---- destructuring in a loop, parameter or catch head: a rewritten head that still declares the names is no finding ----
+const DESTRUCTURING_CASES = [
+  ['for-of array', ['function run(todo) {', '  for (const [i, cand] of todo.entries()) {', '    use(cand);', '  }', '}', ''], 'todo.entries()', 'queue.entries()'],
+  ['for-in', ['function run(obj) {', '  for (const key in obj) {', '    use(key);', '  }', '}', ''], 'in obj)', 'in other)'],
+  ['classic let array', ['function run(pairs) {', '  for (let [lo, hi] = pairs[0]; lo < hi; lo += 1) {', '    use(lo);', '  }', '}', ''], 'pairs[0]', 'pairs[1]'],
+  ['var object', ['function run(cfg) {', '  var { host, port } = cfg;', '  return host + port;', '}', ''], '= cfg;', '= settings;'],
+  ['let object', ['function run(cfg) {', '  let { host } = cfg;', '  return host;', '}', ''], '= cfg;', '= settings;'],
+  ['const array', ['function run(list) {', '  const [first, second] = list;', '  return first + second;', '}', ''], '= list;', '= items;'],
+  ['var array', ['function run(list) {', '  var [first, second] = list;', '  return first + second;', '}', ''], '= list;', '= items;'],
+  ['for-of let object', ['function run(rows) {', '  for (let { id, name } of rows) {', '    use(id, name);', '  }', '}', ''], 'for (let { id, name } of rows) {', 'for (let { id, name } of list) {'],
+  ['for-of var object', ['function run(rows) {', '  for (var { id, name } of rows) {', '    use(id, name);', '  }', '}', ''], 'for (var { id, name } of rows) {', 'for (var { id, name } of list) {'],
+  ['for-of let array', ['function run(todo) {', '  for (let [i, cand] of todo.entries()) {', '    use(cand);', '  }', '}', ''], 'for (let [i, cand] of todo.entries()) {', 'for (let [i, cand] of queue.entries()) {'],
+  ['for-of var array', ['function run(todo) {', '  for (var [i, cand] of todo.entries()) {', '    use(cand);', '  }', '}', ''], 'for (var [i, cand] of todo.entries()) {', 'for (var [i, cand] of queue.entries()) {'],
+  ['function parameter', ['function run({ host, port }) {', '  return host + port;', '}', ''], '{ host, port }', '{ port, host }'],
+  ['arrow parameter', ['const run = ([first, second]) => first + second;', ''], '([first, second])', '([second, first])'],
+  ['catch', ['function run() {', '  try {', '    go();', '  } catch ({ message }) {', '    log(message);', '  }', '}', ''], 'go();', 'go(1);'],
+];
+test('a name removed in one function and still a destructured parameter with a default in another is not reported', () => {
+  const base = ['function plan(input) {', '  const { overrides, now } = input;', '  return overrides ?? now;', '}', 'function switchBackCarries({ overrides, now = Date.now(), nodePass, retry } = {}) {', '  return overrides;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const { overrides, now } = input;', replace: 'const now = input.now;' }] }, { 'src/a.js': base });
+  assert.ok(!names(res).includes('overrides'));
+});
+
+test('a name removed with no remaining declaration anywhere is still reported', () => {
+  const base = ['function plan(input) {', '  const { overrides } = input;', '  return overrides;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const { overrides } = input;', replace: 'const other = input;' }] }, { 'src/a.js': base });
+  assert.deepEqual(names(res), ['overrides']);
+});
+
+for (const [label, lines, f, r] of DESTRUCTURING_CASES) {
+  test(`destructuring in a ${label} head: a rewritten head that still declares the names gives no finding`, () => {
+    const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: f, replace: r }] }, { 'src/a.js': lines.join('\n') });
+    assert.deepEqual(res.uses, []);
+  });
+}
+
+test('a removed const [first, second] whose first is still used on an unchanged line is reported', () => {
+  const base = ['function run(list) {', '  const [first, second] = list;', '  return second;', '}', 'function other() {', '  return first;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const [first, second] = list;', replace: 'const second = list[1];' }] }, { 'src/a.js': base });
+  assert.deepEqual(names(res), ['first']);
+});
+
+test('a removed let { host } whose host is still used is reported', () => {
+  const base = ['function run(cfg) {', '  let { host } = cfg;', '  return host;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'let { host } = cfg;', replace: 'const port = cfg.port;' }] }, { 'src/a.js': base });
+  assert.deepEqual(names(res), ['host']);
+});
+
 const INCIDENT_EDITS = [
   { mode: 'edit', file: 'src/db.js', find: "const { AGENT_TASK_STATUSES } = require('./agent-task-statuses');\nconst [STATUS_PENDING, STATUS_DRAFTING] = AGENT_TASK_STATUSES;", replace: "const { STATUS } = require('./agent-task-statuses');" },
   { mode: 'edit', file: 'src/db.js', find: 'status: STATUS_PENDING };', replace: 'status: STATUS.pending };' },
@@ -140,6 +188,15 @@ test('boundNames adds parameters and catch bindings, and does not treat an if() 
   assert.equal(b.has('eta'), false);
 });
 
+test('boundNames does not throw on an unbalanced parameter list and keeps the declarations around it', () => {
+  const text = 'const keptValue = 1;\nfunction runWork(a, b\n' + 'const laterValue = 2;\n';
+  let b;
+  assert.doesNotThrow(() => { b = boundNames(text); });
+  assert.ok(b.has('keptValue'));
+  assert.ok(b.has('laterValue'));
+  assert.ok(b.has('runWork'));
+});
+
 test('stripNonCode keeps line numbers and template expressions, and blanks comments and string contents', () => {
   const src = "a = 'x y';\n/* c1\nc2 */ b = `t ${inner + `n ${deep}`} u`;\n// tail\nc = 1;";
   const out = stripNonCode(src);
@@ -200,4 +257,31 @@ test('async/static methods, optional chaining and comments are not uses', () => 
 test('usesOf reports each line once and only real uses', () => {
   const post = 'const x = f(name, name);\nobj.name = 1;\nreturn { name: 1 };\nreturn { name };\n';
   assert.deepEqual(usesOf(post, 'name').map((u) => u.line), [1, 4]);
+});
+
+// 2026-12-14 (agent-manager task ...1797305054574): a key on its own line of a multi-line object literal is a property name, not a use of the removed binding.
+test('an object key on its own line, and a member access after a dot, are not uses of the removed declaration', () => {
+  const base = 'const hubCache = new Map();\nconst ctx = {\n  hubCache: (dir) => dir,\n  other: 1,\n};\nuse(ctx.hubCache(found.dir));\n';
+  const r = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const hubCache = new Map();\n', replace: '' }] }, { 'src/a.js': base });
+  assert.deepEqual(r.uses, []);
+});
+
+test('a key after a comment line or blank line in a multi-line literal is still a key', () => {
+  const base = 'const xx = 1;\nconst o = {\n  a: 1,\n\n  // the next key\n  xx: 2,\n};\n';
+  const r = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const xx = 1;\n', replace: '' }] }, { 'src/a.js': base });
+  assert.deepEqual(r.uses, []);
+});
+
+test('a bare use and the shorthand { xx } still block, also inside a multi-line literal', () => {
+  for (const tail of ['use(xx);\n', 'const o = { xx };\n', 'const o = {\n  a: 1,\n  xx,\n};\n', 'const o = {\n  a: xx,\n};\n', 'const t = c\n  ? xx : 1;\n', 'const w = c ?\n  xx : 2;\n', 'const w = f(a,\n  b) ||\n  xx : 2;\n']) {
+    const base = `const xx = 1;\n${tail}`;
+    const r = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const xx = 1;\n', replace: '' }] }, { 'src/a.js': base });
+    assert.deepEqual(names(r), ['xx'], JSON.stringify(tail));
+  }
+});
+
+test('a name after an ordinary line end (not { or ,) at the start of a line followed by a colon is still a use', () => {
+  const base = 'const xx = 1;\nconst t = cond\n  ? 1\n  : 2;\nconst v = c ? a :\n  xx ? 1 : 2;\nconst w = c ?\n  xx : 2;\n';
+  const r = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const xx = 1;\n', replace: '' }] }, { 'src/a.js': base });
+  assert.deepEqual(names(r), ['xx']);
 });

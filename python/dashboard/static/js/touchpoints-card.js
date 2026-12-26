@@ -30,4 +30,54 @@ async function refreshTouchpointsChip() {
 }
 
 if (typeof document !== 'undefined') refreshTouchpointsChip();
-if (typeof module !== 'undefined') module.exports = { touchpointsChipModel, refreshTouchpointsChip };
+
+// Open findings: one-shot reader of GET /failures/no-response. Writes the open_count into the
+// #open-findings span of the health line. Shows "N open findings" on success (including 0),
+// "open findings: not loaded" on any failure (network error, non-200, missing open_count).
+// No timer, no second reader of the ledger.
+function refreshOpenFindingsChip() {
+  const el = typeof document !== 'undefined' ? document.getElementById('open-findings') : null;
+  if (!el) return;
+  fetch('/failures/no-response').then(function (res) {
+    if (!res.ok) {
+      el.textContent = 'open findings: not loaded';
+      el.title = 'status ' + res.status;
+      el.hidden = false;
+      if (typeof console !== 'undefined' && console.error) console.error('open-findings: non-200 from /failures/no-response:', res.status, res.statusText);
+      return;
+    }
+    res.json().then(function (data) {
+      if (data == null || typeof data !== 'object' || !('open_count' in data)) {
+        el.textContent = 'open findings: not loaded';
+        el.title = 'response missing open_count';
+        el.hidden = false;
+        if (typeof console !== 'undefined' && console.error) console.error('open-findings: /failures/no-response missing open_count');
+        return;
+      }
+      var n = data.open_count;
+      if (typeof n !== 'number' || n !== n) {
+        el.textContent = 'open findings: not loaded';
+        el.title = 'open_count is not a number';
+        el.hidden = false;
+        if (typeof console !== 'undefined' && console.error) console.error('open-findings: open_count is not a number');
+        return;
+      }
+      el.textContent = n + ' open findings';
+      el.title = n + ' open findings (source: /failures/no-response)';
+      el.hidden = false;
+    }).catch(function (err) {
+      el.textContent = 'open findings: not loaded';
+      el.title = err && err.message ? err.message : 'parse error';
+      el.hidden = false;
+      if (typeof console !== 'undefined' && console.error) console.error('open-findings: failed to parse /failures/no-response:', err);
+    });
+  }).catch(function (err) {
+    el.textContent = 'open findings: not loaded';
+    el.title = err && err.message ? err.message : 'fetch failed';
+    el.hidden = false;
+    if (typeof console !== 'undefined' && console.error) console.error('open-findings: fetch failed:', err);
+  });
+}
+
+if (typeof document !== 'undefined') refreshOpenFindingsChip();
+if (typeof module !== 'undefined') module.exports = { touchpointsChipModel, refreshTouchpointsChip, refreshOpenFindingsChip };

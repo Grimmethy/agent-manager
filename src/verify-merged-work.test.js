@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for verifyMergedWorkPresent (2026-09-16) -- the content-based "did this actually
 // land" checker built after a real investigation mistake this session: a task's own

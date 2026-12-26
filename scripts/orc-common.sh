@@ -75,7 +75,9 @@ if [[ -z "$SNAPSHOT_FILE" ]]; then
   done
 fi
 if [[ -z "$SNAPSHOT_FILE" ]]; then
-  INSTANCE_ID="${AGENT_MANAGER_INSTANCE_ID:-unknown}"
+  if [ -z "${INSTANCE_ID:-}" ]; then
+    INSTANCE_ID="${AGENT_MANAGER_INSTANCE_ID:-unknown}"
+  fi
   SNAPSHOT_FILE="/dev/shm/agent-manager-queue-tick-${INSTANCE_ID}.json"
 fi
 

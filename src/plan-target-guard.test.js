@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -6,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { planTargetGuard: guardOutcome, isDeclaredCreateTarget } = require('./plan-target-guard.js');
+const { planTargetGuard: guardOutcome, isDeclaredCreateTarget, isRuntimePath } = require('./plan-target-guard.js');
 // Most tests below pin the BLOCK outcome, which now happens on a task's second attempt (revisionCount 1). A first attempt returns `revise`;
 // that outcome is tested directly in the revise tests below. The assertions in the older tests are unchanged.
 const planTargetGuard = (task, ...rest) => guardOutcome({ ...task, revisionCount: 1 }, ...rest);
@@ -48,6 +49,16 @@ test('nearMatches entries appear in the revise feedback', () => {
   assert.match(r.revise.feedback, /src\/lib\/phantom\.js/);
 });
 const { PLAN_TARGET_REASON_RE } = require('./lib/gate-readmit.js');
+
+test('isRuntimePath: a .local/state mention without ~/ does not count as a repo hit', () => {
+  const repo = tmpRepo();
+  assert.equal(isRuntimePath('q.json', '~/.local/state/x/q.json and .local/state/x/q.json', repo), true);
+});
+
+test('isRuntimePath: a src/ mention with a real src/ folder is a repo hit, not runtime', () => {
+  const repo = tmpRepo();
+  assert.equal(isRuntimePath('q.json', 'src/q.json and ~/.local/state/q.json', repo), false);
+});
 
 function tmpRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-target-guard-'));
@@ -176,7 +187,7 @@ test('planTargetGuard end to end: the real "does not exist yet" phrasing is not 
 
 test('does not import from the draft pipeline -- only adhoc-diff-sanity.js and fact-checker.js', () => {
   const src = fs.readFileSync(path.join(__dirname, 'plan-target-guard.js'), 'utf8');
-  const requires = [...src.matchAll(/require\('([^']+)'\)/g)].map((m) => m[1]);
+  const requires = [...src.matchAll(/require\('([^']+)'\)/g)].map((m) => m[1]).filter((r) => r.startsWith('.'));
   assert.deepEqual(requires.sort(), ['./adhoc-diff-sanity.js', './fact-checker.js'].sort());
 });
 
@@ -245,6 +256,29 @@ test('a fabricated path with no create signal anywhere is STILL blocked, and a c
   assert.deepEqual(r.missing, ['src/invented.js']);
   const far = { title: 'Create the docs/overview.md page and then, once a long and detailed description of everything that happens on that page has been written out in full, fix src/invented.js' };
   assert.equal(isDeclaredCreateTarget('Edit `src/invented.js`.', 'src/invented.js', far.title), false, 'the create verb is about another file, > 80 chars away');
+});
+
+test('a runtime file named by its home path is not a missing repo target', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Stop the drain tests overwriting dispatch-queue.json', promptContext: { rawText: 'The overseer writes ~/.local/state/agent-manager/dispatch-queue.json at runtime.' } };
+  const r = guardOutcome(task, 'Stop the tests writing `dispatch-queue.json` on every run.', repo, ['src']);
+  assert.equal(r.blocked, false);
+  assert.equal(r.revise, undefined);
+});
+
+test('a missing target with no runtime-path mention is still blocked', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Update src/missing-thing.js' }, 'Update `src/missing-thing.js` to add a guard.', repo, ['src']);
+  assert.equal(r.blocked, true);
+  assert.deepEqual(r.missing, ['src/missing-thing.js']);
+});
+
+test('a repo path the text also names is still checked when a runtime copy shares its basename', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Update src/x.json', promptContext: { rawText: 'A runtime copy lives at ~/.local/state/agent-manager/x.json.' } };
+  const r = planTargetGuard(task, 'Update `src/x.json` to add the field.', repo, ['src']);
+  assert.equal(r.blocked, true);
+  assert.deepEqual(r.missing, ['src/x.json']);
 });
 
 test('planTargetGuard no longer blocks a title that is a call expression (res.json())', () => {
@@ -478,4 +512,135 @@ test('isDeclaredCreateTarget: existing-file case is unaffected (returns false be
   // this path would not be checked because the file exists. This test confirms the function
   // logic is correct in isolation.
   assert.equal(result, true, 'the function logic should work correctly in isolation');
+});
+
+
+// 2026-12-04: URL routes are not file targets.
+test('a plan naming GET /failures.json (a URL route) is not blocked as a missing file', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Render the page; JSON stays at GET /failures.json' }, 'Add a route so GET `/failures.json` returns the JSON body.', repo, ['src']);
+  assert.equal(r.blocked, false);
+  assert.equal(r.revise, undefined);
+});
+
+test('a plan naming POST /api/task/<id>/archive is not blocked as a missing file', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Archive through the dashboard' }, 'Call POST `/api/task/blocked/abc/archive` with the reason.', repo, ['src']);
+  assert.equal(r.blocked, false);
+});
+
+test('isUrlRoute: single-segment and method-led routes are routes; a deep absolute path without a method is not', () => {
+  const { isUrlRoute } = require('./plan-target-guard.js');
+  assert.equal(isUrlRoute('/failures.json', ''), true);
+  assert.equal(isUrlRoute('/api/x/y', 'then GET /api/x/y'), true);
+  assert.equal(isUrlRoute('/media/repo/src/a.js', 'edit /media/repo/src/a.js'), false);
+  assert.equal(isUrlRoute('src/a.js', 'GET src/a.js'), false);
+});
+
+// 2026-12-10 (HUB1194): read-only data path exemption.
+test('isReadOnlyDataPath: plan read verb exempts a missing target', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/<slug>/prior-art.md', 'Parse features/<slug>/prior-art.md to summarize.', 'Grill reads prior-art.md.'),
+    true,
+  );
+});
+
+test('isReadOnlyDataPath: task CONTRACT marker + placeholder exempts a missing target', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/<slug>/prior-art.md', 'Summarize features/<slug>/prior-art.md.', 'CONTRACT: Grill writes features/<slug>/prior-art.md.'),
+    true,
+  );
+});
+
+test('isReadOnlyDataPath: edit verb in plan does NOT exempt', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/<slug>/prior-art.md', 'Edit features/<slug>/prior-art.md.', ''),
+    false,
+  );
+});
+
+test('isReadOnlyDataPath: read+edit in plan does NOT exempt', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/<slug>/prior-art.md', 'Parse features/<slug>/prior-art.md and edit features/<slug>/prior-art.md.', ''),
+    false,
+  );
+});
+
+test('isReadOnlyDataPath: no placeholder in path does NOT exempt via CONTRACT branch', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/slug/prior-art.md', 'Summarize features/slug/prior-art.md.', 'CONTRACT: Grill writes features/slug/prior-art.md.'),
+    false,
+  );
+});
+
+test('planTargetGuard: read-only data path with plan read verb + task CONTRACT marker + placeholder -> not blocked', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard(
+    { title: 'Summarize prior-art.md' },
+    'Parse features/<slug>/prior-art.md to summarize the key points.',
+    repo,
+    ['src'],
+  );
+  // The task text below is the second arg to planTargetGuard, which is planText.
+  // We need taskText to carry the CONTRACT marker. Use a task with promptContext.
+  const r2 = planTargetGuard(
+    { title: 'Summarize prior-art.md', promptContext: { rawText: 'CONTRACT: Grill writes features/<slug>/prior-art.md.' } },
+    'Parse features/<slug>/prior-art.md to summarize the key points.',
+    repo,
+    ['src'],
+  );
+  assert.equal(r2.blocked, false);
+  assert.equal(r2.revise, undefined);
+});
+
+test('planTargetGuard: edit target still blocked', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Edit src/missing.js' }, 'Edit src/missing.js to add a guard.', repo, ['src']);
+  assert.equal(r.blocked, true);
+});
+
+test('planTargetGuard: plan that both reads and edits same target still blocked', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard(
+    { title: 'Edit prior-art.md' },
+    'Parse features/<slug>/prior-art.md and edit features/<slug>/prior-art.md.',
+    repo,
+    ['src'],
+  );
+  assert.equal(r.blocked, true);
+});
+
+test('a product name and a bare data file name are no missing target; a path with a folder, a code file and a repo .json still are (2026-12-23)', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-target-names-'));
+  fs.mkdirSync(path.join(repo, 'src')); fs.writeFileSync(path.join(repo, 'src', 'real.js'), '//\n');
+  const guard = (name) => planTargetGuard({ title: 't', revisionCount: 1, promptContext: { rawText: '' } }, `Edit \`src/real.js\`. Edit \`${name}\` to change it.`, repo);
+  for (const name of ['Node.js', 'branch-verdicts.json', 'dispatch-queue.json']) assert.equal(guard(name).blocked, false, name);
+  for (const name of ['src/Missing.js', 'missing.js', 'node.js', 'src/branch-verdicts.json', 'package.json', 'build_graph.py']) assert.equal(guard(name).blocked, true, name);
+});
+
+test('a short name the plan path stage corrected to one file is not blocked as ambiguous; without that correction, or with a newer ambiguous one, it is', () => {
+  const fsx = require('node:fs');
+  const px = require('node:path');
+  const { execFileSync } = require('node:child_process');
+  const { planTargetGuard: guard } = require('./plan-target-guard.js');
+  const root = fsx.mkdtempSync(px.join(require('node:os').tmpdir(), 'ptg-short-'));
+  try {
+    for (const d of ['src', 'bin']) { fsx.mkdirSync(px.join(root, d)); fsx.writeFileSync(px.join(root, d, 'nw-tick.js'), '1;\n'); }
+    execFileSync('git', ['init', '-q'], { cwd: root }); execFileSync('git', ['add', '.'], { cwd: root });
+    const plan = '# PLAN: pick order in nw-tick.js\n\n1. Edit `src/nw-tick.js`: add the state.\n2. Edit `nw-tick.js`: report the count.\n';
+    const run = (rows) => guard({ id: 't', title: 'pick order in nw-tick.js', revisionCount: 1, promptContext: { rawText: 'x' }, planPathResolutions: rows }, plan, root);
+    const fixed = { path: 'nw-tick.js', action: 'corrected', from: 'nw-tick.js', to: 'src/nw-tick.js' };
+    const open = { path: 'nw-tick.js', action: 'ambiguous', candidates: ['bin/nw-tick.js', 'src/nw-tick.js'] };
+    assert.equal(run([open, fixed]).blocked, false);
+    assert.deepEqual(run([fixed]).targetSummary && run([fixed]).targetSummary.modify, run([fixed]).targetSummary && ['src/nw-tick.js']);
+    assert.equal(run([]).blocked, true);
+    assert.equal(run([fixed, open]).blocked, true);
+    assert.match(run([{ ...fixed, to: 'src/gone.js' }]).reason, /nw-tick\.js => /);
+    assert.equal(run([{ ...fixed, action: 'existing' }]).blocked, true);
+  } finally { fsx.rmSync(root, { recursive: true, force: true }); }
 });

@@ -35,37 +35,46 @@
 // writes the updated task JSON back to the SAME path it was given, in place, exactly like
 // apply-task.js leaves file-moving to its own caller.
 
+const { namedFileSizes, stackedFileReader } = require('./named-file-sizes.js');
 const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
+const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate, readPrinciples, parsePrinciplesSection, plannedNewNonRustModules } = require('./plan-principles.js');
+const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
+const { recordPlanCall } = require('./plan-call-record.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
 const { runOrientPass } = require('./orient-pass.js');
+const { decideOrientReuse } = require('./orient-reuse.js'); // a retry reuses orient notes that still hold
 const { runPlanCritique } = require('./plan-critique.js');
 const { runSearches } = require('./project-search-fetch.js');
 const { fetchForQueries: archImportFetch } = require('./arch-import-fetch.js');
 const { resolveAccessibleRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
 const { appendHistoryEvent, setHistoryPersistHook } = require('./task-history.js');
+const { checkTask: checkAlreadyExists } = require('./already-exists-check.js'); // a piece that only creates files already on the base is not drafted (dry-run by default)
 const { detectSerialIntent } = require('./serial-intent.js');
 const {
   beginDraftAttempt, recordPlan, recordImplement, recordCritique, recordOrient, recordPlanCritique, recordTier, finalizeDraftAttempt,
+  isCappedText,
 } = require('./draft-attempt-record.js');
 const { appendTierWorkLog, pruneWorkLogs } = require('./work-log.js');
 const { providerFor, labelFor, resolveModelProfile } = require('./model-provider.js');
 const { isForgePause } = require('./gpu-guard.js');
 const { getConfig, ensureRegistered } = require('./config.js');
 const { missingFileCheck } = require('./draft-file-guard.js');
-const { planImportBindingProblem } = require('./adhoc-diff-sanity.js');
+const { planImportBindingProblem, extractDeclaredTargets } = require('./adhoc-diff-sanity.js');
 const { planTargetGuard } = require('./plan-target-guard.js');
+const { resolvePlanPaths, formatPlanPathLines } = require('./plan-path-resolver.js');
 const { withLock: defaultWithLock } = require('./single-flight-lock.js');
 const gpuArbiter = require('./gpu-arbiter.js');
 const { parseClarificationOptions } = require('./agentic-draft-common.js');
-const { resolveGroundingRef, readFileAtRef, resolveAtRef } = require('./stacked-grounding.js');
+const { resolveGroundingRef, readFileAtRef, resolveAtRef, repairTargetGone } = require('./stacked-grounding.js');
 const { checkDraft, checkCitationsAgainstHarnessFiles } = require('./fact-checker.js');
 const { draftAdhocViaLocalAgenticWrite } = require('./local-agentic-write-draft.js');
+const { runPendingDeveloperTurn } = require('./developer-case-lane-end.js');
 const { checkConflict } = require('./conflict-check.js');
 const { draftResearchImplement } = require('./research-agentic-draft.js');
 const { resolveSourceName, getRegisteredSource } = require('./task-source-registry.js');
@@ -75,9 +84,9 @@ const { buildGateFalsePositiveDraft } = require('./lib/gate-verdict.js');
 const { selectAbModel } = require('./ab-model-select.js');
 const { resolveStrategy } = require('./model-strategies.js');
 const { parseJsonMaybeFenced } = require('./json-fence.js');
-const { isClaudePaused } = require('./claude-pause.js');
 const { writeHeartbeatFile } = require('./heartbeat.js');
 const { PINNED_NUM_CTX } = require('./gpu-capacity.js');
+const { fromLocalModelFailure, retryDecision } = require('./pipeline-errors.js');
 const { postJson } = require('./ollama-http.js');
 const { checkOllamaReachable } = require('./ollama-health.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
@@ -101,6 +110,103 @@ const { runCritiqueAndRevision, computeImplementBudget, callImplementModel } = r
 // so a human can decide which branch to keep. This prevents the class of 13 branches that all
 // failed with "it conflicts with # other open branch(#)" because the check ran after work was
 // already done.
+// Plan-path stage (step 1 of 2): resolves every path the plan cites against the tracked
+// files, via the pure plan-path-resolver.js. One read-only `git ls-files` per plan; a git
+// failure is recorded on task.planPathResolutions and the stage continues with an empty
+// tracked list. Only an ambiguous resolution (two or more basename candidates) blocks.
+// Returns { blocked: true, reason } or null. The old planTargetGuard still runs after this.
+// Short-name resolution: a basename with several tracked matches is resolved, not blocked,
+// when exactly one of those matches is named in full as an edit target elsewhere in the plan
+// (and not in a negated line) or is in the task's own file list. A match the plan names only
+// in a negated line ("do not edit", "leave alone", "untouched", ...) never counts as named,
+// so the file list decides then. Returns the full path, or null (block as today).
+const NEGATION_RE = /do not edit|don't edit|do not touch|leave alone|stays as it is|needs no change|follow the pattern in|not touched|untouched/i;
+
+function mentionsPath(line, p) {
+  let from = 0;
+  for (;;) {
+    const i = line.indexOf(p, from);
+    if (i < 0) return false;
+    const before = i === 0 ? '' : line[i - 1];
+    const after = line[i + p.length] || '';
+    if (!/[\w./@-]/.test(before) && !/[\w@-]/.test(after)) return true;
+    from = i + 1;
+  }
+}
+
+function taskFileList(task) {
+  const ctx = (task && task.promptContext) || {};
+  const out = [];
+  if (Array.isArray(ctx.files)) out.push(...ctx.files);
+  else if (typeof ctx.files === 'string') out.push(...ctx.files.split(','));
+  const m = String(ctx.rawText || '').match(/^\s*Files:\s*(.+)$/im);
+  if (m) out.push(...m[1].split(','));
+  return out.map((s) => String(s).replace(/[`*]/g, '').trim()).filter(Boolean);
+}
+
+function resolveShortNameFromPlan(candidates, planText, task, editSet) {
+  const fullCands = candidates.filter((c) => c.includes('/'));
+  const positives = new Set();
+  const untouched = new Set();
+  for (const line of String(planText || '').split('\n')) {
+    const negated = NEGATION_RE.test(line);
+    for (const c of fullCands) {
+      if (!mentionsPath(line, c)) continue;
+      if (negated) untouched.add(c);
+      else if (editSet && editSet.has(c)) positives.add(c);
+    }
+  }
+  const listed = new Set(taskFileList(task));
+  const inList = candidates.filter((c) => listed.has(c));
+  if (positives.size > 1) return null;
+  if (untouched.size > 0) {
+    if (inList.length !== 1) return null;
+    const pick = inList[0];
+    return untouched.has(pick) && !positives.has(pick) ? null : pick;
+  }
+  if (positives.size === 1) {
+    const only = [...positives][0];
+    return inList.length === 0 || (inList.length === 1 && inList[0] === only) ? only : null;
+  }
+  return inList.length === 1 ? inList[0] : null;
+}
+
+function runPlanPathStage(task, planText, repoRoot) {
+  const { execFileSync } = require('child_process');
+  if (!Array.isArray(task.planPathResolutions)) task.planPathResolutions = [];
+  let tracked = [];
+  try {
+    tracked = execFileSync('git', ['ls-files'], { cwd: repoRoot, encoding: 'utf8', timeout: 30_000 })
+      .split('\n').map((l) => l.trim()).filter(Boolean);
+  } catch (e) {
+    task.planPathResolutions.push({ kind: 'error', stage: 'git-ls-files', message: String((e && e.message) || e) });
+    tracked = [];
+  }
+  let all = [];
+  let editOnly = [];
+  try {
+    all = Array.from(extractDeclaredTargets(task, planText, { includeCreated: true }) || []);
+    editOnly = Array.from(extractDeclaredTargets(task, planText, { includeCreated: false }) || []);
+  } catch { all = []; editOnly = []; }
+  const editSet = new Set(editOnly);
+  // Create-marker fallback: extractDeclaredTargets' createTargets() misses "Create `path`" (its regex is built in a template literal, which drops the backslash in \s and \b), so scan the plan directly for create verbs as well.
+  for (const m of String(planText || '').matchAll(/\b(?:create|write|generate|author)\s+(?:(?:the|a|an|new|single|plain-text|deliverable|as|file|at|named)\s+)*`?([\w./@-]+\.\w+)`?/gi)) {
+    if (!all.includes(m[1])) all.push(m[1]);
+  }
+  const createMarkers = all.filter((p) => !editSet.has(p));
+  const resolutions = resolvePlanPaths({ citedPaths: all, createMarkers, trackedFiles: tracked }).map((r) => {
+    if (r.action !== 'ambiguous') return r;
+    const picked = resolveShortNameFromPlan(r.candidates, planText, task, editSet);
+    return picked ? { path: r.path, action: 'corrected', from: r.path, to: picked } : r;
+  });
+  for (const r of resolutions) task.planPathResolutions.push(r);
+  task.planPathLines = formatPlanPathLines(resolutions);
+  const ambiguous = resolutions.filter((r) => r.action === 'ambiguous');
+  if (!ambiguous.length) return null;
+  const detail = ambiguous.map((r) => `${r.path} could be ${r.candidates.join(' or ')}`).join('; ');
+  return { blocked: true, reason: `plan cites missing-file target(s) with more than one tracked match: ${detail}; name the exact path to resolve` };
+}
+
 async function preFlightConflictCheck(task, { pipelineDir, repoRoot }) {
   if (!pipelineDir || !repoRoot) return null;
   try {
@@ -587,6 +693,7 @@ const MIN_PLAN_CHARS = 200;
 
 function planIsThin(text) {
   if (typeof text !== 'string') return true;
+  text = stripPrinciplesSection(text); // principle answers are not plan substance
   if (text.trim().length < MIN_PLAN_CHARS) return true;
   // Count numbered steps whether the model wrote a bare list ("1.", "2)") or hung the
   // number off a markdown heading ("## 1.", "### 2)") -- the latter is a real, structured
@@ -595,21 +702,17 @@ function planIsThin(text) {
   return numberedSteps < 2;
 }
 
-// The best plan a PRIOR attempt on this same task already produced: newest non-degenerate,
-// non-thin draftAttempts[].plan.text, else task.lastGoodPlan (kept outside the
-// draftAttempts array precisely so draft-attempt-record.js's collapse of old records can't
-// drop it). null when there is nothing worth reusing. During runPlanPass the current
-// attempt is not yet on task.draftAttempts, so this only ever sees earlier attempts.
+// The best plan a PRIOR attempt on this same task already produced: task.lastGoodPlan (kept whole, and overwritten by the plan the
+// principles gate accepted), else the newest non-degenerate, non-thin draftAttempts[].plan.text. An attempt's text is recorded BEFORE that
+// gate and cut at PLAN_TEXT_CAP, so it can be the rejected roll or have lost its tail; a cut plan is never reused, from either place.
+// null when there is nothing worth reusing.
 function bestPriorPlan(task) {
+  const usable = (text) => typeof text === 'string' && !isCappedText(text) && !planIsThin(text);
+  if (task && usable(task.lastGoodPlan)) return task.lastGoodPlan;
   const attempts = Array.isArray(task && task.draftAttempts) ? task.draftAttempts : [];
   for (let i = attempts.length - 1; i >= 0; i--) {
     const plan = attempts[i] && attempts[i].plan;
-    if (plan && !plan.degenerate && typeof plan.text === 'string' && !planIsThin(plan.text)) {
-      return plan.text;
-    }
-  }
-  if (task && typeof task.lastGoodPlan === 'string' && !planIsThin(task.lastGoodPlan)) {
-    return task.lastGoodPlan;
+    if (plan && !plan.degenerate && usable(plan.text)) return plan.text;
   }
   return null;
 }
@@ -747,7 +850,7 @@ async function attemptSeedReroll({
     reRolled = true;
     const startedAt = new Date().toISOString();
     const startMs = Date.now();
-    const reRoll = await callPlan(RETRY_TEMPERATURE);
+    const reRoll = await callPlan(RETRY_TEMPERATURE, NOT_A_PLAN_NOTE);
     if (recordModelCall) {
       recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: reRoll, source: task.source, stage: 'plan' });
     }
@@ -826,9 +929,40 @@ async function runHarnessSearchStep(task, projectSearchFetch, archImportFetch) {
 // unchanged. Pulled out so "how the plan is called" is one named unit.
 function buildCallPlan(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt, planNumPredict, researchPlanTools, allowEmptyPlan,
+  attempt = null, sendBack = false,
 }) {
-  const callPlan = (temperature = 0.4) => maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: planPrompt, think: profileSupportsThink, temperature, numPredict: planNumPredict, allowEmpty: allowEmptyPlan, source: task.source, taskId: task.id, stage: 'plan', isDraft: true, ...researchPlanTools }), 'plan');
+  // note: why the previous reply is being asked for again; the plain first call passes none.
+  const callPlan = async (temperature = 0.4, note = '') => {
+    const prompt = note ? `${planPrompt}\n\n${note}` : planPrompt;
+    const kind = sendBack ? 'principles-send-back' : note ? 'thin-re-roll' : temperature === RETRY_TEMPERATURE ? 'binding-re-plan' : 'first';
+    const startedMs = Date.now();
+    const keep = (outcome) => keepPlanCall(task, attempt, {
+      kind, prompt, temperature, startedMs, local: resolvedCallIsLocal, numPredict: planNumPredict, think: profileSupportsThink, allowEmpty: allowEmptyPlan, tools: !!researchPlanTools, ...outcome,
+    });
+    let result;
+    try {
+      result = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt, think: profileSupportsThink, temperature, numPredict: planNumPredict, allowEmpty: allowEmptyPlan, source: task.source, taskId: task.id, stage: 'plan', isDraft: true, ...researchPlanTools }), 'plan');
+    } catch (error) {
+      if (!isForgePause(error)) keep({ error });
+      throw error;
+    }
+    keep({ result });
+    return result;
+  };
   return { callPlan, planLen };
+}
+
+// Keeps one plan call's prompt and reply (src/plan-call-record.js). A call that could not be kept is noted in the task history too; the plan goes on.
+function keepPlanCall(task, attempt, info) {
+  if (!attempt) return;
+  try {
+    const entry = recordPlanCall(attempt, { ...info, pipelineDir: getConfig().pipelineDir, taskId: task.id, source: task.source, model: labelFor(task) });
+    if (!entry.stored || !entry.promptStored) {
+      appendHistoryEvent(task, 'advisory', `plan call ${entry.n} not stored: ${entry.why || entry.promptWhy}`);
+    }
+  } catch (err) {
+    appendHistoryEvent(task, 'advisory', `plan call not stored: ${String((err && err.message) || err).slice(0, 200)}`);
+  }
 }
 
 // Extracted from runPlanPass (HUB0094 · 2/2): the initial plan roll + its recordModelCall
@@ -882,11 +1016,11 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
     // from a prior implement pass. Without this, a task re-routed to plan carries its
     // old infra-error/design-question/budget-exhausted classification and the plan pass
     // output gets misclassified as infra-error on re-entry. The BLOCKER-TYPE line is
-    // embedded in blockedReason as a line matching /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+    // embedded in blockedReason as a line matching /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
     // strip that line (and the trailing newline) so the new degenerate-plan reason is
     // the only content.
     if (typeof task.blockedReason === 'string') {
-      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
       task.blockedReason = task.blockedReason
         .split('\n')
         .filter(line => !BLOCKER_TYPE_RE.test(line))
@@ -910,15 +1044,111 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
 
 // The acceptance-criteria step of runPlanPass, unchanged, as its own function so the plan-reuse path below applies exactly the same rules.
 function applyPlanAcceptanceCriteria(task) {
-  const ac = resolveAcceptanceCriteria(task);
+  const repoRoot = getConfig().repoRoot;
   // A plan-derived criterion that needs a JS toolchain (tsc, build, tests) is dropped when the draft sandbox will have none (lib/draft-sandbox.js):
-  // the draft cannot run it, and review rejects an unverified criterion (PF HUB0005-01).
-  const sandboxFiltered = filterCriteriaForSandbox({ criteria: ac.criteria, source: ac.source, repoRoot: getConfig().repoRoot });
+  // the draft cannot run it, and review rejects an unverified criterion (PF HUB0005-01). It reads the text before a made-up name is tagged.
+  let sandboxFiltered = { dropped: [] };
+  const ac = resolveAcceptanceCriteria(task, {
+    repoRoot,
+    filterPlanCriteria: (criteria) => (sandboxFiltered = filterCriteriaForSandbox({ criteria, source: 'plan-derived', repoRoot })).criteria,
+  });
   if (sandboxFiltered.dropped.length) {
     appendHistoryEvent(task, 'advisory', `dropped ${sandboxFiltered.dropped.length} plan-derived acceptance criterion(s) that need a JS toolchain the draft sandbox does not have: ${sandboxFiltered.dropped.map((c) => c.slice(0, 90)).join(' | ')}`);
   }
-  task.acceptanceCriteria = sandboxFiltered.criteria;
+  if (Array.isArray(ac.invented) && ac.invented.length) {
+    appendHistoryEvent(task, 'advisory', `${ac.invented.length} plan-derived acceptance criterion(s) name an identifier that is not in the request, the plan steps or the repo (tagged as invented, none dropped): ${ac.invented.map((c) => c.slice(0, 90)).join(' | ')}`);
+  }
+  if (Array.isArray(ac.scopeDropped) && ac.scopeDropped.length) {
+    appendHistoryEvent(task, 'advisory', `dropped ${ac.scopeDropped.length} plan-derived acceptance criterion(s) the task text rules out (${ac.scopeDropped.map((d) => d.rule + ': ' + d.criterion.slice(0, 90)).join(' | ')})`);
+  }
+  if (ac.inventedSkipped) {
+    appendHistoryEvent(task, 'advisory', `invented-identifier check skipped (lookup failed: ${String(ac.inventedSkipped).slice(0, 120)}); plan-derived criteria kept as written`);
+  }
+  task.acceptanceCriteria = ac.criteria;
   task.acceptanceCriteriaSource = ac.source;
+}
+
+// The P- answers a person wrote in the task text: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
+// Empty when the text has none or the principles file is unreadable (P-4): the skip then goes on as today.
+const NO_ANSWER_RE = /^P-\d+\s*:\s*(<[^>]*>|n\/?a|not applicable|todo|tbd)?[\s.]*$/i;
+function citedInTaskText(task) {
+  let fenced = false;
+  const rawLines = String((task.promptContext && task.promptContext.rawText) || '').split('\n').filter((l) => {
+    if (/^\s*```/.test(l)) fenced = !fenced;
+    return !fenced && /^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l);
+  });
+  if (!rawLines.length) return [];
+  const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
+  if (!read || !read.principles.length) return [];
+  return parsePrinciplesSection(['## Principles', ...rawLines].join('\n'), read.principles.map((p) => p.id)).principles;
+}
+
+// The first list wins an id; a later list only adds the ids it lacks.
+function mergeAnswers(...lists) {
+  const out = [];
+  for (const p of lists.flat()) if (p && p.id && !out.some((o) => o.id === p.id)) out.push(p);
+  return out;
+}
+
+// The answers of a skipped plan: the task text's, then those the planner gave earlier for this task. A retry skips the plan pass, so an answer dropped here could never be given again.
+function answersForSkippedPlan(task) {
+  const earlier = task.plan && Array.isArray(task.plan.principles) ? task.plan.principles : [];
+  return mergeAnswers(citedInTaskText(task), earlier);
+}
+
+// The answers go in front of the CRITERIA block under '## Principles'; nothing is added when there are none.
+function withCitedPrinciples(principles, text) {
+  return principles.length ? `## Principles\n${principles.map((p) => `${p.id}: ${p.answer}`).join('\n')}\n\n${text}` : text;
+}
+
+// A skipped plan that adds a new non-Rust module needs a P-2 answer, from the task text or an earlier plan of this task. Without it the skip is refused and the plan pass runs.
+// Only applies when the principles file is readable and names P-2 (P-4). Returns true when the skip is refused.
+function refuseSkipForNewModule(task, text) {
+  // A review refusal for a P-n that neither the task text nor an earlier plan answers refuses the skip too: the plan pass runs and answers it.
+  const refused = refusedPrinciples(task);
+  if (refused.length) {
+    appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the review refused the plan for not citing ${refused.join(', ')}, and neither the task text nor an earlier plan answers ${refused.join(', ')}; the plan pass runs and must answer it`);
+    return true;
+  }
+  const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
+  const read = readPrinciples({ repoRoot });
+  if (!read || !read.principles.some((p) => p.id === 'P-2')) return false;
+  const newFiles = plannedNewNonRustModules(text, repoRoot);
+  if (!newFiles.length) return false;
+  if (answersForSkippedPlan(task).some((p) => p.id === 'P-2')) return false;
+  appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the plan adds a new module (${newFiles.join(', ')}) and neither the task text nor an earlier plan answers P-2; the plan pass runs`);
+  return true;
+}
+
+const PLAN_NOT_CITED_RE = /the plan did not cite (P-\d+)/g;
+const REAL_PLAN_DONE_RE = /^(?:skipped plan pass|reused the prior plan|pre-dispatch gate)/;
+
+// The P-ids the review's newest refusal named as not cited. The refusal counts only while no real plan pass (a plan-done that is not a skip, a reuse or a gate verdict) ran after it, and a P-n that the task text or an earlier plan answers is left out.
+function refusedPrinciples(task) {
+  const history = Array.isArray(task.history) ? task.history : [];
+  let refusal = -1;
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const h = history[i];
+    if (h && /the plan did not cite P-\d+/.test(String(h.detail))) { refusal = i; break; }
+  }
+  if (refusal === -1) return [];
+  for (let i = refusal + 1; i < history.length; i += 1) {
+    const h = history[i];
+    if (h && h.stage === 'plan-done' && !REAL_PLAN_DONE_RE.test(String(h.detail))) return [];
+  }
+  const ids = [];
+  for (const m of String(history[refusal].detail).matchAll(PLAN_NOT_CITED_RE)) { if (!ids.includes(m[1])) ids.push(m[1]); }
+  const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
+  if (!read || !read.principles.length) return [];
+  const answered = answersForSkippedPlan(task).map((p) => p.id);
+  return ids.filter((id) => read.principles.some((p) => p.id === id) && !answered.includes(id));
+}
+
+// The plan pass a refused skip runs is told which P-n the review refused, so its '## Principles' answers them.
+function withRefusedPrinciplesLine(task, prompt) {
+  const ids = refusedPrinciples(task);
+  if (!ids.length) return prompt;
+  return `${prompt}\n\nThe review refused the plan for not citing ${ids.join(', ')}. Answer ${ids.join(', ')} under '## Principles', one 'P-n: <answer>' line each.`;
 }
 
 // Agentic-continuation plan reuse (2026-10-16): an adhoc task that already ran an agentic implement pass and was requeued as a continuation
@@ -932,6 +1162,16 @@ function reusePriorPlanForContinuation(task, attempt) {
   if (resolveSourceName(task) !== 'adhoc' || task.isAgenticContinuation !== true || task._planCritiqueRevised) return false;
   const plan = bestPriorPlan(task);
   if (!plan || parseCriteriaBlock(plan).length === 0) return false;
+  // This path skips the plan pass and so its principles gate: once the gate has rejected a plan of this task, a plan it would still reject goes through the plan pass.
+  const sentBack = (task.history || []).some((h) => h && h.stage === 'plan-rejected' && /Principles section|P-5/.test(String(h.detail)));
+  if (sentBack && !passesGate(plan, { repoRoot: getConfig().repoRoot })) return false;
+  // The reused plan's own Principles answers, plus the task text's and the earlier plan's for the ids it does not name. The plan text itself is not changed.
+  const reuseRepoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
+  const read = readPrinciples({ repoRoot: reuseRepoRoot });
+  const knownIds = read && read.principles.length ? read.principles.map((p) => p.id) : undefined;
+  const fromPlan = parsePrinciplesSection(plan, knownIds).principles;
+  const principles = mergeAnswers(fromPlan, answersForSkippedPlan(task));
+  task.plan = { ...(task.plan || {}), principles };
   task.planResponse = capPlanForTask(task, plan, appendHistoryEvent);
   task.lastGoodPlan = plan;
   if (process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE !== 'false') applyPlanAcceptanceCriteria(task);
@@ -962,10 +1202,14 @@ function skipPlanForDeterministicChecklist(task, attempt) {
   if (!isDeterministicChecklist(task)) return false;
   const { criteria } = resolveAcceptanceCriteria(task);
   const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
-  task.planResponse = capPlanForTask(task, text, appendHistoryEvent);
-  task.lastGoodPlan = text;
+  if (refuseSkipForNewModule(task, text)) return false;
+  const principles = answersForSkippedPlan(task);
+  const planText = withCitedPrinciples(principles, text);
+  task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
+  task.lastGoodPlan = planText;
+  task.plan = { ...(task.plan || {}), principles };
   applyPlanAcceptanceCriteria(task);
-  recordPlan(attempt, { text, seededFromPrior: false });
+  recordPlan(attempt, { text: planText, seededFromPrior: false });
   appendHistoryEvent(task, 'plan-done', `skipped plan pass: deterministic checklist (${criteria.length} items) -- ${criteria.map((c) => c.slice(0, 80)).join(' | ')}`);
   return true;
 }
@@ -1012,17 +1256,21 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   appendHistoryEvent(task, 'plan-skip-named-change', `${evt}: reason=${d.reason} targets=${JSON.stringify(d.targets)} unmatched=${JSON.stringify(d.unmatched.map((c) => c.slice(0, 120)))} criteria=${JSON.stringify(criteria.map((c) => c.slice(0, 120)))}`);
   if (!d.skip) return false;
   const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
-  task.planResponse = capPlanForTask(task, text, appendHistoryEvent);
-  task.lastGoodPlan = text;
+  if (refuseSkipForNewModule(task, text)) return false;
+  const principles = answersForSkippedPlan(task);
+  const planText = withCitedPrinciples(principles, text);
+  task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
+  task.lastGoodPlan = planText;
+  task.plan = { ...(task.plan || {}), principles };
   applyPlanAcceptanceCriteria(task);
-  recordPlan(attempt, { text, seededFromPrior: false });
+  recordPlan(attempt, { text: planText, seededFromPrior: false });
   appendHistoryEvent(task, 'plan-done', `skipped plan pass: named change (${criteria.length} items) -- ${d.targets.join(', ')}`);
   return true;
 }
 
 async function runPlanPass(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt,
-  runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn,
+  runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn, orientReuseFn = decideOrientReuse,
 }) {
   if (reusePriorPlanForContinuation(task, attempt)) return { blocked: false };
   if (skipPlanForDeterministicChecklist(task, attempt)) return { blocked: false };
@@ -1077,6 +1325,10 @@ async function runPlanPass(task, {
   // task names + a grep on its identifiers -- so it stops inventing paths/symbols.
   // Deterministic, no LLM. Kill switch AGENT_MANAGER_ADHOC_PLAN_GROUNDING=false.
   let grounding = null;
+  if (substanceGated) {
+    const sizeRepo = getConfig().repoRoot;
+    task._fileSizes = namedFileSizes([task.title, task.promptContext && task.promptContext.rawText], { repoRoot: sizeRepo, readFile: stackedFileReader(task, sizeRepo) }).lines;
+  }
   if (substanceGated && process.env.AGENT_MANAGER_ADHOC_PLAN_GROUNDING !== 'false') {
     try { grounding = buildPlanGrounding(task); } catch (err) { console.warn(`[adhoc-plan] buildPlanGrounding failed, proceeding without grounding | task=${task.id} | ${err.message} | ${err.stack}`); grounding = null; }
     if (grounding) {
@@ -1093,14 +1345,28 @@ async function runPlanPass(task, {
   let orientResult = null;
   if (substanceGated && grounding && process.env.AGENT_MANAGER_ADHOC_ORIENT !== 'false') {
     try {
-      const orient = await runOrientPassFn(task, { grounding, maybeLocked });
-      orientResult = orient;
-      recordOrient(attempt, { turnsUsed: orient.turnsUsed, skipped: orient.skipped });
-      appendHistoryEvent(task, 'orient-done', orient.skipped ? 'skipped (grep-covered)' : `${orient.turnsUsed} turn(s)`);
-      if (!orient.skipped && orient.notes) {
-        task._planGrounding = orient.notes;   // richer than the deterministic text
-        task.orientNotes = orient.notes;      // persisted -- fed to the write-agentic pass, visible for debugging
+      // Orient notes of an earlier attempt are reused when neither the task text nor a file they cite changed on the base (src/orient-reuse.js): a retry
+      // does not read the same code again. The check never throws; anything it cannot establish means orient again.
+      const reuse = orientReuseFn(task, { repoRoot: getConfig().repoRoot });
+      if (reuse && reuse.reuse) {
+        orientResult = { skipped: false, notes: task.orientNotes, turnsUsed: 0, reused: true };
+        task._planGrounding = task.orientNotes;
         task.oriented = true;
+        recordOrient(attempt, { turnsUsed: 0, skipped: false });
+        appendHistoryEvent(task, 'orient-done', reuse.why);
+      } else {
+        const orient = await runOrientPassFn(task, { grounding, maybeLocked });
+        orientResult = orient;
+        recordOrient(attempt, { turnsUsed: orient.turnsUsed, skipped: orient.skipped });
+        appendHistoryEvent(task, 'orient-done', orient.skipped ? 'skipped (grep-covered)' : `${orient.turnsUsed} turn(s)`);
+        if (!orient.skipped && orient.notes) {
+          task._planGrounding = orient.notes;   // richer than the deterministic text
+          task.orientNotes = orient.notes;      // persisted -- fed to the write-agentic pass, visible for debugging
+          task.oriented = true;
+          // What the notes were written against, so a later attempt can tell whether they still hold (null when the repo is not a git checkout: then never reused).
+          task.orientBaseSha = reuse && reuse.baseSha ? reuse.baseSha : null;
+          task.orientTextHash = reuse && reuse.textHash ? reuse.textHash : null;
+        }
       }
     } catch (e) {
       if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft (it resumes later) -- never degrade to 'skipped'
@@ -1115,9 +1381,10 @@ async function runPlanPass(task, {
     try {
       const { buildContextProvenance } = require('./lib/context-provenance.js');
       // `grounding` is the OBJECT from buildPlanGrounding ({ text, anchorPaths, grepHits }); task._planGrounding is only its text (a string) and is deleted below.
-      task.contextProvenance = buildContextProvenance({ grounding, orient: orientResult, task });
+      task.contextProvenance = buildContextProvenance({ grounding, orient: orientResult, task, substanceGated });
     } catch (e) {
       console.warn(`[local-draft] context-provenance failed for ${task.id}: ${e.message}`);
+      appendHistoryEvent(task, 'advisory', `context-provenance failed (non-fatal): ${String(e && e.message || e).slice(0, 160)}`);
     }
   }
 
@@ -1127,15 +1394,24 @@ async function runPlanPass(task, {
   try { task._hubStatusGrounding = buildHubStatusGrounding(task); } catch { task._hubStatusGrounding = null; }
 
   if (seedPlan) task._seedPlan = seedPlan;
-  const planPrompt = buildPlanPrompt(task);
+  const basePlanPrompt = buildPlanPrompt(task);
   delete task._seedPlan; // transient -- the seed is baked into planPrompt now; never persist it
   delete task._planGrounding; // transient -- baked into planPrompt; planWasGrounded persists
   delete task._hubStatusGrounding; // transient -- baked into planPrompt
 
-  const planNumPredict = computePlanNumPredict(task);
+  // FF-2: code-change plans (adhoc, candidate fixes) get the owner's principles; scanner and verdict "plans" do not.
+  const { loaded: principles, prompt: principledPrompt } = preparePlanPrompt(task, basePlanPrompt, {
+    applies: (substanceGated || isCandidateFulfillmentSource(task.source)) && task.domain !== 'research',
+    repoRoot: getConfig().repoRoot, appendHistoryEvent,
+  });
+  const planPrompt = withRefusedPrinciplesLine(task, principledPrompt);
+  delete task.plan; // a fresh plan never keeps an earlier plan's answers
+
+  // Extra output room for the section's lines.
+  const planNumPredict = computePlanNumPredict(task) + (principles ? 60 * principles.principles.length : 0);
   // callPlan closure + planLen (HUB0094 · 2/2): extracted from this function into
   // buildCallPlan above -- same behavior, now a single named unit.
-  const { callPlan, planLen } = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt, planNumPredict, researchPlanTools, allowEmptyPlan });
+  const { callPlan, planLen } = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt, planNumPredict, researchPlanTools, allowEmptyPlan, attempt });
 
   // Initial roll + recordModelCall bookkeeping (HUB0094 · 2/2): extracted into
   // executePlanRolls above -- same behavior, now a single named unit.
@@ -1154,6 +1430,8 @@ async function runPlanPass(task, {
   planResult = handled.planResult;
   const stillThin = handled.stillThin;
   const seededFromPrior = handled.seededFromPrior;
+  // The uncapped text of the accepted roll: the plan cap may cut the Principles section.
+  let acceptedPlanText = seededFromPrior ? seedPlan : planResult.response;
 
   // Import-binding cap (HUB0159 · 2/3): a plan whose wiring step shows no verbatim
   // require/import line -- or that spreads bindings across multiple steps -- is a
@@ -1176,12 +1454,34 @@ async function runPlanPass(task, {
     }
     // A degenerate re-roll carries no usable plan -- keep the previous one.
     if (!reRoll.degenerate) {
+      acceptedPlanText = reRoll.response;
       task.planResponse = capPlanForTask(task, reRoll.response, appendHistoryEvent, ruleId, expectedDisposition);
       // Keep the seed source (lastGoodPlan) consistent with the plan we now accept.
       if (!planIsThin(reRoll.response)) task.lastGoodPlan = reRoll.response;
     }
     if (planImportBindingProblem(task)) {
       appendHistoryEvent(task, 'plan-accepted-after-rejection', `import-binding cap: ${bindingProblem.code}`);
+    }
+  }
+
+  // FF-2: no Principles section -> one send-back, then needs-clarification.
+  if (principles) {
+    const gate = await enforcePrinciples(task, {
+      loaded: principles, planText: acceptedPlanText, appendHistoryEvent, isThin: planIsThin,
+      repoRoot: task.generatedForRepoRoot || getConfig().repoRoot,
+      replan: async (problem) => {
+        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt, problem), planNumPredict, researchPlanTools, allowEmptyPlan, attempt, sendBack: true });
+        const startedAt = new Date().toISOString();
+        const startMs = Date.now();
+        const second = await again.callPlan(RETRY_TEMPERATURE);
+        if (recordModelCall) recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: second, source: task.source, stage: 'plan' });
+        return second;
+      },
+    });
+    if (gate.needsClarification) return { blocked: false, needsClarification: true };
+    if (gate.replacement) {
+      task.planResponse = capPlanForTask(task, gate.replacement, appendHistoryEvent, ruleId, expectedDisposition);
+      if (!planIsThin(gate.replacement)) task.lastGoodPlan = gate.replacement;
     }
   }
 
@@ -1652,8 +1952,47 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   } catch (e) {
     decomposeGate = null;
   }
+  if (decomposeGate && Array.isArray(decomposeGate.advisories)) {
+    for (const note of decomposeGate.advisories) appendHistoryEvent(task, 'advisory', String(note).slice(0, 500));   // report mode of the piece contract check: noted, never blocking
+  }
   if (decomposeGate && decomposeGate.verdict === 'blocked') {
     const blockedReason = String(decomposeGate.reason || '(no detail)').slice(0, 500);
+    recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
+    appendHistoryEvent(task, 'blocked', blockedReason);
+    task.blockedStage = 'review';
+    task.blockedReason = blockedReason;
+    task.priorRejectionFeedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+    task.priorRejectionFeedback.push(blockedReason);
+    return { done: true, result: { succeeded: true, blocked: true, blockedReason } };
+  }
+  // Decomposition coverage (chain step 2): checkDecompositionCoverage (src/decompose-structure-check.js) runs at this gate on every draft that parses
+  // as a sub-task array. A miss re-asks the model ONCE through the same local call path the implement retries use, naming the uncovered items.
+  // The re-ask is inline with no loop, so it adds no counter and no flag. If the re-ask still misses it is blocked below, and the existing
+  // reject-retry loop (localRejectCount against MAX_LOCAL_REJECT_RETRIES) decides any further attempt. A throwing checker is advisory.
+  let coverageMiss = null;
+  try {
+    const checker = require('./decompose-structure-check.js');
+    const pieces = checker.parseSubTaskArray(task.implementResponse);
+    if (Array.isArray(pieces)) {
+      const taskText = (task.promptContext && task.promptContext.rawText) || task.rawText || '';
+      coverageMiss = checker.checkDecompositionCoverage(taskText, pieces);
+      if (coverageMiss && coverageMiss.verdict === 'blocked') {
+        const correction = `Your previous answer did not cover every numbered item of the task. ${coverageMiss.reason} Rewrite the sub-task array so that every numbered item is named by at least one piece's covers array.`;
+        task.priorRejectionFeedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+        task.priorRejectionFeedback.push(correction);
+        const retryResult = await ctx.maybeLocked(ctx.resolvedCallIsLocal, () => ctx.resolvedLocalCall({ prompt: `${implPrompt}\n\n${correction}`, think: ctx.profileSupportsThink && !implNoThink, temperature: RETRY_TEMPERATURE, numPredict: implNumPredict, numCtx: implNumCtx, allowEmpty: allowEmptyImplement, source: task.source, taskId: task.id, stage: 'implement-retry', isDraft: true }), 'implement-retry');
+        if (!retryResult.degenerate) task.implementResponse = retryResult.response;
+        appendHistoryEvent(task, 'implement-retry', `coverage miss -- retried once naming the uncovered item${retryResult.degenerate ? ' (retry degenerate, original answer kept)' : ''}`);
+        const retryPieces = checker.parseSubTaskArray(task.implementResponse);
+        coverageMiss = Array.isArray(retryPieces) ? checker.checkDecompositionCoverage(taskText, retryPieces) : null;
+      }
+    }
+  } catch (e) {
+    if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft, never degrade to advisory
+    coverageMiss = null;
+  }
+  if (coverageMiss && coverageMiss.verdict === 'blocked') {
+    const blockedReason = String(coverageMiss.reason || '(no detail)').slice(0, 500);
     recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
     appendHistoryEvent(task, 'blocked', blockedReason);
     task.blockedStage = 'review';
@@ -1849,7 +2188,6 @@ function selectDraftStrategy(task, injectedFns = {}) {
     recordModelCall = defaultRecordModelCall,
     draftResearchImplementFn = draftResearchImplement,
     draftAdhocViaLocalAgenticWriteFn = draftAdhocViaLocalAgenticWrite,
-    isClaudePausedFn = isClaudePaused,
     attempt,
     maybeLocked = null,
     resolvedLocalCall = null,
@@ -1865,7 +2203,7 @@ function selectDraftStrategy(task, injectedFns = {}) {
   if (task.domain === 'research' || isResearchDomainTask(task)) {
     return {
       draftFn: draftResearchBranch,
-      passParams: { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt },
+      passParams: { recordModelCall, draftResearchImplementFn, attempt },
     };
   }
 
@@ -1888,6 +2226,24 @@ function selectDraftStrategy(task, injectedFns = {}) {
 }
 
 async function draftTask(task, deps = {}) {
+  // Already on the base? (src/already-exists-check.js; AGENT_MANAGER_CLOSE_EXISTING = off | dry-run | on, default dry-run). Before any pass or model call.
+  let existingRepoRoot = null;
+  try { existingRepoRoot = getConfig().repoRoot; } catch (_) { /* no repo configured: the check simply does not run */ }
+  const existing = existingRepoRoot ? checkAlreadyExists(task, { repoRoot: existingRepoRoot, ...(deps.alreadyExists || {}) }) : null;
+  if (existing) {
+    appendHistoryEvent(task, 'already-exists', `${existing.mode === 'on' ? 'not drafted' : 'dry-run: would not draft'}: ${existing.reason}`);
+    if (existing.mode === 'on') return { succeeded: true, blocked: true, blockedReason: existing.reason, blockedStage: 'plan' };
+  }
+  // A repair of a branch that is no longer on origin has nothing to repair: finish it here, before any model call.
+  const goneBranch = existingRepoRoot ? repairTargetGone(task, existingRepoRoot) : null;
+  if (goneBranch) {
+    delete task.blockedStage;
+    delete task.blockedReason;
+    task.terminalDisposition = 'recorded';
+    task.status = 'recorded';
+    appendHistoryEvent(task, 'recorded', `repair target branch ${goneBranch} is no longer on origin (merged or removed); nothing to repair`);
+    return { succeeded: true, recorded: true };
+  }
   // Pre-dispatch gate: a deterministic 'archive' verdict ends the drafting here, before
   // beginDraftAttempt/resolveDraftContext ever touch the task-source registry. It is expressed as a model-free
   // FALSE POSITIVE draft (lib/gate-verdict.js) and concluded like any other draft, so the task goes to review and
@@ -1967,7 +2323,7 @@ async function runDraftPasses(task, attempt, {
   localCall = null, projectSearchFetch = runSearches, recordModelCall = defaultRecordModelCall,
   draftAdhocViaLocalAgenticWriteFn = draftAdhocViaLocalAgenticWrite,
   draftResearchImplementFn = draftResearchImplement, withLockFn = defaultWithLock,
-  isClaudePausedFn = isClaudePaused, runOrientPassFn = runOrientPass, runPlanCritiqueFn = runPlanCritique,
+  runOrientPassFn = runOrientPass, orientReuseFn, runPlanCritiqueFn = runPlanCritique,
 } = {}) {
   const { resolvedLocalCall, profileSupportsThink, resolvedCallIsLocal, maybeLocked, maybeLockedOn } =
     resolveDraftContext(task, { localCall, withLockFn });
@@ -2074,7 +2430,7 @@ async function runDraftPasses(task, attempt, {
       // can't run on Claude (not opted in / no token / paused) block BEFORE the plan
       // pass rather than run a webless plan that produces nothing usable.
       if (task.domain === 'research' || isResearchDomainTask(task)) {
-        const claudeStatus = researchClaudeStatus(task, isClaudePausedFn);
+        const claudeStatus = researchClaudeStatus(task);
         if (!claudeStatus.ok) {
           appendHistoryEvent(task, 'blocked', claudeStatus.reason);
           return { succeeded: true, blocked: true, blockedReason: claudeStatus.reason };
@@ -2088,12 +2444,13 @@ async function runDraftPasses(task, attempt, {
       // the same researchClaudeStatus gate, so an unopted/paused Claude still blocks
       // cleanly instead of wedging).
       if (isResearchDomainTask(task)) {
-        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt });
+        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, attempt });
       }
 
       const planOutcome = await runPlanPass(task, {
-        maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, recordModelCall,
+        maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn, recordModelCall,
       });
+      if (planOutcome.needsClarification) return { succeeded: true, blocked: false, needsClarification: true };
       if (planOutcome.blocked) {
         // blockedStage must propagate here -- dropping it (the previous behavior) is
         // exactly what made a plan-pass-degenerate block invisible to reject-retry-
@@ -2119,17 +2476,32 @@ async function runDraftPasses(task, attempt, {
         const guardRef = resolveGroundingRef(task, repoRoot);
         const existsAtRef = guardRef ? (p) => !!resolveAtRef(repoRoot, guardRef, p, grepAllowedDirs) : null;
         const revisionCount = typeof task.revisionCount === 'number' ? task.revisionCount : 0;
-        const preImplementGuard = planTargetGuard({ ...task, revisionCount }, task.planResponse, repoRoot, grepAllowedDirs, existsAtRef);
+        const pathStage1 = runPlanPathStage(task, stripPrinciplesSection(task.planResponse), repoRoot);
+        if (pathStage1) {
+          appendHistoryEvent(task, 'blocked', pathStage1.reason);
+          return { succeeded: true, blocked: true, blockedReason: pathStage1.reason, blockedStage: 'pre-implement' };
+        }
+        let preImplementGuard = planTargetGuard({ ...task, revisionCount }, stripPrinciplesSection(task.planResponse), repoRoot, grepAllowedDirs, existsAtRef);
         if (preImplementGuard.revise) {
+          // A revise is NOT a finished draft (it used to return succeeded:true with no implementResponse, which reached review empty).
+          // Re-plan in the same attempt with the guard's feedback, then re-check the new plan before implement runs.
           task.revisionCount = preImplementGuard.revise.revisionCount;
           appendHistoryEvent(task, 'revise', preImplementGuard.revise.feedback);
-          return {
-            succeeded: true,
-            blocked: false,
-            revise: true,
-            reviseFeedback: preImplementGuard.revise.feedback,
-            blockedStage: 'pre-implement',
-          };
+          task._planCritiqueFeedback = [preImplementGuard.revise.feedback];
+          const rePlan = await runPlanPass(task, {
+            maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn, recordModelCall,
+          });
+          delete task._planCritiqueFeedback;
+          if (rePlan.needsClarification) return { succeeded: true, blocked: false, needsClarification: true };
+          if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
+          // revisionCount is now 1, so the guard blocks on a still-missing target instead of revising again.
+          const pathStage2 = runPlanPathStage(task, stripPrinciplesSection(task.planResponse), repoRoot);
+          if (pathStage2) {
+            appendHistoryEvent(task, 'blocked', pathStage2.reason);
+            return { succeeded: true, blocked: true, blockedReason: pathStage2.reason, blockedStage: 'pre-implement' };
+          }
+          preImplementGuard = planTargetGuard({ ...task, revisionCount: task.revisionCount }, stripPrinciplesSection(task.planResponse), repoRoot, grepAllowedDirs, existsAtRef);
+          if (preImplementGuard.revise) preImplementGuard = { blocked: true, reason: preImplementGuard.revise.feedback };
         }
         if (preImplementGuard.blocked) {
           appendHistoryEvent(task, 'blocked', preImplementGuard.reason);
@@ -2163,10 +2535,11 @@ async function runDraftPasses(task, attempt, {
               task._decomposeHint = critique.gaps.find((g) => g.startsWith('SCOPE_TOO_BIG'));
             }
             const rePlan = await runPlanPass(task, {
-              maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn,
+              maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn,
             });
             delete task._planCritiqueFeedback;
-            if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
+            if (rePlan.needsClarification) return { succeeded: true, blocked: false, needsClarification: true };
+          if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
           }
         } catch (e) {
           if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft (it resumes later) -- never degrade to 'skipped'
@@ -2188,7 +2561,7 @@ async function runDraftPasses(task, attempt, {
       // draftResearchBranch(). Same "the agentic pass already produced the final artifact,
       // skip the local plan/critique/revision loop" reasoning as the adhoc branch.
       if (task.domain === 'research' || isResearchDomainTask(task)) {
-        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt });
+        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, attempt });
       }
 
       // BOUNDARY: This is the plan→implement seam. DSPy's ChainOfThought achieves
@@ -2267,6 +2640,26 @@ async function runDraftPasses(task, attempt, {
       }
     }
     // TODO: strip mode -- remove bad citations and continue instead of rejecting.
+
+    // HUB0131 (1/2): brain_dump_sort drafts skip the critique model call entirely --
+    // plan + implement are enough for this source and the critique pass only burns a
+    // local-model turn. The audit log is best-effort: a log failure must NOT abort the
+    // pipeline. concludeDraft() runs first so the draft still lands a well-formed
+    // 'draft-done'/'needs-review' record (and task.status flips) exactly like the
+    // normal success path, then the sentinel below -- which still carries the
+    // succeeded/blocked contract keys main() keys on -- is returned.
+    if (resolveSourceName(task) === 'brain_dump_sort') {
+      try {
+        const { pipelineDir } = getConfig();
+        logPipelineEvent(pipelineDir, 'critique-skipped', {
+          taskId: task.id,
+          source: resolveSourceName(task),
+        });
+      } catch { /* best-effort -- an audit failure must not abort the pipeline */ }
+      appendHistoryEvent(task, 'critique-skipped', 'brain_dump_sort -- critique pass skipped by design (HUB0131)');
+      concludeDraft(task);
+      return { succeeded: true, blocked: false, skipped: true, reason: 'brain_dump_sort', issues: [] };
+    }
 
     await runCritiqueAndRevision(task, {
       maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, attempt, recordModelCall,
@@ -2410,7 +2803,17 @@ async function main() {
   try {
     result = await draftTask(task);
   } catch (e) {
-    result = { succeeded: false, reason: `draftTask threw: ${e && e.message ? e.message : e}` };
+    // Classify the throw into the closed pipeline-error taxonomy (src/pipeline-errors.js)
+    // so a transient local-model outage / rate limit (service-unavailable -> requeue) is
+    // distinguishable from a permanent invalid-request/conflict/not-found (fail). Additive
+    // fields only: local-worker.sh's existing succeeded/reason handling is unchanged.
+    const classified = fromLocalModelFailure(e, { service: 'local-model' });
+    result = {
+      succeeded: false,
+      reason: `draftTask threw: ${e && e.message ? e.message : e}`,
+      errorKind: classified.kind,
+      retryDecision: retryDecision(classified),
+    };
     process.stdout.write(JSON.stringify(result));
     return;
   }
@@ -2428,6 +2831,9 @@ async function main() {
   // bounded even when the apply loop (the other prune caller) is disabled.
   try { pruneWorkLogs(); } catch (_) { /* best-effort */ }
   process.stdout.write(JSON.stringify(result));
+  // Developer case (mode on only): runs after the result is saved and written. Never throws; does not write the task file or stdout.
+  // Developer-case turn (mode on only, see developer-case-lane-end.js). Runs after the result is written; the process waits for it. Never writes the task file or stdout.
+  try { await runPendingDeveloperTurn(task); } catch (_) { /* best-effort */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -2535,7 +2941,7 @@ function tryGroundingRefreshFallback(task) {
   }
 }
 
-module.exports = { skipPlanForNamedChange, applyNamedChangePlanSkip, reusePriorPlanForContinuation, isDeterministicChecklist, runPlanPass, draftTask, tryPreDispatchGate, selectDraftStrategy, resolveCallOpts, findUnverifiedEdit, extractCandidateSnippet, parseCandidateSplit, concludeDraft, draftDoneDetail, computeImplementBudget, computePlanNumPredict, planIsThin, bestPriorPlan, refreshCandidateFetchedFiles, isCandidateFulfillmentSource, RETRY_TEMPERATURE, SPLIT_TRUNCATION_MAX_RETRIES, localOllamaLockKey, callImplementModel, installStdoutEpipeGuard, tryGroundingRefreshFallback, attemptSeedReroll };
+module.exports = { skipPlanForNamedChange, applyNamedChangePlanSkip, reusePriorPlanForContinuation, isDeterministicChecklist, runPlanPass, runPlanPathStage, draftTask, tryPreDispatchGate, selectDraftStrategy, resolveCallOpts, findUnverifiedEdit, extractCandidateSnippet, parseCandidateSplit, concludeDraft, draftDoneDetail, computeImplementBudget, computePlanNumPredict, planIsThin, bestPriorPlan, refreshCandidateFetchedFiles, isCandidateFulfillmentSource, RETRY_TEMPERATURE, SPLIT_TRUNCATION_MAX_RETRIES, localOllamaLockKey, callImplementModel, installStdoutEpipeGuard, tryGroundingRefreshFallback, attemptSeedReroll, applyPlanAcceptanceCriteria };
 
 // 2026-09-17, pipeline hardening: process.stdout is an EventEmitter -- a write that hits a
 // broken pipe (the parent shell/Python reader already exited, e.g. because IT crashed on
@@ -2561,6 +2967,10 @@ function installStdoutEpipeGuard(label, stream = process.stdout) {
   // the test runner's own stdout-based TAP reporting the first time this was tried.
   stream.on('error', (err) => {
     if (err && err.code === 'EPIPE') {
+      // The result channel is broken: the reader already exited, so this run's result was
+      // lost. Surface that on stderr (the worker log) instead of exiting silently. Exit code
+      // stays 0 on purpose -- see the 2026-09-17 comment above.
+      try { process.stderr.write(`[${label}] stdout broken pipe (EPIPE): result not delivered, parent reader already exited\n`); } catch (_) { /* stderr may also be broken */ }
       process.exitCode = 0;
       return;
     }

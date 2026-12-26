@@ -9,9 +9,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import branch_redundancy as br  # noqa: E402
 import branch_verdicts as bv  # noqa: E402
 
 
@@ -143,6 +145,92 @@ class DeterministicChecks(unittest.TestCase):
         self.assertEqual(reasons, ["stale vs master: 60 commits behind"])
 
 
+class InertAdditions(unittest.TestCase):
+    """check_inert_additions (branch_redundancy.py) against real fixture branches. Python `def`/`class` only: the
+    contract filters the diff to *.py, so a JS function is never judged."""
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+
+    def branch_with(self, name, files):
+        self.fx.branch_from_master(name)
+        for fname, text in files.items():
+            self.fx.write(fname, text)
+        self.fx.commit("add")
+        self.fx.push(name)
+
+    def inert(self, branch):
+        git(["fetch", "origin", "--prune"], self.fx.work)
+        return br.check_inert_additions(run_git, self.fx.work, "master", branch)
+
+    def test_inert_only_branch_is_needs_work_naming_the_functions(self):
+        self.branch_with("agent/inert", {"helpers.py": "def helper_a():\n    return 1\n\n\ndef helper_b():\n    return 2\n"})
+        result = self.inert("agent/inert")
+        self.assertIsNotNone(result)
+        verdict, reasons = result
+        self.assertEqual(verdict, "needs-work")
+        self.assertIn("helper_a", " ".join(reasons))
+        self.assertIn("helper_b", " ".join(reasons))
+
+    def test_helper_added_and_called_from_existing_code_is_not_flagged(self):
+        self.branch_with("agent/used", {"lib.py": "def used_one():\n    return 1\n", "caller.py": "from lib import used_one\n\nprint(used_one())\n"})
+        self.assertIsNone(self.inert("agent/used"))
+
+    def test_a_decorated_route_handler_is_not_flagged(self):
+        # 2026-12-04: a Flask route handler is registered by its decorator and never called by name.
+        self.branch_with("agent/route", {"routes.py": "from flask import Blueprint\nbp = Blueprint('x', __name__)\n\n\n@bp.route('/x.json')\ndef x_json():\n    return {}\n"})
+        self.assertIsNone(self.inert("agent/route"))
+
+    def test_an_undecorated_uncalled_function_next_to_a_route_is_still_inert(self):
+        self.branch_with("agent/route2", {"routes2.py": "def lonely():\n    return 1\n"})
+        result = self.inert("agent/route2")
+        self.assertIsNotNone(result)
+        self.assertIn("lonely", " ".join(result[1]))
+
+    def test_helper_referenced_only_from_a_test_file_is_still_inert(self):
+        self.branch_with("agent/testonly", {"lib.py": "def only_tested():\n    return 1\n", "test_lib.py": "from lib import only_tested\n\n\ndef test_it():\n    only_tested()\n"})
+        result = self.inert("agent/testonly")
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "needs-work")
+        self.assertIn("only_tested", " ".join(result[1]))
+
+    def test_helper_referenced_only_in_all_is_still_inert(self):
+        self.branch_with("agent/exported", {"lib.py": "def helper_c():\n    return 1\n\n\n__all__ = [\"helper_c\"]\n"})
+        result = self.inert("agent/exported")
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "needs-work")
+        self.assertIn("helper_c", " ".join(result[1]))
+
+    def test_helper_listed_in_a_multiline_all_is_still_inert(self):
+        self.branch_with("agent/multiexport", {"lib.py": "def helper_d():\n    return 1\n\n\n__all__ = [\n    \"helper_d\",\n    \"other\",\n]\n"})
+        result = self.inert("agent/multiexport")
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "needs-work")
+        self.assertIn("helper_d", " ".join(result[1]))
+
+    def test_mixed_branch_is_not_flagged(self):
+        self.branch_with("agent/mixed", {"lib.py": "def used_one():\n    return 1\n\n\ndef unused_two():\n    return 2\n", "caller.py": "from lib import used_one\n\nused_one()\n"})
+        self.assertIsNone(self.inert("agent/mixed"))
+
+    def test_branch_adding_no_functions_is_not_flagged(self):
+        self.branch_with("agent/consts", {"config.py": "LIMIT = 5\nNAME = \"x\"\n", "notes.txt": "just text\n"})
+        self.assertIsNone(self.inert("agent/consts"))
+
+    def test_python_def_alongside_js_function_judges_only_the_python_def(self):
+        # Open decision: the contract is .py-only, so the JS function is never detected. See report.
+        self.branch_with("agent/pyjs", {"helpers.py": "def py_helper():\n    return 1\n", "widget.js": "function js_helper() {\n  return 1;\n}\n"})
+        result = self.inert("agent/pyjs")
+        self.assertIsNotNone(result)
+        text = " ".join(result[1])
+        self.assertIn("py_helper", text)
+        self.assertNotIn("js_helper", text)
+
+    def test_js_only_addition_is_not_judged(self):
+        self.branch_with("agent/jsonly", {"widget.js": "function js_helper() {\n  return 1;\n}\n"})
+        self.assertIsNone(self.inert("agent/jsonly"))
+
+
 class StoreAndStaleness(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -220,8 +308,24 @@ class StoreAndStaleness(unittest.TestCase):
 
     def test_store_is_pruned_to_recent_shas(self):
         for i in range(bv._KEEP_SHAS + 3):
-            bv.record_verdict(self.q, "agent/x", f"sha{i}", "needs-work", [], "manual")
+            bv.record_verdict(self.q, "agent/x", f"sha{i}", "discard", [], "deterministic")
         self.assertEqual(len(bv.load_verdicts(self.q)["agent/x"]), bv._KEEP_SHAS)
+
+    def test_human_hold_on_oldest_head_survives_pruning(self):
+        bv.record_verdict(self.q, "agent/h", "old", "hold", ["waiting on hub"], "chat")
+        for i in range(bv._KEEP_SHAS + 3):
+            bv.record_verdict(self.q, "agent/h", f"sha{i}", "discard", [], "deterministic")
+        store = bv.load_verdicts(self.q)["agent/h"]
+        self.assertEqual(store["old"]["verdict"], "hold")
+        self.assertEqual(store["old"]["source"], "chat")
+        self.assertEqual(sum(1 for r in store.values() if r["source"] == "deterministic"), bv._KEEP_SHAS)
+
+    def test_deterministic_records_still_pruned_past_cap(self):
+        for i in range(bv._KEEP_SHAS + 3):
+            bv.record_verdict(self.q, "agent/d", f"sha{i}", "discard", [], "deterministic")
+        store = bv.load_verdicts(self.q)["agent/d"]
+        self.assertEqual(len(store), bv._KEEP_SHAS)
+        self.assertNotIn("sha0", store)
 
     def test_corrupt_store_reads_as_empty(self):
         (self.q / bv.STORE_NAME).write_text("{not json")
@@ -252,6 +356,53 @@ class TaskLog(unittest.TestCase):
 
     def test_no_owning_task_is_a_silent_noop(self):
         self.assertEqual(bv.write_task_log(self.q, "ghost", None, "agent/ghost", "merge", [], "manual"), 0)
+
+    def test_failed_list_collects_task_ids_on_OSError(self):
+        """When writing a task file raises OSError, the task id is appended to the failed list."""
+        (self.q / "done" / "t1.json").write_text(json.dumps({"id": "t1", "history": []}))
+        failed = []
+        with mock.patch("branch_verdict_log._atomic_write_json", side_effect=OSError("disk full")):
+            n = bv.write_task_log(self.q, "t1", None, "agent/t1", "needs-work", ["conflicts"], "chat", "s", failed=failed)
+        # The write should have failed, so n=0 and failed should contain "t1"
+        self.assertEqual(n, 0)
+        self.assertEqual(failed, ["t1"])
+
+    def test_failed_list_collects_task_ids_on_ValueError(self):
+        """When parsing a corrupt task file raises ValueError, the task id is appended to the failed list."""
+        # Write corrupt JSON
+        (self.q / "done" / "t1.json").write_text("{not json")
+        failed = []
+        n = bv.write_task_log(self.q, "t1", None, "agent/t1", "needs-work", ["conflicts"], "chat", "s", failed=failed)
+        # The parse should have failed, so n=0 and failed should contain "t1"
+        self.assertEqual(n, 0)
+        self.assertEqual(failed, ["t1"])
+
+    def test_failed_list_is_not_populated_when_no_error(self):
+        """When write succeeds, failed list remains empty."""
+        (self.q / "done" / "t1.json").write_text(json.dumps({"id": "t1", "history": []}))
+        failed = []
+        n = bv.write_task_log(self.q, "t1", None, "agent/t1", "merge", ["ok"], "manual", "s", failed=failed)
+        self.assertEqual(n, 1)
+        self.assertEqual(failed, [])
+
+    def test_failed_list_none_means_no_collection(self):
+        """When failed is None (default), failures are logged but not collected."""
+        (self.q / "done" / "t1.json").write_text("{not json")
+        # Should not raise, just log a warning
+        n = bv.write_task_log(self.q, "t1", None, "agent/t1", "needs-work", ["conflicts"], "chat", "s")
+        self.assertEqual(n, 0)
+
+    def test_duplicate_history_events_are_not_deduplicated(self):
+        """Current behavior: write_task_log does NOT deduplicate history events.
+        Each call appends a new history entry, even if the last event matches.
+        (The 'seen' set in the implementation deduplicates TASK IDS, not history events.)"""
+        (self.q / "done" / "t1.json").write_text(json.dumps({"id": "t1", "history": []}))
+        bv.write_task_log(self.q, "t1", None, "agent/t1", "discard", ["dup reason"], "deterministic", "s")
+        bv.write_task_log(self.q, "t1", None, "agent/t1", "discard", ["dup reason"], "deterministic", "s2")
+        history = json.loads((self.q / "done" / "t1.json").read_text())["history"]
+        # Both calls should have appended, even though the event is the same
+        self.assertEqual(len(history), 2)
+        self.assertEqual(history[0]["detail"], history[1]["detail"])
 
 
 class PriorVerdictOnTask(unittest.TestCase):
@@ -476,6 +627,89 @@ class Enrich(unittest.TestCase):
         bv.enrich_branches_with_verdicts(fx.queue, fx.work, b, run_git)
         self.assertEqual((b[0]["verdict"], b[0]["source"]), ("merge", "manual"))
 
+    def _far_behind(self, conflict=False):
+        fx = self.fx
+        fx.branch_from_master("agent/far")
+        fx.write("shared.txt" if conflict else "far.txt", "branch side\n")
+        fx.commit("far")
+        fx.push("agent/far")
+        if conflict:
+            fx.write("shared.txt", "master side\n")
+            fx.commit("master moved")
+            git(["push", "origin", "master"], fx.work)
+        git(["fetch", "origin", "--prune"], fx.work)
+        (fx.queue / "done").mkdir()
+        (fx.queue / "done" / "far.json").write_text(json.dumps({"id": "far"}))
+
+    def _scan_far(self, behind, runner=run_git):
+        """One scan of agent/far; returns (row, marker as Reasons.of sees it)."""
+        import branch_reverify
+        seen, real = [], branch_reverify.annotate_reverify
+        def spy(branches, *a, **k):
+            seen.append(branches[0].get("reverify"))
+            return real(branches, *a, **k)
+        row = {"branch": "agent/far", "taskId": "far", "mainBranch": "master", "behind": behind}
+        with mock.patch.object(branch_reverify, "annotate_reverify", spy):
+            bv.enrich_branches_with_verdicts(self.fx.queue, self.fx.work, [row], runner)
+        return row, seen[0]
+
+    def _far_files(self):
+        return {str(p): p.read_bytes() for p in sorted(self.fx.queue.rglob("*")) if p.is_file() and p.suffix != ".lock"}
+
+    def test_age_alone_is_not_needs_work_and_sets_the_marker(self):
+        self._far_behind()
+        row, marker = self._scan_far(60)
+        self.assertIsNone(row["verdict"])
+        self.assertEqual(marker, bv.REVERIFY_BEHIND_TEXT)
+        self.assertIsNone(self._scan_far(50)[1])
+
+    def test_an_old_age_only_verdict_is_cleared_and_later_scans_write_nothing(self):
+        self._far_behind()
+        bv.record_verdict(self.fx.queue, "agent/far", self.fx.sha("agent/far"), "needs-work", ["stale vs master: 60 commits behind"], "deterministic")
+        self.assertIsNone(self._scan_far(60)[0]["verdict"])
+        before = self._far_files()
+        self._scan_far(61)
+        self.assertEqual(self._far_files(), before)
+
+    def test_a_conflict_past_the_limit_is_the_only_reason_and_is_recorded_once(self):
+        self._far_behind(conflict=True)
+        row, marker = self._scan_far(60)
+        self.assertEqual((row["verdict"], row["reasons"]), ("needs-work", ["conflicts with master on: shared.txt"]))
+        self.assertIsNone(marker)
+        before = self._far_files()
+        self._scan_far(61)
+        self.assertEqual(self._far_files(), before)
+
+    def test_a_merge_test_that_cannot_run_is_said_past_the_limit_only(self):
+        self._far_behind()
+        def broken(args, cwd):
+            if args[:1] == ["merge-tree"]:
+                raise RuntimeError("fatal: cannot read tree")
+            return run_git(args, cwd)
+        self.assertIsNone(self._scan_far(10, broken)[0]["verdict"])
+        row, marker = self._scan_far(60, broken)
+        self.assertEqual((row["verdict"], row["reasons"]), ("needs-work", ["merge test with master could not run"]))
+        self.assertIsNone(marker)
+
+    def test_a_clean_branch_past_the_limit_lands_in_needs_reverify_and_is_not_merge_ready(self):
+        self._far_behind()
+        row, _ = self._scan_far(60)
+        self.assertIsNone(row["verdict"])  # no worker merge verdict on this SHA: not merge-ready, not Ready to merge
+        self.assertEqual(row["reverify"]["reasons"], [bv.REVERIFY_BEHIND_TEXT])
+        self.assertNotIn("needs-work", json.dumps(bv.load_verdicts(self.fx.queue)))
+
+    def test_under_the_limit_a_clean_branch_carries_no_reverify(self):
+        self._far_behind()
+        row, _ = self._scan_far(50)
+        self.assertIsNone(row["verdict"])
+        self.assertNotIn("reverify", row)
+
+    def test_reasons_that_differ_only_in_a_count_compare_equal(self):
+        n = bv.normalize_reasons
+        self.assertEqual(n(["stale vs master: 152 commits behind"]), n(["stale vs master: 1 commit behind"]))
+        self.assertEqual(n(["verified 5 h ago, 3 commits behind master"]), n(["verified 9 days ago, 80 commits behind master"]))
+        self.assertNotEqual(n(["conflicts with master on: a.js"]), n(["conflicts with master on: b.js"]))
+
     def test_new_commit_makes_the_old_verdict_stale(self):
         fx = self.fx
         fx.branch_from_master("agent/unique")
@@ -496,5 +730,110 @@ class Enrich(unittest.TestCase):
         self.assertEqual(b[0]["reasons"], ["verdict is for an older commit"])
 
 
+class EnrichWithFailures(unittest.TestCase):
+    """Tests for enrich_branches_with_verdicts failure handling: failed list collection and warning logging."""
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+
+    def test_enrich_logs_warning_when_task_log_write_fails(self):
+        """When write_task_log fails (e.g., corrupt task file), enrich_branches_with_verdicts logs a warning with failed ids."""
+        fx = self.fx
+        # Create a redundant branch (will be marked discard)
+        fx.branch_from_master("agent/dup")
+        fx.write("f.txt", "f\n")
+        fx.commit("f")
+        fx.push("agent/dup")
+        git(["cherry-pick", "origin/agent/dup"], fx.work)
+        git(["commit", "--amend", "-m", "by hand"], fx.work)
+        git(["push", "origin", "master"], fx.work)
+        git(["fetch", "origin", "--prune"], fx.work)
+        (fx.queue / "done").mkdir()
+        # Write a corrupt task file to trigger ValueError
+        (fx.queue / "done" / "dup.json").write_text("{not json")
+        branches = [{"branch": "agent/dup", "taskId": "dup", "mainBranch": "master", "behind": 1}]
+        # Capture warnings
+        with mock.patch("branch_verdicts.logger") as mock_logger:
+            bv.enrich_branches_with_verdicts(fx.queue, fx.work, branches, run_git)
+            # Check that a warning was logged with "failed ids"
+            warnings = [call for call in mock_logger.warning.call_args_list if "failed ids" in str(call)]
+            self.assertTrue(len(warnings) > 0, "Expected a warning with 'failed ids'")
+            self.assertIn("dup", str(warnings[0]))  # The failed task id should be in the warning
+
+    def test_enrich_continues_after_task_log_failure(self):
+        """When one task log write fails, enrich_branches_with_verdicts continues processing other branches."""
+        fx = self.fx
+        fx.branch_from_master("agent/fail")
+        fx.write("f.txt", "f\n")
+        fx.commit("f")
+        fx.push("agent/fail")
+        fx.branch_from_master("agent/ok")
+        fx.write("o.txt", "o\n")
+        fx.commit("o")
+        fx.push("agent/ok")
+        git(["fetch", "origin", "--prune"], fx.work)
+        (fx.queue / "done").mkdir()
+        # Write a corrupt task file for the first branch
+        (fx.queue / "done" / "fail.json").write_text("{not json")
+        # Write a valid task file for the second branch
+        (fx.queue / "done" / "ok.json").write_text(json.dumps({"id": "ok"}))
+        branches = [
+            {"branch": "agent/fail", "taskId": "fail", "mainBranch": "master", "behind": 1},
+            {"branch": "agent/ok", "taskId": "ok", "mainBranch": "master", "behind": 1},
+        ]
+        # Should not raise an exception
+        bv.enrich_branches_with_verdicts(fx.queue, fx.work, branches, run_git)
+        # The second branch should be processed (may or may not have a verdict depending on redundancy)
+        # The key assertion is that the function completes without crashing
+        self.assertIn("branch", branches[1])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- _check_redundant_snapshot: deletions count as unique work ---
+import branch_verdicts as _rs_bv
+
+_RS_MAIN = "main"
+_RS_BRANCH = "agent/triage-rescued-1"
+
+
+def _rs_fake_git(branch_diff, rolling_diff):
+    routes = {
+        ("rev-parse", "--verify", "--quiet", f"origin/{_rs_bv.ROLLING_BRANCH}"): "sha\n",
+        ("diff", "--unified=0", f"origin/{_RS_MAIN}...origin/{_RS_BRANCH}"): branch_diff,
+        ("diff", "--unified=0", f"origin/{_RS_MAIN}...origin/{_rs_bv.ROLLING_BRANCH}"): rolling_diff,
+    }
+
+    def run_git(args, cwd):
+        value = routes.get(tuple(args))
+        if value is None:
+            raise RuntimeError(f"unexpected git call: {args}")
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    return run_git
+
+
+def _rs_check(branch_diff, rolling_diff):
+    return _rs_bv._check_redundant_snapshot(_rs_fake_git(branch_diff, rolling_diff), ".", _RS_MAIN, _RS_BRANCH)
+
+
+def test_redundant_snapshot_deletion_only_branch_not_discarded():
+    assert _rs_check("-old line\n", "+new line\n") is None
+
+
+def test_redundant_snapshot_added_and_removed_subset_discarded():
+    verdict = _rs_check("+a\n-b\n", "+a\n-b\n+c\n")
+    assert verdict is not None and verdict[0] == "discard"
+
+
+def test_redundant_snapshot_extra_deletion_not_discarded():
+    assert _rs_check("+a\n-x\n", "+a\n") is None
+
+
+def test_redundant_snapshot_git_failure_returns_none():
+    assert _rs_check(RuntimeError("boom"), "+a\n") is None

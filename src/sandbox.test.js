@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for sandbox.js -- bwrap-backed filesystem containment for adhoc-agentic-
 // draft.js's real Bash-capable Claude CLI call. See that file's own header for the
@@ -12,7 +13,14 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { wrapWithSandbox, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds } = require('./sandbox.js');
+const { wrapWithSandbox, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, sandboxUserFiles } = require('./sandbox.js');
+
+// Every buildBwrapArgs call in this file writes the sandbox user files into a temp folder,
+// never into the real ~/.local/state/agent-manager/sandbox-user.
+const sharedUserDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-user-'));
+function buildArgs(opts) {
+  return buildBwrapArgs({ userFilesDir: sharedUserDir, ...opts });
+}
 
 function withPath(pathValue, fn) {
   const prior = process.env.PATH;
@@ -33,7 +41,7 @@ test('buildBwrapArgs binds read-only paths before writable paths, in the given o
   fs.mkdirSync(ro);
   fs.mkdirSync(rw);
 
-  const args = buildBwrapArgs({ workDir: rw, readOnlyBinds: [ro], writableBinds: [rw] });
+  const args = buildArgs({ workDir: rw, readOnlyBinds: [ro], writableBinds: [rw] });
 
   const roIndex = args.indexOf('--ro-bind');
   const rwIndex = args.indexOf('--bind');
@@ -45,9 +53,10 @@ test('buildBwrapArgs binds read-only paths before writable paths, in the given o
 
 test('buildBwrapArgs silently skips a bind path that does not exist on disk', () => {
   const missing = '/this/path/definitely/does/not/exist/on/this/host';
-  const args = buildBwrapArgs({ workDir: os.tmpdir(), readOnlyBinds: [missing], writableBinds: [] });
+  const args = buildArgs({ workDir: os.tmpdir(), readOnlyBinds: [missing], writableBinds: [] });
   assert.equal(args.includes(missing), false);
-  assert.equal(args.includes('--ro-bind'), false);
+  assert.equal(args.includes('--ro-bind'), true); // only the /etc/passwd bind remains
+  assert.equal(args.includes('/etc/passwd'), true);
 });
 
 test('buildBwrapArgs mounts a linked-worktree .git: main .git as --ro-bind before worktree gitdir as --bind', () => {
@@ -60,7 +69,7 @@ test('buildBwrapArgs mounts a linked-worktree .git: main .git as --ro-bind befor
   fs.mkdirSync(workDir, { recursive: true });
   fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${worktreeGitdir}\n`);
 
-  const args = buildBwrapArgs({ workDir });
+  const args = buildArgs({ workDir });
 
   const roIdx = args.indexOf('--ro-bind');
   const bindIdx = args.indexOf('--bind');
@@ -78,12 +87,12 @@ test('buildBwrapArgs skips the worktree gitdir --bind when the gitdir path does 
   const missingGitdir = path.join(base, 'nowhere', '.git', 'worktrees', 'ghost');
   fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${missingGitdir}\n`);
 
-  const args = buildBwrapArgs({ workDir });
+  const args = buildArgs({ workDir });
   assert.equal(args.includes(missingGitdir), false);
 });
 
 test('buildBwrapArgs clears the environment before setting explicit env entries -- no inherited secrets', () => {
-  const args = buildBwrapArgs({ workDir: os.tmpdir(), env: { FOO: 'bar' } });
+  const args = buildArgs({ workDir: os.tmpdir(), env: { FOO: 'bar' } });
   const clearIndex = args.indexOf('--clearenv');
   const fooIndex = args.indexOf('FOO');
   assert.ok(clearIndex !== -1, '--clearenv must be present');
@@ -93,7 +102,7 @@ test('buildBwrapArgs clears the environment before setting explicit env entries 
 });
 
 test('buildBwrapArgs omits an env entry whose value is null/undefined', () => {
-  const args = buildBwrapArgs({ workDir: os.tmpdir(), env: { FOO: null, BAR: undefined, BAZ: 'x' } });
+  const args = buildArgs({ workDir: os.tmpdir(), env: { FOO: null, BAR: undefined, BAZ: 'x' } });
   assert.equal(args.includes('FOO'), false);
   assert.equal(args.includes('BAR'), false);
   assert.ok(args.includes('BAZ'));
@@ -133,7 +142,7 @@ test('buildBwrapArgs emits --ro-bind <main .git> before --bind <worktree gitdir>
   fs.mkdirSync(workDir);
   fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${worktreeGitDir}\n`);
 
-  const args = buildBwrapArgs({ workDir });
+  const args = buildArgs({ workDir });
   const roIndex = args.indexOf('--ro-bind', 0);
   const rwIndex = args.indexOf('--bind');
   assert.ok(roIndex !== -1 && rwIndex !== -1, 'both bind flags must be present');
@@ -147,16 +156,77 @@ test('buildBwrapArgs emits --ro-bind <main .git> before --bind <worktree gitdir>
   const workDir2 = path.join(root, 'wt-missing');
   fs.mkdirSync(workDir2);
   fs.writeFileSync(path.join(workDir2, '.git'), `gitdir: ${missingDir}/worktrees/ghost\n`);
-  const args2 = buildBwrapArgs({ workDir: workDir2 });
-  assert.equal(args2.includes('--ro-bind'), false);
+  const args2 = buildArgs({ workDir: workDir2 });
   assert.equal(args2.includes('--bind'), false);
+  assert.equal(args2.includes(path.join(missingDir, 'worktrees', 'ghost')), false);
 });
 
 test('wrapWithSandbox reports available:false when bwrap is not on PATH', () => {
   withPath('/nonexistent-bin-dir-for-testing', () => {
-    const result = wrapWithSandbox('echo', ['hi'], { workDir: os.tmpdir() });
+    const result = wrapWithSandbox('echo', ['hi'], { workDir: os.tmpdir(), userFilesDir: sharedUserDir });
     assert.deepEqual(result, { available: false });
   });
+});
+
+test('buildBwrapArgs adds the /etc passwd and group binds after every read-only and writable bind', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-etc-order-'));
+  const ro = path.join(dir, 'ro');
+  const rw = path.join(dir, 'rw');
+  const userDir = path.join(dir, 'user');
+  fs.mkdirSync(ro);
+  fs.mkdirSync(rw);
+
+  const args = buildBwrapArgs({ workDir: rw, readOnlyBinds: [ro], writableBinds: [rw], userFilesDir: userDir });
+
+  const passwdIdx = args.indexOf('/etc/passwd');
+  const groupIdx = args.indexOf('/etc/group');
+  assert.ok(passwdIdx !== -1 && groupIdx !== -1, 'both /etc binds must be present');
+  assert.deepEqual(args.slice(passwdIdx - 2, passwdIdx + 1), ['--ro-bind', path.join(userDir, 'passwd'), '/etc/passwd']);
+  assert.deepEqual(args.slice(groupIdx - 2, groupIdx + 1), ['--ro-bind', path.join(userDir, 'group'), '/etc/group']);
+  assert.ok(args.lastIndexOf('--bind') < passwdIdx, 'the writable bind must come before the /etc binds');
+  assert.ok(args.indexOf(ro) < passwdIdx, 'the read-only bind must come before the /etc binds');
+});
+
+test('sandboxUserFiles writes one line to passwd and one to group, with this process uid and gid', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-files-'));
+  const files = sandboxUserFiles(dir);
+  const uid = process.getuid();
+  const gid = process.getgid();
+  assert.equal(fs.readFileSync(files.passwd, 'utf8'), `sandbox:x:${uid}:${gid}:sandbox:/tmp/sandbox-home:/bin/sh\n`);
+  assert.equal(fs.readFileSync(files.group, 'utf8'), `sandbox:x:${gid}:\n`);
+});
+
+test('sandboxUserFiles does not rewrite a file whose content is already correct', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-norewrite-'));
+  const files = sandboxUserFiles(dir);
+  const before = fs.statSync(files.passwd);
+  sandboxUserFiles(dir);
+  const after = fs.statSync(files.passwd);
+  assert.equal(after.ino, before.ino, 'an unchanged file must not be replaced');
+  assert.equal(after.mtimeMs, before.mtimeMs, 'an unchanged file must not be rewritten');
+});
+
+test('buildBwrapArgs with a folder that cannot be written gives no /etc binds, does not throw, and writes one stderr line', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-unwritable-'));
+  const blocker = path.join(base, 'a-regular-file');
+  fs.writeFileSync(blocker, 'not a folder\n');
+  const captured = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => {
+    captured.push(String(chunk));
+    return true;
+  };
+  let args;
+  try {
+    args = buildBwrapArgs({ workDir: os.tmpdir(), userFilesDir: path.join(blocker, 'sub') });
+  } finally {
+    process.stderr.write = realWrite;
+  }
+  assert.equal(args.includes('/etc/passwd'), false);
+  assert.equal(args.includes('/etc/group'), false);
+  assert.equal(captured.length, 1, 'exactly one stderr write');
+  assert.match(captured[0], /^sandbox: could not write the sandbox user files/);
+  assert.ok(captured[0].endsWith('\n'), 'the stderr message is one line');
 });
 
 // The remaining tests need a real bwrap on this host -- skipped (not failed) elsewhere,
@@ -173,6 +243,7 @@ test('wrapWithSandbox returns a real bwrap invocation that actually runs the wra
   const result = wrapWithSandbox('cat', [path.join(dir, 'visible.txt')], {
     workDir: dir,
     readOnlyBinds: ['/usr', '/bin', '/lib', '/lib64', dir],
+    userFilesDir: sharedUserDir,
   });
 
   assert.equal(result.available, true);
@@ -189,7 +260,27 @@ test('wrapWithSandbox actually contains the filesystem -- a real, unbound file i
   const result = wrapWithSandbox('cat', [path.join(secretDir, 'credentials.json')], {
     workDir: boundDir,
     readOnlyBinds: ['/usr', '/bin', '/lib', '/lib64', boundDir],
+    userFilesDir: sharedUserDir,
   });
 
   assert.throws(() => execFileSync(result.command, result.args, { encoding: 'utf8', stdio: 'pipe' }));
+});
+
+test('inside a real sandbox, os.userInfo() answers with the sandbox home and /etc/passwd has one line', { skip: !hasBwrap && 'bwrap not installed on this host' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-userinfo-'));
+  const nodePrefix = path.dirname(path.dirname(process.execPath));
+  const code = `const os = require('os'); const fs = require('fs');
+console.log(os.userInfo().homedir);
+console.log(fs.readFileSync('/etc/passwd', 'utf8').split(String.fromCharCode(10)).filter(Boolean).length);`;
+
+  const result = wrapWithSandbox(process.execPath, ['-e', code], {
+    workDir: dir,
+    readOnlyBinds: ['/usr', '/bin', '/lib', '/lib64', nodePrefix],
+    writableBinds: [dir],
+    userFilesDir: dir,
+  });
+
+  assert.equal(result.available, true);
+  const output = execFileSync(result.command, result.args, { encoding: 'utf8' });
+  assert.equal(output, '/tmp/sandbox-home\n1\n');
 });

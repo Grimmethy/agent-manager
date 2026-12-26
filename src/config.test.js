@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for config.js's resolveGraphPath() -- the fix for a real mismatch confirmed
 // live 2026-08-16: the dashboard's own "Build Graph" button writes to

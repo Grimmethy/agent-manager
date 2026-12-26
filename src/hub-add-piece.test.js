@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/hub-add-piece.js (2026-10-31): a follow-up piece attached to an already-coordinating hub, so the hub's checklist (and readyToMerge)
 // waits for it. Real files in temp pipelines; the clock and the wait are injected. Run: node --test src/hub-add-piece.test.js

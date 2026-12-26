@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for the stacked hub child + empty diff guard in apply-task.js.
 // When a stacked hub child task produces an empty diff (no code change landed),
@@ -155,4 +156,37 @@ test('brain-dump entry is NOT closed when a stacked child is held for clarificat
   assert.equal(entries[0].resolvedNote, undefined, 'no resolvedNote set (closeOriginatingBrainDumpEntry was NOT called)');
 
   fs.rmSync(scratchDir, { recursive: true, force: true });
+});
+
+// 2026-12-06: a review-BLOCKED premium fix (adhocResolution 'needs-human-decision') was applied as
+// 'adhoc agentic draft produced no diff' and moved to done/ ten seconds after the block.
+test('a non-stacked adhoc draft with empty diff and needs-human-decision is not done', () => {
+  const gitRunner = createFakeGitRunner();
+  const task = baseTask({ domain: 'adhoc', source: 'manual', rawDiff: '', adhocResolution: 'needs-human-decision' });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, false, 'an unbuilt draft must not succeed');
+  assert.ok(result.status === 'needs-clarification' || result.status === 'blocked', `held, got ${result.status}`);
+});
+
+test('an adhoc record whose newest review verdict is blocked is never applied', () => {
+  const gitRunner = createFakeGitRunner();
+  const task = baseTask({
+    domain: 'adhoc', source: 'manual', rawDiff: 'diff --git a/foo.js b/foo.js\n', adhocResolution: 'implemented',
+    history: [{ stage: 'approved' }, { stage: 'requeued' }, { stage: 'blocked', detail: 'the draft edits a file that does not exist' }],
+  });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, false);
+  assert.equal(result.status, 'blocked');
+  assert.match(result.reason, /review blocked/);
+  assert.match(result.reason, /does not exist/);
+});
+
+test('an adhoc record approved after an earlier block is applied as usual (the guard reads the newest verdict)', () => {
+  const gitRunner = createFakeGitRunner();
+  const task = baseTask({
+    domain: 'adhoc', source: 'manual', rawDiff: '', adhocResolution: 'no-changes-needed',
+    history: [{ stage: 'blocked', detail: 'old' }, { stage: 'requeued' }, { stage: 'approved' }],
+  });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, true, 'no-changes-needed after a fresh approval is a genuine noop');
 });

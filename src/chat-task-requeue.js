@@ -29,6 +29,9 @@ const { classifyRequeue } = require('./requeue-attribution.js');
 const { recordBranchRemoval } = require('./branch-removal-ledger.js');
 const { liveSiblingsOnBranch } = require('./lib/shared-branch.js');
 const { findTaskAnywhere } = require('./task-anywhere.js');
+const { isReviewRejection } = require('./lib/reject-retry-check.js');
+const { isLeafTask } = require('./lib/task-leaf.js');
+const { stampTaskShape, shapeBlocksDecompose } = require('./task-shape.js');
 
 function readJsonSafe(fullPath) {
   try {
@@ -109,14 +112,14 @@ async function classifyBestEffort(task, opts) {
   }
 }
 
-// Pure: the LAST `Files:` line of an answer replaces the FIRST `Files:` line of the task text (the one the guards read). Returns
+// Pure: the LAST `Files:` (or `CORRECTED Files:`) line of an answer/requeue feedback replaces the FIRST `Files:` line of the task text (the one the guards read). Returns
 // { rawText, replaced: { old, new } | null }. An answer with no `Files:` line, or a task with no earlier one, changes nothing.
 function replaceFilesLine(rawText, answer) {
   const text = String(rawText || '');
-  const answers = [...String(answer || '').matchAll(/^Files:[ \t]*(\S.*)$/gim)];
+  const answers = [...String(answer || '').matchAll(/^(?:CORRECTED )?Files:[ \t]*(\S.*)$/gim)];
   if (!answers.length) return { rawText: text, replaced: null };
   const next = answers[answers.length - 1][1].trim();
-  const earlier = /^Files:[ \t]*(\S.*)$/im.exec(text);
+  const earlier = /^(?:CORRECTED )?Files:[ \t]*(\S.*)$/im.exec(text);
   if (!earlier) return { rawText: text, replaced: null };
   const old = earlier[1].trim();
   if (old === next) return { rawText: text, replaced: null };
@@ -271,10 +274,30 @@ function repeatedBlockerMatch(task) {
   return best ? best[0] : null;
 }
 
+// Same cleaning and cap as python/dashboard/routes/task.py _clean_requeue_feedback: strip control characters, trim, cap at 2000 chars. null when nothing is left.
+const REQUEUE_FEEDBACK_MAX_CHARS = 2000;
+function cleanTypedFeedback(raw) {
+  if (typeof raw !== 'string') return null;
+  // eslint-disable-next-line no-control-regex
+  return raw.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, REQUEUE_FEEDBACK_MAX_CHARS) || null;
+}
+
+// True for a decompose record that review rejected and that is still worth splitting again: blocked/ or needs-clarification/, a review rejection, no diff drafted,
+// and not a confirmed-atomic leaf or one-file-fix shape.
+function isRejectedSplit(data, state) {
+  if (state !== 'blocked' && state !== 'needs-clarification') return false;
+  if (!data || data.adhocResolution !== 'decompose' || !isReviewRejection(data)) return false;
+  if (typeof data.rawDiff === 'string' && data.rawDiff.trim()) return false;
+  if (isLeafTask(data)) return false;
+  const probe = { ...data };
+  stampTaskShape(probe);
+  return !shapeBlocksDecompose(probe);
+}
+
 // Mirrors api_task_requeue, task.py:188-367 (state ∈ blocked/done/archived -> pending),
 // the most complex of the four -- repeated-blocker guard, superseded-branch abandonment,
 // and the exact fresh-record field allowlist, all ported.
-async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false } = {}) {
+async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false, feedback } = {}) {
   if (typeof taskId !== 'string' || !taskId.trim()) {
     return { ok: false, error: 'taskId is required' };
   }
@@ -284,6 +307,22 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   const found = state === 'archived' ? findArchived(pipelineDir, taskId) : findAt(pipelineDir, state, taskId);
   if (!found) return notFoundError(taskId, state === 'archived' ? 'done/_archived*' : state);
   const { path: srcPath, data } = found;
+
+  // 2026-12-03 (HUB1166-01 burned 5 retries on a stale `Files:` line): a human-supplied
+  // requeue feedback containing a `Files:` or `CORRECTED Files:` line REPLACES the task's
+  // earlier one so the plan gate reads the corrected path on the next attempt. The original
+  // stays in history; only the planning view is corrected.
+  if (feedback) {
+    const swapped = replaceFilesLine(data.promptContext.rawText || '', feedback);
+    if (swapped.replaced) {
+      data.promptContext.rawText = swapped.rawText;
+      data.history = data.history || [];
+      data.history.push({
+        stage: 'files-line-replaced', at: nowIso(),
+        detail: `Files line replaced by requeue feedback: "${swapped.replaced.old}" -> "${swapped.replaced.new}"`,
+      });
+    }
+  }
 
   if (state === 'blocked' && !force) {
     const repeat = repeatedBlockerMatch(data);
@@ -339,11 +378,13 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   const destPath = path.join(pipelineDir, 'queue', 'pending', `${taskId}.json`);
   if (fs.existsSync(destPath)) return collisionError(taskId, 'pending');
 
+  const typedFeedback = cleanTypedFeedback(feedback);
   const history = Array.isArray(data.history) ? [...data.history] : [];
   history.push({
     stage: 'requeued', at: nowIso(), note: `manually requeued from ${state}/ (via Chat)`,
     blockedReasonAtRequeue: data.blockedReason,
     priorRejectionFeedbackAtRequeue: data.priorRejectionFeedback,
+    ...(typedFeedback ? { requeueFeedback: typedFeedback } : {}),
   });
   const fresh = {
     id: data.id || taskId,
@@ -361,10 +402,31 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose']) {
     if (key in data) fresh[key] = data[key];
   }
-  for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt']) {
+  for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt', 'featureSlug']) {
     if (key in data) fresh[key] = data[key];
   }
 
+  // A rejected split (decompose verdict that review refused) is redone with the reviewers' reasons rather than built whole (lib/draft-context.js reads redoSplit).
+  // Only that shape gets the two fields; every other record keeps today's shape.
+  if (isRejectedSplit(data, state)) {
+    const reasons = [];
+    for (const r of [data.blockedReason, ...(Array.isArray(data.priorRejectionFeedback) ? data.priorRejectionFeedback : [])]) {
+      if (typeof r === 'string' && r && !reasons.includes(r)) reasons.push(r);
+    }
+    const typed = cleanTypedFeedback(feedback);
+    if (typed) reasons.push(typed);
+    if (reasons.length) {
+      fresh.redoSplit = true;
+      fresh.priorRejectionFeedback = reasons;
+    }
+  }
+
+  // An ordinary blocked task keeps typed feedback in priorRejectionFeedback (the earlier list plus the text), as the dashboard route does.
+  // A redoSplit record already holds the text once, from the reasons above.
+  if (typedFeedback && !fresh.redoSplit) {
+    const earlier = Array.isArray(data.priorRejectionFeedback) ? data.priorRejectionFeedback : [];
+    fresh.priorRejectionFeedback = [...earlier, typedFeedback];
+  }
   writeAndUnlink(destPath, fresh, srcPath);
   await classifyBestEffort(data, { reasonHint: `manually requeued from ${state}/ via Chat` });
   return { ok: true, id: taskId };

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for deterministicRecheck (see staleness-fastpath.js's own header for the
 // incident this fixes: a staleness_audit task for a scanner-originated finding burned all
