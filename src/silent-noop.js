@@ -20,9 +20,11 @@ function isSilentNoop(record) {
   if (record.adhocResolution === 'no-changes-needed') return false;
   if (record.branch || record.mergedAt) return false;
   if (typeof record.rawDiff === 'string' && record.rawDiff.trim() !== '') return false;
+  // A done record stamped by the built-elsewhere route (builtElsewhere.commit = a non-empty string) names the commit that built it: resolved.
+  if (record.builtElsewhere && typeof record.builtElsewhere === 'object' && typeof record.builtElsewhere.commit === 'string' && record.builtElsewhere.commit.trim() !== '') return false;
   // Only a noop that a DRAFT produced is silent: the draft named its resolution, or apply wrote its
   // 'no diff' / 'outcome=unclassified' row. A record marked done by hand through the dashboard's /done
-  // route carries neither and keeps releasing its dependents (no code is coming from it, by a person's word).
+  // route (or the builtElsewhere stamp, checked above) carries neither and keeps releasing its dependents (no code is coming from it, by a person's word, or the commit that built it is named).
   if (record.adhocResolution === 'implemented' || record.adhocResolution === 'needs-human-decision') return true;
   const history = Array.isArray(record.history) ? record.history : [];
   return history.some((h) => h && typeof h.detail === 'string' && /produced no diff|outcome=unclassified|nothing landed/.test(h.detail));
