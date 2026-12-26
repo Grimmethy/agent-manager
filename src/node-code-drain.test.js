@@ -124,12 +124,16 @@ test('in-flight draft waits even when every lane is idle', () => {
   });
 });
 
-test('idle and disabled lanes with no draft return ready', () => {
+test('idle lanes with no draft are restarted at the second heartbeat, then the node is ready', () => {
   withDir((dir) => {
     writeRecord(dir);
-    const f = fakes({ lanes: ['idle', 'disabled'], draft: false });
-    assert.strictEqual(drainStep({ pipelineDir: dir, env: {}, now: NOW, ...f }), 'ready');
-    assert.strictEqual(f.calls.clearPause, 0);
+    const f = fakes({ draft: false });
+    const restarts = [];
+    const run = (cmd, args) => { restarts.push(args[2]); return ''; };
+    const step = () => drainStep({ pipelineDir: dir, env: {}, now: NOW, ...f, lanes: () => [{ laneId: 'worker-a', status: 'idle' }], laneIds: () => ['worker-a'], run });
+    assert.strictEqual(step(), 'waiting');
+    assert.strictEqual(step(), 'ready');
+    assert.deepStrictEqual(restarts, ['am-node-pull.service', 'am-node-worker-a.service']);
   });
 });
 
@@ -533,7 +537,9 @@ test('a drain blocked only by a dead lane heartbeat becomes ready', () => {
     writeBeat(dir, 'worker-gone.json', { status: 'working', pid: 2 ** 22 + 777 });
     writeBeat(dir, 'worker-idle.json', { status: 'idle', pid: process.pid });
     const f = fakes({ draft: false });
-    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify }), 'ready');
+    const step = () => drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, laneIds: () => ['worker-gone', 'worker-idle'], run: () => '' });
+    assert.strictEqual(step(), 'waiting');
+    assert.strictEqual(step(), 'ready');
   });
 });
 
@@ -579,7 +585,9 @@ test('a lane whose pid was reused by a later process does not block the drain', 
     const proc = procTable({ 4242: { startMs: NOW - 30000 } });
     assert.deepStrictEqual(readLaneStatuses(dir, proc), ['disabled']);
     const f = fakes({ draft: false });
-    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc }), 'ready');
+    const step = () => drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc, laneIds: () => ['worker-reused'], run: () => '' });
+    assert.strictEqual(step(), 'waiting');
+    assert.strictEqual(step(), 'ready');
   });
 });
 
