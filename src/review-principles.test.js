@@ -326,6 +326,14 @@ test('an answered P-4 does not excuse another principle on the same diff', () =>
   assert.deepEqual(r.findings.map((f) => [f.principle, f.passed]), [['P-4', true], ['P-1', false]]);
 });
 
+test('P-9: a limit name assigned a quoted string with no digit passes; a number, call, digit string or next-line value is flagged', () => {
+  const p9 = (body) => runPrincipleReview({ task: cite('P-9'), repoRoot: dir, rawDiff: fileDiff('src/foo.js', body) }).findings.find((x) => x.principle === 'P-9');
+  assert.equal(p9("const TIMEOUT_FAILURE_KIND = 'timeout';").passed, true);
+  for (const body of ['const MAX_X = 5;', 'const TIMEOUT_MS = Number(env.X);', "const LIMIT_X = '30s';", "const TIMEOUT_NEXT =\n  'kind';"]) {
+    assert.equal(p9(body).passed, false, body);
+  }
+});
+
 test('P-1: a new poll loop still fails; a removed or context poll line does not', () => {
   const f = runPrincipleReview({ task: cite(), repoRoot: dir, rawDiff: fileDiff('src/foo.js', 'wh' + 'ile (true) { await sle' + 'ep(5); }') }).findings.find((x) => x.principle === 'P-1');
   assert.equal(f && f.passed, false);
