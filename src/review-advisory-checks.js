@@ -12,6 +12,8 @@ const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { analyzeMockSeams } = require('./review-mock-seam.js');
 const { isHubChildTask } = require('./review-executed-verification.js');
+const { inertAdditionBlock } = require('./review-inert-addition.js');
+const { parseDiffFiles } = require('./review-inert.js');
 
 // --- inert additions, as the voters see them (brain dump #1665) -------------------------------------------------------------------------------------
 // review-inert.js lists NEW functions/classes/files in the diff that nothing else references (not another added line, not code already on the base; a use only in
@@ -94,11 +96,27 @@ function summariseSkipPaths(r) {
   };
 }
 
-function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutcome, findInertFn }) {
+function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutcome, findInertFn, findCallers = (file) => require('./review-callers.js').findImporters(file, repoRoot) }) {
   // Inert additions (see formatInertAdditionsSection): a cheap diff + git-grep check, independent of the executed-verification switch.
   // AGENT_MANAGER_REVIEW_INERT_BLOCK: 'off' = advisory only (no history event change), 'shadow' (default) = append a 'would block (shadow):' line,
   // anything else (default on) = block the task before any vote is spent. Exempt when isHubChildTask (a later sibling may wire it), when the task
   // text says 'foundation only' / 'inert until' / 'no caller yet', or when the task is stacked (already covered by isHubChildTask).
+  // Caller-less gate (review-inert-addition.js): a non-hub adhoc build that adds a module with no importer is blocked. This runs before the
+  // AGENT_MANAGER_REVIEW_INERT_BLOCK mode is read, so the 'shadow' default does not downgrade it. AGENT_MANAGER_INERT_ADDITION_BLOCK=false turns it off.
+  if (process.env.AGENT_MANAGER_REVIEW_INERT_CHECK !== 'false'
+      && resolveSourceName(task) === 'adhoc'
+      && task.adhocResolution === 'implemented'
+      && typeof task.rawDiff === 'string' && task.rawDiff.trim()) {
+    const addedFiles = parseDiffFiles(task.rawDiff).filter((f) => f.isNew).map((f) => f.file);
+    const reason = inertAdditionBlock(task, { addedFiles, hubChild: isHubChildTask(task), findCallers, env: process.env });
+    if (reason) {
+      task.reviewProvider = 'deterministic-inert-addition';
+      task.blockedReason = reason;
+      recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+      appendHistoryEvent(task, 'blocked', `inert addition blocked: ${reason}`);
+      return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+    }
+  }
   const inertBlockMode = process.env.AGENT_MANAGER_REVIEW_INERT_BLOCK || 'shadow';
   if (process.env.AGENT_MANAGER_REVIEW_INERT_CHECK !== 'false'
       && resolveSourceName(task) === 'adhoc'
