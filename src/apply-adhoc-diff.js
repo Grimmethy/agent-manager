@@ -584,14 +584,8 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     const targetTitle = targetSub && targetSub.title ? targetSub.title : 'unknown';
     folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
   });
-  testsFoldedInto.forEach((targets, i) => {
-    const sub = subTasks[i];
-    if (!sub || !sub.title) return;
-    for (const t of Array.isArray(targets) ? targets : [targets]) {
-      const targetTitle = t && t.title ? t.title : 'unknown';
-      folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
-    }
-  });
+  // Tests-only folds are already in foldTargets (mergeTestsOnlyFolds), so the loop above records
+  // each one under its own title. Iterating testsFoldedInto here logged the kept code piece instead.
   queued.folds = folds;
 
   // Record dropped proposals (refused, verification-folded, tests-folded) in pipeline history.
