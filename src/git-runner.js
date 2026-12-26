@@ -410,7 +410,9 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
   }
   // Runs body(), then returns the checkout to the branch it started on (an agent/* start returns to mainBranch). Plain checkout only:
   // never --force, reset --hard, clean, stash or branch -D. A dirty tree is left exactly as it is and reported.
+  let checkoutStuckLine = null;
   function withReturnToStartBranch(body) {
+    checkoutStuckLine = null;
     const start = String(run(['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
     let result;
     let bodyError = null;
@@ -422,6 +424,8 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       if (dirty === '') {
         try { run(['checkout', target]); } catch (e) {
           console.error(`[git-runner] could not return to ${target} from ${start}: ${e.stderr ? e.stderr.toString() : e.message}`);
+          checkoutStuckLine = `checkout stuck on ${repoRoot}: ${start}`;
+          console.error(checkoutStuckLine);
         }
       } else if (dirty) {
         console.error(`[git-runner] uncommitted changes on ${start}`);
@@ -810,6 +814,8 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     pushMain: pushMainGated,
     // Test handle only: the private return-to-start-branch wrapper, so its missing-branch case can be exercised directly.
     _withReturnToStartBranch: withReturnToStartBranch,
+    // The 'checkout stuck on <repo>: <branch>' line from the last withReturnToStartBranch run, or null when it returned cleanly.
+    checkoutStuck: () => checkoutStuckLine,
   };
 }
 
