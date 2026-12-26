@@ -33,3 +33,20 @@ test('resolveCitedFile resolves a ../src/x.js citation to the repo file src/x.js
   const res = resolveCitedFile('/repo', '../src/x.js', { findFn: () => ['/repo/src/x.js'] });
   assert.deepEqual(res, { status: 'unique', relPath: 'src/x.js' });
 });
+
+test('PATH_RE captures a multi-level ../../ citation in full', () => {
+  assert.deepEqual(capture('see `../../src/x.js` now'), ['../../src/x.js']);
+});
+
+test('PATH_RE captures a ./ citation in full', () => {
+  assert.deepEqual(capture('see ./src/x.js for the gate'), ['./src/x.js']);
+});
+
+test('PATH_RE stops before a trailing :N line ref on a ../ citation', () => {
+  assert.deepEqual(feedbackFilePaths(['fix ../src/x.js:42 first']), ['../src/x.js']);
+});
+
+test('resolveCitedFile resolves a ../../src/x.js citation to the repo file src/x.js', () => {
+  const res = resolveCitedFile('/repo', '../../src/x.js', { findFn: () => ['/repo/src/x.js'] });
+  assert.deepEqual(res, { status: 'unique', relPath: 'src/x.js' });
+});
