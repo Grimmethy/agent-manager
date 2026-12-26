@@ -2762,6 +2762,8 @@ def _refresh_branch_list_in_background():
         _store_branch_list(_list_unmerged_branches_uncached(force_fetch=False))
     except (RuntimeError, subprocess.SubprocessError, OSError) as e:
         print(f"[branches] background refresh failed (non-fatal): {e}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 -- an unexpected error must be logged here, not left as an uncaught traceback on the refresh thread
+        print(f"[branches] background refresh failed (non-fatal): {type(e).__name__}: {e}", file=sys.stderr)
     finally:
         with _branch_cache_lock:
             _branch_fetch_state["refreshing"] = False
