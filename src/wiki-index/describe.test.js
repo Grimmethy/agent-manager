@@ -210,3 +210,29 @@ test('after the model is found unreachable by a batch, a later large file is not
   const out = await describeFiles(list('a.js', 'b.js', 'big.js'), {}, { repoRoot: dir, env, call: model.call });
   assert.deepStrictEqual([model.batches.length, model.asked.length, out.missing.length], [1, 0, 3]);
 });
+
+test('a batch that fails with a tagged stream, connection or timeout error is asked one call per file; a file that fails again is failed', async (t) => {
+  const { OLLAMA_ERROR_CODES } = require('../ollama-http.js');
+  const lc = require('../local-client.js');
+  const real = lc.call;
+  t.after(() => { lc.call = real; });
+  for (const code of [OLLAMA_ERROR_CODES.STREAM_ERROR, OLLAMA_ERROR_CODES.CONNECTION_ERROR, OLLAMA_ERROR_CODES.TIMEOUT]) {
+    const dir = world(t, { 'a.js': 'a', 'b.js': 'b', 'c.js': 'c' });
+    const singles = [];
+    const batches = [];
+    lc.call = async (opts) => {
+      if (/one JSON object per line/.test(opts.prompt)) { batches.push(opts); throw Object.assign(new Error('batch failed'), { code }); }
+      singles.push(opts);
+      if (opts.prompt.includes('File: b.js')) throw new Error('boom');
+      return { response: `Single ${singles.length}.` };
+    };
+    const out = await describeFiles(list('a.js', 'b.js', 'c.js'), {}, { repoRoot: dir, env: { AGENT_MANAGER_PIPELINE_DIR: dir } });
+    assert.strictEqual(batches.length, 1, code);
+    assert.strictEqual(singles.length, 3, `${code}: one single call per file`);
+    assert.strictEqual(out.lines['a.js'].line, 'Single 1.', code);
+    assert.strictEqual(out.lines['c.js'].line, 'Single 3.', code);
+    const failed = out.missing.filter((m) => m.status === 'failed');
+    assert.deepStrictEqual(failed.map((m) => m.path), ['b.js'], code);
+    assert.match(failed[0].reason, /boom/);
+  }
+});

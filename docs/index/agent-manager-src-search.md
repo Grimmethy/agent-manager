@@ -6,7 +6,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## feature
 
 - `src/search/feature-search.js` -- A Node.js module that implements the feature_search task, which searches for, labels, and records prior-art for a Feature Forge feature into its features/<slug>/prior-art.md file.
-- `src/search/feature-search.test.js` -- Unit tests for the feature_search task, stubbing gh, fetch, the model, sleep, and the clock so it runs without network access or a model.
+- `src/search/feature-search.test.js`
 
 ## prior
 

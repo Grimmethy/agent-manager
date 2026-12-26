@@ -15,8 +15,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## describe
 
-- `src/wiki-index/describe.js` -- This file is a Node.js module that generates one-line descriptions for wiki index pages, using a local model or cloud Haiku, batching calls and refusing non-private endpoints for local calls.
-- `src/wiki-index/describe.test.js` -- A Node test file checking describeFiles line generation, model failure handling, outside-address rejection, and short-note descriptions.
+- `src/wiki-index/describe.js`
+- `src/wiki-index/describe.test.js`
 
 ## feature
 
@@ -39,15 +39,35 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/wiki-index/generate.js` -- Generates a repo's index pages in the state folder, never writing into the repo or deleting pages.
 - `src/wiki-index/generate.test.js` -- Unit tests for the wiki-index generator, checking page building, dry-run and off modes, damaged-page handling, the system index, and the registered projects list.
 
+## machine
+
+- `src/wiki-index/machine-describe.js` -- Module that writes one-line descriptions of machine files outside repos via a local model, caching by size and mtime.
+- `src/wiki-index/machine-describe.test.js` -- A JavaScript test file with six node:test cases checking that describeMachine skips name-only files, avoids re-asking unchanged files, refuses cloud addresses, and handles failed model calls.
+- `src/wiki-index/machine-files.js` -- A JavaScript module that walks the machine's configured root folders, yielding entries for folders, files, repos, links, loops, and unreadable paths.
+- `src/wiki-index/machine-files.test.js` -- The file is a Node.js test suite with cases that walk directories, handle symlink loops, unreadable folders, configured roots, process priority, and streaming, and check the source for hardcoded paths and timers.
+- `src/wiki-index/machine-pages.js` -- Builds per-folder wiki index pages and a machine page from walker entries, then writes them to the state folder.
+- `src/wiki-index/machine-pages.test.js` -- This file is a Node.js test suite that checks machine page generation, including folder reachability via links, bulk folder summarizing, failed-write handling that keeps prior pages, and that all writes stay within the state directory.
+- `src/wiki-index/machine-rows.js` -- Module that builds index rows per machine, linking machines with pages or marking others not indexed yet with a date.
+- `src/wiki-index/machine-rows.test.js` -- This test file checks that a 'machineRows' function builds linked and not-indexed rows per machine, and that 'readLastPages' and 'writeLastPages' read and write a machine-last-pages JSON state file.
+- `src/wiki-index/machine-secrets.js` -- JavaScript module whose mayDescribeContents function allows describing only .md or .txt files not matching secret folder or name patterns.
+- `src/wiki-index/machine-secrets.test.js` -- A JavaScript test file using Node's built-in test runner that checks a 'mayDescribeContents' function, verifying it denies secret-looking file names and non-note extensions, allows normal .md notes, and returns error reasons on failure.
+
 ## map
 
-- `src/wiki-index/map-status.js` -- This Node.js script records, for each registered repo, whether it has a codebase map, when it went missing, and any problems in existing maps, saving the result to the state folder.
-- `src/wiki-index/map-status.test.js` -- Tests that check the map-status feature reports each repo's codebase map state, including missing, unreadable, copied, or broken-link cases, and that it saves timestamps between runs.
+- `src/wiki-index/map-status.js`
+- `src/wiki-index/map-status.test.js`
+
+## node
+
+- `src/wiki-index/node-refresh-pending.js`
+- `src/wiki-index/node-refresh-pending.test.js`
+- `src/wiki-index/node-refresh.js` -- This JavaScript module refreshes a node's clean repo copy by fast-forwarding it to the remote base branch and copying three wiki parts into the search index.
+- `src/wiki-index/node-refresh.test.js`
 
 ## on
 
-- `src/wiki-index/on-merge.js` -- The file says a merge generates a repo's index pages, sends them to main, and writes the system index.
-- `src/wiki-index/on-merge.test.js` -- Tests for the wiki-index on-merge workflow, checking that merged branches trigger indexing only in scope, that dry runs publish nothing, and that failures file friction tasks.
+- `src/wiki-index/on-merge.js`
+- `src/wiki-index/on-merge.test.js`
 
 ## plan
 
@@ -61,8 +81,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## publish
 
-- `src/wiki-index/publish.js` -- The file publishes generated wiki index pages by committing them to a scratch worktree on an agent/ branch, pushing to origin, and writing a done task record.
-- `src/wiki-index/publish.test.js` -- This is a Node.js test file that checks a function named publishPages, which publishes wiki index pages to an origin git branch, covering branch creation, waiting and rejection states, path validation, and base-branch selection.
+- `src/wiki-index/publish.js`
+- `src/wiki-index/publish.test.js`
 
 ## remote
 
@@ -76,8 +96,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## rollout
 
-- `src/wiki-index/rollout.js` -- Runs the one-time manual indexing pass over registered repos, building their wiki pages, codebase maps, and system index, and reports per-repo results.
-- `src/wiki-index/rollout.test.js` -- Tests for the wiki-index rollout, checking that repos are indexed, reported on failure, published once when enabled, and that project registration runs the map step.
+- `src/wiki-index/rollout.js`
+- `src/wiki-index/rollout.test.js`
 
 ## split
 
@@ -89,12 +109,16 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/wiki-index/stage1-check.js` -- Runs a manual Stage 1 check that verifies every tracked file in the repo is within three steps of the system index, printing pass/fail, counts, and any islands or broken links.
 - `src/wiki-index/stage1-check.test.js` -- Test that checks stage1Check passes only when a repo has no unreachable "island" files, reports islands by name, and reports "not checked" when the wikilink binary is missing.
 
+## system
+
+- `src/wiki-index/system.js`
+- `src/wiki-index/system.test.js`
+
 ## other
 
 - `src/wiki-index/fixture.js` -- Test helpers for the wiki index that build temporary git repos and provide stub versions of the wikilink command and push checker.
-- `src/wiki-index/gpu-class.test.js` -- Tests that verify how GPU-class arbiter tickets, local model calls, and turn-taking locks are routed for wiki-index model requests.
+- `src/wiki-index/gpu-class.test.js`
 - `src/wiki-index/local-config.test.js` -- Tests that the local JSON config file supplies the index mode and wikilink binary path, with environment variables taking precedence, and that missing, broken, or invalid config falls back to defaults.
 - `src/wiki-index/reach.js` -- Counts a repo's files reachable within three link steps from the system index, lists islands, and stores results per repo.
 - `src/wiki-index/state.js` -- Stores the wiki index's machine-local settings, state directory, and registered repo list, read from environment variables and a config file.
-- `src/wiki-index/system.js` -- Code that writes a system index, linking each indexed repo's map page, into the state folder.
 <!-- wiki-index:end -->

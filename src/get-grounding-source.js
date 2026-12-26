@@ -89,12 +89,16 @@ function extractPromptContextValues(promptContext) {
   return values;
 }
 
-// The worklog tiers that belong to the task's current draft attempt: those whose `at` is not before the latest 'draft-started' history event. Pure.
+// What marks a new draft attempt: a lane here starts one, or a node hands one in. A node keeps its own worklog, so every tier here that is older than
+// its 'node-draft-received' is another attempt's (2026-12-26, ...1798238417521: a correct node draft was rejected on failing test output of older attempts).
+const ATTEMPT_START_STAGES = new Set(['draft-started', 'node-draft-received']);
+
+// The worklog tiers that belong to the task's current draft attempt: those whose `at` is not before the latest attempt start in the history. Pure.
 function tiersOfCurrentAttempt(tiers, history) {
   const list = Array.isArray(tiers) ? tiers : [];
   let started = NaN;
   for (const h of Array.isArray(history) ? history : []) {
-    if (h && h.stage === 'draft-started') { const t = Date.parse(h.at); if (Number.isFinite(t) && !(t < started)) started = t; }
+    if (h && ATTEMPT_START_STAGES.has(h.stage)) { const t = Date.parse(h.at); if (Number.isFinite(t) && !(t < started)) started = t; }
   }
   if (!Number.isFinite(started)) return list;
   return list.filter((tier) => { const t = Date.parse(tier && tier.at); return !Number.isFinite(t) || t >= started - 1000; });

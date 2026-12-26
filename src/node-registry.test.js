@@ -47,6 +47,27 @@ test('registerNode stores the record, makes a token once, and keeps the token wh
   assert.equal(loadTokens(env).grimm, first.token);
 });
 
+test('re-registering keeps the heartbeat-owned fields, capabilities and the behind clocks, and still takes the new details', () => {
+  const { env, dir } = setup();
+  registerNode(spec({ capabilities: { reviewCapable: true } }), env);
+  recordHeartbeat({ id: 'grimm', state: 'off', load: 2, freeRamGb: 6, paused: true }, env, T0);
+  const file = path.join(dir, 'nodes.json');
+  const seeded = JSON.parse(fs.readFileSync(file, 'utf8'));
+  seeded.grimm.behindSince = '2026-11-11T11:00:00.000Z';
+  seeded.grimm.behindNotified = '2026-11-11T11:30:00.000Z';
+  fs.writeFileSync(file, JSON.stringify(seeded));
+  const { record } = registerNode(spec({ cores: 8 }), env);
+  assert.equal(record.cores, 8);
+  assert.equal(record.lastSeen, '2026-11-11T12:00:00.000Z');
+  assert.equal(record.state, 'off');
+  assert.equal(record.load, 2);
+  assert.equal(record.freeRamGb, 6);
+  assert.equal(record.paused, true);
+  assert.equal(record.capabilities.reviewCapable, 'true');
+  assert.equal(record.behindSince, '2026-11-11T11:00:00.000Z');
+  assert.equal(record.behindNotified, '2026-11-11T11:30:00.000Z');
+});
+
 test('rotate makes a new token; the token never appears in nodes.json', () => {
   const { env, dir } = setup();
   const a = registerNode(spec(), env);
@@ -54,6 +75,27 @@ test('rotate makes a new token; the token never appears in nodes.json', () => {
   assert.notEqual(b.token, a.token);
   assert.equal(loadTokens(env).grimm, b.token);
   assert.ok(!fs.readFileSync(path.join(dir, 'nodes.json'), 'utf8').includes(b.token));
+});
+
+test('a corrupt nodes.json makes registerNode throw and leaves the file bytes unchanged', () => {
+  const { env, dir } = setup();
+  const file = path.join(dir, 'nodes.json');
+  fs.writeFileSync(file, '{');
+  assert.throws(() => registerNode(spec(), env), (e) => e.message.includes(file));
+  assert.equal(fs.readFileSync(file, 'utf8'), '{');
+  assert.equal(fs.existsSync(path.join(dir, 'nodes-tokens.json')), false);
+});
+
+test('a corrupt nodes-tokens.json makes registerNode throw, leaves both files unchanged, and the error holds no token', () => {
+  const { env, dir } = setup();
+  const { token } = registerNode(spec(), env);
+  const tokensFile = path.join(dir, 'nodes-tokens.json');
+  fs.writeFileSync(tokensFile, `{"grimm": "${token}"`);
+  const tokensBefore = fs.readFileSync(tokensFile, 'utf8');
+  const nodesBefore = fs.readFileSync(path.join(dir, 'nodes.json'), 'utf8');
+  assert.throws(() => registerNode(spec({ id: 'wok' }), env), (e) => e.message.includes(tokensFile) && !e.message.includes(token));
+  assert.equal(fs.readFileSync(tokensFile, 'utf8'), tokensBefore);
+  assert.equal(fs.readFileSync(path.join(dir, 'nodes.json'), 'utf8'), nodesBefore);
 });
 
 test('the token file is private to the owner (mode 600)', () => {

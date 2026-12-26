@@ -148,7 +148,7 @@ async function startOneShotLane({ taskId, model, queueDir, project, env = proces
   };
   const refuse = (reason, laneId = null) => ({ started: false, reason, laneId });
   if (!taskId || !model) return refuse('a task id and a model are required');
-  if (readPause('node', env) || readPause('global', env)) return refuse('this machine is paused');
+  if ((readPause('node', env) && !readPause('node', env).lanes?.length) || readPause('global', env)) return refuse('this machine is paused');
   const url = await gatewayUrl(env, d.gateway, model, d.listModels);
   if (!url) return refuse(`no cloud gateway on this machine serves ${model}`);
 

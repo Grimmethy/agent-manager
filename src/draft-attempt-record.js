@@ -188,7 +188,7 @@ function summariseToolCalls(toolCallLog) {
       if (preview) call.preview = preview;
       if (tool === 'run_bash' && entry && entry.args && typeof entry.args.command === 'string') {
         const prints = [...extractRecordedPrintMarkers(entry.args.command)];
-        if (prints.length) call.prints = prints;
+        call.prints = prints;
       }
       if (isError) {
         call.error = true;

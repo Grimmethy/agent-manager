@@ -424,6 +424,68 @@ test('stalledTask is kept on the record, returned by listOpen, and absent when n
   assert.ok(!('stalledTask' in list.find((q) => q.id === without.id)));
 });
 
+test('a filed stalled-task question keeps folder and lastHistoryAt; an old-shape call writes the same record as before', () => {
+  const box = sandbox();
+  const st = { id: 'T1', project: '/p', stage: 'blocked', reason: 'w', critical: true, folder: 'blocked', lastHistoryAt: '2026-12-24T23:03:00.000Z' };
+  const r = ask(box, { title: 'snap', stalledTask: st });
+  assert.deepStrictEqual(box.read('pending', r.id).question.stalledTask, st);
+  const noHist = ask(box, { title: 'nohist', stalledTask: { ...st, lastHistoryAt: null } });
+  assert.strictEqual(box.read('pending', noHist.id).question.stalledTask.lastHistoryAt, null);
+  const old = ask(box, { title: 'old', stalledTask: { id: 'T1', project: '/p', stage: 'blocked', reason: 'w', critical: true } });
+  assert.deepStrictEqual(Object.keys(box.read('pending', old.id).question.stalledTask), ['id', 'project', 'stage', 'reason', 'critical']);
+});
+
+const SNAP = { id: 'T1', project: '/p', stage: 'blocked', reason: 'w', critical: true, folder: 'blocked', lastHistoryAt: '2026-12-24T23:00:00.000Z' };
+const at = (stage, time) => ({ stage, at: time });
+
+test('stalledTaskMovedOn: merged, archived and a newer listed stage are moved on; the same stop is not', () => {
+  const m = questions.stalledTaskMovedOn;
+  assert.deepStrictEqual(m(SNAP, { state: 'done', data: { mergedAt: '2026-12-24T23:10:00.000Z', history: [] } }), { moved: true, folder: 'done' });
+  assert.deepStrictEqual(m(SNAP, { state: 'done', data: { history: [at('merged', '2026-12-24T23:10:00.000Z')] } }), { moved: true, folder: 'done' });
+  assert.deepStrictEqual(m(SNAP, { state: 'archived', data: { history: [] } }), { moved: true, folder: 'archived' });
+  for (const stage of questions.MOVED_ON_STAGES) {
+    assert.deepStrictEqual(m(SNAP, { state: 'pending', data: { history: [at('blocked', SNAP.lastHistoryAt), at(stage, '2026-12-24T23:01:00.000Z')] } }), { moved: true, folder: 'pending' }, stage);
+  }
+  // equal time is not newer
+  assert.strictEqual(m(SNAP, { state: 'blocked', data: { history: [at('requeued', SNAP.lastHistoryAt)] } }).moved, false);
+  // a newer entry with another stage does not count
+  assert.strictEqual(m(SNAP, { state: 'blocked', data: { history: [at('blocked', SNAP.lastHistoryAt), at('stalled', '2026-12-24T23:30:00.000Z')] } }).moved, false);
+  // an old merge before the asking does not count
+  assert.strictEqual(m(SNAP, { state: 'blocked', data: { mergedAt: '2026-12-01T00:00:00.000Z', history: [] } }).moved, false);
+  // an unreadable time is ignored
+  assert.strictEqual(m(SNAP, { state: 'blocked', data: { history: [at('requeued', 'not a time')] } }).moved, false);
+  // no history at the asking: any dated listed entry is newer
+  assert.strictEqual(m({ ...SNAP, lastHistoryAt: null }, { state: 'pending', data: { history: [at('requeued', '2026-12-24T23:01:00.000Z')] } }).moved, true);
+  // an old question, or a record that cannot be read
+  assert.strictEqual(m({ id: 'T1', stage: 'blocked' }, { state: 'archived', data: {} }).moved, false);
+  assert.strictEqual(m(SNAP, null).moved, false);
+  assert.strictEqual(m(SNAP, { state: 'pending' }).moved, false);
+});
+
+test('closeMovedOn closes with the reason and a question-closed entry, goes to done/ and to nobody; a non-owner decide close still throws', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'moved', stalledTask: SNAP });
+  const holder = r.question.holder;
+  assert.throws(() => questions.decide(r, { action: 'close', reason: 'x' }, { by: 'dev-manager' }), /only the owner closes/);
+  questions.closeMovedOn(r, { folder: 'pending' });
+  assert.strictEqual(r.question.state, 'closed');
+  assert.strictEqual(r.status, 'closed');
+  assert.strictEqual(r.question.closed.reason, 'the task moved on: pending');
+  assert.strictEqual(r.question.closed.by, 'claim-check');
+  assert.strictEqual(r.question.holder, holder);
+  assert.deepStrictEqual(r.question.passes, []);
+  assert.strictEqual(r.question.answer, null);
+  const last = r.history[r.history.length - 1];
+  assert.strictEqual(last.stage, 'question-closed');
+  assert.ok(last.detail.includes('the task moved on: pending'));
+  const file = path.join(box.dir, 'queue', 'pending', `${r.id}.json`);
+  fs.writeFileSync(file, JSON.stringify(r));
+  questions.settle(file, box.opts);
+  assert.deepStrictEqual(box.where(r.id), ['done']);
+  assert.strictEqual(box.read('done', r.id).question.delivery, undefined);
+  assert.throws(() => questions.closeMovedOn(r, { folder: 'pending' }), /not waiting/);
+});
+
 test('restall refuses a question a lane holds in drafting/, and changes nothing', () => {
   const box = sandbox();
   const r = ask(box, { stalledTask: { id: 'T1', stage: 'implement', reason: 'x' } });
