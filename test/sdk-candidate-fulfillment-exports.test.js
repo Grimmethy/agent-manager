@@ -12,6 +12,7 @@ const candidateDocs = require('../src/candidate-docs.js');
 const fuzzy = require('../src/sdk/lib/fuzzy-matching.js');
 const fileGrounding = require('../src/sdk/lib/file-grounding.js');
 const docParsing = require('../src/sdk/lib/candidate-doc-parsing.js');
+const lifecycle = require('../src/sdk/lib/candidate-lifecycle.js');
 
 const EXPLICIT_KEYS = [
   'nextCandidateFulfillmentTask',
@@ -41,4 +42,35 @@ test('grounding helpers are identical to their owning lib module exports', () =>
   assert.strictEqual(facade.snippetMissingFrom, fileGrounding.snippetMissingFrom);
   assert.strictEqual(facade.snippetFromSection, docParsing.snippetFromSection);
   assert.strictEqual(facade.quotedSymbolsFromSection, docParsing.quotedSymbolsFromSection);
+});
+
+test('size constants keep their values and match the lifecycle module export', () => {
+  assert.strictEqual(facade.MAX_FETCHED_FILE_CHARS, 8000);
+  assert.strictEqual(facade.MAX_ARCH_REVIEW_TASK_CHARS, lifecycle.MAX_ARCH_REVIEW_TASK_CHARS);
+});
+
+test('every function-valued candidate-docs key is re-exported by identity', () => {
+  const fnKeys = Object.keys(candidateDocs).filter((k) => typeof candidateDocs[k] === 'function');
+  assert.ok(fnKeys.length > 0, 'candidate-docs should export at least one function');
+  for (const k of fnKeys) {
+    assert.strictEqual(facade[k], candidateDocs[k], `facade.${k} must be the candidate-docs.js export`);
+  }
+});
+
+test('every grounding helper exported by the facade is a function', () => {
+  const helpers = [
+    'nextCandidateFulfillmentTask',
+    'validateCitationBeforeFiling',
+    'validatePathsBeforeFiling',
+    'snippetMissingFrom',
+    'windowFetchedFileContent',
+    'findFuzzyMatch',
+    'windowAroundIndex',
+    'collectAnchorHits',
+    'snippetFromSection',
+    'quotedSymbolsFromSection',
+  ];
+  for (const k of helpers) {
+    assert.strictEqual(typeof facade[k], 'function', `facade.${k} must be a function`);
+  }
 });
