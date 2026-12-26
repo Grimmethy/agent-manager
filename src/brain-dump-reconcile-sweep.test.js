@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // brain-dump-reconcile-sweep.js: the gated caller for the brain-dump reconcile. Injected reconcile, fake clock, a temp pipeline dir.
 // Run: node --test src/brain-dump-reconcile-sweep.test.js

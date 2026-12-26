@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Profession Concerns</title>
+<style>
+  /* One column, no table: a 375 px phone never scrolls sideways. */
+  :root { color-scheme: dark; }
+  body { background: #15171c; color: #e6e8ec; font: 15px/1.4 system-ui, sans-serif; margin: 0; padding: 10px; overflow-wrap: anywhere; }
+  h1 { font-size: 1.2em; margin: 0 0 8px; }
+  * { box-sizing: border-box; }
+  button, input, select, textarea { font: inherit; font-size: 16px; color: inherit; background: #20242c; border: 1px solid #3a4150; border-radius: 8px; min-height: 44px; padding: 8px 10px; }
+  input, select, textarea { width: 100%; margin: 4px 0; }
+  textarea { min-height: 96px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .chips button[aria-pressed="true"] { border-color: #5b9dff; background: #1d2b45; }
+  .card, .new { border: 1px solid #3a4150; border-radius: 10px; padding: 10px; margin: 8px 0; max-width: 720px; }
+  .card.attention { border-color: #e0a030; }
+  .meta { color: #9aa3b2; font-size: 0.88em; margin: 4px 0; }
+  summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+  .body, .log { white-space: pre-wrap; }
+  .log div { margin: 4px 0; color: #b9c0cc; font-size: 0.9em; }
+  .error { color: #ff8080; }
+  .check { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+  .check input { width: 22px; min-height: 22px; }
+</style>
+</head>
+<body>
+<h1>Profession Concerns</h1>
+<div class="chips" id="roles"></div>
+<p class="error" id="error" hidden></p>
+<details class="new">
+  <summary>File a concern</summary>
+  <form id="new">
+    <input name="title" placeholder="Title" required aria-label="Title">
+    <textarea name="body" placeholder="What is it, and what do we know?" required aria-label="What we know"></textarea>
+    <label class="check"><input type="checkbox" name="premium">Premium</label>
+    <button type="submit">File</button>
+  </form>
+</details>
+<div id="list">Loading...</div>
+<button type="button" id="refresh">Refresh</button>
+<section class="rules" aria-labelledby="rules-title">
+  <h2 id="rules-title">Learned rules</h2>
+  <div id="rules-body">Loading...</div>
+</section>
+<script>
+(function () {
+  'use strict';
+  var data = { roles: [], concerns: [] };
+  var view = new URLSearchParams(location.search).get('role') || 'all';
+  var CLOSED = { broken: true, dropped: true };
+
+  function el(tag, text, cls) {
+    var node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  }
+  function attention(c) { return c.state === 'needs-owner' || c.state === 'flagged' || Boolean(c.stuck); }
+  function age(iso) {
+    var minutes = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
+    if (minutes < 60) return minutes + ' min';
+    if (minutes < 2880) return Math.round(minutes / 60) + ' h';
+    return Math.round(minutes / 1440) + ' days';
+  }
+  function label(id) {
+    var role = data.roles.filter(function (r) { return r.id === id; })[0];
+    return role ? role.label : id;
+  }
+  function inView(c) {
+    if (view === 'closed') return CLOSED[c.state] === true;
+    if (CLOSED[c.state]) return false;
+    if (view === 'you') return attention(c);
+    return view === 'all' || c.role === view;
+  }
+  function showError(message) {
+    var box = document.getElementById('error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+  function request(url, body) {
+    var options = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined;
+    return fetch(url, options).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (json) {
+        if (!response.ok) throw new Error(json.error || json.description || ('request failed (' + response.status + ')'));
+        return json;
+      });
+    });
+  }
+  function load() {
+    return request('/api/concerns').then(function (json) { data = json; showError(''); draw(); })
+      .catch(function (e) { showError('Could not load concerns: ' + e.message); document.getElementById('list').textContent = ''; });
+  }
+  function chip(id, text) {
+    var button = el('button', text);
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(view === id));
+    button.addEventListener('click', function () { view = id; draw(); });
+    return button;
+  }
+  function field(name, placeholder, tag) {
+    var input = document.createElement(tag || 'input');
+    input.name = name;
+    input.placeholder = placeholder;
+    input.setAttribute('aria-label', placeholder);
+    return input;
+  }
+  function actionForm(c) {
+    var form = el('form');
+    var select = field('action', 'What to do', 'select');
+    [['', 'Choose an action'], ['hand', 'Hand to a role'], ['note', 'Add a note (puts it back)'], ['refile', 'Refile for later'], ['break', 'Break into pieces'], ['drop', 'Drop']]
+      .forEach(function (o) { var option = el('option', o[1]); option.value = o[0]; select.appendChild(option); });
+    var fields = el('div');
+    var go = el('button', 'Do it');
+    go.type = 'submit';
+    go.hidden = true;
+    select.addEventListener('change', function () {
+      fields.textContent = '';
+      var a = select.value;
+      go.hidden = !a;
+      if (a === 'hand') {
+        var role = field('role', 'Role', 'select');
+        data.roles.forEach(function (r) {
+          if (r.id === c.role) return;
+          var option = el('option', r.label);
+          option.value = r.id;
+          role.appendChild(option);
+        });
+        fields.appendChild(role);
+        fields.appendChild(field('reason', 'Why this role'));
+      } else if (a === 'note') {
+        fields.appendChild(field('note', 'Note', 'textarea'));
+      } else if (a === 'refile') {
+        fields.appendChild(field('reason', 'Why not now'));
+        fields.appendChild(field('needs', 'What would need to change'));
+      } else if (a === 'break') {
+        fields.appendChild(field('pieces', 'One piece per line: title | what we know', 'textarea'));
+      } else if (a === 'drop') {
+        fields.appendChild(field('reason', 'Why drop it'));
+      }
+    });
+    form.appendChild(select);
+    form.appendChild(fields);
+    form.appendChild(go);
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var body = {};
+      new FormData(form).forEach(function (value, key) { body[key] = value; });
+      if (body.action === 'break') {
+        body.pieces = String(body.pieces || '').split('\n').filter(function (line) { return line.trim(); }).map(function (line) {
+          var cut = line.indexOf('|');
+          return cut === -1 ? { title: line.trim(), body: line.trim() } : { title: line.slice(0, cut).trim(), body: line.slice(cut + 1).trim() };
+        });
+      }
+      go.disabled = true;
+      request('/api/concerns/' + encodeURIComponent(c.id) + '/act', body).then(load)
+        .catch(function (e) { showError(e.message); go.disabled = false; window.scrollTo(0, 0); });
+    });
+    return form;
+  }
+  function card(c) {
+    var box = el('div', undefined, 'card' + (attention(c) ? ' attention' : ''));
+    box.appendChild(el('strong', c.title));
+    var state = c.stuck ? 'stuck' : c.where === 'working' ? 'a worker has it' : c.state === 'needs-owner' ? 'needs you' : c.state;
+    var bits = [label(c.role), state, 'filed ' + age(c.filedAt) + ' ago'];
+    if (c.refileCount) bits.push('refiled ' + c.refileCount + (c.refileCount === 1 ? ' time' : ' times'));
+    if (c.premium) bits.push('premium');
+    box.appendChild(el('div', bits.join(' · '), 'meta'));
+    if (c.stuck) box.appendChild(el('div', c.stuck, 'error'));
+    if (c.state === 'needs-owner' && c.log.length) box.appendChild(el('div', c.log[c.log.length - 1].reason));
+    var details = el('details');
+    details.appendChild(el('summary', 'Details and actions'));
+    details.appendChild(el('div', c.body, 'body'));
+    var log = el('div', undefined, 'log');
+    c.log.forEach(function (e) {
+      var line = e.by + ': ' + e.action + (e.role ? ' to ' + label(e.role) : '');
+      if (e.reason || e.note) line += ' - ' + (e.reason || e.note);
+      if (e.needs) line += ' (needs: ' + e.needs + ')';
+      log.appendChild(el('div', line));
+    });
+    details.appendChild(log);
+    if (c.parent) details.appendChild(el('div', 'Piece of ' + c.parent, 'meta'));
+    if (!CLOSED[c.state] && c.where !== 'working') details.appendChild(actionForm(c));
+    box.appendChild(details);
+    return box;
+  }
+  function draw() {
+    var open = data.concerns.filter(function (c) { return !CLOSED[c.state]; });
+    var chips = document.getElementById('roles');
+    chips.textContent = '';
+    chips.appendChild(chip('all', 'All ' + open.length));
+    chips.appendChild(chip('you', 'Needs you ' + open.filter(attention).length));
+    data.roles.forEach(function (r) {
+      chips.appendChild(chip(r.id, r.label + ' ' + open.filter(function (c) { return c.role === r.id; }).length));
+    });
+    chips.appendChild(chip('closed', 'Closed ' + (data.concerns.length - open.length)));
+    var list = document.getElementById('list');
+    list.textContent = '';
+    var shown = data.concerns.filter(inView);
+    shown.forEach(function (c) { list.appendChild(card(c)); });
+    if (!shown.length) list.appendChild(el('p', 'Nothing here.', 'meta'));
+  }
+  document.getElementById('new').addEventListener('submit', function (event) {
+    event.preventDefault();
+    var form = event.target;
+    var button = form.querySelector('button');
+    button.disabled = true;
+    request('/api/concerns', { title: form.title.value, body: form.body.value, premium: form.premium.checked })
+      .then(function () { form.reset(); form.parentNode.open = false; return load(); })
+      .catch(function (e) { showError(e.message); })
+      .then(function () { button.disabled = false; });
+  });
+  document.getElementById('refresh').addEventListener('click', load);
+  var rulesBox = document.getElementById('rules-body');
+  function ruleStateText(status) {
+    if (status === 'active') return 'active';
+    if (status === 'awaiting-owner') return 'waiting for you';
+    return 'off';
+  }
+  function itemText(item) {
+    return String(item.title || item.text || item.quote || item.id || 'item');
+  }
+  function section(title, items, render) {
+    rulesBox.appendChild(el('h3', title));
+    if (!items.length) {
+      rulesBox.appendChild(el('p', 'none yet', 'meta'));
+      return;
+    }
+    items.forEach(function (item) { rulesBox.appendChild(render(item)); });
+  }
+  function undoControl(rule) {
+    var wrap = el('div');
+    var undo = el('button', 'Undo');
+    undo.type = 'button';
+    undo.addEventListener('click', function () {
+      wrap.textContent = '';
+      var error = el('p', undefined, 'error');
+      error.hidden = true;
+      var yes = el('button', 'Confirm: switch this rule off');
+      yes.type = 'button';
+      var no = el('button', 'Cancel');
+      no.type = 'button';
+      no.addEventListener('click', function () { wrap.textContent = ''; wrap.appendChild(undo); });
+      yes.addEventListener('click', function () {
+        yes.disabled = true;
+        no.disabled = true;
+        request('/api/ceo-rules/' + encodeURIComponent(rule.id) + '/off', {}).then(loadRules)
+          .catch(function (e) {
+            error.textContent = 'Could not switch it off: ' + e.message;
+            error.hidden = false;
+            yes.disabled = false;
+            no.disabled = false;
+          });
+      });
+      wrap.appendChild(el('p', 'Switch this rule off?', 'meta'));
+      wrap.appendChild(yes);
+      wrap.appendChild(no);
+      wrap.appendChild(error);
+    });
+    wrap.appendChild(undo);
+    return wrap;
+  }
+  function ruleCard(rule) {
+    if (rule.error) return el('div', 'Could not read ' + (rule.file || 'a rule file') + ': ' + rule.error, 'card error');
+    var box = el('div', undefined, 'card');
+    box.appendChild(el('strong', rule.reason || 'Learned rule'));
+    box.appendChild(el('div', '"' + (rule.quote || '') + '"', 'body'));
+    box.appendChild(el('div', [rule.date, rule.place].filter(Boolean).join(' · '), 'meta'));
+    box.appendChild(el('div', 'Moves: ' + ((rule.slugs || []).join(', ') || 'nothing listed'), 'meta'));
+    box.appendChild(el('div', 'State: ' + ruleStateText(rule.status), 'meta'));
+    if (rule.appliesWhen) box.appendChild(el('div', 'Applies when: ' + rule.appliesWhen, 'meta'));
+    if (rule.status === 'active' || rule.status === 'awaiting-owner') box.appendChild(undoControl(rule));
+    return box;
+  }
+  function plainRow(item) {
+    if (item.error) return el('div', 'Could not read ' + (item.file || 'a record') + ': ' + item.error, 'card error');
+    return el('div', itemText(item), 'card');
+  }
+  function showRulesFailure(message) {
+    rulesBox.textContent = '';
+    rulesBox.appendChild(el('p', 'The learned rules could not be read: ' + message, 'error'));
+    var again = el('button', 'Try again');
+    again.type = 'button';
+    again.addEventListener('click', loadRules);
+    rulesBox.appendChild(again);
+  }
+  function loadRules() {
+    rulesBox.textContent = 'Loading...';
+    return request('/api/ceo-rules').then(function (json) {
+      rulesBox.textContent = '';
+      section('Rules', json.rules || [], ruleCard);
+      section('Drafts to review', json.drafts || [], plainRow);
+      section('Unresolved remarks', json.unresolved || [], plainRow);
+    }).catch(function (e) { showRulesFailure(e.message); });
+  }
+  load();
+  loadRules();
+}());
+</script>
+</body>
+</html>

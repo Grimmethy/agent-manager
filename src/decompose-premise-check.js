@@ -32,12 +32,17 @@
 
 const fs = require('fs');
 const path = require('path');
+const { citedFileOnHub } = require('./cited-file-on-hub.js');
+const { findInNamedProject } = require('./premise-cross-repo.js');
+const { extractAnchors, relocateTarget } = require('./decompose-anchor.js');
 
 // A file path mentioned in prose, optionally backtick-quoted, optionally followed by a
 // line reference (":N", "line N", "~line N"). No backtick requirement -- adhoc task text
 // overwhelmingly writes "In src/foo.js, ..." in plain prose, unlike the more disciplined
 // backtick-per-citation convention candidate-fulfillment markdown docs use.
-const PATH_RE = /`?((?:src|python|scripts|lib|docs)\/[\w./-]+\.\w{1,5})`?/g;
+// bin/, test/, tests/, tools/, plugins/, web/, public/ and server/ count too (2026-12-04: a line cited in bin/post-merge-check-drain.js was
+// credited to the src/ file named before it, because bin/ paths were invisible here, and the piece was blocked as stale four times).
+const PATH_RE = /`?((?<![\w.-])(?:\.{1,2}\/)*(?:src|python|scripts|lib|docs|bin|test|tests|tools|plugins|web|public|server)\/[\w./-]+\.\w{1,5})`?/g;
 // Cited line refs: "line N", "~line N", or a ".ext:N" suffix (path.js:22). A bare key:digits
 // pair such as num_ctx:49152 or port:8080 is not a citation -- the colon must follow an extension.
 const LINE_REF_RE = /(?:~?\s*line\s+|\.[A-Za-z]\w{0,4}:)(\d{2,6})\b/gi;
@@ -100,6 +105,40 @@ function realLineCount(repoRoot, relPath) {
   }
 }
 
+// Full text of a real file (anchor re-grounding needs content, not just its length).
+// Null when unreadable. Injectable via detectStaleDecomposePremise's textFn option.
+function readRealFileText(repoRoot, relPath) {
+  try {
+    return fs.readFileSync(path.join(repoRoot, relPath), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+// Anchors used to re-locate a cited line, in order: the citation's own anchor (if a
+// non-empty string), then quoted/backticked text from the task body, then from its title.
+function anchorsFor(citationAnchor, rawText, title) {
+  const out = [];
+  if (typeof citationAnchor === 'string' && citationAnchor.trim()) out.push(citationAnchor.trim());
+  for (const a of extractAnchors(String(rawText || ''))) if (!out.includes(a)) out.push(a);
+  for (const a of extractAnchors(String(title || ''))) if (!out.includes(a)) out.push(a);
+  return out;
+}
+
+// Line-overshoot verdict after anchor re-grounding. Returns null when the cited target is
+// still in the file (valid citation, no finding); otherwise the finding detail. When the
+// file text is unreadable there is nothing to re-ground against, so the existing
+// line-count detail stands.
+function overshootDetail({ text, anchors, relPath, resolvedPath, citedLine, lines }) {
+  if (typeof text === 'string') {
+    if (relocateTarget(text, anchors) !== null) return null;
+    const named = anchors.length ? anchors.map((a) => `\`${a}\``).join(', ') : 'none';
+    const where = resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : '';
+    return `cites the anchors ${named} in \`${relPath}\`${where}: target not found`;
+  }
+  return `cites line ${citedLine} of \`${relPath}\`${resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : ''}, but that file is only ${lines} lines long now -- it has likely been restructured (a decompose, a split) since this citation was written`;
+}
+
 // Given a raw path string that may or may not include an allowed root prefix (src/, python/,
 // scripts/, lib/, docs/), build a deduplicated list of candidate repo-relative paths and
 // return the first one that actually exists on disk (per lineCountFn), or the raw form if
@@ -155,7 +194,7 @@ const SUFFIX_MATCH_CAP = 200; // findByBasename defaults to 10; a common basenam
 function resolveCitedFile(repoRoot, relPath, { findFn } = {}) {
   try {
     const find = findFn || require('./fact-checker.js').findByBasename;
-    const cited = String(relPath).replace(/\\/g, '/').replace(/^\.?\//, '');
+    const cited = String(relPath).replace(/\\/g, '/').replace(/^(?:\.{1,2}\/|\/)+/, '');
     const hits = find(repoRoot, path.basename(cited), SUFFIX_MATCH_CAP) || [];
     const matches = [...new Set(hits
       .map((h) => path.relative(repoRoot, h).replace(/\\/g, '/'))
@@ -220,11 +259,36 @@ function sentenceAround(text, index) {
   return text.slice(a, b);
 }
 
-function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, resolveFn = resolveCitedFile, context = {} } = {}) {
+// Requeue feedback (promptContext.priorRejectionFeedback) can name the file a corrected
+// citation really points at. Read-only here: this gate never writes the field.
+function feedbackFilePaths(entries) {
+  const out = [];
+  const re = new RegExp(PATH_RE.source, 'g');
+  for (const e of entries) {
+    const text = typeof e === 'string' ? e : (e && typeof e === 'object' ? String(e.text || e.reason || '') : '');
+    let m;
+    while ((m = re.exec(text))) if (!out.includes(m[1])) out.push(m[1]);
+  }
+  return out;
+}
+
+// True when a file the feedback names still contains the cited target: the citation was
+// corrected by the requeue feedback, so it is not a stale premise.
+function relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors }) {
+  for (const fp of feedbackPaths) {
+    const text = textFn(repoRoot, fp);
+    if (typeof text === 'string' && relocateTarget(text, anchors) !== null) return true;
+  }
+  return false;
+}
+
+function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, textFn = readRealFileText, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
   if (!isEnabled()) return null;
   const pc = (task && task.promptContext) || {};
   if (!pc.decomposedFrom) return null; // only ever a decompose product -- see header
   const rawText = String(pc.rawText || '');
+  const overshootAnchors = anchorsFor(undefined, rawText, task && task.title);
+  const feedbackPaths = feedbackFilePaths(Array.isArray(pc.priorRejectionFeedback) ? pc.priorRejectionFeedback : []);
   if (!rawText || !repoRoot) return null;
 
   // Context from the decomposition: which files this sub-task creates, and which files
@@ -280,12 +344,106 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
     return best || allPaths[0];
   }
 
+  // Sentence-scoped owner of a line reference (HUB0181-04: "line 202" belongs to the
+  // sentence's subject file, not the last file named after "from"). Ellipses "..." do not
+  // end a sentence here, so a line ref after a "..." still belongs to its sentence's subject.
+  // Returns [] when the sentence names no path (caller falls back to nearestPathFor).
+  const ownerText = rawText.replace(/(?<=\w)\.(?=\w)|\.{2,}|\u2026/g, (m) => 'x'.repeat(m.length));
+  function ownersFor(refIndex) {
+    let a = 0;
+    for (let i = 0; i < refIndex; i++) if (SENTENCE_BREAK_RE.test(ownerText[i])) a = i + 1;
+    const inSpan = allPaths.filter((p) => p.index >= a && p.index < refIndex);
+    if (!inSpan.length) return [];
+    const first = inSpan[0];
+    const tail = rawText.slice(first.index).replace(/^`/, '');
+    const isSubject = /^\s*In\s+`?$/i.test(rawText.slice(a, first.index))
+      && tail.startsWith(first.relPath)
+      && /^`?,/.test(tail.slice(first.relPath.length));
+    return isSubject ? [first] : inSpan;
+  }
+  function ownerLineCount(p) {
+    let n = lineCountFn(repoRoot, p.relPath);
+    if (n === null) {
+      const r = resolveFn(repoRoot, p.relPath);
+      if (r && r.status === 'unique') n = lineCountFn(repoRoot, r.relPath);
+    }
+    return n;
+  }
+
   const findings = [];
   const suppressions = [];
+  // Paths found in another named project (see premise-cross-repo.js). Only reported when a
+  // projects list is passed, so the no-projects result shape stays unchanged.
+  const dismissed = [];
   const checkedFiles = new Map(); // relPath -> lineCount | null | 'ambiguous', avoid re-reading the same file per ref
   for (const ref of lineRefs) {
-    const p = nearestPathFor(ref.index);
+    const owners = ownersFor(ref.index);
+    if (owners.length > 1) {
+      // Several candidate owners (no subject opener): not blocked when any one of them is long enough for the cited line.
+      const fits = owners.find((o) => { const n = ownerLineCount(o); return typeof n === 'number' && ref.line <= n + LINE_OVERSHOOT_SLACK; });
+      if (fits) {
+        suppressions.push({ path: fits.relPath, reason: 'ambiguous-owner', sentence: sentenceAround(rawText, ref.index), lineRef: ref.line });
+        continue;
+      }
+    }
+    const p = owners.length === 1 ? owners[0] : nearestPathFor(ref.index);
     const relPath = p.relPath;
+    // Compute the primary owner's line count early so we can check if another file
+    // covers the cited line when this one is too short.
+    let primaryLineCount;
+    if (p.bare) {
+      if (!checkedFiles.has(relPath)) {
+        let entry;
+        const r = resolveFn(repoRoot, relPath);
+        if (r && r.status === 'unique') {
+          entry = { lines: lineCountFn(repoRoot, r.relPath), resolvedPath: r.relPath };
+        } else if (r && r.status === 'ambiguous') {
+          entry = { lines: 'ambiguous', resolvedPath: null };
+        } else {
+          entry = { lines: null, resolvedPath: null };
+        }
+        checkedFiles.set(relPath, entry);
+      }
+      const { lines } = checkedFiles.get(relPath);
+      primaryLineCount = lines;
+    } else {
+      if (!checkedFiles.has(relPath)) {
+        let lines = lineCountFn(repoRoot, relPath);
+        let resolvedPath = null;
+        if (lines === null) {
+          const r = resolveFn(repoRoot, relPath);
+          if (r && r.status === 'unique') {
+            lines = lineCountFn(repoRoot, r.relPath);
+            resolvedPath = r.relPath;
+          } else if (r && r.status === 'ambiguous') {
+            lines = 'ambiguous';
+          }
+        }
+        checkedFiles.set(relPath, { lines, resolvedPath });
+      }
+      const { lines } = checkedFiles.get(relPath);
+      primaryLineCount = lines;
+    }
+    // If the primary owner file is too short for the cited line, check if another
+    // named file in the text can cover it. This prevents the nearest-path fallback
+    // from incorrectly attributing the line to a one-line file when a longer file
+    // (mentioned elsewhere in the text) actually contains it.
+    if (typeof primaryLineCount === 'number' && ref.line > primaryLineCount + LINE_OVERSHOOT_SLACK) {
+      const otherOwner = allPaths.find((other) =>
+        other.relPath !== p.relPath &&
+        typeof ownerLineCount(other) === 'number' &&
+        ref.line <= ownerLineCount(other) + LINE_OVERSHOOT_SLACK
+      );
+      if (otherOwner) {
+        suppressions.push({
+          path: otherOwner.relPath,
+          reason: 'other-named-file-covers',
+          sentence: sentenceAround(rawText, ref.index),
+          lineRef: ref.line,
+        });
+        continue;
+      }
+    }
     if (p.bare) {
       // Bare filename (no directory prefix): never pin to the nearest preceding PREFIXED
       // path (that was the old nearestPathFor misattribution). Resolve it on its own
@@ -325,10 +483,12 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
         continue;
       }
       if (ref.line > lines + LINE_OVERSHOOT_SLACK) {
-        findings.push({
-          kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lines,
-          detail: `cites line ${ref.line} of \`${relPath}\`${resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : ''}, but that file is only ${lines} lines long now -- it has likely been restructured (a decompose, a split) since this citation was written`,
-        });
+        const detail = relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors: overshootAnchors }) ? null : overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines });
+        if (detail !== null) {
+          findings.push({
+            kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lines, detail,
+          });
+        }
       }
       continue;
     }
@@ -407,14 +567,36 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
         });
         continue;
       }
+      // Stacked hub branch: a sibling piece's branch may already hold this file while the
+      // shared working tree does not. The working tree cannot supply a line count for a
+      // hub-only file, so skip the line-range check entirely and do not flag it as missing.
+      if (citedFileOnHub(task, repoRoot, relPath)) {
+        checkedFiles.set(relPath, { lines: null, resolvedPath: null, hubOnly: true });
+        continue;
+      }
+      // Cross-repo guard: the task names another registered project and the cited path exists
+      // under that project's root. Not a missing file -- record it as dismissed, with the repo it
+      // was found in. Checked only after the create-target, sibling and hub checks above.
+      if (projects) {
+        const sentence = sentenceAround(rawText, p.index);
+        const xrepo = findInNamedProject(relPath, sentence, projects);
+        if (xrepo) {
+          if (!dismissed.some((d) => d.path === relPath && d.repo === xrepo.repo)) {
+            dismissed.push({ kind: 'cross-repo-path', path: relPath, repo: xrepo.repo, sentence });
+          }
+          continue;
+        }
+      }
       findings.push({ kind: 'missing-file', relPath, detail: `cites \`${relPath}\`, but that file does not exist in the repo` });
       continue;
     }
     if (ref.line > lineCount + LINE_OVERSHOOT_SLACK) {
-      findings.push({
-        kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lineCount,
-        detail: `cites line ${ref.line} of \`${relPath}\`${resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : ''}, but that file is only ${lineCount} lines long now -- it has likely been restructured (a decompose, a split) since this citation was written`,
-      });
+      const detail = relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors: overshootAnchors }) ? null : overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines: lineCount });
+      if (detail !== null) {
+        findings.push({
+          kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lineCount, detail,
+        });
+      }
     }
   }
   // A file cited more than once (missing-file / same overshoot) is reported once, not per line ref.
@@ -439,11 +621,11 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   }
 
   if (!dedupedFindings.length) {
-    if (!dedupedSuppressions.length) return null;
+    if (!dedupedSuppressions.length && !dismissed.length) return null;
     // Dismissals only, no blocking finding: consumers that gate on the verdict must
     // check .stale, not just truthiness (local-agentic-write-draft.js, lib/reject-
     // retry-check.js both do).
-    return { stale: false, findings: [], suppressions: dedupedSuppressions, reason: null };
+    return { stale: false, findings: [], suppressions: dedupedSuppressions, reason: null, ...(projects ? { dismissed } : {}) };
   }
   // Classify findings by kind for the error message: missing-file findings are split
   // into "expected to be created" (no, those were suppressed above) and "expected to
@@ -459,10 +641,11 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   }
   return {
     stale: true,
+    ...(projects ? { dismissed } : {}),
     findings: dedupedFindings,
     suppressions: dedupedSuppressions,
     reason: `This sub-task's premise may be stale (filed by an internal decompose, then the codebase moved on): ${reasons.join('; ')}.`,
   };
 }
 
-module.exports = { detectStaleDecomposePremise, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath };
+module.exports = { detectStaleDecomposePremise, citedFileOnHub, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath, feedbackFilePaths };

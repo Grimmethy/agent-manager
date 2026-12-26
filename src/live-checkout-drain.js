@@ -114,7 +114,9 @@ function drainStep({ pipelineDir, repoDir, env = process.env, now = Date.now, pa
     return 'stuck';
   }
   const current = pauses.readPause('node', env, nowMs);
-  if (current && current.source !== OWN_SOURCE) {
+  // A lane-scoped marker (non-empty lanes list) does not pause the whole machine, so it does not block this drain.
+  const lanePaused = !!(current && Array.isArray(current.lanes) && current.lanes.length);
+  if (current && !lanePaused && current.source !== OWN_SOURCE) {
     if (!record.alerted) {
       send('summary', `live-sync-blocked:${sha8}`, 'Pipeline restart waits for a pause', `A ${current.source || 'foreign'} pause holds this machine. The pipeline restart for ${sha8} waits until it clears. Nothing was changed.`);
       save({ alerted: true });

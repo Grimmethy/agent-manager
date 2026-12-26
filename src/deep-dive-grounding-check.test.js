@@ -5,7 +5,11 @@ const assert = require('node:assert/strict');
 
 const {
   runGroundingCheck, checkFabricatedSymbols, parseGroundingVerdict, checkTypeFidelity,
+  detectClaimedKind, setGrepForTesting,
 } = require('./deep-dive-grounding-check.js');
+
+// No test may reach the real repo grep: default to an empty grep here.
+setGrepForTesting(() => []);
 
 // Real incident shape: the draft cites `TextFileConverter`/`ConversionError`, but the
 // real file names the class `TextFileToDocument`.
@@ -69,6 +73,51 @@ test('checkFabricatedSymbols flags a dotted module path whose final segment is a
   assert.equal(r.length, 1);
   assert.equal(r[0].kind, 'import');
   assert.match(r[0].detail, /haystack\.converters\.TextFileConverter/);
+});
+
+test('checkFabricatedSymbols returns regroundable when the final segment exists in the repo', () => {
+  setGrepForTesting(() => [{ file: 'src/utils/helper.js', line: 1, text: 'function helper() {}' }]);
+  try {
+    const r = checkFabricatedSymbols(task(), 'Defined in `src/utils/helper`.');
+    assert.equal(r.length, 1);
+    assert.equal(r[0].kind, 'import');
+    assert.equal(r[0].verdict, 'regroundable');
+    assert.equal(r[0].finalSegment, 'helper');
+    assert.equal(r[0].matches.length, 1);
+  } finally {
+    setGrepForTesting(() => []);
+  }
+});
+
+test('checkFabricatedSymbols stays ungrounded when the repo grep finds nothing', () => {
+  const r = checkFabricatedSymbols(task(), 'Defined in `src/utils/helper`.');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].verdict, 'ungrounded');
+});
+
+test('checkFabricatedSymbols stays ungrounded when the repo grep throws', () => {
+  setGrepForTesting(() => { throw new Error('boom'); });
+  try {
+    const r = checkFabricatedSymbols(task(), 'Defined in `src/utils/helper`.');
+    assert.equal(r.length, 1);
+    assert.equal(r[0].verdict, 'ungrounded');
+    assert.match(r[0].detail, /boom/);
+  } finally {
+    setGrepForTesting(() => []);
+  }
+});
+
+test('checkFabricatedSymbols passes repoRoot through to the grep and stays ungrounded on no hits', () => {
+  let seen = null;
+  const r = checkFabricatedSymbols(task(), 'Defined in `src/utils/helper`.', {
+    grep: (args) => { seen = args; return []; },
+    repoRoot: '/fixture',
+  });
+  assert.equal(seen.repoRoot, '/fixture');
+  assert.equal(seen.query, 'helper');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].kind, 'import');
+  assert.equal(r[0].verdict, 'ungrounded');
 });
 
 test('checkFabricatedSymbols flags a slash-separated file path absent from every real file', () => {
@@ -313,6 +362,23 @@ test('checkTypeFidelity does not flag a symbol whose window contains BOTH words 
   assert.deepEqual(r, []);
 });
 
+test('detectClaimedKind: class-like before function resolves to function', () => {
+  assert.equal(detectClaimedKind('parse', 'the `parse` class-like function'), 'function');
+});
+
+test('detectClaimedKind: class-like with no other kind word still resolves to class', () => {
+  assert.equal(detectClaimedKind('Parser', 'the `Parser` class-like wrapper'), 'class');
+});
+
+test('detectClaimedKind: TypedDict still wins over class', () => {
+  assert.equal(detectClaimedKind('Config', 'the `Config` TypedDict class'), 'TypedDict');
+});
+
+test('detectClaimedKind: plain class and plain function are unchanged', () => {
+  assert.equal(detectClaimedKind('Parser', 'the `Parser` class'), 'class');
+  assert.equal(detectClaimedKind('parse', 'the `parse` function'), 'function');
+});
+
 test('checkTypeFidelity does not flag a bare citation with no kind word nearby', () => {
   assert.deepEqual(checkTypeFidelity(typedDictTask(), 'See `MyConfig` for the field list.'), []);
 });
@@ -365,3 +431,36 @@ test('checkTypeFidelity still flags a real function TRULY called a class in the 
   assert.match(r[0].detail, /`parse`/);
   assert.match(r[0].detail, /function/);
 });
+
+// --- extractCitedPaths + missingCitedPaths (step 1 of 3) ---
+{
+  const nodeTest = require('node:test');
+  const nodeAssert = require('node:assert/strict');
+  const groundingMod = require('./deep-dive-grounding-check.js');
+
+  nodeTest('extractCitedPaths returns deduped path-shaped citations and skips builtins', () => {
+    const draft = 'See `src/a/b.js` and `src/a/b.js` and `fs.promises.writeFile`.';
+    nodeAssert.deepEqual(groundingMod.extractCitedPaths(draft, {}), ['src/a/b.js']);
+  });
+
+  nodeTest('a cited path listed in missingCitedPaths is flagged by name', () => {
+    const task = { promptContext: { files: [{ path: 'src/other.js', content: 'const x = 1;' }], missingCitedPaths: ['src/gone.js'] } };
+    const out = groundingMod.checkFabricatedSymbols(task, 'Cites `src/gone.js` here.', { grep: () => [] });
+    nodeAssert.equal(out.length, 1);
+    nodeAssert.equal(out[0].verdict, 'ungrounded');
+    nodeAssert.ok(out[0].detail.includes('src/gone.js'));
+    nodeAssert.ok(out[0].detail.includes('which does not exist in the repository'));
+  });
+
+  nodeTest('a missing cited path is accepted when its final segment appears in fetched content', () => {
+    const task = { promptContext: { files: [{ path: 'src/other.js', content: 'function gone() {}' }], missingCitedPaths: ['src/gone.js'] } };
+    nodeAssert.deepEqual(groundingMod.checkFabricatedSymbols(task, 'Cites `src/gone.js` here.', { grep: () => [] }), []);
+  });
+
+  nodeTest('without missingCitedPaths nothing throws and the generic message is kept', () => {
+    const task = { promptContext: { files: [{ path: 'src/other.js', content: 'const x = 1;' }] } };
+    const out = groundingMod.checkFabricatedSymbols(task, 'Cites `zz/gone.js` here.', { grep: () => [] });
+    nodeAssert.equal(out.length, 1);
+    nodeAssert.ok(!out[0].detail.includes('does not exist in the repository'));
+  });
+}

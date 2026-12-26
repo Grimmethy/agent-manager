@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0184 · 4/4 -- tests for the extended verification gate.
 // Eight cases: the deterministic gate blocks a failing diff for ANY source

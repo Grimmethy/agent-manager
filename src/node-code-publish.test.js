@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -158,6 +159,21 @@ test('a failed build leaves the old latest.json byte-identical', (t) => {
   };
   assert.throws(() => publishCode({ repoDir: s.repoDir, outDir: s.outDir, run: failing }), /verify failed/);
   assert.deepEqual(fs.readFileSync(latest), bytes);
+});
+
+test('publishCode passes its timeout to every git call it makes', (t) => {
+  const s = setup(t);
+  const timeouts = [];
+  const exec = (file, args, o) => {
+    timeouts.push(o.timeout);
+    if (args[0] === 'bundle' && args[1] === 'create') fs.writeFileSync(args[2], 'data');
+    if (args[0] === 'rev-parse') return SHA + '\n';
+    if (args[0] === 'ls-remote') return `${SHA}\t${args[2]}\n`;
+    return '';
+  };
+  publishCode({ repoDir: s.repoDir, outDir: s.outDir, timeoutMs: 12345, exec });
+  assert.ok(timeouts.length >= 6);
+  assert.deepEqual([...new Set(timeouts)], [12345]);
 });
 
 test('readPublished on a missing or unparsable file is null', (t) => {

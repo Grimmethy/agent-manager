@@ -36,7 +36,7 @@ WHO DECIDES: The owner decides whether to install and enable the retry units.
 
 ## 5. Unencrypted LAN traffic with bearer tokens
 
-SAW: The registry listens on 192.168.40.11:7471 and the package intake is on the LAN too. Both use bearer tokens and no TLS (assumed, verify against the service configuration). No token value is recorded here.
+SAW: The registry listens on 192.0.2.30:7471 and the package intake is on the LAN too. Both use bearer tokens and no TLS (assumed, verify against the service configuration). No token value is recorded here.
 
 WHY IT MATTERS: Anyone on the LAN who can capture traffic can read the bearer tokens and replay them.
 

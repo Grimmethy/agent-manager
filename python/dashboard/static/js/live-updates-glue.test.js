@@ -16,7 +16,7 @@ class FakeEventSource {
 
 function load(over = {}) {
   const calls = [];
-  const status = { textContent: '' };
+  const status = { textContent: '', attributes: {}, setAttribute(n, v) { this.attributes[n] = String(v); }, getAttribute(n) { return Object.prototype.hasOwnProperty.call(this.attributes, n) ? this.attributes[n] : null; } };
   const timers = [];
   const ctx = {
     console,
@@ -117,7 +117,7 @@ test('startPageLiveUpdates: when the stream is closed the fallback timer runs th
   ctx.startPageLiveUpdates();
   FakeEventSource.last.readyState = 2;
   FakeEventSource.last.emit('error');
-  assert.equal(status.textContent, 'disconnected (polling)');
+  assert.equal(status.textContent, 'stream unavailable — polling fallback');
   assert.equal(timers.length, 1);
   timers[0].fn();
   await settle();

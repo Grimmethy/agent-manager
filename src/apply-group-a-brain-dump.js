@@ -6,6 +6,13 @@ const fs = require('fs');
 const path = require('path');
 const { resolveAnchors, extractKeywords } = require('./path-prefetch.js');
 const { resolveGraphPath, getSecondBrainDir } = require('./config.js');
+// isResearchDomainTask (draft-lifecycle.js) owns the "Research:" title-prefix convention
+// -- the one part of a research task's identity that survives existingQueuedTaskTitles()'s
+// 140-char title truncation, and the structured tag this file's duplicate gate now matches
+// on when free-text can't (see isValidDuplicateMatch's header). draft-lifecycle.js itself
+// requires only task-history.js / task-source-registry.js / ollama-lock-key.js (all
+// dependency-free), so pulling it in here adds no cycle.
+const { isResearchDomainTask } = require('./lib/draft-lifecycle.js');
 const { writeAtomicSync, writeJsonAtomicSync } = require('./atomic-write.js');
 const { findExistingWorkForEntry, linkEntryToExistingWork } = require('./brain-dump-existing-work.js');
 const { checkEntryTargets, isEnabled: targetCheckEnabled } = require('./brain-dump-target-check.js');
@@ -32,6 +39,29 @@ function readProjectRegistry() {
   } catch {
     return [];
   }
+}
+
+// Strict variant: a missing file is the legitimate "no projects" state and returns [];
+// a malformed, non-array, or unreadable registry throws with the path in the message.
+function readProjectRegistryStrict() {
+  const registryPath = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || path.join(__dirname, '..', 'projects.json');
+  let raw;
+  try {
+    raw = fs.readFileSync(registryPath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return [];
+    throw new Error(`projects registry unreadable at ${registryPath}: ${err.message}`);
+  }
+  let list;
+  try {
+    list = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`projects registry malformed JSON at ${registryPath}: ${err.message}`);
+  }
+  if (!Array.isArray(list)) {
+    throw new Error(`projects registry at ${registryPath} must be a JSON array`);
+  }
+  return list;
 }
 
 function sameDir(a, b) {
@@ -66,9 +96,15 @@ function originProjectFor(entry, registry) {
 // title still passes; anything below that bar is almost certainly a hallucination, not a
 // real duplicate the classifier actually found.
 const DUPLICATE_MATCH_JACCARD_THRESHOLD = 0.5;
-function isValidDuplicateMatch(candidate, existingTitles) {
+function isValidDuplicateMatch(candidate, existingTitles, candidateTask) {
   const c = String(candidate || '').trim();
   if (!c || !Array.isArray(existingTitles) || existingTitles.length === 0) return false;
+  // Research-domain branch (2026-09-16): existingQueuedTaskTitles() cuts every title to 140
+  // chars, so a "Research: ..." title can lose the words a free-text check needs. The
+  // "Research:" prefix (isResearchDomainTask) survives that truncation, so when the candidate
+  // is research-domain and some queued title is too, that structured signal decides.
+  const candidateIsResearch = !!candidateTask && (candidateTask.domain === 'research' || isResearchDomainTask({ title: c }));
+  if (candidateIsResearch && existingTitles.some((t) => isResearchDomainTask({ title: String(t || '') }))) return true;
   const cLower = c.toLowerCase();
   const cTokens = normalizeTokens(c);
   return existingTitles.some((title) => {
@@ -144,6 +180,15 @@ function loadBrainDump(filePath) {
   }
   if (!Array.isArray(data.entries)) data.entries = [];
   return data;
+}
+
+// Postcondition read-back (HUB1207 1/2): after a success-path status write, re-read the
+// brain-dump store synchronously, locate the entry by id, and confirm its status equals the
+// value just written. Read and parse errors are NOT caught here -- they propagate to the caller.
+function entryStatusPersisted(brainDumpPath, brainDumpEntryId, expectedStatus) {
+  const data = JSON.parse(fs.readFileSync(brainDumpPath, 'utf8'));
+  const entry = Array.isArray(data.entries) ? data.entries.find((e) => e && e.id === brainDumpEntryId) : null;
+  return !!entry && entry.status === expectedStatus;
 }
 
 function findEntry(data, entryId) {
@@ -377,6 +422,9 @@ function queueResearchTask(ctx) {
   fs.mkdirSync(path.dirname(brainDumpPath), { recursive: true });
   writeJsonAtomicSync(brainDumpPath, data);
 
+  if (!entryStatusPersisted(brainDumpPath, brainDumpEntryId, 'actioned')) {
+    return { success: false, reason: 'postcondition-failed', brainDumpEntryId };
+  }
   return { file: fullPath, queuedTaskId: queuedId, researchQueued: true };
 }
 
@@ -511,7 +559,7 @@ function applyDuplicateGate(ctx, matchedProject, built) {
   // Validate BEFORE trusting it -- see isValidDuplicateMatch's own header for the
   // incident this closes. A classifier answer that matches nothing in the real
   // candidate list it was shown is treated as no match at all, not a duplicate flag.
-  if (result.possibleDuplicateOf && !isValidDuplicateMatch(result.possibleDuplicateOf, existingQueuedTitles)) {
+  if (result.possibleDuplicateOf && !isValidDuplicateMatch(result.possibleDuplicateOf, existingQueuedTitles, result.requiresResearch ? { domain: 'research' } : null)) {
     console.warn(`[apply-group-a-brain-dump] possible-duplicate gate: entry ${brainDumpEntryId} claimed a duplicate of "${result.possibleDuplicateOf}" but that does not match any real candidate title shown to the classifier -- discarding as a hallucinated match, not routing to needs-clarification`);
     result.possibleDuplicateOf = null;
   }
@@ -574,6 +622,9 @@ function writeAdhocTask(ctx, matchedProject, built, adhocDir) {
   fs.mkdirSync(path.dirname(brainDumpPath), { recursive: true });
   writeJsonAtomicSync(brainDumpPath, data);
 
+  if (!entryStatusPersisted(brainDumpPath, ctx.brainDumpEntryId, 'actioned')) {
+    return { success: false, reason: 'postcondition-failed', brainDumpEntryId: ctx.brainDumpEntryId };
+  }
   return { file: path.join(adhocDir, `${queuedId}.json`), queuedTaskId: queuedId, queuedProject: matchedProject.label };
 }
 
@@ -616,6 +667,9 @@ function filePassiveNote(ctx) {
   fs.mkdirSync(path.dirname(brainDumpPath), { recursive: true });
   writeJsonAtomicSync(brainDumpPath, data);
 
+  if (!entryStatusPersisted(brainDumpPath, ctx.brainDumpEntryId, 'sorted')) {
+    return { success: false, reason: 'postcondition-failed', brainDumpEntryId: ctx.brainDumpEntryId };
+  }
   return { file: fullPath };
 }
 
@@ -726,6 +780,7 @@ function applyBrainDumpSort({ implementResponse, task, brainDumpPath, secondBrai
   }
 
   const filed = filePassiveNote(ctx);
+  if (filed.success === false) return filed;
   // JournalForge keep-and-resurface handoff (journal loop). Runs only AFTER the vault note is
   // filed, and can never change the filing or the sort result: any failure is caught here.
   try {
@@ -759,4 +814,4 @@ function closeBrainDumpEntryResolved({ brainDumpPath, brainDumpEntryId, note }) 
   return { closed: true, entryId: brainDumpEntryId };
 }
 
-module.exports = { allNoteBasenames, resolveNoteLinks, appendMarkdownLineAtomic, loadBrainDump, findEntry, recoverableSortSkip, applyBrainDumpSort, closeBrainDumpEntryResolved, readProjectRegistry, isValidDuplicateMatch, originProjectFor };
+module.exports = { allNoteBasenames, resolveNoteLinks, appendMarkdownLineAtomic, loadBrainDump, findEntry, recoverableSortSkip, applyBrainDumpSort, closeBrainDumpEntryResolved, readProjectRegistry, readProjectRegistryStrict, isValidDuplicateMatch, originProjectFor };

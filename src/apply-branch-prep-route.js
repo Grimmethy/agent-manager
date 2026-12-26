@@ -52,7 +52,22 @@ function prepareApplyBranch(task, { gitRunner, commitsDirectlyToMain }) {
   }
 
   const branchName = commitsDirectlyToMain ? null : (stacked ? stacked.branch : `agent/${task.id}`);
-  return { branchName, stacked };
+  // Version handshake: capture the HEAD SHA of the prepared branch so the apply step
+  // can verify the target state hasn't changed between preparation and application.
+  // Uses the branch's HEAD SHA as the version token -- immutable and unique per commit,
+  // avoiding mtime collision issues. For stacked branches, captures the HEAD SHA of the
+  // parent branch (the one being built on top of).
+  let targetVersion = null;
+  if (branchName && gitRunner.revParseHead) {
+    try {
+      targetVersion = gitRunner.revParseHead(branchName);
+    } catch (e) {
+      // If rev-parse fails (e.g., branch doesn't exist yet), leave targetVersion null
+      // and the apply step will handle it gracefully.
+      targetVersion = null;
+    }
+  }
+  return { branchName, stacked, targetVersion };
 }
 
 const DEFAULT_APPLY_BRANCH_PREP = { prepareApplyBranch };

@@ -14,6 +14,7 @@ const { sharedInstancesDir } = require('./instances-dir.js');
 const os = require('os');
 const path = require('path');
 const { postJson } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const inflightLock = require('./model-inflight-lock.js');
 const gpuCapacity = require('./gpu-capacity.js');
 const gpuGuard = require('./gpu-guard.js');
@@ -299,22 +300,29 @@ function withoutThink(body) {
   void think;
   return rest;
 }
-async function postGenerate({ url, body, timeoutMs, headers, post = postJson, unsupported = THINK_UNSUPPORTED }) {
+// The whole-call deadline (ollama-http.js opts.deadlineMs, fires whatever the socket does: a server that closed or went silent cannot hold the call or
+// its GPU lease) is the same bound as timeoutMs: resolveRequestTimeoutMs derives it from this model's own throughput records (local-throughput.js),
+// or from the owner's LOCAL_TIMEOUT_MS when set. Without it the call fell to ollama-http.js's fixed default, shorter than a slow lane's real bound.
+async function postGenerate({ url, body, timeoutMs, headers, post = postJson, unsupported = THINK_UNSUPPORTED, gpuClass }) {
+  const opts = {};
+  if (gpuClass) opts.cls = gpuClass; // the arbiter class of this call; none = postJson's own default
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) opts.deadlineMs = timeoutMs;
+  const lease = Object.keys(opts).length ? [opts] : [];
   const key = `${url}|${body.model}`;
   const target = `${url}/api/generate`;
   const sent = (body.think && unsupported.has(key)) ? withoutThink(body) : body;
   try {
-    return await post(target, sent, timeoutMs, headers);
+    return await post(target, sent, timeoutMs, headers, ...lease);
   } catch (e) {
     if (sent.think && isThinkUnsupportedError(e)) {
       unsupported.add(key);
-      return post(target, withoutThink(sent), timeoutMs, headers);
+      return post(target, withoutThink(sent), timeoutMs, headers, ...lease);
     }
     throw e;
   }
 }
 
-async function callOnce({ prompt, images, think = true, temperature = 0.4, numCtx, numPredict = 1200, repeatPenalty, format, model, timeoutMs, source, allowSideFindings = true, allowAmplification = false, conceptId = null, post } = {}) {
+async function callOnce({ prompt, images, think = true, temperature = 0.4, numCtx, numPredict = 1200, repeatPenalty, format, model, timeoutMs, source, allowSideFindings = true, allowAmplification = false, conceptId = null, post, gpuClass, consumer, taskId, taskClass } = {}) {
   // Forge exclusion (2026-10-14): never START a model call while PromptForge's comfyui-lease is held -- it would reload the model
   // PromptForge just evicted. Checked here, before any prompt building, in-flight lock or network I/O. See gpu-guard.js ForgePauseError.
   // A lease may be scoped to certain endpoints (gpu-guard.js leaseHeldFor): only a call to a leased card is refused, the other cards' lanes carry on.
@@ -404,8 +412,10 @@ async function callOnce({ prompt, images, think = true, temperature = 0.4, numCt
   // A/B eval harness, don't have a real task) -- falls through to TokenFold's own
   // default/global scope when omitted, same as it always did before this existed.
   if (source) tokenFoldHeaders['X-TokenFold-Scope'] = source;
+  // FF-1/1b: stamp who made this call (consumer, task id, task class) for the gateway ledger.
+  Object.assign(tokenFoldHeaders, usageHeaders({ consumer, taskId, taskClass, source }));
   try {
-    const result = await postGenerate({ url: OLLAMA_URL, body, timeoutMs: resolvedTimeoutMs, headers: tokenFoldHeaders, post });
+    const result = await postGenerate({ url: OLLAMA_URL, body, timeoutMs: resolvedTimeoutMs, headers: tokenFoldHeaders, post, gpuClass });
     localThroughput.recordSample(instancesDir, { evalCount: result.eval_count, evalDurationNs: result.eval_duration, endpoint: OLLAMA_URL, model: lockModel });
     emitter.emit('local-model-ready');
     // 2026-08-23, Grimmethy: "we need a way to differentiate 'working' from 'loading'...
@@ -488,7 +498,7 @@ const PER_CALL_TIMEOUT_CEILING_MS = 300_000;
 // mechanism this passes through). This is the "revisit this reasoning first" the
 // incident doc itself requires before exceeding its ceiling, not a silent bump.
 const P40_PER_CALL_TIMEOUT_CEILING_MS = 900_000;
-const ENV_TIMEOUT_MS_OVERRIDE = Number(process.env.LOCAL_TIMEOUT_MS || process.env.ORNITH_TIMEOUT_MS) || null;
+const ENV_TIMEOUT_MS_OVERRIDE = require('./client-silence.js').silenceOverrideMs(process.env);
 
 // The per-call ceiling this endpoint's calls run under: one place, so the timeout above and the truncation escalation below cannot drift apart.
 function perCallCeilingMs() {
@@ -613,6 +623,9 @@ async function call(opts, maxRetries = 2) {
 async function callUnrecorded(opts, maxRetries = 2) {
   let lastDegenerate = null;
   let lastError = null;
+  // Every HARD failure that preceded a successful response, in order. Attached to the success result below so the caller can tell
+  // "first attempt timed out, retry worked" from "everything was fine" -- previously the first error survived only in the audit log.
+  const priorHardFailures = [];
   let gotAnyResponse = false;
   let callOpts = opts;
   let responses = 0;
@@ -624,8 +637,13 @@ async function callUnrecorded(opts, maxRetries = 2) {
       result = await callOnce(callOpts);
     } catch (e) {
       if (gpuGuard.isForgePause(e)) throw e;   // not a failure: no retry, no hard-failure audit (the lease is still held on every attempt)
+      if (e && e.code === 'model-unavailable') throw e;   // the arbiter holds the load (src/model-resident.js): a retry would only be refused again
       lastError = e;
       hardFailures += 1;
+      priorHardFailures.push({
+        attempt: attempt + 1, code: e.code || null, message: String(e.message || e).slice(0, 300),
+        statusCode: e.statusCode, timeoutMs: e.timeoutMs, nodeCode: e.nodeCode,
+      });
       logHardFailureAudit({
         source: opts.source, taskId: opts.taskId, stage: opts.stage, attempt: attempt + 1, maxRetries,
         model: opts.model || MODEL, code: e.code || null, message: String(e.message || e).slice(0, 300),
@@ -670,7 +688,7 @@ async function callUnrecorded(opts, maxRetries = 2) {
       }
     }
     const degenerate = detectDegenerate(result.response, { allowEmpty: opts.allowEmpty, doneReason: result.done_reason, isDraft: opts.isDraft });
-    if (!degenerate) return { ...result, degenerate: null, attempts: attempt + 1 };
+    if (!degenerate) return { ...result, degenerate: null, attempts: attempt + 1, priorHardFailures: priorHardFailures.slice() };
     lastDegenerate = degenerate;
     // Logged for THIS attempt, not just once the whole call gives up -- so a later
     // investigation can see the retry PATTERN (e.g. all 3 attempts hit numPredict
@@ -753,8 +771,22 @@ async function callUnrecorded(opts, maxRetries = 2) {
 // through the verdict itself (a REJECT reason), not a side-finding.
 // taskId/stage are still threaded through for call()'s hard-failure-audit log
 // (logHardFailureAudit keys off opts.taskId).
-async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage }) {
+// JSON schema for a vote verdict, passed as `format` on each majorityVote() call (grammar-constrained decoding). Exported so tests can assert on it.
+const VOTE_FORMAT = {
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['APPROVE', 'REJECT'] },
+    reasoning: { type: 'string' },
+  },
+  required: ['verdict', 'reasoning'],
+};
+
+async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, format = VOTE_FORMAT, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage, determinism = true, contextIsolation = true }) {
+  // 2026-12-07: the defaults are TRUE because every caller of THIS majorityVote is the local model path, which the tri-state rule (34e579fa6)
+  // itself says declares both properties. With null defaults no caller passed them, so every vote was excluded: 0/3 real votes on every
+  // review, staleness flag, auto-confirm and triage vote since 2026-12-05 08:43. A caller that cannot vouch for a vote passes false or null.
   const votes = [];
+  const excludedVotes = [];
   // Every vote records who cast it (feature cloud-agent-pool, FF-2b): provider 'cloud' when this process's OLLAMA_URL is a cloud-providers gateway (src/lanes.js isCloudEndpoint),
   // else 'ollama', and the model the pass used (call()'s own `model || LOCAL_MODEL` rule). Two keys added; nothing existing is renamed or reordered, and readers that ignore them are unaffected.
   const voteProvider = isCloudEndpoint(OLLAMA_URL) ? 'cloud' : 'ollama';
@@ -763,7 +795,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
   for (let i = 0; i < n; i++) {
     let result;
     try {
-      result = await call({ prompt, think: false, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
+      result = await call({ prompt, think: false, format, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
     } catch (e) {
       if (gpuGuard.isForgePause(e)) throw e;   // the Forge family took the GPU mid-vote: abandon the whole vote (never tally the partial one)
       // This ONE vote hard-failed (e.g. a network timeout that survived call()'s own
@@ -778,7 +810,20 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     }
     if (result.degenerate) continue;
     const verdict = classify(result.response);
-    if (verdict) votes.push({ verdict, response: result.response, provider: voteProvider, model: voteModel });
+    if (!verdict) continue;
+    
+    // Tri-state capability check: if the worker fails to declare both determinism and
+    // context-isolation as true, exclude this vote from the tally. A vote without these
+    // guarantees could be non-deterministic or from an unverified source, undermining the
+    // voting mechanism's correctness. The local model path (standard worker) declares
+    // both as true; any caller that cannot verify these properties passes null, which
+    // triggers exclusion.
+    const vote = { verdict, response: result.response, provider: voteProvider, model: voteModel, determinism, contextIsolation };
+    if (determinism !== true || contextIsolation !== true) {
+      excludedVotes.push({ sampleIndex: i, vote });
+      continue;
+    }
+    votes.push(vote);
 
     // Early-exit once any verdict has mathematically already secured minAgreeing votes
     // -- no remaining vote can change the outcome (adding to a losing verdict's tally, or
@@ -824,10 +869,11 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     realVoteCount: votes.length,
     requestedVotes: n,
     voteErrors,
+    excludedVotes,
   };
 }
 
-module.exports = { call, callOnce, CALLER_RECORDED_STAGES, hardFailureAllowance, majorityVote, detectDegenerate, logDegenerateAudit, logHardFailureAudit, KEEP_ALIVE, NEVER_EXPIRE, maxNumPredictThatFits, capNumPredictToFit, PER_CALL_TIMEOUT_CEILING_MS, P40_PER_CALL_TIMEOUT_CEILING_MS, IS_P40_ENDPOINT, IS_SLOW_ENDPOINT, postGenerate, isThinkUnsupportedError, THINK_UNSUPPORTED, resolveRequestTimeoutMs, computeLoadContext, CPU_CONTENTION_LOAD_RATIO_THRESHOLD, onLocalModelReady };
+module.exports = { call, callOnce, CALLER_RECORDED_STAGES, hardFailureAllowance, majorityVote, VOTE_FORMAT, detectDegenerate, logDegenerateAudit, logHardFailureAudit, KEEP_ALIVE, NEVER_EXPIRE, maxNumPredictThatFits, capNumPredictToFit, PER_CALL_TIMEOUT_CEILING_MS, P40_PER_CALL_TIMEOUT_CEILING_MS, IS_P40_ENDPOINT, IS_SLOW_ENDPOINT, postGenerate, isThinkUnsupportedError, THINK_UNSUPPORTED, resolveRequestTimeoutMs, computeLoadContext, CPU_CONTENTION_LOAD_RATIO_THRESHOLD, onLocalModelReady };
 
 // CLI: node local-client.js <request.json>
 // request.json: { prompt, think, temperature, numCtx, numPredict, repeatPenalty, maxRetries,

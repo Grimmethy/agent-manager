@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for git-runner.js's REAL adapter (createRealGitRunner), run against a real
 // throwaway git repo + bare "origin" in a temp dir -- never against this package's own
@@ -196,17 +197,45 @@ test('gated default: pushMain refuses outright', () => {
 });
 
 
-test('resetToMain throws instead of discarding history when local and origin have genuinely diverged', () => {
-  const { bareDir, repoDir } = makeRepoWithOrigin();
-  const runner = createRealGitRunner(repoDir);
+// --- diverged recovery: rescue-then-align (HUB0767) ---------------------------------------
+// Every test below runs with a temp HOME + state dir and with fetch/http(s).request
+// replaced by throwing guards, so nothing here can ever reach 127.0.0.1:11434 (Ollama).
+function withIsolatedEnv(fn) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-home-'));
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-state-'));
+  const keys = ['HOME', 'USERPROFILE', 'AGENT_MANAGER_STASH_BACKUP_DIR', 'AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH'];
+  const saved = {};
+  for (const k of keys) saved[k] = process.env[k];
+  const http = require('http');
+  const https = require('https');
+  const savedNet = { fetch: globalThis.fetch, h: http.request, hs: https.request };
+  const blocked = () => { throw new Error('network access is forbidden in git-runner tests'); };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  process.env.AGENT_MANAGER_STASH_BACKUP_DIR = path.join(state, 'stash-backup');
+  delete process.env.AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH;
+  globalThis.fetch = blocked;
+  http.request = blocked;
+  https.request = blocked;
+  try {
+    return fn({ home, state });
+  } finally {
+    for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    globalThis.fetch = savedNet.fetch;
+    http.request = savedNet.h;
+    https.request = savedNet.hs;
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(state, { recursive: true, force: true });
+  }
+}
 
-  // Local commits a fix...
+// Local commits a fix while origin independently receives a different commit.
+function makeDivergedRepo() {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
   fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'local fix\n');
   git(['add', 'tracked.txt'], repoDir);
   git(['commit', '-m', 'local fix'], repoDir);
-
-  // ...while origin independently received a DIFFERENT commit in the meantime (e.g. a
-  // human pushed straight to GitHub) -- a genuine divergence, not a simple fast-forward.
+  const localCommit = git(['rev-parse', 'HEAD'], repoDir).trim();
   const otherClone = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-other-clone-'));
   git(['clone', bareDir, otherClone]);
   git(['config', 'user.email', 'test@example.com'], otherClone);
@@ -214,12 +243,102 @@ test('resetToMain throws instead of discarding history when local and origin hav
   fs.writeFileSync(path.join(otherClone, 'tracked.txt'), 'someone else\'s change\n');
   git(['commit', '-am', 'a different change pushed independently'], otherClone);
   git(['push', 'origin', 'main'], otherClone);
+  return { bareDir, repoDir, localCommit };
+}
 
-  assert.throws(() => runner.resetToMain(), /diverged/);
+function rescueBranches(repoDir) {
+  return git(['branch', '--list', 'agent/rescued-main-*'], repoDir)
+    .split('\n').map(l => l.replace(/^[* +]+/, '').trim()).filter(Boolean);
+}
 
-  // Neither side got silently thrown away -- the local commit is still right there.
-  const log = git(['log', '--oneline', 'main'], repoDir);
-  assert.match(log, /local fix/);
+function quietly(fn) {
+  const orig = console.error;
+  console.error = () => {};
+  try { return fn(); } finally { console.error = orig; }
+}
+
+test('diverged: resetToMain rescues the local-only commit to a branch, then aligns main to origin/main', () => {
+  withIsolatedEnv(() => {
+    const { repoDir, localCommit } = makeDivergedRepo();
+    const runner = createRealGitRunner(repoDir);
+
+    assert.doesNotThrow(() => quietly(() => runner.resetToMain()));
+
+    const originMain = git(['rev-parse', 'origin/main'], repoDir).trim();
+    assert.equal(git(['rev-parse', 'main'], repoDir).trim(), originMain, 'local main equals origin/main');
+    const branches = rescueBranches(repoDir);
+    assert.equal(branches.length, 1, 'exactly one rescue branch');
+    assert.equal(git(['rev-parse', branches[0]], repoDir).trim(), localCommit);
+    assert.doesNotThrow(() => git(['merge-base', '--is-ancestor', localCommit, branches[0]], repoDir));
+    assert.equal(git(['rev-list', 'origin/main..main'], repoDir).trim(), '', 'nothing on main that origin lacks');
+    assert.equal(git(['stash', 'list'], repoDir).trim(), '');
+  });
+});
+
+test('diverged: when the rescue branch cannot be created, resetToMain throws and local main keeps the local commit', () => {
+  withIsolatedEnv(() => {
+    const { repoDir, localCommit } = makeDivergedRepo();
+    // Deterministic failure: the exec stub rejects rescue-branch creation (no clock reliance).
+    const failingExec = (cmd, args, opts) => {
+      if (cmd === 'git' && args[0] === 'branch' && String(args[1]).startsWith('agent/rescued-main-')) {
+        throw new Error('fatal: cannot lock ref (simulated ref conflict)');
+      }
+      return execFileSync(cmd, args, opts);
+    };
+    const runner = createRealGitRunner(repoDir, { exec: failingExec });
+
+    assert.throws(() => quietly(() => runner.resetToMain()), /diverged/);
+
+    assert.equal(git(['rev-parse', 'main'], repoDir).trim(), localCommit, 'main was not reset away');
+    assert.deepEqual(rescueBranches(repoDir), [], 'no rescue branch was created');
+  });
+});
+
+test('diverged: a rescue-branch name collision gets a unique suffix and nothing is overwritten', () => {
+  withIsolatedEnv(() => {
+    const { repoDir, localCommit } = makeDivergedRepo();
+    let collided = null;
+    // Deterministic collision: report the first candidate name as already existing.
+    const collidingExec = (cmd, args, opts) => {
+      if (cmd === 'git' && args[0] === 'rev-parse' && args.includes('--verify') &&
+          String(args[args.length - 1]).startsWith('refs/heads/agent/rescued-main-') && !collided) {
+        collided = String(args[args.length - 1]).replace('refs/heads/', '');
+        return '';
+      }
+      return execFileSync(cmd, args, opts);
+    };
+    const runner = createRealGitRunner(repoDir, { exec: collidingExec });
+
+    assert.doesNotThrow(() => quietly(() => runner.resetToMain()));
+
+    assert.ok(collided, 'collision path was exercised');
+    const branches = rescueBranches(repoDir);
+    assert.equal(branches.length, 1);
+    assert.notEqual(branches[0], collided);
+    assert.ok(branches[0].startsWith(`${collided}-`), 'suffix appended to the colliding name');
+    assert.equal(git(['rev-parse', branches[0]], repoDir).trim(), localCommit);
+    assert.equal(git(['rev-parse', 'main'], repoDir).trim(), git(['rev-parse', 'origin/main'], repoDir).trim());
+  });
+});
+
+test('ahead-only regression: a strictly-ahead local main is rescued (never pushed to origin main) and aligned', () => {
+  withIsolatedEnv(() => {
+    const { bareDir, repoDir } = makeRepoWithOrigin();
+    const originBefore = git(['rev-parse', 'main'], bareDir).trim();
+    fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'v2 ahead only\n');
+    git(['commit', '-am', 'ahead-only local commit'], repoDir);
+    const localCommit = git(['rev-parse', 'HEAD'], repoDir).trim();
+    const runner = createRealGitRunner(repoDir);
+
+    assert.doesNotThrow(() => quietly(() => runner.resetToMain()));
+
+    assert.equal(git(['rev-parse', 'main'], bareDir).trim(), originBefore, 'origin main untouched');
+    assert.equal(git(['rev-parse', 'main'], repoDir).trim(), originBefore, 'local main aligned');
+    assert.equal(git(['rev-list', 'origin/main..main'], repoDir).trim(), '');
+    const branches = rescueBranches(repoDir);
+    assert.equal(branches.length, 1);
+    assert.equal(git(['rev-parse', branches[0]], repoDir).trim(), localCommit);
+  });
 });
 
 test('resetToMain fast-forwards when local is simply behind origin (an out-of-band push to master)', () => {
@@ -297,6 +416,31 @@ test('fetchBranch never throws for an unknown branch', () => {
   const { repoDir } = makeRepoWithOrigin();
   const runner = createRealGitRunner(repoDir);
   assert.doesNotThrow(() => runner.fetchBranch('agent/decompose-does-not-exist'));
+});
+
+test('fetchBranch returns null and logs one [git-runner] line when the fetch fails', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  const realError = console.error;
+  const lines = [];
+  console.error = (...args) => lines.push(args.join(' '));
+  let got;
+  try {
+    got = runner.fetchBranch('agent/decompose-does-not-exist');
+  } finally {
+    console.error = realError;
+  }
+  assert.equal(got, null);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^\[git-runner\] fetchBranch\(agent\/decompose-does-not-exist\) failed:/);
+});
+
+test('fetchBranch returns the fetch output (not null) when the fetch succeeds', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  const got = runner.fetchBranch('main');
+  assert.notEqual(got, null);
+  assert.equal(typeof got, 'string');
 });
 
 // --- prepareStackedBranch (2026-09-08) --------------------------------------------------
@@ -535,7 +679,10 @@ test('prepareStackedBranch: remote exists, stale relative to main, and merging m
   git(['commit', '-m', 'main edits the same line differently'], repoDir);
   git(['push', 'origin', 'main'], repoDir);
 
-  assert.throws(() => runner.prepareStackedBranch('agent/triage-queue'), /stale point of main/);
+  // Wording drift: the rebuild helper no longer says 'stale point of main'. It now surfaces the failing
+  // step and conflicting paths (last changed by b17690401, "detect a rolling branch stale relative to main (#451)").
+  // The 'discards nothing' guarantees below are unchanged.
+  assert.throws(() => runner.prepareStackedBranch('agent/triage-queue'), /conflicting paths: tracked\.txt/);
   // Neither the merge nor the fallback rebase is left in progress (no MERGE_HEAD, no rebase-merge, no conflicted files), and the remote-tracking branch's own commit is untouched.
   assert.equal(fs.existsSync(path.join(repoDir, '.git', 'MERGE_HEAD')), false, 'a failed merge must be aborted, not left in progress');
   assert.equal(fs.existsSync(path.join(repoDir, '.git', 'rebase-merge')), false, 'a failed fallback rebase must be aborted, not left in progress');
@@ -697,9 +844,12 @@ test('quarantineDirtyTree self-heals a dedicated apply clone (the batch pre-flig
   assert.equal(withApplyRoot(undefined, () => createRealGitRunner(repoDir).quarantineDirtyTree()), null);
   assert.match(git(['status', '--porcelain'], repoDir), /tracked\.txt/, 'not dedicated -> left alone');
 
+  // Behaviour change by 16522e813 ("FF-2 Known generated files get a labelled commit instead of a block"):
+  // quarantineDirtyTree no longer moves anything out of the tree and returns null even in a dedicated clone.
+  // Dirt is now decided by assertCleanTree (commit generated docs, or stop apply), so the test asserts that.
   const patch = withApplyRoot(repoDir, () => createRealGitRunner(repoDir).quarantineDirtyTree());
-  assert.ok(patch && fs.existsSync(patch));
-  assert.equal(git(['status', '--porcelain'], repoDir).trim(), '');
+  assert.equal(patch, null, 'no quarantine patch: nothing is moved out of the tree');
+  assert.match(git(['status', '--porcelain'], repoDir), /tracked\.txt/, 'still dirty: assertCleanTree decides, not quarantine');
   assert.equal(git(['stash', 'list'], repoDir).trim(), '');
 });
 
@@ -712,6 +862,27 @@ test('assertCleanTree passes on a clean tree and throws the stable DIRTY_CLONE_E
   assert.doesNotThrow(() => runner.assertCleanTree(), 'untracked files never block checkout/rebase');
   fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'v1\ndirty\n');
   assert.throws(() => runner.assertCleanTree(), (e) => e.message.startsWith(DIRTY_CLONE_ERROR_PREFIX) && /tracked\.txt/.test(e.message));
+});
+
+// --- retryPush: a plain second push of a kept local branch ---
+test('retryPush: pushes a committed local branch to origin and returns true', () => {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local');
+  fs.writeFileSync(path.join(repoDir, 'kept.txt'), 'kept\n');
+  git(['add', 'kept.txt'], repoDir);
+  git(['commit', '-m', 'kept work'], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local'), true);
+  const remoteTip = git(['ls-remote', bareDir, 'refs/heads/agent/kept-local'], repoDir).trim().split(/\s+/)[0];
+  assert.equal(remoteTip, git(['rev-parse', 'agent/kept-local'], repoDir).trim());
+});
+
+test('retryPush: returns false (and throws nothing) when origin cannot be pushed to', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local-2');
+  git(['remote', 'set-url', 'origin', path.join(repoDir, 'no-such-remote')], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local-2'), false);
 });
 
 // --- retryPushAfterRebase (2026-09-24) ---------------------------------------------------
@@ -744,8 +915,10 @@ test('retryPushAfterRebase: a non-conflicting push rejection recovers via fetch+
 
   assert.equal(runner.retryPushAfterRebase('agent/triage-queue'), true);
   assert.equal(git(['status', '--porcelain'], repoDir).trim(), '', 'rebase left a clean tree');
-  assert.ok(fs.existsSync(path.join(repoDir, 'other-entry.txt')), 'their entry is present');
-  assert.ok(fs.existsSync(path.join(repoDir, 'my-entry.txt')), 'my entry is present');
+  // The helper returns an agent/ start to main, so the entries are checked on the branch itself, not the working tree.
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir).trim(), 'main', 'returned to main after the push');
+  assert.ok(git(['show', 'agent/triage-queue:other-entry.txt'], repoDir).includes('someone else'), 'their entry is present on the branch');
+  assert.ok(git(['show', 'agent/triage-queue:my-entry.txt'], repoDir).includes('my batch'), 'my entry is present on the branch');
   const remoteTip = git(['ls-remote', bareDir, 'refs/heads/agent/triage-queue'], repoDir).trim().split(/\s+/)[0];
   assert.equal(remoteTip, git(['rev-parse', 'agent/triage-queue'], repoDir).trim(), 'the rebased commit actually landed on origin');
   assert.notEqual(remoteTip, myTip, 'the commit was rebased onto a new base, so its own SHA changed');
@@ -1055,3 +1228,44 @@ test('prepareStackedBranch: when the merge conflicts but the rebase would not (m
   assert.ok(logged.some((l) => /conflicted; rebased onto main instead/.test(l)), 'the fallback is logged');
 });
 
+
+// A bare origin whose HEAD is master, plus a stray `main` with unrelated history: the default is master (origin/HEAD), not main.
+function makeOriginWithStrayMain() {
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-strayorigin-'));
+  const seedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-strayseed-'));
+  git(['init', '--bare', '-b', 'master', bareDir]);
+  git(['init', '-b', 'master', seedDir]);
+  git(['config', 'user.email', 'test@example.com'], seedDir);
+  git(['config', 'user.name', 'Test'], seedDir);
+  fs.writeFileSync(path.join(seedDir, 'a.txt'), 'a\n');
+  git(['add', 'a.txt'], seedDir);
+  git(['commit', '-m', 'real'], seedDir);
+  git(['push', bareDir, 'master'], seedDir);
+  git(['checkout', '--orphan', 'main'], seedDir);
+  fs.writeFileSync(path.join(seedDir, 'b.txt'), 'b\n');
+  git(['add', 'b.txt'], seedDir);
+  git(['rm', '-q', '-f', 'a.txt'], seedDir);
+  git(['commit', '-m', 'stray'], seedDir);
+  git(['push', bareDir, 'main'], seedDir);
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-strayclone-'));
+  git(['clone', bareDir, repoDir]);
+  return { bareDir, repoDir };
+}
+
+test('detectDefaultBranch prefers origin/HEAD (master) over a stray unrelated main', () => {
+  const { repoDir } = makeOriginWithStrayMain();
+  assert.equal(detectDefaultBranch(repoDir), 'master');
+});
+
+test('detectDefaultBranch falls back to main-then-master when origin/HEAD is unset', () => {
+  const { repoDir } = makeOriginWithStrayMain();
+  git(['remote', 'set-head', 'origin', '-d'], repoDir);
+  assert.equal(detectDefaultBranch(repoDir), 'main');
+});
+
+test('detectDefaultBranch: AGENT_MANAGER_MAIN_BRANCH still wins over origin/HEAD', () => {
+  const { repoDir } = makeOriginWithStrayMain();
+  const old = process.env.AGENT_MANAGER_MAIN_BRANCH;
+  process.env.AGENT_MANAGER_MAIN_BRANCH = 'main';
+  try { assert.equal(detectDefaultBranch(repoDir), 'main'); } finally { if (old === undefined) delete process.env.AGENT_MANAGER_MAIN_BRANCH; else process.env.AGENT_MANAGER_MAIN_BRANCH = old; }
+});

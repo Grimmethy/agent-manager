@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for hub-status-grounding.js -- see its own header for the real incident this
 // closes (file-decompose-hub-autodecomp-adhoc-add-job-stage-groups-table-and-render-colla's

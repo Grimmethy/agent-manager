@@ -83,7 +83,7 @@
 //      reason:'invalid-premise' when its blockedReason matched /^invalid premise:/i --
 //      candidate-premise-check.js's own deterministic/model-vetted gate output, already
 //      confirmed before the task ever reached blocked/. This used to hit the
-//      `nc.reason !== 'design-decision'` gate below and be skipped entirely ("not ours"),
+//      design-decision-reason gate below and be skipped entirely ("not ours"),
 //      so it sat in needs-clarification/ forever with no triage at all -- confirmed live
 //      2026-09-11: 9 pipeline_forensics_fix / arch_import_review tasks, all untouched
 //      since creation. Unlike bucket B (which infers "premise looks invalid" from a
@@ -101,7 +101,7 @@
 //      candidate: refreshCandidateFetchedFiles() re-derives the SAME deterministic anchor
 //      search against the SAME unchanged file on every retry, so a blind requeue can only
 //      ever reproduce the identical failure -- genuinely harness-side, not stochastic.
-//      Also hit the `nc.reason !== 'design-decision'` gate and sat untouched forever (11
+//      Also hit the design-decision-reason gate and sat untouched forever (11
 //      tasks, confirmed live 2026-09-11). Treated like bucket C's retry-exhausted shape:
 //      file ghost debt (no automated recovery exists), stamp it reviewed, leave it
 //      visible for a human to fix the grounding source or archive -- instead of the old
@@ -145,7 +145,7 @@
 //      fix 1 landed): also moved to run BEFORE the `nc.reason` allowlist -- 2 more real
 //      targets carry reason:'infra-error' (a later, unrelated attempt's failure mode
 //      masking an earlier attempt's still-valid decomposition), which that allowlist
-//      excludes since it only lets 'design-decision'/'invalid-premise'/'unreliable-
+//      excludes since it only lets design-decision reasons/'invalid-premise'/'unreliable-
 //      grounding' through. See its own inline comment for both incidents.
 //
 //   L. FABRICATED-FILE-PATH NEAR-MISS AUTO-REPAIR (2026-09-16) -- candidate-path-
@@ -189,6 +189,8 @@ const { REASON_CATEGORIES } = require('./blocked-task-classifiers.js');
 const { fileGhostDebt } = require('./ghost-debt.js');
 const { surfaceDecomposeDesignQuestion } = require('./decompose-question-surface.js');
 const { detectTruncatedImplementResponse, TRUNCATION_GATE_VERSION } = require('./validate-implement-truncation.js');
+const { isDesignDecisionReason } = require('./nc-reasons');
+const { escalateParkedPremium } = require('./needs-clarification-escalation.js');
 
 // Read env inside the sweep, not at module load -- keeps tests able to toggle it and
 // matches auto-confirm-review.js's discipline.
@@ -205,6 +207,14 @@ function cfgEnv() {
     // AGENT_MANAGER_NC_TRIAGE_VOTE_MODEL still opts a genuinely separate model back in.
     VOTE_MODEL: process.env.AGENT_MANAGER_NC_TRIAGE_VOTE_MODEL,
   };
+}
+// Owner-gate guard for Bucket K (2026-12-06): a needs-clarification raised by an owner gate
+// (needs-human-decision) is a real question for the owner. Bucket K must never overwrite it.
+// Fail closed: without a reliable ordering against subTaskProposals, any open owner gate blocks the repair.
+function isOwnerGateOpen(task) {
+  const nc = task && task.needsClarification;
+  const ncReason = nc && typeof nc === 'object' ? nc.reason : null;
+  return ncReason === 'needs-human-decision' || task.adhocResolution === 'needs-human-decision';
 }
 const MIN_RAWTEXT_FOR_REQUEUE = 400;
 
@@ -304,7 +314,7 @@ const COMPLETABLE_NOT_DESIGN_RE = /no further code changes? or decisions? (?:are
 // exhausted candidate-fulfillment/review-verdict/adhoc task with classifyBlockedTask's
 // own precise, retryable category (fabricated-ungrounded-claim, refusal-no-changes-needed,
 // empty-degenerate-draft, truncated-draft, inconclusive-review, json-parse-failure,
-// harness-search-zero-results) instead of a blanket 'design-decision' -- these are the
+// harness-search-zero-results) instead of a blanket design-decision reason -- these are the
 // SAME exhausted tasks the buckets below were always meant to triage (a resolution-signal
 // check, a majority vote, a stale-citation flag -- none of it keys on the literal reason
 // string past this gate; only buckets H/invalid-premise and I/unreliable-grounding branch
@@ -347,7 +357,7 @@ const FALSE_CLAIM_RE = /\bclaims? (?:to have )?"?(?:implement|creat|verif)\w*\b|
 
 const REQUEUE_STRIP_FIELDS = [
   'needsClarification', 'localRejectCount', 'retryableDraftBlock', 'turnBudgetExhausted',
-  'turnBudgetExhaustedBefore', 'adhocResolution', 'subTaskProposals', 'preDrafted',
+  'turnBudgetExhaustedBefore', 'adhocResolution', 'redoSplit', 'subTaskProposals', 'preDrafted',
   'priorRejectionFeedback', 'rawDiff', 'implementResponse', 'blockedReason', 'blockedStage',
   'claimedAt', 'forcedSummaryNonCompliant',
   // Kept in sync with reject-retry-check.js's READMIT_CLEAN_SLATE_FIELDS (see that list's
@@ -490,6 +500,9 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
 
   const now = new Date().toISOString();
   let votesUsed = 0;
+  // Captured once per pass: escalateParkedPremium only escalates records whose triage
+  // decision was stamped BEFORE this pass started (a same-pass stamp is never re-asked).
+  const passStartedAt = new Date();
 
   for (const name of names) {
     const file = path.join(ncDir, name);
@@ -501,13 +514,26 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
       continue;
     }
 
+    // --- Parked-premium owner escalation (step 2 of 3) ------------------------------
+    // escalateParkedPremium (needs-clarification-escalation.js) sets ncOwnerAskedAt before
+    // askOwner runs and tests it there too, so a record already escalated is never asked
+    // again. The guard below is the same test at this call site. Runs before every skip
+    // below, so a parked premium is never missed by a later bucket's continue.
+    if (!task.ncOwnerAskedAt) {
+      escalateParkedPremium([task], {
+        passStartedAt,
+        writeRecord: (rec) => writeInPlace(file, rec, summary),
+        flagValue: process.env.NEEDS_CLARIFICATION_ESCALATION,
+      });
+    }
+
     // --- Bucket K: decompose-review-blind signature -> repair in place, send to review --
     // Checked BEFORE the `nc.reason` allowlist below (and everything else in the loop,
     // including the decompose-loop/oversized-file deferral) -- SECOND positioning fix,
     // same day as the first: root-caused live 2026-09-16 running the sweep for real
     // after the first fix landed -- 2 of the remaining un-recovered targets carry
-    // needsClarification.reason === 'infra-error', not 'design-decision', so the
-    // allowlist below (`if (reason !== 'design-decision' && ...) continue`) excluded
+    // needsClarification.reason === 'infra-error', not a design-decision reason, so the
+    // allowlist below (`if (!isDesignDecisionReason(reason) && ...) continue`) excluded
     // them before Bucket K ever got a look, identical in shape to the oversized-file
     // dead zone the first fix closed. Real incident: a task's SECOND draft attempt
     // produced a genuine decompose (real subTaskProposals) that review correctly
@@ -558,7 +584,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
       const isDecompose = Array.isArray(task.subTaskProposals) && subTasks.length >= 2 && subTasks.every((s) => s && typeof s === 'object');
       const hasEvidence = isDecompose && subTasks.some((s) => s && s.title
         && String(task.implementResponse || '').includes(String(s.title).slice(0, 30)));
-      if (isDecompose && !hasEvidence && bucketAttempts(task, 'K') < MAX_REQUEUES) {
+      if (isDecompose && !hasEvidence && bucketAttempts(task, 'K') < MAX_REQUEUES && !isOwnerGateOpen(task)) {
         const reviewDir = path.join(pipelineDir, 'queue', 'review');
         const reviewPath = path.join(reviewDir, `${id0}.json`);
         if (fs.existsSync(reviewPath)) {
@@ -569,6 +595,10 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
           log(`${id0}: bucket K (decompose-review-blind signature) -> repaired in place, sent to review ${attempt}/${MAX_REQUEUES}`);
           summary.requeued += 1;
           if (!DRY_RUN) {
+            // Preserve the previous answer before overwriting it (2026-12-06): the superseded
+            // implementResponse and needsClarification go into history so nothing is lost.
+            appendHistoryEvent(task, 'requeued',
+              `superseded before bucket K repair: ${JSON.stringify({ previousImplementResponse: task.implementResponse || null, previousNeedsClarification: task.needsClarification || null })}`);
             delete task.needsClarification;
             delete task.localRejectCount;
             delete task.retryableDraftBlock;
@@ -603,7 +633,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
     }
 
     // --- Bucket O: valid short change sets blocked by the deterministic non-implementation gate -> file to review ---
-    // Checked BEFORE the nc.reason allowlist, like K and N: these tasks escalate as 'design-decision' (deadcode_fix) but the
+    // Checked BEFORE the nc.reason allowlist, like K and N: these tasks escalate as a design-decision reason (deadcode_fix) but the
     // signal here is the persisted reviewProvider stamp plus the response itself. review-task.js rejected any fence-free
     // response under 80 characters as "a bare tool-call request or meta-commentary", which blocked the model's CORRECT
     // `{"mode": "delete", "file": "<path>"}` (71-79 characters) three times with no model vote (9 TaxHarvest deadcode_fix
@@ -848,7 +878,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
 
     const nc = task.needsClarification || {};
     const reason = nc.reason;
-    if (reason !== 'design-decision' && reason !== 'invalid-premise' && reason !== 'unreliable-grounding' && !RETRYABLE_CLASSIFIER_CATEGORIES.has(reason)) {
+    if (!isDesignDecisionReason(reason) && reason !== 'invalid-premise' && reason !== 'unreliable-grounding' && !RETRYABLE_CLASSIFIER_CATEGORIES.has(reason)) {
       continue;                                                          // not ours
     }
 
@@ -993,7 +1023,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
               || { source: 'needs-clarification-triage', bucket: 'E-decompose-loop', openQuestions: nc.openQuestions || '', blockedReason: task.blockedReason || '' },
             originalTaskId: id0,
             decomposeBlockedAt: (task.stalenessFlag && task.stalenessFlag.at) || now,
-          }, { pipelineDir }); // THIS sweep's pipeline. Without it the helper fell back to $AGENT_MANAGER_PIPELINE_DIR / the package root (2026-09-21: every run of the bucket-E tests wrote 'xxxx...' fixtures into the LIVE agent-manager queue/awaiting-confirm/, and a sweep over another project could surface into the wrong queue).
+          }, { pipelineDir }); // Required: the helper throws TypeError without this sweep's pipelineDir (no live-queue fallback).
           if (surfaced) log(`${id0}: bucket E decompose question surfaced -> ${surfaced.filePath}`);
         } catch (e) {
           log(`${id0}: surfacing decompose question failed (non-fatal): ${e.message}`);

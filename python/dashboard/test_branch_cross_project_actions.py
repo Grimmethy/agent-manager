@@ -109,6 +109,17 @@ class CrossProjectActions(unittest.TestCase):
         self.assertIsNotNone(cached)
         self.assertFalse(any(b["branch"] == "agent/oth-1" for b in cached["branches"]), "the other project's cache was refreshed")
 
+    def test_merge_fast_forwards_the_other_projects_clean_checkout_so_the_merged_code_is_live(self):
+        repo = self.other["repo"]
+        head_before = git(["rev-parse", "HEAD"], repo).strip()
+        res = self.post("agent/oth-1", "merge", project=True)
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        sync = res.get_json()["liveSync"]
+        self.assertEqual((sync["synced"], sync["changed"], sync["from"]), (True, True, head_before))
+        self.assertEqual(git(["rev-parse", "HEAD"], repo).strip(), git(["rev-parse", "origin/main"], repo).strip(), "the clone is at the merged main")
+        self.assertNotEqual(git(["rev-parse", "HEAD"], repo).strip(), head_before)
+        self.synced.assert_not_called()   # the dashboard's own sync (and its restart) is for the dashboard's repo only
+
     def test_an_unknown_project_is_a_404_and_acts_on_nothing_not_even_the_active_project(self):
         res = self.post("agent/act-1", "discard", project="/no/such/project")
         self.assertEqual(res.status_code, 404)
@@ -142,7 +153,7 @@ class CrossProjectActions(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
         body = res.get_json()
         self.assertTrue(body["succeeded"])
-        self.assertEqual(body["liveSync"], {"skipped": "not the dashboard's own repo"})
+        self.assertEqual((body["liveSync"]["synced"], body["liveSync"]["reason_code"]), (False, "tracked-dirty"))   # uncommitted work: the clone is never fast-forwarded over it
         self.synced.assert_not_called()
         self.assertEqual(git(["rev-parse", "HEAD"], repo).strip(), head_before, "the clone's HEAD did not move")
         self.assertEqual((repo / "dirty.txt").read_text(), "uncommitted work")

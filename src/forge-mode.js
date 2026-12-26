@@ -30,6 +30,12 @@ function readMarker(env) {
   try { return JSON.parse(fs.readFileSync(markerPath(env), 'utf8')); } catch { return null; }
 }
 
+// A marker still flagged settling: true whose on() process is gone was left by a run that was killed mid-settle.
+// (Pid reuse can make a dead owner look alive; accepted, and the expire() path catches it once the pid is free again.)
+function ownerAlive(st) {
+  try { process.kill(Number(st.ownerPid), 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
 // ---- readings (from /proc, or FORGE_MODE_PROC for tests) ----
 function readings(env = process.env) {
   const proc = env.FORGE_MODE_PROC || '/proc';
@@ -39,17 +45,54 @@ function readings(env = process.env) {
   return { availMB, io };
 }
 
+// 2026-12-15: who is producing the I/O pressure right now, so a refusal names its cause instead of only the number. Two samples of every readable
+// /proc/<pid>/io (read_bytes + write_bytes, real disk traffic) one second apart; the busiest few, with the pipeline's own processes marked.
+// Returns [] when nothing could be read. Nothing is paused or waited on here: the refusal just says what it saw.
+const PIPELINE_PROC = /agent-manager|queue-watcher|overseer|local-worker|review-runner|apply-task|feature-source|shepherd/i;
+function ioSample(proc) {
+  const out = new Map();
+  let pids = [];
+  try { pids = fs.readdirSync(proc).filter((n) => /^\d+$/.test(n)); } catch { return out; }
+  for (const pid of pids) {
+    try {
+      const t = fs.readFileSync(path.join(proc, pid, 'io'), 'utf8');
+      const r = /^read_bytes:\s*(\d+)/m.exec(t); const w = /^write_bytes:\s*(\d+)/m.exec(t);
+      if (!r || !w) continue;
+      out.set(pid, Number(r[1]) + Number(w[1]));
+    } catch { /* gone or not readable */ }
+  }
+  return out;
+}
+async function ioHolders(io, n = 3, windowMs = 1000) {
+  const proc = io.env.FORGE_MODE_PROC || '/proc';
+  const a = ioSample(proc);
+  await io.sleep(windowMs);
+  const b = ioSample(proc);
+  const rows = [];
+  for (const [pid, after] of b) {
+    if (!a.has(pid) || after <= a.get(pid)) continue;
+    let comm = pid; let cmd = '';
+    try { comm = fs.readFileSync(path.join(proc, pid, 'comm'), 'utf8').trim() || pid; } catch { /* keep pid */ }
+    try { cmd = fs.readFileSync(path.join(proc, pid, 'cmdline'), 'utf8').replace(/\0/g, ' '); } catch { /* none */ }
+    rows.push({ pid, comm, mbps: (after - a.get(pid)) / 1048576 / (windowMs / 1000), pipeline: PIPELINE_PROC.test(`${comm} ${cmd}`) });
+  }
+  return rows.sort((x, y) => y.mbps - x.mbps).slice(0, n).map((r) => `${r.comm} (pid ${r.pid}) ${r.mbps.toFixed(1)} MB/s${r.pipeline ? ' [pipeline]' : ''}`);
+}
+
 function topRss(exec, n = 5) {
   const r = exec('ps', ['-eo', 'rss=,comm=', '--sort=-rss']);
   return String(r.stdout || '').split('\n').filter(Boolean).slice(0, n).map((l) => { const [rss, ...c] = l.trim().split(/\s+/); return `${c.join(' ')} ${(Number(rss) / 1024).toFixed(0)} MB`; });
 }
 
 // -> { ok, reasons[], top[] }. plannedFreeMB: what the planned steps will give back (the VM when it goes, the models PromptForge evicts).
-function preflight({ availMB, io, plannedFreeMB = 0, minAvailMB = MIN_AVAIL_MB, maxIo = MAX_IO_SOME10, top = [] }) {
+function preflight({ availMB, io, plannedFreeMB = 0, minAvailMB = MIN_AVAIL_MB, maxIo = MAX_IO_SOME10, top = [], counted = null, ioTop = [] }) {
   const reasons = [];
   if (availMB === null || availMB === undefined) reasons.push('MemAvailable is unreadable');
-  else if (availMB + plannedFreeMB < minAvailMB) reasons.push(`MemAvailable ${Math.round(availMB)} MB + ${Math.round(plannedFreeMB)} MB freed by the plan = ${Math.round(availMB + plannedFreeMB)} MB, under the ${minAvailMB} MB needed`);
-  if (io !== null && io !== undefined && io >= maxIo) reasons.push(`I/O pressure (some, 10 s) is ${io}%, the limit is under ${maxIo}%`);
+  else if (availMB + plannedFreeMB < minAvailMB) {
+    const c = counted ? ` (VM ${Math.round(counted.vmMB)} MB + resident models ${Math.round(counted.modelsMB)} MB${counted.modelsError ? `; models not counted, ${counted.modelsError}` : ''})` : '';
+    reasons.push(`MemAvailable ${Math.round(availMB)} MB + ${Math.round(plannedFreeMB)} MB freed by the plan = ${Math.round(availMB + plannedFreeMB)} MB, under the ${minAvailMB} MB needed${c}`);
+  }
+  if (io !== null && io !== undefined && io >= maxIo) reasons.push(`I/O pressure (some, 10 s) is ${io}%, the limit is under ${maxIo}%${ioTop.length ? `; producing it now: ${ioTop.join(', ')}` : ''}`);
   return { ok: reasons.length === 0, reasons, top };
 }
 
@@ -72,7 +115,22 @@ function realIo(env = process.env) {
     log: (line) => process.stdout.write(`[forge-mode] ${line}\n`),
     exec: (cmd, args) => { const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 60000 }); return { status: r.status === null ? 1 : r.status, stdout: r.stdout || '', stderr: r.stderr || '' }; },
     pf: request,
-    modelsMB: async () => { try { const o = (env.OLLAMA_URL || 'http://localhost:11434').replace(/\/$/, ''); const r = await new Promise((res) => { const u = new URL(o + '/api/ps'); http.get({ hostname: u.hostname, port: u.port, path: u.pathname, timeout: 5000 }, (rs) => { const c = []; rs.on('data', (d) => c.push(d)); rs.on('end', () => { try { res(JSON.parse(Buffer.concat(c).toString())); } catch { res(null); } }); }).on('error', () => res(null)); }); return r && r.models ? r.models.reduce((a, m) => a + (m.size || 0), 0) / 1048576 : 0; } catch { return 0; } },
+    // Resident Ollama models (/api/ps size, MiB). REJECTS with a readable message when Ollama cannot be asked, so a failed reading is never mistaken for 'no model resident'.
+    modelsMB: () => new Promise((resolve, reject) => {
+      const o = (env.OLLAMA_URL || 'http://localhost:11434').replace(/\/$/, '');
+      const u = new URL(o + '/api/ps');
+      const rq = http.get({ hostname: u.hostname, port: u.port, path: u.pathname, timeout: 5000 }, (rs) => {
+        const c = []; rs.on('data', (d) => c.push(d));
+        rs.on('end', () => {
+          let r = null;
+          try { r = JSON.parse(Buffer.concat(c).toString()); } catch (e) { reject(new Error(`Ollama /api/ps answered with unreadable JSON (${e.message})`)); return; }
+          if (!r || !Array.isArray(r.models)) { reject(new Error('Ollama /api/ps answered without a models list')); return; }
+          resolve(r.models.reduce((a, m) => a + (m.size || 0), 0) / 1048576);
+        });
+      });
+      rq.on('error', (e) => reject(new Error(`Ollama /api/ps unreachable (${e.message})`)));
+      rq.on('timeout', () => rq.destroy(new Error('timed out after 5 s')));
+    }),
   };
 }
 
@@ -89,14 +147,26 @@ async function waitVm(io, want, seconds) {
   }
 }
 
+// -> { modelsMB, modelsError }: the resident Ollama models' memory, or 0 with the reason the reading failed (never a silent 0).
+async function modelsReading(io) {
+  try { return { modelsMB: Number(await io.modelsMB()) || 0, modelsError: null }; } catch (e) { return { modelsMB: 0, modelsError: e && e.message ? e.message : String(e) }; }
+}
+
 // ---- on ----
 async function on({ vm = 'keep' } = {}, io = realIo()) {
   const env = io.env;
-  if (readMarker(env)) { io.log('already in forge mode (see status)'); return 0; }
+  const prior = readMarker(env);
+  if (prior && prior.settling && !ownerAlive(prior)) {
+    io.log('a forge-mode run was killed mid-settle; clearing its leftovers');
+    await off(io, 'the on() run that wrote the marker died');
+  } else if (prior) { io.log('already in forge mode (see status)'); return 0; }
   const vmRunning = vm === 'off' && vmState(io) === 'running';
   const rd = readings(env);
-  const planned = (vmRunning ? Number(env.FORGE_MODE_VM_MB || 4300) : 0) + (await io.modelsMB());
-  const pre = preflight({ ...rd, plannedFreeMB: planned, top: topRss(io.exec) });
+  const vmMB = vmRunning ? Number(env.FORGE_MODE_VM_MB || 4300) : 0;
+  const mm = await modelsReading(io);
+  const planned = vmMB + mm.modelsMB;
+  const ioTop = rd.io !== null && rd.io !== undefined && rd.io >= MAX_IO_SOME10 ? await ioHolders(io) : [];
+  const pre = preflight({ ...rd, plannedFreeMB: planned, top: topRss(io.exec), ioTop, counted: { vmMB, modelsMB: mm.modelsMB, modelsError: mm.modelsError } });
   if (!pre.ok) {
     io.log(`refused: ${pre.reasons.join('; ')}`);
     if (pre.top.length) io.log(`holding memory: ${pre.top.join(', ')}`);
@@ -106,11 +176,12 @@ async function on({ vm = 'keep' } = {}, io = realIo()) {
   io.log(`preflight ok (MemAvailable ${Math.round(rd.availMB)} MB, I/O ${rd.io}%)`);
   const undo = [];
   const fail = async (why) => { io.log(`failed: ${why}; rolling back`); for (const u of undo.reverse()) await u(); return 1; };
-  const state = { since: new Date(io.now()).toISOString(), vm, vmShutDown: false, gpu: false };
+  const state = { since: new Date(io.now()).toISOString(), vm, vmShutDown: false, gpu: false, settling: true, ownerPid: process.pid };
   fs.mkdirSync(stateDir(env), { recursive: true });
   fs.writeFileSync(markerPath(env), JSON.stringify(state));
   undo.push(async () => { try { fs.unlinkSync(markerPath(env)); io.log('rolled back: marker removed'); } catch { /* gone */ } });
   io.log('step 1: pipeline-paused marker created (drains finish their tick and exit; no trigger starts one)');
+  try {
   const acq = await io.pf('POST', '/api/gpu/acquire', { owner: 'forge-mode' });
   if (acq.status !== 200) return fail(`GPU session refused (${acq.status || acq.error})`);
   state.gpu = true;
@@ -124,9 +195,14 @@ async function on({ vm = 'keep' } = {}, io = realIo()) {
     undo.push(async () => { virsh(io, 'start', domain(env)); io.log('rolled back: VM started'); });
     io.log('step 3: P40 VM shut off');
   } else io.log(`step 3: P40 VM left as it is (${vm === 'off' ? 'not running' : 'keep'})`);
+  state.settling = false;
   fs.writeFileSync(markerPath(env), JSON.stringify(state));
   io.log('forge mode is on (it ends by itself after 6 hours or when the GPU session is gone)');
   return 0;
+  } catch (e) {
+    // Any exception after the marker exists rolls back the same way a failed step does, so no marker is left behind.
+    return fail(`unexpected error (${e && e.message ? e.message : e})`);
+  }
 }
 
 // ---- off ----
@@ -151,14 +227,16 @@ async function status(io = realIo()) {
   const st = readMarker(env);
   const rd = readings(env);
   const g = await io.pf('GET', '/api/gpu/status');
+  const mm = await modelsReading(io);
   const age = st ? Math.max(0, Math.round((io.now() - Date.parse(st.since)) / 60000)) : null;
   return { paused: !!st, since: st ? st.since : null, ageMin: age, expiresInMin: st ? Math.max(0, MAX_AGE_MIN - age) : null, vm: { domain: domain(env), state: vmState(io), shutDownByForgeMode: !!(st && st.vmShutDown) },
-    gpuSession: { active: !!(g.json && g.json.active), reachable: g.status === 200 }, memAvailMB: rd.availMB === null ? null : Math.round(rd.availMB), ioSome10: rd.io, top: topRss(io.exec, 3) };
+    gpuSession: { active: !!(g.json && g.json.active), reachable: g.status === 200 }, memAvailMB: rd.availMB === null ? null : Math.round(rd.availMB), ioSome10: rd.io, modelsMB: Math.round(mm.modelsMB), modelsError: mm.modelsError, top: topRss(io.exec, 3), ioTop: rd.io !== null && rd.io !== undefined && rd.io >= MAX_IO_SOME10 ? await ioHolders(io) : [] };
 }
 
 async function expire(io = realIo()) {
   const st = readMarker(io.env);
   if (!st) return { expired: false, reason: 'not in forge mode' };
+  if (st.settling && !ownerAlive(st)) { const why = 'the on() run that wrote the marker died'; await off(io, why); return { expired: true, reason: why }; }
   const age = (io.now() - Date.parse(st.since)) / 60000;
   const g = await io.pf('GET', '/api/gpu/status');
   const gone = g.status === 200 && g.json && g.json.active === false;

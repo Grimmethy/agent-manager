@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the branch-liveness-check.js guard CLI:
 //   node src/branch-liveness-check.js --branch <name> --repo <path>

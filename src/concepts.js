@@ -21,32 +21,25 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { writeJsonAtomicSync } = require('./atomic-write.js');
+const { conceptsPath, createJsonStore } = require('./concepts-store.js');
+const { CONCEPT_BUILD_INSTRUCTION, injectConceptBuildInstruction, extractConceptBuildReport } = require('./concept-build-marker.js');
+const { STABLE_CONCEPT_STATUSES, isStableConceptStatus, nextStatusAfterResearch, nextStatusAfterBuildTally } = require('./concept-state.js');
 
-function conceptsPath(pipelineDir) {
-  return path.join(pipelineDir, 'concepts.json');
+// Persistence lives in concepts-store.js (AC-208, rebased 2026-12-10); `store` (optional) is any { load(), save(data) }, the JSON file by default.
+function resolveStore(pipelineDir, store) {
+  return store || createJsonStore(pipelineDir);
 }
 
-// Mirrors apply-group-a.js's loadBrainDump: never let a missing/corrupt file break a
-// caller -- an empty registry is always a safe fallback.
-function loadConcepts(pipelineDir) {
-  const filePath = conceptsPath(pipelineDir);
-  let data;
-  try {
-    data = JSON.parse(fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '{"concepts":[]}');
-  } catch (err) {
-    console.error(`[loadConcepts] ${filePath}: ${err.message} -- returning empty store`);
-    data = { concepts: [] };
-  }
+// The loaded registry, normalised: always an object with a concepts array (a store that returns anything else reads as empty).
+function loadConcepts(pipelineDir, store) {
+  let data = resolveStore(pipelineDir, store).load();
   if (data === null || typeof data !== 'object') data = { concepts: [] };
   if (!Array.isArray(data.concepts)) data.concepts = [];
   return data;
 }
 
-function writeConcepts(pipelineDir, data) {
-  const filePath = conceptsPath(pipelineDir);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  writeJsonAtomicSync(filePath, data);
+function writeConcepts(pipelineDir, data, store) {
+  resolveStore(pipelineDir, store).save(data);
 }
 
 function findConcept(data, id) {
@@ -68,8 +61,8 @@ function slugify(name) {
 // index.html's renderConceptCard. Omitted (undefined) for every existing caller and
 // every concept created before this, which is the point: a concept with no `kind` keeps
 // today's exact rendering, unaffected.
-function createConcept({ name, description, kind }, pipelineDir, { createdBy } = {}) {
-  const data = loadConcepts(pipelineDir);
+function createConceptUnlocked({ name, description, kind }, pipelineDir, { createdBy, store } = {}) {
+  const data = loadConcepts(pipelineDir, store);
   const slug = slugify(name);
   const existing = data.concepts.find((c) => c && c.slug === slug);
   if (existing) return existing;
@@ -89,7 +82,7 @@ function createConcept({ name, description, kind }, pipelineDir, { createdBy } =
   };
   if (kind === 'reference') concept.kind = 'reference';
   data.concepts.push(concept);
-  writeConcepts(pipelineDir, data);
+  writeConcepts(pipelineDir, data, store);
   return concept;
 }
 
@@ -100,32 +93,40 @@ function createConcept({ name, description, kind }, pipelineDir, { createdBy } =
 // touch a concept in one of these states until it's explicitly reopened -- e.g. a stray
 // research fork landing after Task Atomization was shelved for "a day of work, backlog
 // takes priority" must not silently flip it back to 'researched' and erase that decision.
-const STABLE_CONCEPT_STATUSES = new Set(['shelved', 'shipped']);
+// The status rules (the stable set and the forward transitions) live in concept-state.js (AC-173, rebased 2026-12-10).
 
-function recordConceptResearch(pipelineDir, conceptId) {
-  if (!conceptId) return null;
-  const data = loadConcepts(pipelineDir);
+// { data, concept } when the concept exists and is not in a stable state (shelved, shipped); otherwise null.
+function loadMutableConcept(pipelineDir, conceptId, store) {
+  const data = loadConcepts(pipelineDir, store);
   const concept = findConcept(data, conceptId);
-  if (!concept || STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  if (!concept || isStableConceptStatus(concept.status)) return null;
+  return { data, concept };
+}
+
+function recordConceptResearchUnlocked(pipelineDir, conceptId, { store } = {}) {
+  if (!conceptId) return null;
+  const guarded = loadMutableConcept(pipelineDir, conceptId, store);
+  if (!guarded) return null;
+  const { data, concept } = guarded;
   concept.researchForkCount = (concept.researchForkCount || 0) + 1;
   concept.lastResearchedAt = new Date().toISOString();
-  if (concept.status === 'open') concept.status = 'researched';
-  writeConcepts(pipelineDir, data);
+  concept.status = nextStatusAfterResearch(concept);
+  writeConcepts(pipelineDir, data, store);
   return concept;
 }
 
 // kind: 'scratch' | 'adapted'. Self-reported by the implementing model -- deliberately
 // unverified in v1 (see plan's "explicitly out of scope"); the dashboard must label this
 // tally as such rather than presenting it as fact.
-function recordConceptBuildTally(pipelineDir, conceptId, kind) {
+function recordConceptBuildTallyUnlocked(pipelineDir, conceptId, kind, { store } = {}) {
   if (!conceptId || (kind !== 'scratch' && kind !== 'adapted')) return null;
-  const data = loadConcepts(pipelineDir);
-  const concept = findConcept(data, conceptId);
-  if (!concept || STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  const guarded = loadMutableConcept(pipelineDir, conceptId, store);
+  if (!guarded) return null;
+  const { data, concept } = guarded;
   if (kind === 'scratch') concept.builtFromScratchCount = (concept.builtFromScratchCount || 0) + 1;
   else concept.adaptedFromResourceCount = (concept.adaptedFromResourceCount || 0) + 1;
-  if (concept.status === 'researched' || concept.status === 'open') concept.status = 'in-progress';
-  writeConcepts(pipelineDir, data);
+  concept.status = nextStatusAfterBuildTally(concept);
+  writeConcepts(pipelineDir, data, store);
   return concept;
 }
 
@@ -141,17 +142,17 @@ function recordConceptBuildTally(pipelineDir, conceptId, kind) {
 // up without re-deriving the same judgment call from scratch. statusBeforeShelve is
 // stashed so reopenConcept can restore real progress state (researched vs in-progress)
 // instead of resetting every reopened concept back to a blank slate.
-function shelveConcept(pipelineDir, conceptId, { reason, revisitCondition } = {}) {
+function shelveConceptUnlocked(pipelineDir, conceptId, { reason, revisitCondition, store } = {}) {
   if (!conceptId || !reason) return null;
-  const data = loadConcepts(pipelineDir);
-  const concept = findConcept(data, conceptId);
-  if (!concept || STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  const guarded = loadMutableConcept(pipelineDir, conceptId, store);
+  if (!guarded) return null;
+  const { data, concept } = guarded;
   concept.statusBeforeShelve = concept.status;
   concept.status = 'shelved';
   concept.shelvedAt = new Date().toISOString();
   concept.shelvedReason = String(reason).trim();
   concept.revisitCondition = revisitCondition ? String(revisitCondition).trim() : null;
-  writeConcepts(pipelineDir, data);
+  writeConcepts(pipelineDir, data, store);
   return concept;
 }
 
@@ -160,31 +161,31 @@ function shelveConcept(pipelineDir, conceptId, { reason, revisitCondition } = {}
 // was shelved, defaulting to 'researched' for a shipped concept reopened with no prior
 // shelve on record. Clears the shelve-specific fields rather than leaving stale ones
 // that would misleadingly suggest the concept is still parked.
-function reopenConcept(pipelineDir, conceptId) {
+function reopenConceptUnlocked(pipelineDir, conceptId, { store } = {}) {
   if (!conceptId) return null;
-  const data = loadConcepts(pipelineDir);
+  const data = loadConcepts(pipelineDir, store);
   const concept = findConcept(data, conceptId);
-  if (!concept || !STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  if (!concept || !isStableConceptStatus(concept.status)) return null;
   concept.status = concept.statusBeforeShelve || 'researched';
   delete concept.statusBeforeShelve;
   delete concept.shelvedAt;
   delete concept.shelvedReason;
   delete concept.revisitCondition;
-  writeConcepts(pipelineDir, data);
+  writeConcepts(pipelineDir, data, store);
   return concept;
 }
 
 // shipConcept: the concept's work is genuinely done, not just "some work happened"
 // (which 'in-progress' already means) -- a real terminal state a hub view can use to
 // stop surfacing a concept as active work.
-function shipConcept(pipelineDir, conceptId) {
+function shipConceptUnlocked(pipelineDir, conceptId, { store } = {}) {
   if (!conceptId) return null;
-  const data = loadConcepts(pipelineDir);
-  const concept = findConcept(data, conceptId);
-  if (!concept || STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  const guarded = loadMutableConcept(pipelineDir, conceptId, store);
+  if (!guarded) return null;
+  const { data, concept } = guarded;
   concept.status = 'shipped';
   concept.shippedAt = new Date().toISOString();
-  writeConcepts(pipelineDir, data);
+  writeConcepts(pipelineDir, data, store);
   return concept;
 }
 
@@ -233,43 +234,118 @@ function getConceptTimeline(pipelineDir, conceptId, { loadBrainDump, listTaskHis
   return rows;
 }
 
-// Self-reported build-vs-borrow tally (Part 4). Same house style as
-// side-finding.js's SIDE-FINDING: marker (one-line, lenient, strip-and-continue), but
-// gated on the CALLER opting a task into it via conceptId -- unlike side-finding, this
-// is not injected into every prompt, only ones a human/assistant explicitly tied to a
-// concept (see AGENTS.md's "Concept research" section for why this stays manual for v1).
-const CONCEPT_BUILD_INSTRUCTION = (
-  'This task is tied to tracked concept work. When you finish, end your response with '
-  + 'one line: CONCEPT-BUILD: scratch|adapted | <one-sentence detail> -- "scratch" if you '
-  + "wrote this from nothing, \"adapted\" if you drew on a specific researched repo or "
-  + 'design option, naming which one in the detail. This is a self-report for an audit '
-  + 'chart, not graded -- be honest, not impressive.'
-);
+const LOCK_MAX_ATTEMPTS = 100000;
+const LOCK_DEADLINE_MS = 30000;
+const LOCK_STALE_UNREADABLE_MS = 10000;
+const SLEEP_CELL = new Int32Array(new SharedArrayBuffer(4));
 
-const CONCEPT_BUILD_MARKER_RE = /^CONCEPT-BUILD:\s*(scratch|adapted)\s*\|\s*(.+)$/im;
-
-function injectConceptBuildInstruction(text) {
-  const base = text || '';
-  if (base.includes('CONCEPT-BUILD:')) return base;
-  return `${base}\n\n${CONCEPT_BUILD_INSTRUCTION}`;
+function sleepMs(ms) {
+  Atomics.wait(SLEEP_CELL, 0, 0, ms);
 }
 
-// Returns { cleanText, report: {kind, detail} | null }. Lenient: a missing/malformed
-// marker just means report is null, never thrown -- the real response must never be
-// held hostage by an optional audit tag the model forgot to include.
-function extractConceptBuildReport(text) {
-  const source = text || '';
-  const match = source.match(CONCEPT_BUILD_MARKER_RE);
-  if (!match) return { cleanText: source, report: null };
-  const kind = match[1].toLowerCase();
-  const detail = match[2].trim();
-  const cleanText = source.replace(match[0], '').replace(/\n{3,}/g, '\n\n').trim();
-  if (!detail) return { cleanText, report: null };
-  return { cleanText, report: { kind, detail } };
+function removeLockFile(lockPath) {
+  try {
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch (err) {
+    return err.code === 'ENOENT';
+  }
+}
+
+// Returns true when the stale lock was removed (or vanished), so the caller retries at once.
+function tryRemoveStaleLock(lockPath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(lockPath, 'utf8');
+  } catch (err) {
+    return err.code === 'ENOENT';
+  }
+  const pid = parseInt(raw, 10);
+  if (Number.isInteger(pid) && pid > 0) {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (err) {
+      if (err.code !== 'ESRCH') return false;
+    }
+    return removeLockFile(lockPath);
+  }
+  let ageMs;
+  try {
+    ageMs = Date.now() - fs.statSync(lockPath).mtimeMs;
+  } catch (err) {
+    return err.code === 'ENOENT';
+  }
+  if (ageMs < LOCK_STALE_UNREADABLE_MS) return false;
+  return removeLockFile(lockPath);
+}
+
+// Cross-process mutual exclusion around a load -> modify -> write cycle. Forks are separate
+// processes, so an in-process mutex cannot protect concepts.json. NOT reentrant: fn must never
+// call another withConceptsLock-wrapped function.
+function withConceptsLock(pipelineDir, fn) {
+  fs.mkdirSync(pipelineDir, { recursive: true });
+  const lockPath = path.join(pipelineDir, 'concepts.json.lock');
+  const deadline = Date.now() + LOCK_DEADLINE_MS;
+  let fd = null;
+  let attempts = 0;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, 'wx');
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      if (attempts >= LOCK_MAX_ATTEMPTS || Date.now() >= deadline) {
+        throw new Error(`[withConceptsLock] could not acquire ${lockPath} after ${attempts} attempts (${LOCK_DEADLINE_MS}ms budget)`);
+      }
+      attempts += 1;
+      if (!tryRemoveStaleLock(lockPath)) sleepMs(1 + Math.floor(Math.random() * 10));
+    }
+  }
+  try {
+    fs.writeSync(fd, String(process.pid));
+  } catch (err) {
+    // pid is diagnostic only; the lock file's existence is what matters
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.closeSync(fd); } catch (err) { /* already closed */ }
+    removeLockFile(lockPath);
+  }
+}
+
+// The file lock guards concepts.json; an injected store (opts.store) keeps its own consistency, so it runs without the lock (AC-208).
+function locked(pipelineDir, opts, fn) {
+  return opts && opts.store ? fn() : withConceptsLock(pipelineDir, fn);
+}
+
+function createConcept(spec, pipelineDir, opts) {
+  return locked(pipelineDir, opts, () => createConceptUnlocked(spec, pipelineDir, opts));
+}
+
+function recordConceptResearch(pipelineDir, conceptId, opts = {}) {
+  return locked(pipelineDir, opts, () => recordConceptResearchUnlocked(pipelineDir, conceptId, opts));
+}
+
+function recordConceptBuildTally(pipelineDir, conceptId, kind, opts = {}) {
+  return locked(pipelineDir, opts, () => recordConceptBuildTallyUnlocked(pipelineDir, conceptId, kind, opts));
+}
+
+function shelveConcept(pipelineDir, conceptId, opts) {
+  return locked(pipelineDir, opts, () => shelveConceptUnlocked(pipelineDir, conceptId, opts));
+}
+
+function reopenConcept(pipelineDir, conceptId, opts = {}) {
+  return locked(pipelineDir, opts, () => reopenConceptUnlocked(pipelineDir, conceptId, opts));
+}
+
+function shipConcept(pipelineDir, conceptId, opts = {}) {
+  return locked(pipelineDir, opts, () => shipConceptUnlocked(pipelineDir, conceptId, opts));
 }
 
 module.exports = {
   conceptsPath,
+  createJsonStore,
   loadConcepts,
   writeConcepts,
   findConcept,
@@ -281,6 +357,7 @@ module.exports = {
   injectConceptBuildInstruction,
   extractConceptBuildReport,
   STABLE_CONCEPT_STATUSES,
+  isStableConceptStatus,
   shelveConcept,
   reopenConcept,
   shipConcept,

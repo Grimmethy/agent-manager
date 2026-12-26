@@ -17,6 +17,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { createLiteralReader } = require('./js-literals.js');
 
 // Directories to skip when scanning for long files (never treated as source).
 const SKIP_DIRS = new Set([
@@ -108,6 +109,7 @@ function tokenizeJs(text) {
   function emit(type, value) {
     tokens.push({ type, value, line });
   }
+  const readLiteral = createLiteralReader(text, { tokens, emit, addLine: () => { line++; } });
 
   while (i < text.length) {
     const ch = text[i];
@@ -145,30 +147,10 @@ function tokenizeJs(text) {
       continue;
     }
 
-    // String (single or double quoted)
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      let str = ch;
-      i++;
-      while (i < text.length && text[i] !== quote) {
-        if (text[i] === '\\') {
-          str += text[i];
-          i++;
-          if (i < text.length) {
-            str += text[i];
-            i++;
-          }
-          continue;
-        }
-        if (text[i] === '\n') line++;
-        str += text[i];
-        i++;
-      }
-      if (i < text.length) {
-        str += text[i]; // closing quote
-        i++;
-      }
-      emit('string', str);
+    // Strings, template literals and regex literals are text, not code (js-literals.js). Comments are handled above.
+    const afterLiteral = readLiteral(i);
+    if (afterLiteral !== -1) {
+      i = afterLiteral;
       continue;
     }
 
@@ -236,7 +218,7 @@ function tokenizeJs(text) {
       continue;
     }
 
-    // Skip anything else (backtick, @, #, etc.)
+    // Skip anything else (@, #, etc.)
     i++;
   }
 
@@ -405,18 +387,13 @@ function findPyFunctionSpans(lines) {
     const startLine = i + 1; // 1-based
     const defIndent = lines[i].search(/\S/); // leading whitespace count
 
-    // Find end: first line after start that has indent < defIndent (or is blank at same indent)
+    // End: first following non-blank line indented no deeper than the def (sibling def, decorator, next statement); a multi-line signature runs to its ':'.
     let endLine = startLine;
+    let sig = !/:\s*(#.*)?$/.test(lines[i]);
     for (let j = i + 1; j < lines.length; j++) {
       const line = lines[j];
-      if (line.trim() === '') {
-        endLine = j + 1;
-        continue;
-      }
-      const indent = line.search(/\S/);
-      if (indent < defIndent) {
-        break;
-      }
+      if (line.trim() !== '' && !sig && line.search(/\S/) <= defIndent) break;
+      if (line.trim() !== '' && sig && /:\s*(#.*)?$/.test(line)) sig = false;
       endLine = j + 1;
     }
 

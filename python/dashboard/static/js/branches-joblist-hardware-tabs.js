@@ -64,7 +64,7 @@ function branchCardHtml(b) {
       ${b.description ? `<div style="margin-top:8px;font-size:14px;color:var(--text)">${escapeHtml(b.description)}</div>` : ''}
       <div class="meta" style="font-family:monospace;font-size:12px;margin-top:4px">${escapeHtml(b.branch)}</div>
       <div class="row" style="margin-top:8px">
-        <button class="action" data-project="${escapeAttr(branchProjectRequestRoot(b))}" data-merge-branch="${escapeAttr(b.branch)}" data-will-conflict="${b.willConflict === true}" data-conflict-files="${escapeAttr((b.conflictFiles || []).join(', '))}" data-hub-midflight="${hubMidFlight === true}" data-hub-status="${escapeAttr(b.hub ? b.hub.progress.done + '/' + b.hub.progress.total + ' done' + (b.hub.integrationGate.status ? ', gate ' + b.hub.integrationGate.status : '') : '')}">Merge to ${escapeHtml(b.mainBranch)}</button>
+        <button class="action" data-project="${escapeAttr(branchProjectRequestRoot(b))}" data-merge-branch="${escapeAttr(b.branch)}" data-will-conflict="${b.willConflict === true}" data-conflict-files="${escapeAttr((b.conflictFiles || []).join(', '))}" data-hub-midflight="${hubMidFlight === true}" data-hub-status="${escapeAttr(b.hub ? b.hub.progress.done + '/' + b.hub.progress.total + ' done' + (b.hub.integrationGate.status ? ', gate ' + b.hub.integrationGate.status : '') : '')}" data-main-branch="${escapeAttr(b.mainBranch)}">Merge to ${escapeHtml(b.mainBranch)}</button>
         <button class="secondary" data-project="${escapeAttr(branchProjectRequestRoot(b))}" data-discard-branch="${escapeAttr(b.branch)}" title="Permanently delete this remote branch and archive its task -- for a branch you've decided NOT to merge.">Discard</button>
       </div>
     </div>
@@ -113,12 +113,20 @@ function wireBranchCard(card) {
       const branch = mergeBtn.dataset.mergeBranch;
       const project = mergeBtn.dataset.project || '';
       const midFlight = mergeBtn.dataset.hubMidflight === 'true';
-      const confirmMsg = mergeBtn.dataset.willConflict === 'true'
-        ? `"${branch}" is flagged as WILL CONFLICT with master on: ${mergeBtn.dataset.conflictFiles}.\n\nThe merge will very likely fail and need manual resolution. Attempt it anyway?`
-        : midFlight
-          ? `"${branch}" belongs to a coordinator hub that is NOT finished (${mergeBtn.dataset.hubStatus}).\n\nMerging now ships an incomplete decomposition -- the moved routes will 404 until the wiring task lands. Force the merge anyway?`
-          : `Merge "${branch}" into master and sync the live dashboard?`;
-      if (!confirm(branchConfirmWithProject(confirmMsg, mergeBtn))) return;
+      // mainBranch can be empty: fall back to a neutral phrase rather than hardcoding a branch name.
+      const target = mergeBtn.dataset.mainBranch || 'the main branch';
+      const willConflict = mergeBtn.dataset.willConflict === 'true';
+      const conflictFiles = mergeBtn.dataset.conflictFiles || 'unknown files';
+      const hubStatus = midFlight ? mergeBtn.dataset.hubStatus : '';
+      const confirmMsg = buildMergeConfirmMessage(branch, target, willConflict, conflictFiles, midFlight, hubStatus);
+      const dialogMsg = addProjectPrefix(confirmMsg, mergeBtn);
+      const danger = willConflict || midFlight;
+      if (!(await confirmDialog({
+        title: willConflict ? 'Will Conflict' : midFlight ? 'Hub Mid-Flight' : 'Confirm Merge',
+        bodyLines: dialogMsg.split('\n'),
+        confirmLabel: 'Merge',
+        danger,
+      }))) return;
       mergeBtn.disabled = true;
       mergeBtn.textContent = 'Merging...';
       try {
@@ -127,8 +135,13 @@ function wireBranchCard(card) {
           headers: midFlight ? { 'Content-Type': 'application/json' } : {},
           body: midFlight ? JSON.stringify({ force: true }) : undefined,
         });
-        const result = await resp.json();
-        if (!resp.ok || !result.succeeded) throw new Error(result.reason || `HTTP ${resp.status}`);
+        let result;
+        try {
+          result = await resp.json();
+        } catch {
+          result = {};
+        }
+        if (!resp.ok || !result.succeeded) throw new Error(mergeErrorMessage(resp.status, result));
         // Show the live-sync outcome for EVERY merge, not only restartTriggered ones. This file is a
         // classic script (shared global scope, no import mechanism), so mergeOutcomeText (sibling 3/6)
         // is called as a global. Until it lands, the guard falls back to mergeNoticeText, plus a generic
@@ -142,7 +155,7 @@ function wireBranchCard(card) {
         const shown = outcome
           ? (notice && notice !== outcome ? outcome + '\n\n' + notice : outcome)
           : (notice || fallback);
-        if (shown) alert(shown);
+        if (shown) notify(shown, 'info');
         // Record the owner's dismissal (alert() returns only on OK). No timer, no poll.
         if (shown) document.dispatchEvent(new CustomEvent('merge-outcome-dismissed', { detail: { synced: result.liveSync ? result.liveSync.synced : undefined, restartTriggered: !!(result.liveSync && result.liveSync.restartTriggered), text: shown } }));
         if (result.liveSync && result.liveSync.restartTriggered) {
@@ -156,7 +169,7 @@ function wireBranchCard(card) {
           await renderBranchesTab();
         }
       } catch (e) {
-        alert('Merge failed: ' + e.message);
+        notify('Merge failed: ' + e.message, 'error');
         await renderBranchesTab();
       }
     };
@@ -172,7 +185,14 @@ function wireBranchCard(card) {
       e.stopPropagation();
       const branch = discardBtn.dataset.discardBranch;
       const project = discardBtn.dataset.project || '';
-      if (!confirm(branchConfirmWithProject(`Discard "${branch}"?\n\nThis PERMANENTLY DELETES the remote branch (not just merging it later) and archives its task as dismissed. This cannot be undone from here.`, discardBtn))) return;
+      const discardMsg = buildDiscardConfirmMessage(branch);
+      const dialogMsg = addProjectPrefix(discardMsg, discardBtn);
+      if (!(await confirmDialog({
+        title: 'Discard Branch',
+        bodyLines: dialogMsg.split('\n'),
+        confirmLabel: 'Discard',
+        danger: true,
+      }))) return;
       discardBtn.disabled = true;
       discardBtn.textContent = 'Discarding...';
       try {
@@ -181,7 +201,7 @@ function wireBranchCard(card) {
         if (!resp.ok || !result.succeeded) throw new Error(result.reason || `HTTP ${resp.status}`);
         await renderBranchesTab();
       } catch (e) {
-        alert('Discard failed: ' + e.message);
+        notify('Discard failed: ' + e.message, 'error');
         await renderBranchesTab();
       }
     };
@@ -891,7 +911,7 @@ function renderWatchConfigChecklist(watchConfig) {
   const categories = Object.keys(watchConfig);
   if (!categories.length) return ''; // plugin doesn't support this -- render nothing.
   const items = categories.map((cat) => `
-    <label style="display:inline-flex; align-items:center; gap:4px; margin-right:14px; cursor:pointer;">
+    <label style="display:inline-flex; align-items:center; gap:4px; margin-right:16px; cursor:pointer;">
       <input type="checkbox" ${watchConfig[cat] ? 'checked' : ''}
         onchange="toggleHardwareWatchCategory(this, '${cat}', this.checked)">
       <span class="meta">${escapeHtml(HARDWARE_WATCH_CATEGORY_LABELS[cat] || cat)}</span>
@@ -899,7 +919,7 @@ function renderWatchConfigChecklist(watchConfig) {
   return `
     <div class="field-label">Watching</div>
     <div style="margin-bottom:8px;">${items}</div>
-    <div class="meta" style="margin-bottom:14px;">Unchecked categories stop being measured
+    <div class="meta" style="margin-bottom:16px;">Unchecked categories stop being measured
       each tick (not just hidden here) -- on a CPU-constrained box, checking only CPU
       skips the plugin's own expensive probe call entirely.</div>`;
 }
@@ -919,7 +939,7 @@ async function renderHardwareTab() {
   if (data.available === false) {
     main.innerHTML = `
       <div class="empty">Hardware monitoring is off -- pick a plugin on the
-        <a href="#" onclick="activeTab='plugins'; renderNav(); renderMain(); return false;">Plugins tab</a>.</div>`;
+        <a href="#" onclick="switchToTab('plugins'); return false;">Plugins tab</a>.</div>`;
     return;
   }
   const watchChecklistHtml = renderWatchConfigChecklist(watchConfig || {});
@@ -981,16 +1001,16 @@ async function renderHardwareTab() {
     ${cur.filesystems && cur.filesystems.length ? `
     <div class="field-label">Filesystems</div>
     <table style="width:100%; border-collapse:collapse;">
-      <tr><th class="meta" style="text-align:left; padding:2px 8px 2px 0;">Mount</th>
-          <th class="meta" style="text-align:left; padding:2px 8px;">Device</th>
-          <th class="meta" style="text-align:left; padding:2px 8px;">Type</th>
-          <th class="meta" style="text-align:right; padding:2px 0;">Used / total</th></tr>
+      <tr><th class="meta" style="text-align:left; padding:4px 8px 4px 0;">Mount</th>
+          <th class="meta" style="text-align:left; padding:4px 8px;">Device</th>
+          <th class="meta" style="text-align:left; padding:4px 8px;">Type</th>
+          <th class="meta" style="text-align:right; padding:4px 0;">Used / total</th></tr>
       ${cur.filesystems.map(fs => `
         <tr>
-          <td class="meta" style="padding:2px 8px 2px 0; word-break:break-all;">${escapeHtml(fs.mountPoint)}${fs.readOnly ? ' <span class="badge idle">ro</span>' : ''}</td>
-          <td class="meta" style="padding:2px 8px; font-family:monospace;">${escapeHtml(fs.device)}</td>
-          <td class="meta" style="padding:2px 8px;">${escapeHtml(fs.type)}</td>
-          <td class="meta" style="padding:2px 0; text-align:right;">${fmtBytes(fs.usedBytes)} / ${fmtBytes(fs.totalBytes)}</td>
+          <td class="meta" style="padding:4px 8px 4px 0; word-break:break-all;">${escapeHtml(fs.mountPoint)}${fs.readOnly ? ' <span class="badge idle">ro</span>' : ''}</td>
+          <td class="meta" style="padding:4px 8px; font-family:monospace;">${escapeHtml(fs.device)}</td>
+          <td class="meta" style="padding:4px 8px;">${escapeHtml(fs.type)}</td>
+          <td class="meta" style="padding:4px 0; text-align:right;">${fmtBytes(fs.usedBytes)} / ${fmtBytes(fs.totalBytes)}</td>
         </tr>`).join('')}
     </table>` : ''}
 
@@ -1002,48 +1022,53 @@ async function renderHardwareTab() {
         : ''}
     </div>
     ${cur.power && cur.power.rails && cur.power.rails.length ? `
-    <table style="width:100%; border-collapse:collapse; margin-top:6px;">
+    <table style="width:100%; border-collapse:collapse; margin-top:8px;">
       ${cur.power.rails.map(r => `
-        <tr><td class="meta" style="padding:2px 8px 2px 0;">${escapeHtml(r.name)}</td>
-            <td class="meta" style="padding:2px 0;">${r.watts.toFixed(2)} W</td></tr>`).join('')}
+        <tr><td class="meta" style="padding:4px 8px 4px 0;">${escapeHtml(r.name)}</td>
+            <td class="meta" style="padding:4px 0;">${r.watts.toFixed(2)} W</td></tr>`).join('')}
     </table>` : ''}
     ${cur.runaways && cur.runaways.length ? `
-    <table style="width:100%; border-collapse:collapse; margin-top:6px;">
+    <table style="width:100%; border-collapse:collapse; margin-top:8px;">
       ${cur.runaways.map(a => `
-        <tr><td class="meta" style="padding:2px 8px 2px 0; color:var(--bad);">pid ${a.pid}</td>
-            <td class="meta" style="padding:2px 0;">${escapeHtml(a.headline)}</td></tr>`).join('')}
-    </table>` : `<div class="meta" style="margin-top:6px;">No runaway processes detected.</div>`}
+        <tr><td class="meta" style="padding:4px 8px 4px 0; color:var(--bad);">pid ${a.pid}</td>
+            <td class="meta" style="padding:4px 0;">${escapeHtml(a.headline)}</td></tr>`).join('')}
+    </table>` : `<div class="meta" style="margin-top:8px;">No runaway processes detected.</div>`}
     ` : ''}
 
     ${cur.processes && cur.processes.length ? `
     <div class="field-label">Top processes by CPU</div>
     <table style="width:100%; border-collapse:collapse;">
-      <tr><th class="meta" style="text-align:left; padding:2px 8px 2px 0;">Process</th>
-          <th class="meta" style="text-align:right; padding:2px 8px;">PID</th>
-          <th class="meta" style="text-align:right; padding:2px 8px;">CPU</th>
-          <th class="meta" style="text-align:right; padding:2px 8px;">RAM</th>
-          <th class="meta" style="text-align:right; padding:2px 8px;">Threads</th>
-          <th class="meta" style="text-align:right; padding:2px 8px;">GPU</th>
-          <th class="meta" style="text-align:left; padding:2px 0;">User / scope</th></tr>
+      <tr><th class="meta" style="text-align:left; padding:4px 8px 4px 0;">Process</th>
+          <th class="meta" style="text-align:right; padding:4px 8px;">PID</th>
+          <th class="meta" style="text-align:right; padding:4px 8px;">CPU</th>
+          <th class="meta" style="text-align:right; padding:4px 8px;">RAM</th>
+          <th class="meta" style="text-align:right; padding:4px 8px;">Threads</th>
+          <th class="meta" style="text-align:right; padding:4px 8px;">GPU</th>
+          <th class="meta" style="text-align:left; padding:4px 0;">User / scope</th></tr>
       ${cur.processes.map(p => `
         <tr>
-          <td class="meta" style="padding:2px 8px 2px 0;">${escapeHtml(p.name)}</td>
-          <td class="meta" style="padding:2px 8px; text-align:right;">${p.pid}</td>
-          <td class="meta" style="padding:2px 8px; text-align:right;">${fmtPercent(p.cpuPercent)}</td>
-          <td class="meta" style="padding:2px 8px; text-align:right;">${fmtBytes(p.rssBytes)}</td>
-          <td class="meta" style="padding:2px 8px; text-align:right;">${p.threads}</td>
-          <td class="meta" style="padding:2px 8px; text-align:right;">${p.gpuPercent ? fmtPercent(p.gpuPercent) : '-'}</td>
-          <td class="meta" style="padding:2px 0;">${escapeHtml(p.user || '-')} &middot; ${escapeHtml(p.scopeLabel || '-')}</td>
+          <td class="meta" style="padding:4px 8px 4px 0;">${escapeHtml(p.name)}</td>
+          <td class="meta" style="padding:4px 8px; text-align:right;">${p.pid}</td>
+          <td class="meta" style="padding:4px 8px; text-align:right;">${fmtPercent(p.cpuPercent)}</td>
+          <td class="meta" style="padding:4px 8px; text-align:right;">${fmtBytes(p.rssBytes)}</td>
+          <td class="meta" style="padding:4px 8px; text-align:right;">${p.threads}</td>
+          <td class="meta" style="padding:4px 8px; text-align:right;">${p.gpuPercent ? fmtPercent(p.gpuPercent) : '-'}</td>
+          <td class="meta" style="padding:4px 0;">${escapeHtml(p.user || '-')} &middot; ${escapeHtml(p.scopeLabel || '-')}</td>
         </tr>`).join('')}
     </table>` : ''}
 
-    <div class="meta" style="margin-top:14px">${history.length} sample${history.length === 1 ? '' : 's'} in the last 24h &middot; sampled every 10s.</div>
+    <div class="meta" style="margin-top:16px">${history.length} sample${history.length === 1 ? '' : 's'} in the last 24h &middot; sampled every 10s.</div>
   `;
 }
 
 async function renderMain() {
+  // The old queue tab names open the Work queue page with their filter on (work-queue-page.js).
+  if (typeof workQueueRedirect === 'function' && workQueueRedirect(activeTab)) return;
   bumpRenderGeneration(); // supersedes any older in-flight render; renderers check renderStaleCheck() before writing
-  try {
+  if (activeTab !== 'workers' && typeof workersTabLeft === 'function') workersTabLeft();
+  // Wrap the tab render in first-fetch retry logic: on timeout with no cached data,
+  // show a loading placeholder and retry once (HUB1140 4/4).
+  await withFirstFetchRetry(async () => {
     // Plugin-owned tab dispatch runs FIRST, ahead of every hardcoded branch below --
     // including the 'promptforge' one. Without this, a plugin's `tab.replaces` never
     // actually takes effect at render time: activeTab === 'promptforge' would always hit
@@ -1066,6 +1091,9 @@ async function renderMain() {
     else if (activeTab === 'discovery') await renderDiscoveryTab();
     else if (activeTab === 'branches') await renderBranchesTab();
     else if (activeTab === 'reports') await renderReportsTab();
+    else if (activeTab === 'concerns') renderConcernsTab(); else if (activeTab === 'questions') renderQuestionsTab();
+    else if (activeTab === 'failures') renderFailuresTab(); else if (activeTab === 'wikilinks') renderWikilinksTab();
+    else if (activeTab === 'schedule') renderScheduleTab();
     else if (activeTab === 'tokenfold') await renderTokenfoldTab(); else if (activeTab === 'triggers') await renderTriggersTab();
     else if (activeTab === 'promptforge') await renderPromptForgeTab();
     else if (activeTab === 'adforge') await renderAdForgeTab();
@@ -1077,10 +1105,8 @@ async function renderMain() {
     // Anything left (no plugin row, no hardcoded branch above) is a plain queue-state key
     // -- the plugin check for this same activeTab already ran once, at the top of this
     // function, before any hardcoded branch got a chance to run.
-    else await renderQueueTab(activeTab);
-  } catch (e) {
-    document.getElementById('main').innerHTML = `<div class="empty">Error loading data: ${e.message}</div>`;
-  }
+    else if (activeTab === 'workqueue') await renderWorkQueueTab(); else await renderQueueTab(activeTab);
+  });
 }
 
 // 5s poll entry point: skipped while the previous cycle is still running (see
@@ -1198,3 +1224,28 @@ function startPageLiveUpdates() {
 }
 
 function escapeAttr(s) { return String(s).replace(/"/g, '&quot;'); }
+
+
+// Concerns tab (CEO Concerns): the page is served by routes/concerns.py at /concerns and keeps its own state; it is never redrawn by a refresh.
+function renderConcernsTab() {
+  if (document.querySelector('#main .concerns-frame')) return;
+  document.getElementById('main').innerHTML = '<iframe class="concerns-frame" src="/concerns" title="Concerns" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
+
+// Waiting questions tab: the page is served by routes/concerns.py at /api/questions/page; like Concerns it keeps its own state (a half-typed answer).
+function renderQuestionsTab() {
+  if (document.querySelector('#main .questions-frame')) return;
+  document.getElementById('main').innerHTML = '<iframe class="questions-frame" src="/api/questions/page" title="Waiting questions" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
+
+// Schedule tab: the page is served by routes/schedule.py at /schedule; it loads itself and is never redrawn by a refresh.
+function renderScheduleTab() {
+  if (document.querySelector('#main .schedule-frame')) return;
+  document.getElementById('main').innerHTML = '<iframe class="schedule-frame" src="/schedule" title="Schedule" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
+
+// Failures tab (Feature Forge 'A Failures tab on the dashboard' FF-2): the page is served by routes/failures.py at /failures
+// (one row per cause from src/lib/failure-reader.js, with the resolved marks); the tab shows it in place.
+function renderFailuresTab() {
+  document.getElementById('main').innerHTML = '<iframe class="failures-frame" src="/failures" title="Failures" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}

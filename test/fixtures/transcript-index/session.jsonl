@@ -1,0 +1,14 @@
+{"type":"summary","timestamp":"2026-12-13T09:00:00.000Z","summary":"Lunch reminder planning session"}
+{"type":"user","timestamp":"2026-12-13T09:00:05.000Z","message":{"role":"user","content":"Start on the lunch reminder work for the demo."}}
+{"type":"assistant","timestamp":"2026-12-13T09:00:09.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Reading the brief first."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"feature-forge/features/demo-slug/brief.md"}}]}}
+{"type":"user","timestamp":"2026-12-13T09:00:10.000Z","message":{"role":"user","content":"We decided to keep the lunch window at noon, no exceptions."}}
+{"type":"assistant","timestamp":"2026-12-13T09:00:14.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Write","input":{"file_path":"feature-forge/features/demo-slug/design.md","content":"design"}}]}}
+{"type":"user","timestamp":"2026-12-13T09:00:20.000Z","message":{"role":"user","content":"PLANTED-NOISE-7731 status ping only."}}
+{"type":"assistant","timestamp":"2026-12-13T09:00:24.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Write","input":{"file_path":"queue/pending/demo-task.json","content":"{}"}}]}}
+{"type":"assistant","timestamp":"2026-12-13T09:00:28.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t4","name":"Write","input":{"file_path":"docs/design/lunch-reminder.md","content":"doc"}}]}}
+{"type":"user","timestamp":"2026-12-13T09:00:32.000Z","message":{"role":"user","content":"Owner decision: the reminder is never sent on weekends."}}
+{"type":"assistant","timestamp":"2026-12-13T09:00:36.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t5","name":"Edit","input":{"file_path":"src/lunch-reminder.js","find":"a","replace":"b"}}]}}
+{"type":"assistant","timestamp":"2026-12-13T09:00:40.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Edit applied."}]}}
+{"type":"user","timestamp":"2026-12-13T09:00:44.000Z","message":{"role":"user","content":"Good, we will go with the 30 minute snooze."}}
+{"type":"assistant","timestamp":"2026-12-13T09:00:48.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t6","name":"Edit","input":{"file_path":"feature-forge/features/demo-slug/plan.md","find":"a","replace":"b"}}]}}
+{"type":"user","timestamp":"2026-12-13T09:00:52.000Z","message":{"role":"user","content":"Thanks, that's all for now."}}

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -9,7 +10,7 @@ const { spawnSync } = require('child_process');
 const {
   acquire, release, withLock, lockFilePath, queueDirPath,
   someoneIsWaiting, dropPriorityMarker, refreshPriorityMarker, removePriorityMarker,
-  discussPriorityMaxWaitMs, withTaskMoveLock, taskMoveLockKey,
+  discussPriorityMaxWaitMs, withTaskMoveLock, taskMoveLockKey, queueHead,
 } = require('./single-flight-lock.js');
 
 function makeInstancesDir() {
@@ -201,6 +202,36 @@ test('freshness-gated: a STALE marker (past DISCUSS_MARKER_FRESH_MS) never backs
   return new Promise((resolve) => {
     child.on('exit', () => {
       assert.ok(Number(out) < 800, `a stale marker must not hold the lane back, took ${out}ms`);
+      resolve();
+    });
+  });
+});
+
+test('withTaskMoveLock: a move-lock key skips the discuss-priority backoff even with a fresh marker present', () => {
+  const dir = makeInstancesDir();
+  assert.equal(taskMoveLockKey('T-skip'), 'move.T-skip');
+  fs.mkdirSync(path.join(dir, '.discuss-waiting'));
+  fs.writeFileSync(path.join(dir, '.discuss-waiting', 'active-session'), ''); // fresh mtime
+  // A short ceiling bounds the test: if backoff were NOT skipped, the child would wait ~1s+ here.
+  const env = { ...process.env, DISCUSS_PRIORITY_MAX_WAIT_SEC: '1' };
+  delete env.AGENT_MANAGER_PRIORITY_HOLDER;
+  const child = require('child_process').spawn('node', ['-e', `
+    const { withTaskMoveLock } = require(${JSON.stringify(require.resolve('./single-flight-lock.js'))});
+    const start = Date.now();
+    Promise.resolve(withTaskMoveLock(${JSON.stringify(dir)}, 'T-skip', () => {
+      process.stdout.write(String(Date.now() - start));
+    })).catch((e) => { process.stderr.write(String(e)); process.exitCode = 1; });
+  `], { env });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { err += d; });
+  return new Promise((resolve) => {
+    child.on('exit', (code) => {
+      assert.equal(code, 0, `withTaskMoveLock child failed: ${err}`);
+      assert.match(out, /^\d+$/, 'the child must report its elapsed time');
+      const elapsedMs = Number(out);
+      assert.ok(elapsedMs < 800, `a move-lock key must skip priority backoff against a fresh marker, took ${elapsedMs}ms`);
       resolve();
     });
   });
@@ -448,23 +479,28 @@ test('FIFO: staggered waiters acquire in enqueue order', async () => {
   const outFile = path.join(dir, 'order.log');
   fs.writeFileSync(outFile, '');
   const sflPath = require.resolve('./single-flight-lock.js');
+  const qdir = queueDirPath(dir, 'k');
 
   const gate = acquire(dir, 'k'); // hold it so both waiters must queue
 
-  const mkWaiter = (label, delayMs) => require('child_process').spawn('node', ['-e', `
+  const mkWaiter = (label) => require('child_process').spawn('node', ['-e', `
     const { acquire, release } = require(${JSON.stringify(sflPath)});
     const fs = require('fs');
-    setTimeout(() => {
-      const fd = acquire(${JSON.stringify(dir)}, 'k');
-      fs.appendFileSync(${JSON.stringify(outFile)}, ${JSON.stringify(label)} + String.fromCharCode(10));
-      setTimeout(() => release(fd), 60);
-    }, ${delayMs});
+    const fd = acquire(${JSON.stringify(dir)}, 'k');
+    fs.appendFileSync(${JSON.stringify(outFile)}, ${JSON.stringify(label)} + String.fromCharCode(10));
+    setTimeout(() => release(fd), 60);
   `], { stdio: ['ignore', 'ignore', 'inherit'] });
+  // A fixed 150 ms stagger between the two spawns was a race: under load node can start the later child
+  // first. Each child is started only after the previous one's ticket is on disk, so the enqueue order is known.
+  const queued = () => (fs.existsSync(qdir) ? fs.readdirSync(qdir).filter((n) => /^\d{20}\./.test(n)).length : 0);
+  const until = async (n) => { while (queued() < n) await new Promise((r) => setTimeout(r, 20)); };
 
-  const a = mkWaiter('A', 0);
-  const b = mkWaiter('B', 150); // B enqueues clearly after A
+  const a = mkWaiter('A');
+  await until(1);
+  const b = mkWaiter('B');
+  await until(2);
 
-  setTimeout(() => release(gate), 500); // release once both are queued
+  release(gate); // both are queued
 
   await Promise.all([a, b].map((c) => new Promise((r) => c.on('exit', r))));
   assert.equal(fs.readFileSync(outFile, 'utf8').trim(), 'A\nB', 'the earlier-enqueued waiter (A) must be granted first');
@@ -702,4 +738,50 @@ test('taskMoveLockKey resolves to the SAME lockfile path bash\'s acquire_single_
   const bashPath = bashResult.stdout.toString().trim();
 
   assert.equal(bashPath, jsPath, 'JS and bash must compute the identical lockfile path for the same task id, or the two sides never actually serialize against each other');
+});
+
+// ---- class order in the flock queue (the arbiter passes its lease class rank) ----------------------------------------------------
+
+test('queueHead: lowest rank first, oldest first within a rank, unranked tickets count as rank 2', () => {
+  const dir = makeInstancesDir();
+  const q = path.join(dir, 'q');
+  fs.mkdirSync(q);
+  const put = (ms, rank) => fs.writeFileSync(path.join(q, `${String(ms).padStart(20, '0')}.1.aa${ms}`), rank === undefined ? '' : String(rank));
+  put(100, 4);          // a 'direct' call that arrived first
+  put(200, 1);          // a 'review' call that arrived later
+  put(300, 1);          // a later review call
+  assert.equal(queueHead(q), `${'200'.padStart(20, '0')}.1.aa200`);
+  fs.unlinkSync(path.join(q, `${'200'.padStart(20, '0')}.1.aa200`));
+  assert.equal(queueHead(q), `${'300'.padStart(20, '0')}.1.aa300`);
+  fs.unlinkSync(path.join(q, `${'300'.padStart(20, '0')}.1.aa300`));
+  assert.equal(queueHead(q), `${'100'.padStart(20, '0')}.1.aa100`);
+  put(50, undefined);   // unranked, older than the rank-4 ticket: rank 2 beats rank 4
+  assert.equal(queueHead(q), `${'50'.padStart(20, '0')}.1.aa50`);
+  put(10, -1);          // a critical rank goes first of all
+  assert.equal(queueHead(q), `${'10'.padStart(20, '0')}.1.aa10`);
+});
+
+test('acquire({rank}): a lower-rank waiter that arrives later takes the lock before an earlier higher-rank waiter', () => {
+  const dir = makeInstancesDir();
+  const here = path.join(__dirname, 'single-flight-lock.js');
+  const log = path.join(dir, 'order.log');
+  const child = (name, rank, delayMs) => `
+    const sfl = require(${JSON.stringify(here)});
+    setTimeout(() => {}, 0);
+    const end = Date.now() + ${delayMs}; while (Date.now() < end) {}
+    const h = sfl.acquire(${JSON.stringify(dir)}, undefined, { skipPriorityBackoff: true, rank: ${rank} });
+    require('fs').appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(name)} + '\\n');
+    sfl.release(h);`;
+  const holder = acquire(dir, undefined, { skipPriorityBackoff: true });   // this process holds the lock while the two children queue
+  const { spawn } = require('child_process');
+  const low = spawn(process.execPath, ['-e', child('direct', 4, 0)], { stdio: 'ignore' });
+  const high = spawn(process.execPath, ['-e', child('review', 1, 1500)], { stdio: 'ignore' });
+  let done = 0;
+  return new Promise((resolve) => {
+    const finish = () => { if (++done === 2) resolve(); };
+    low.on('exit', finish); high.on('exit', finish);
+    setTimeout(() => release(holder), 3500);                              // both are queued by now: direct first, review later
+  }).then(() => {
+    assert.equal(fs.readFileSync(log, 'utf8'), 'review\ndirect\n');
+  });
 });

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // End-to-end: the real generation CLI (`node task-sources.js`, run by every worker lane each tick) with two live
 // lanes and lower-priority work already queued. 2026-09-19, PF-Client-Portal: pending held two derived tasks
@@ -65,6 +66,17 @@ test('two in-flight hub-tier tasks fill every lane slot: a priority-30 source is
   const { out, queued } = run([['probe_high', 30]], { adhocInFlight: true, hubLive: true });
   assert.ok(!queued.includes('probe_high-task.json'), `hub-tier work (-1000) must count against a priority-30 source:\n${out}`);
   assert.match(out, /pending\/ already has work queued, not adding another task/);
+});
+
+// A source registered under a machine-handle name (hex id, URI) must not have that handle inherited as its task title:
+// the registry adds no default title, so a task that omits one stays untitled rather than getting the raw source name.
+test('the registry does not default a task title from a machine-handle source name', () => {
+  const { registerTaskSource, getRegisteredSource } = require('./task-source-registry.js');
+  const handle = 'a1f09c3e77b2';
+  registerTaskSource(handle, { priority: 99, next: () => ({ id: `${handle}-task`, source: handle, domain: 'default' }) });
+  const task = getRegisteredSource(handle).next();
+  assert.equal(task.title, undefined, 'the registry must not inject a title');
+  assert.notEqual(task.title, handle, 'the raw source handle must never become the task title');
 });
 
 // 2026-10-30: production task-selection.js:128 calls source.next() with NO argument for every registered source.

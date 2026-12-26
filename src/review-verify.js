@@ -32,10 +32,11 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { prepareAdhocWorktree, applyPartialDiff, cleanupAdhocWorktree, runGit } = require('./agentic-draft-common.js');
 const { findAffectedTestFiles, parseNodeTestFailures, parsePyTestFailures } = require('./scoped-test-runner.js');
-const { wrapWithSandbox } = require('./sandbox.js');
+const { wrapWithSandbox, isolationFailure } = require('./sandbox.js');
 const { externalDependencyLinks, codeBindPaths, copyPackageNodeModules } = require('./lib/draft-sandbox.js');
 const { partitionJsTests, vitestArgs, parseVitestFailures } = require('./lib/js-test-runner.js');
 const { checkerFor, isModuleFormatAmbiguity, summarizeSyntaxError, resolvePython, checkTypeScript } = require('./lib/syntax-check.js');
+const { unwrapMessageField } = require('./lib/verification-failure-text.js');
 
 const COMMAND_TIMEOUT_MS = 120000;
 // 2026-10-07: a single `node --test` call over the covering files must be able to fit the slowest
@@ -189,11 +190,17 @@ function runSandboxed({ worktreeDir, bin, args, timeoutMs, pythonBin, mainRepoRo
     });
     if (!wrapped.available) return { ran: false, reason: 'bwrap sandbox unavailable' };
     const r = spawnSync(wrapped.command, wrapped.args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    const unboxed = isolationFailure(r);
+    if (unboxed) return { ran: false, reason: unboxed };
     const timedOut = (r.error && r.error.code === 'ETIMEDOUT') || r.signal === 'SIGTERM';
-    const output = `${r.stdout || ''}${r.stderr || ''}`;
+    const fullOutput = `${r.stdout || ''}${r.stderr || ''}`;
     // Read from the FULL output: the 4000-char tail can cut the one line that names the missing module.
-    const missingModules = [...new Set([...output.matchAll(/Cannot find (?:module|package) '([^']+)'/g)].map((m) => m[1]))];
-    return { ran: true, exitCode: timedOut ? null : (typeof r.status === 'number' ? r.status : 1), timedOut: !!timedOut, output: output.slice(-MAX_OUTPUT_CHARS), missingModules };
+    // Python: `No module named 'pkg.sub'` names the top-level package the sandbox lacks. Same list; the Python branch reads it (pythonSandboxUnresolvedDependency).
+    const missingModules = [...new Set([
+      ...[...fullOutput.matchAll(/Cannot find (?:module|package) '([^']+)'/g)].map((m) => m[1]),
+      ...[...fullOutput.matchAll(/No module named '([^']+)'/g)].map((m) => m[1].split('.')[0]),
+    ])];
+    return { ran: true, exitCode: timedOut ? null : (typeof r.status === 'number' ? r.status : 1), timedOut: !!timedOut, output: fullOutput.slice(-MAX_OUTPUT_CHARS), fullOutput, missingModules };
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort */ }
   }
@@ -235,6 +242,60 @@ function sandboxUnresolvedDependency(missingModules, repoRoot) {
   return null;
 }
 
+// The Python twin of sandboxUnresolvedDependency. `No module named '<name>'` is the SANDBOX's doing when the host's Python can import <name> and <name> is not
+// one of the repo's own modules (<repoRoot>/<name>.py or <repoRoot>/<name>/). A repo module, or one missing on the host too, stays a failure. `probe(name)` says
+// whether the host imports it and is injected for tests. Returns the first such name, or null.
+function pythonSandboxUnresolvedDependency(missingModules, repoRoot, probe) {
+  for (const raw of missingModules || []) {
+    const name = String(raw || '').split('.')[0];
+    if (!/^[A-Za-z_]\w*$/.test(name)) continue;
+    if (fs.existsSync(path.join(repoRoot, `${name}.py`)) || fs.existsSync(path.join(repoRoot, name))) continue;
+    if (probe(name)) return name;
+  }
+  return null;
+}
+
+// Host-side probe: `find_spec` on a TOP-LEVEL name imports nothing, so no package code runs. -I keeps the repo out of sys.path. Any error answers false (fail-safe: stays failed).
+function hostPythonProbe(pythonBin, repoRoot) {
+  return (name) => {
+    if (!pythonBin) return false;
+    try {
+      const r = spawnSync(pythonBin, ['-I', '-c', 'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)', name], { cwd: repoRoot, timeout: 10000, stdio: 'ignore' });
+      return r.status === 0;
+    } catch { return false; }
+  };
+}
+
+// Per-failure cap for deterministic gate outputs: keep every failing test name, cap each failure's
+// message individually (first failure's message stays intact), and append a marker to each capped
+// message stating how many characters were dropped. The caller parses the FULL output before any
+// MAX_OUTPUT_CHARS cap and then runs this on the parsed failures so no test name is lost to truncation.
+// The one cut for stored text: keep the first maxChars characters and append a marker saying how many were dropped.
+// Non-strings and text within the limit come back unchanged. capFailureMessages (reason text) and the test-name writes both use it.
+function cutText(text, maxChars) {
+  if (typeof text !== 'string' || text.length <= maxChars) return text;
+  const dropped = text.length - maxChars;
+  return text.slice(0, maxChars) + `\n[Gate output truncated: ${dropped} characters dropped]`;
+}
+
+function capFailureMessages(failures, maxChars) {
+  if (!Array.isArray(failures) || failures.length === 0) return failures;
+  const result = [];
+  for (let i = 0; i < failures.length; i += 1) {
+    const raw = failures[i];
+    // An object message must reach the record as its text, never as [object Object]: unwrap it here, before capping.
+    const f = raw && typeof raw === 'object' && raw.message !== null && typeof raw.message === 'object' ? { ...raw, message: unwrapMessageField(raw.message) } : raw;
+    if (typeof f === 'string') result.push(f);   // a test NAME from a suite parser stays the same string: verifyDiff compares names with the base run's names
+    else if (i === 0) {
+      result.push({ ...f, message: f.message });   // first failure: message kept intact
+    } else {
+      const msg = f.message || '';
+      result.push({ ...f, message: cutText(msg, maxChars) });
+    }
+  }
+  return result;
+}
+
 function worktreePaths(taskId) {
   const safe = String(taskId).replace(/[^\w.-]/g, '_');
   // Deliberately NOT agenticWorktreePaths(): a draft may be using that name for the same task id.
@@ -256,10 +317,12 @@ function extractChangedSymbols(diff) {
     if (name && name.length >= 5 && !SYMBOL_STOPLIST.has(name) && !found.includes(name)) found.push(name);
   };
   const declRe = /^(?:async\s+)?(?:function\*?\s+|def\s+|class\s+)([A-Za-z_$][\w$]*)|^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/;
+  const constRes = [/^([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)/, /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=(?!.*=>)/]; // module-level constants: matched on the UNTRIMMED line, so indented assignments never match
   for (const line of String(diff || '').split('\n')) {
     let body = null;
     if (line.startsWith('@@')) body = (line.match(/^@@[^@]*@@\s*(.*)$/) || [])[1];      // hunk header: the function the hunk sits in
     else if ((line[0] === '+' || line[0] === '-' || line[0] === ' ') && !/^(?:\+\+\+|---)/.test(line)) body = line.slice(1).trimStart();   // changed OR context: an edit inside a function shows its def as context
+    if ((line[0] === '+' || line[0] === '-') && !/^(?:\+\+\+|---)/.test(line)) for (const re of constRes) { const c = line.slice(1).match(re); if (c) add(c[1]); }
     if (!body) continue;
     const m = body.match(declRe);
     if (m) add(m[1] || m[2]);
@@ -677,7 +740,7 @@ function checkChangedFilesSyntax({ worktreeDir, files, rawDiff, run, py, repoRoo
 function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBranch, pythonBin, budgetMs = TOTAL_BUDGET_MS, checkUnpinned = false, pipelineDir = null, checkReplay = false, checkRepro = false, deps = {} }) {
   const d = {
     prepare: prepareAdhocWorktree, applyDiff: applyPartialDiff, unapplyDiff: unapplyPartialDiff, cleanup: cleanupAdhocWorktree, run: runSandboxed,
-    relink: relinkExternalDependencies, provision: copyPackageNodeModules, resolvePy: resolvePython, findTests: findTestsWithSymbolFallback, replay: (args) => require('./gate-replay.js').replayGates(args), ...deps,
+    relink: relinkExternalDependencies, provision: copyPackageNodeModules, resolvePy: resolvePython, findTests: findTestsWithSymbolFallback, pyProbe: hostPythonProbe, replay: (args) => require('./gate-replay.js').replayGates(args), ...deps,
   };
   const result = { status: 'inconclusive', reasons: [], apply: null, tests: null, commands: [] };
   const inconclusive = (reason) => { result.reasons.push(reason); return result; };
@@ -691,6 +754,13 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     prepared = true;
     if (!prep || !prep.ok) return inconclusive(`could not create a scratch worktree: ${(prep && prep.reason) || 'unknown'}`);
     d.relink(repoRoot, worktreeDir);
+    // HUB1124 2/5: dry-run the patch before any apply or test. An empty or non-applying diff returns here with a kind verdict, and no test is run.
+    const pre = require('./lib/verification-patch-precheck.js').precheckPatch({ diff: rawDiff, worktree: worktreeDir, deps: d.precheck || {} });
+    if (pre.kind !== 'ok') {
+      result.kind = pre.kind;
+      result.apply = { applied: false, reason: pre.detail };
+      return inconclusive(`${pre.kind}: ${pre.detail}`);
+    }
     const applied = d.applyDiff(worktreeDir, rawDiff);
     result.apply = { applied: !!applied.applied, reason: applied.reason || null };
     if (!applied.applied) return inconclusive(`the diff does not apply to ${mainBranch} (often a slice that depends on an unmerged earlier one): ${applied.reason || 'unknown'}`);
@@ -710,6 +780,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     let sandboxMissing = false;
     const notRunReasons = new Set();
     let anyExecuted = false;
+    let flakyRetried = false;      // a failing file passed on a second run with the diff: the status is inconclusive, never failed or passed
     const failures = [];
     const failedSuites = [];       // suites that failed WITH the diff, pending attribution against the base
     const contradictedCmds = [];   // claimed-PASS commands that exited non-zero WITH the diff, pending attribution
@@ -777,14 +848,14 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             const n = runOne(s.bin, narrowed.buildArgs([file]), TEST_TIMEOUT_MS, { tolerateTimeout: true, cwd: s.cwd });
             if (n.ran && !n.timedOut) {
               (result.tests.partial = result.tests.partial || []).push({ file, tests: added.slice(0, 12), count: added.length, passed: n.exitCode === 0 });
-              if (n.exitCode !== 0) { result.tests.passed = false; failedSuites.push({ s: narrowed, names: s.parse(n.output), raw: n.output, missing: n.missingModules || [] }); }
+              if (n.exitCode !== 0) { result.tests.passed = false; failedSuites.push({ s: narrowed, names: capFailureMessages(s.parse(n.fullOutput), MAX_OUTPUT_CHARS), raw: n.fullOutput, missing: n.missingModules || [] }); }
             }
           }
           const r = runOne(s.bin, one.buildArgs(one.files), TEST_TIMEOUT_MS, { cwd: s.cwd });
           if (!r.ran) { result.tests = null; break; }
           result.tests.ran.push(file);
           if (r.timedOut) { result.tests.timedOut = true; if (result.tests.passed !== false) result.tests.passed = null; (result.tests.timedOutFiles = result.tests.timedOutFiles || []).push(file); continue; }
-          if (r.exitCode !== 0) { result.tests.passed = false; failedSuites.push({ s: one, names: s.parse(r.output), raw: r.output, missing: r.missingModules || [] }); }
+          if (r.exitCode !== 0) { result.tests.passed = false; failedSuites.push({ s: one, names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] }); }
         }
         if (!result.tests) break;
       }
@@ -833,7 +904,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
           if (!r.ran) continue;
           result.tests.dependents = [...(result.tests.dependents || []), file];
           if (r.timedOut) { result.tests.dependentsUnverified = [...(result.tests.dependentsUnverified || []), file]; continue; }
-          if (r.exitCode !== 0) failedSuites.push({ s: one, dependent: true, names: s.parse(r.output), raw: r.output, missing: r.missingModules || [] });   // result.tests.passed is only touched once the failure is attributed to the diff
+          if (r.exitCode !== 0) failedSuites.push({ s: one, dependent: true, names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] });   // result.tests.passed is only touched once the failure is attributed to the diff
         }
       }
     }
@@ -869,7 +940,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         if (result.tests && failedSuites.some((f) => !f.dependent)) result.tests.passed = null;
       } else {
         for (const f of failedSuites) {
-          const unresolved = f.s.label === 'js' ? sandboxUnresolvedDependency(f.missing, repoRoot) : null;
+          const unresolved = f.s.label === 'js' ? sandboxUnresolvedDependency(f.missing, repoRoot) : f.s.label === 'py' ? pythonSandboxUnresolvedDependency(f.missing, repoRoot, d.pyProbe(py, repoRoot)) : null;
           if (unresolved) {
             unverifiedOrUnattributable(f, `covering ${f.s.label} tests (${f.s.files.join(', ')}) could not run: sandbox cannot resolve ${unresolved} (present on the host, missing in the review sandbox), so the failure says nothing about the diff`);
             continue;
@@ -878,14 +949,16 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
           let attributable = f.names;
           let baseTimedOut = false;
           let allPreexisting = false;
+          let basePassed = false;        // the file passed on the base run: only then is a failure with the diff eligible for the one re-run
           if (baseFiles.length) {
             const b = runOne(f.s.bin, f.s.buildArgs(baseFiles), TEST_TIMEOUT_MS, { tolerateTimeout: !!f.dependent, cwd: f.s.cwd });
             if (b.ran && b.timedOut) baseTimedOut = true;
+            if (b.ran && !b.timedOut && b.exitCode === 0) basePassed = true;
             if (!b.ran || b.timedOut) attributable = null;                       // cannot tell -- do not block
             else if (b.exitCode !== 0) {
-              const baseNames = f.s.parse(b.output);
+              const baseNames = f.s.parse(b.fullOutput || b.output);
               const fresh = f.names.filter((n) => !baseNames.includes(n));
-              result.tests.preexisting = [...(result.tests.preexisting || []), ...f.names.filter((n) => baseNames.includes(n))];
+              result.tests.preexisting = [...(result.tests.preexisting || []), ...f.names.filter((n) => baseNames.includes(n)).map((n) => cutText(n, MAX_OUTPUT_CHARS))];
               attributable = (baseNames.length && fresh.length) ? fresh : null;   // base fails with no nameable test = a whole-suite/env failure: not the diff's doing
               // Every test that fails WITH the diff is named and fails identically on the base: the diff introduced nothing. The rest of that file ran and passed,
               // so this is NOT unattributable -- it is a clean result with listed pre-existing failures (2026-10-08: agentic-draft-common.test.js has one test that
@@ -894,7 +967,21 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             }
           }
           if (attributable && (attributable.length || !baseFiles.length)) {
-            result.tests.failures.push(...attributable);
+            if (basePassed) {
+              // One re-run WITH the diff before a failure counts (a timing test under load). A second pass is inconclusive, never a pass and never a failure.
+              let again = null;
+              const re = d.applyDiff(worktreeDir, rawDiff);
+              if (re && re.applied) {
+                try { again = runOne(f.s.bin, f.s.buildArgs(f.s.files), TEST_TIMEOUT_MS, { cwd: f.s.cwd }); }
+                finally { d.unapplyDiff(worktreeDir, rawDiff); }
+              }
+              if (again && again.ran && !again.timedOut && again.exitCode === 0) {
+                flakyRetried = true;
+                result.reasons.push('failed once, passed on a second run');
+                continue;
+              }
+            }
+            result.tests.failures.push(...attributable.map((n) => cutText(n, MAX_OUTPUT_CHARS)));
             if (f.dependent) result.tests.passed = false;
             result.tests.raw = f.raw;
             failures.push(`covering ${f.s.label} tests failed`);
@@ -918,11 +1005,22 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         if (result.tests && result.tests.passed === false && !result.tests.failures.length) result.tests.passed = null;   // every failing suite was already failing on the base
       }
     }
-    if (failures.length) { result.status = 'failed'; result.reasons.push(...failures); return result; }
+    if (failures.length) {
+      // Explicit classification: this is a verification failure (deterministic gate failed after apply),
+      // NOT a plan-degenerate or other upstream issue. Downstream consumers (context-outcomes.js) use
+      // this to avoid misclassifying a real regression as a degenerate plan.
+      result.status = 'failed';
+      result.reasons.push(...failures);
+      result.classification = 'verification-failure';
+      result.outcome = 'tests-failed';
+      result.failingOutput = failures.join('\n');
+      result.evidence = null;
+      return result;
+    }
     if (unattributable.length) return inconclusive(unattributable.join('; '));
     if (sandboxMissing && !anyExecuted) {
       const reasons = [...notRunReasons];
-      const onlySandbox = !reasons.length || reasons.every((x) => /bwrap/i.test(x));
+      const onlySandbox = !reasons.length || reasons.every((x) => x === 'bwrap sandbox unavailable');
       return inconclusive(onlySandbox ? 'the bwrap sandbox is unavailable, so nothing was executed' : `nothing was executed: ${reasons.join('; ')}`);
     }
     if (anyTimeout) {
@@ -959,19 +1057,42 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         if (repro) result.repro = repro;
       } catch { /* advisory */ }
     }
+    // A failure that passed on a second run keeps the status inconclusive, whatever else ran.
+    if (flakyRetried) result.status = 'inconclusive';
+    result.outcome = 'pass';
+    result.failingOutput = null;
+    result.evidence = null;
     return result;
   } catch (e) {
-    return inconclusive(`verification errored (${String((e && e.message) || e).slice(0, 200)})`);
+    const message = String((e && e.message) || e).slice(0, 200);
+    inconclusive(`verification errored (${message})`);
+    // The error came before the tests finished: the reviewers must not be told tests passed.
+    result.tests = null;
+    result.status = 'inconclusive';
+    result.outcome = 'tool-error';
+    result.failingOutput = null;
+    result.evidence = message;
+    return result;
   } finally {
     if (prepared) { try { d.cleanup(repoRoot, worktreeDir, branchName); } catch { /* best-effort */ } }
   }
 }
 
+// The verdict the prompt shows, from the verdictOf result in src/review-claim-verdict.js: 'passed' or 'failed' as is, and 'inconclusive' with the reason appended.
+// Not yet wired into the verdict prompt; that is the next step.
+function deriveVerdict(v) {
+  if (!v || typeof v !== 'object') return 'inconclusive';
+  if (v.verdict === 'passed' && (v.basis === 'tests' || v.basis === 'command')) return 'passed';
+  if (v.verdict === 'failed') return 'failed';
+  return v.reason ? `inconclusive:${v.reason}` : 'inconclusive';
+}
+
 module.exports = {
+  deriveVerdict,
   unpinnedBlockDecision,
   extraCoveringMax,
   pythonTestArgs, checkChangedFilesSyntax, splitCoveringTiers, extractChangedSymbols, findSymbolCoveringTests, findTestsWithSymbolFallback,
-  verifyDiff, addedTestNames, relinkExternalDependencies, sandboxUnresolvedDependency, unapplyPartialDiff, parseModifiedHunks, isTrivialHunk, isTestFile, checkUnpinnedHunks, MAX_UNPINNED_HUNKS, extractChangedFiles, extractRunnableCommands, classifyCommand, tokenize, runSandboxed, worktreePaths,
+  verifyDiff, addedTestNames, relinkExternalDependencies, sandboxUnresolvedDependency, pythonSandboxUnresolvedDependency, unapplyPartialDiff, parseModifiedHunks, isTrivialHunk, isTestFile, checkUnpinnedHunks, MAX_UNPINNED_HUNKS, extractChangedFiles, extractRunnableCommands, classifyCommand, tokenize, runSandboxed, worktreePaths, capFailureMessages,
   COMMAND_TIMEOUT_MS, TEST_TIMEOUT_MS, TOTAL_BUDGET_MS, resolveTestTimeoutMs, DEFAULT_TEST_TIMEOUT_MS,
   checkFailsOnBase, splitDiffFiles, checkTestPinning,
 };

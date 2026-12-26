@@ -32,6 +32,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
 
 // Caps keep this "scoped" in fact, not just in name -- a hot shared utility (imported
 // from dozens of files) could otherwise balloon the reverse-dependency search back
@@ -225,6 +226,13 @@ function withSandbox(fn) {
   try { return fn(sandbox); } finally { try { fs.rmSync(sandbox, { recursive: true, force: true }); } catch { /* best-effort */ } }
 }
 
+// Every suite here runs code a draft wrote, so it runs boxed (src/test-box.js). A missing program is then the box shell's exit 127.
+function execBoxed(bin, args, opts) {
+  const at = boxed(bin, args);
+  return execFileSync(at.cmd, at.args, { ...opts, ...BOXED_SPAWN });
+}
+const couldNotStart = (e) => e.code === 'ENOENT' || e.status === 127;
+
 // A timeout is NOT a failure -- confirmed live: src/local-draft.test.js's own header
 // documents it can legitimately wait on a real `flock` for up to 600s under GPU-lane
 // contention with the live pipeline (the exact condition this gate always runs under,
@@ -236,14 +244,14 @@ function withSandbox(fn) {
 function runNodeTests(repoRoot, files) {
   if (!files.length) return null;
   try {
-    withSandbox((sandbox) => execFileSync('node', ['--test', ...files], {
+    withSandbox((sandbox) => execBoxed('node', ['--test', ...files], {
       cwd: repoRoot, timeout: RUN_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(sandbox),
     }));
     return { ran: files, passed: true, failures: [] };
   } catch (e) {
     const timedOut = e.signal === 'SIGTERM' || e.code === 'ETIMEDOUT';
     const out = `${e.stdout || ''}${e.stderr || ''}`;
-    return { ran: files, passed: timedOut ? null : false, failures: parseNodeTestFailures(out), raw: out.slice(0, 4000), timedOut };
+    return { ran: files, passed: timedOut || couldNotStart(e) ? null : false, failures: parseNodeTestFailures(out), raw: out.slice(0, 4000), timedOut };
   }
 }
 
@@ -257,12 +265,12 @@ function runVitestTests(repoRoot, pkgRel, files) {
     return { ran: files, passed: null, failures: [], raw: `vitest is not installed for ${pkgRel || 'the repo root'} (run npm ci there)`, timedOut: false };
   }
   try {
-    withSandbox((sandbox) => execFileSync('node', args, { cwd: pkgDir, timeout: RUN_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(sandbox) }));
+    withSandbox((sandbox) => execBoxed('node', args, { cwd: pkgDir, timeout: RUN_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(sandbox) }));
     return { ran: files, passed: true, failures: [] };
   } catch (e) {
     const timedOut = e.signal === 'SIGTERM' || e.code === 'ETIMEDOUT';
     const out = `${e.stdout || ''}${e.stderr || ''}`;
-    return { ran: files, passed: timedOut ? null : false, failures: require('./lib/js-test-runner.js').parseVitestFailures(out), raw: out.slice(0, 4000), timedOut };
+    return { ran: files, passed: timedOut || couldNotStart(e) ? null : false, failures: require('./lib/js-test-runner.js').parseVitestFailures(out), raw: out.slice(0, 4000), timedOut };
   }
 }
 
@@ -304,14 +312,14 @@ function runPyTests(repoRoot, files, pythonBin) {
   if (!files.length) return null;
   const modules = files.map((f) => f.replace(/\.py$/, '').replace(/\//g, '.'));
   try {
-    withSandbox((sandbox) => execFileSync(pythonBin || defaultPythonBin(repoRoot), ['-m', 'unittest', ...modules], {
+    withSandbox((sandbox) => execBoxed(pythonBin || defaultPythonBin(repoRoot), ['-m', 'unittest', ...modules], {
       cwd: repoRoot, timeout: RUN_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(sandbox),
     }));
     return { ran: files, passed: true, failures: [] };
   } catch (e) {
     const timedOut = e.signal === 'SIGTERM' || e.code === 'ETIMEDOUT';
     const out = `${e.stdout || ''}${e.stderr || ''}`;
-    return { ran: files, passed: timedOut ? null : false, failures: parsePyTestFailures(out), raw: out.slice(0, 4000), timedOut };
+    return { ran: files, passed: timedOut || couldNotStart(e) ? null : false, failures: parsePyTestFailures(out), raw: out.slice(0, 4000), timedOut };
   }
 }
 
@@ -329,6 +337,8 @@ function runScopedTests(repoRoot, changedFiles, opts = {}) {
     return null;
   }
   if (!affected.js.length && !affected.py.length) return null;
+  const unboxable = isolationError(RUN_TIMEOUT_MS);
+  if (unboxable) { console.error(`[scoped-test-runner] no covering test was run -- ${unboxable}`); return null; }
   let jsResult = null;
   let pyResult = null;
   try { jsResult = runJsTests(repoRoot, affected.js); } catch { /* degrade below */ }
@@ -355,8 +365,128 @@ function runScopedTests(repoRoot, changedFiles, opts = {}) {
   };
 }
 
+// Whole-suite detector for run_bash (the builder's own shell). A builder runs its covering test files by name; the whole suite
+// (npm test, node --test with no file, unittest discover over a tree) belongs to review and the checker, and starting it holds
+// the shared lock and load for 25-50 minutes. Splits on shell separators and substitution boundaries, so `cd x && npm test`,
+// `$(npm test)` and `npm test | tail` are caught. A segment that names a test file is never whole-suite: `npm test -- src/x.test.js` runs.
+const NAMED_TEST_FILE_RE = /\.test\.[cm]?[jt]sx?\b|(?:^|[\s\/"'])test_[^\s\/]*\.py\b/;
+
+// Splits a shell command into segments on && || ; | & newline ( ) $( and backtick, but only OUTSIDE single and double quotes.
+// A & inside a redirection (2>&1, &>, >&) is not a separator. An unterminated quote makes the rest one segment.
+function splitShellSegments(command) {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    const n = command[i + 1];
+    if (quote) {
+      if (quote === '"' && c === '\\' && n !== undefined) { cur += c + n; i++; continue; }
+      if (c === quote) quote = null;
+      cur += c;
+      continue;
+    }
+    if (c === '\\' && n !== undefined) { cur += c + n; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '$' && n === '(') { out.push(cur); cur = ''; i++; continue; }
+    if (c === '&') {
+      if (n === '>' || command[i - 1] === '>') { cur += c; continue; }
+      out.push(cur); cur = '';
+      if (n === '&') i++;
+      continue;
+    }
+    if (c === '\n' || c === ';' || c === '|' || c === '(' || c === ')' || c === '`') { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+
+// Wrapper prefixes stripped before a segment is judged. Each match consumes at least one character.
+const WRAPPER_PREFIX_RES = [
+  /^[({]\s*/,
+  /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+/,
+  /^timeout\s+(?:(?:-s\s+\S+|-k\s+\S+|-[-\w]+(?:=\S+)?)\s+)*[\d.]+[smhd]?\s+/,
+  /^nice\s+(?:-n\s*-?\d+\s+|-\d+\s+)?/,
+  /^(?:nohup|time)\s+/,
+  /^env\s+(?:-[-\w]+\s+)*/,
+  /^command\s+(?:-[pvV]\s+)*/,
+];
+
+// Strips wrappers and assignments until the segment stops changing.
+function stripWrappers(raw) {
+  let seg = raw.trim();
+  for (;;) {
+    const before = seg;
+    for (const re of WRAPPER_PREFIX_RES) seg = seg.replace(re, '');
+    if (seg === before) return seg;
+  }
+}
+const WHOLE_SUITE_SEGMENT_RES = [
+  /^npm\s+(?:run\s+)?test\b/,
+  /^node\s+--test(?=\s|$)/,
+  /\bunittest\s+discover\b/,
+  /-m\s+unittest\s*$/,
+];
+
+function isWholeSuiteSegment(raw) {
+  const seg = stripWrappers(raw);
+  if (!seg || NAMED_TEST_FILE_RE.test(seg)) return false;
+  // sh/bash -c: the quoted body is judged as its own command.
+  const shell = /^(?:bash|sh)\s+-c\s+(?:"([\s\S]*)"|'([\s\S]*)')\s*$/.exec(seg);
+  if (shell) return isWholeSuiteCommand(shell[1] !== undefined ? shell[1] : shell[2]);
+  if (/^node\s+--test\b/.test(seg) && /\S+\.[cm]?[jt]sx?\b|\S+\//.test(seg.replace(/^node\s+--test\b/, ''))) return false;
+  // unittest discover with -s is the whole suite unless -p names one file with no *.
+  if (/\bunittest\s+discover\b/.test(seg) && /(?:^|\s)-s(?:\s|=|$)/.test(seg)) {
+    const p = /(?:^|\s)-p\s*=?\s*["']?([^"'\s]+)/.exec(seg);
+    if (p && !p[1].includes('*')) return false;
+  }
+  return WHOLE_SUITE_SEGMENT_RES.some((re) => re.test(seg));
+}
+
+function isWholeSuiteCommand(command) {
+  if (typeof command !== 'string') return false;
+  return splitShellSegments(command).some((raw) => isWholeSuiteSegment(raw));
+}
+
+// The answer a builder gets back instead of a whole-suite run: the covering test files for the files changed so far, by name.
+// Never throws; a failed selection still refuses the command and says so.
+function wholeSuiteAnswer(repoRoot, changedFiles, command) {
+  let affected = { js: [], py: [] };
+  try { affected = findAffectedTestFiles(repoRoot, Array.isArray(changedFiles) ? changedFiles : []); } catch (e) {
+    return `The whole test suite is not run from run_bash (it holds the shared lock and load for 25-50 minutes). Test selection failed (${e && e.message ? e.message : e}); name the test file you need explicitly, e.g. node --test src/<name>.test.js.`;
+  }
+  const files = [...affected.js, ...affected.py];
+  if (!files.length) {
+    return 'The whole test suite is not run from run_bash (it holds the shared lock and load for 25-50 minutes). No changed file has a covering test yet: name the test file explicitly, e.g. `node --test src/<name>.test.js` or `python3 -m unittest <dir>/test_<name>.py`.';
+  }
+  const parts = [];
+  if (affected.js.length) parts.push(`node --test ${affected.js.join(' ')}`);
+  if (affected.py.length) parts.push(affected.py.map((f) => `python3 -m unittest ${f}`).join(' && '));
+  return `The whole test suite is not run from run_bash (it holds the shared lock and load for 25-50 minutes); review and the merge checker run it. Run the covering test files instead: ${parts.join(' ; ')}. To judge a failure against the base, run that same file on the base copy.`;
+}
+
+// Whether the task's own words (rawText or acceptance criteria) ask for the whole suite. A sentence that forbids it ('never the whole suite',
+// 'not the whole suite') wins; otherwise a whole-suite command or a sentence that asks to run the whole or full test suite makes it true.
+const FORBIDS_WHOLE_SUITE_RE = /\b(?:never|not)\s+(?:the\s+)?(?:whole|full)\s+(?:test\s+)?suite\b/i;
+const ASKS_WHOLE_SUITE_RE = /\b(?:run|runs|running|execute)\b[^.\n]*\b(?:whole|full)\s+(?:test\s+)?suite\b/i;
+
+function taskAsksWholeSuite(task) {
+  const pc = task && task.promptContext;
+  if (!pc || typeof pc !== 'object') return false;
+  const ac = pc.acceptanceCriteria;
+  const texts = [typeof pc.rawText === 'string' ? pc.rawText : '', ...(Array.isArray(ac) ? ac.map(String) : [typeof ac === 'string' ? ac : ''])];
+  // Sentences and lines only: splitting on bare dots would cut `npm test -- src/x.test.js` apart.
+  const sentences = texts.flatMap((t) => t.split(/\n+|\.\s+/)).map((s) => s.trim()).filter(Boolean);
+  if (sentences.some((s) => FORBIDS_WHOLE_SUITE_RE.test(s))) return false;
+  return sentences.some((s) => isWholeSuiteCommand(s) || ASKS_WHOLE_SUITE_RE.test(s));
+}
+
 module.exports = {
   childEnv,
+  taskAsksWholeSuite,
+  isWholeSuiteCommand,
+  wholeSuiteAnswer,
   findAffectedTestFiles,
   reverseDependentsPy,
   runScopedTests,

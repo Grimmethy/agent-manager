@@ -115,7 +115,7 @@ function renderHygiene() {
       <tbody>${(d.families || []).map((f) => hygieneFamilyRows(f)).join('')}</tbody>
     </table>
     ${hygieneFileLength(d.fileLength)}
-    <div class="stat" style="margin-top:14px">Flag counts are approximate: the review re-locates each flag against the current file and can discard it as stale when it gets there. Candidate "stuck" reasons mirror the real fulfillment rules.</div>
+    <div class="stat stat-note">Flag counts are approximate: the review re-locates each flag against the current file and can discard it as stale when it gets there. Candidate "stuck" reasons mirror the real fulfillment rules.</div>
   `;
   const btn = document.getElementById('hygiene-refresh');
   if (btn) btn.onclick = async () => { btn.disabled = true; btn.textContent = 'Refreshing...'; await loadHygiene({ refresh: true }); };
@@ -148,7 +148,7 @@ function hygieneFamilyDetail(f) {
     const statuses = ['waiting', 'blocked', 'queued', 'done', 'digest', 'suppressed', 'stale'];
     const shown = fl.items.filter((i) => hygieneFlagFilter === 'all' || i.status === hygieneFlagFilter);
     parts.push(`<div class="field-label" style="display:flex; justify-content:space-between">
-      <span title="${escapeAttr(statuses.map((s) => `${s}: ${HYGIENE_STATUS_HELP[s]}`).join('\n'))}">Scanner flags -- ${escapeHtml(statuses.map((s) => `${s} ${fl.counts[s] || 0}`).join(' · '))}</span>
+      <span title="${escapeAttr(statuses.map((s) => `${s}: ${HYGIENE_STATUS_HELP[s]}`).join('&#10;'))}">Scanner flags -- ${escapeHtml(statuses.map((s) => `${s} ${fl.counts[s] || 0}`).join(' · '))}</span>
       <select id="hyg-flag-filter" style="text-transform:none; letter-spacing:normal; font-size:12px">
         ${['waiting', 'all', ...statuses.filter((s) => s !== 'waiting')].map((s) => `<option value="${s}" ${hygieneFlagFilter === s ? 'selected' : ''}>${s}</option>`).join('')}
       </select></div>
@@ -180,6 +180,6 @@ function hygieneFamilyDetail(f) {
 
 function hygieneFileLength(fl) {
   if (!fl || !fl.total) return '';
-  return `<div class="stat" style="margin-top:14px"><strong style="color:var(--text)">${fl.total}</strong> oversized file(s) flagged by the advisory file-length scan -- nothing tasks these automatically.
+  return `<div class="stat stat-note"><strong style="color:var(--text)">${fl.total}</strong> oversized file(s) flagged by the advisory file-length scan -- nothing tasks these automatically.
     ${escapeHtml((fl.items || []).slice(0, 8).map((i) => i.file + (i.lines ? ` (${i.lines})` : '')).join(', '))}${fl.total > 8 ? ', ...' : ''}</div>`;
 }

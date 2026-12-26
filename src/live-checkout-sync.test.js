@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -374,6 +375,74 @@ test('sendNotice sends recovered when state returns to current', async () => {
   fs.unlinkSync(statePath);
 });
 
+test('defaultGit keeps the stdout of a failing command', (t) => {
+  const { defaultGit } = require('./live-checkout-sync');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'live-sync-dg-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'one\n');
+  fs.writeFileSync(path.join(dir, 'b.txt'), 'two\n');
+  const diff = defaultGit(dir, ['diff', '--no-index', '--', 'a.txt', 'b.txt']);
+  assert.equal(diff.code, 1);
+  assert.ok(diff.out.includes('+two'), `stdout lost on failure: ${JSON.stringify(diff.out)}`);
+});
+
+test('defaultGit honours the timeout it is given', (t) => {
+  const { defaultGit } = require('./live-checkout-sync');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'live-sync-dg-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const slow = defaultGit(dir, ['-c', 'alias.slow=!sleep 1', 'slow'], 200);
+  assert.notEqual(slow.code, 0);
+});
+
+test('mode treats 1, true and on as on, and dry-run as dry-run', () => {
+  assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: '1' }), 'on');
+  assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: 'true' }), 'on');
+  assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: 'on' }), 'on');
+  assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: 'TRUE' }), 'on');
+  assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: 'dry-run' }), 'dry-run');
+  assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: 'nope' }), 'off');
+  assert.equal(mode({}), 'off');
+});
+
+test('defaultGit keeps the stderr of a failing command', (t) => {
+  const { defaultGit } = require('./live-checkout-sync');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'live-sync-dg-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const res = defaultGit(dir, ['rev-parse', '--verify', 'no-such-ref']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.err, /not a git repository/);
+});
+
+test('dry-run names the default units, or the units from AGENT_MANAGER_LIVE_SYNC_UNITS', async (t) => {
+  const r = makeRepos(t);
+  fs.mkdirSync(path.join(r.work, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(r.work, 'src', 'a.js'), 'x\n');
+  git(r.work, ['add', 'src/a.js']);
+  git(r.work, ['commit', '-q', '-m', 'src-change']);
+  pushMaster(r.work);
+  git(r.checkout, ['fetch', '-q', 'origin']);
+  const pipelineDir = path.join(r.root, 'pipeline');
+  fs.mkdirSync(pipelineDir, { recursive: true });
+
+  await syncLiveCheckout(r.checkout, { env: { ...process.env, AGENT_MANAGER_LIVE_SYNC: 'dry-run' }, pipelineDir, notify: makeFakeNotify() });
+  const first = readAudit(pipelineDir).pop();
+  assert.equal(first.action, 'would-ff');
+  assert.deepEqual(first.would, [
+    'would drain and restart the pipeline because src/a.js',
+    'would restart am-node-registry.service because src/a.js',
+    'would restart am-package-intake.service because src/a.js',
+  ]);
+
+  const env = { ...process.env, AGENT_MANAGER_LIVE_SYNC: 'dry-run', AGENT_MANAGER_LIVE_SYNC_UNITS: 'svc-one.service, svc-two.service' };
+  await syncLiveCheckout(r.checkout, { env, pipelineDir, notify: makeFakeNotify() });
+  const second = readAudit(pipelineDir).pop();
+  assert.deepEqual(second.would, [
+    'would drain and restart the pipeline because src/a.js',
+    'would restart svc-one.service because src/a.js',
+    'would restart svc-two.service because src/a.js',
+  ]);
+});
+
 function runCli(args) {
   return spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' });
 }
@@ -401,6 +470,18 @@ test('three branch_merged events in one drain publish once', async (t) => {
   await onBranchMerged(r.checkout, { env, pipelineDir, notify });
 
   assert.equal(fakePub.calls.length, 1);
+});
+
+test('the publish call gets the publish-only git timeout', async (t) => {
+  resetPublisher();
+  const r = makeRepos(t);
+  const pipelineDir = path.join(r.root, 'pipeline');
+  fs.mkdirSync(pipelineDir, { recursive: true });
+  enqueueBranchMerged(pipelineDir, 1);
+  const env = { ...process.env, AGENT_MANAGER_LIVE_SYNC: 'on', AGENT_MANAGER_LIVE_CHECKOUT_SYNC: 'on' };
+  await onBranchMerged(r.checkout, { env, pipelineDir, notify: makeFakeNotify() });
+  assert.equal(fakePub.calls.length, 1);
+  assert.equal(fakePub.calls[0].timeoutMs, 60000);
 });
 
 test('dry-run never calls the publisher and audits would publish', async (t) => {

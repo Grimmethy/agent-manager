@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // HUB0464 3/3: node:test coverage for per-turn timings. Drives runPlanWithTools through
 // a fake Ollama seam (same shape as withMockedChat in local-tool-client.test.js). No real model.
 const test = require('node:test');
@@ -7,7 +8,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 
-const MODULE_IDS = ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js'];
+const MODULE_IDS = ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js'];
 
 function clearModules() {
   for (const relId of MODULE_IDS) delete require.cache[require.resolve(relId)];
@@ -39,6 +40,7 @@ function withFakeModel(scriptedTurns, fn, { throwOnFirstCall = null, killSwitch 
     postJsonStream: async () => { throw new Error('streaming path not exercised in this test'); },
   });
   stub('./single-flight-lock.js', { withLock: (_dir, f) => f() });
+  stub('./gpu-arbiter.js', { withGpu: async (_dir, _opts, f) => f({ cancelled: () => false }), holdPlace: () => ({ release() {}, cancelled: () => false }) });
   stub('./local-client.js', { call: async () => ({ response: 'fallback reply' }), KEEP_ALIVE: '8760h' });
   try {
     const mod = require('./local-tool-client.js');

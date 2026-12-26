@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for candidate-docs.js -- the AC-NNN parse/next-id/append primitives extracted
 // from apply-group-a.js (2026-08-27) so the out-of-tree hygiene plugin can share one copy.

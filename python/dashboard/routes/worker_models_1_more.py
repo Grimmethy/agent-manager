@@ -30,7 +30,6 @@ def api_worker_models():
         "overrides": overrides,
         "ollamaModels": ollama_models,
         "claudeModels": CLAUDE_MODEL_CHOICES,
-        "claudePaused": read_dashboard_settings().get("claudePaused", False) is True,
     })
 
 

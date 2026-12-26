@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // writeInPlace regression tests (HUB0038 · 2/2).
 // Contract under test (verified against src/needs-clarification-triage.js):
