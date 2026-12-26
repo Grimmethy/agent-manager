@@ -49,7 +49,7 @@ function passTime(attempt) {
   return readTime(attempt.at !== undefined && attempt.at !== null ? attempt.at : attempt.finishedAt);
 }
 
-const FRESH_STAGES = ['needs-clarification-cause-fixed', 'needs-clarification-resolved'];
+const FRESH_STAGES = ['needs-clarification-cause-fixed', 'needs-clarification-resolved', 'amended'];
 const BULK_NOTE = 're-grounded by the overseer after';
 
 // The time of the newest real fresh start in task.history, or null when there is none. Entries with no readable time are ignored.
@@ -85,4 +85,4 @@ function overCap({ task, lane, env }) {
   return { over: !!(lane && lane.cloud === true) && passes >= cap, passes, cap };
 }
 
-module.exports = { overCap, countImplementPasses, parseCap, ENV_VAR, DEFAULT_CAP };
+module.exports = { overCap, countImplementPasses, parseCap, latestFreshStart, ENV_VAR, DEFAULT_CAP };

@@ -656,19 +656,37 @@ async function reviewTask(task, opts = {}) {
 // task and result in place. verify defaults to verifySymbolClaims from src/lib/symbol-claim-verifier.js.
 function checkBlockSymbols(task, result, repoRoot, verify = require('./lib/symbol-claim-verifier.js').verifySymbolClaims) {
   const isDeterministicBlock = String(task.reviewProvider || result.reviewProvider || '').startsWith('deterministic-');
-  const verified = isDeterministicBlock
-    ? { droppedClaims: [], verifiedReasons: [String(result.blockedReason || '')] }
-    : verify([String(result.blockedReason || '')], repoRoot);
-  const claimCheck = { droppedClaims: verified.droppedClaims, blockedReason: verified.verifiedReasons.length ? verified.verifiedReasons[0] : undefined };
-  if (claimCheck.droppedClaims && claimCheck.droppedClaims.length) task.droppedClaims = claimCheck.droppedClaims;
-  if (claimCheck.blockedReason === undefined) {
+  const joinedReason = String(result.blockedReason || '');
+  if (isDeterministicBlock) {
+    task.blockedReason = joinedReason;
+    if (result.blockedStage) task.blockedStage = result.blockedStage;
+    return;
+  }
+  // Each point of the refusal (one per REJECT vote, from result.blockedReasons) is judged whole on its own. A point the base ref disproves is dropped; the others stay.
+  const points = Array.isArray(result.blockedReasons) && result.blockedReasons.length ? result.blockedReasons.map(String) : [joinedReason];
+  const kept = [];
+  const droppedClaims = [];
+  for (const point of points) {
+    const verified = verify([point], repoRoot);
+    droppedClaims.push(...(verified.droppedClaims || []));
+    if (verified.verifiedReasons.length) kept.push(verified.verifiedReasons[0]);
+  }
+  if (droppedClaims.length) task.droppedClaims = droppedClaims;
+  if (!kept.length) {
     result.verdict = 'approved';
     delete task.blockedReason;
     delete task.blockedStage;
-  } else {
-    task.blockedReason = claimCheck.blockedReason;
-    if (result.blockedStage) task.blockedStage = result.blockedStage;
+    return;
   }
+  if (kept.length === points.length) {
+    task.blockedReason = joinedReason;
+  } else {
+    // The category tag tagReason put in front of the joined points is kept; only the dropped points leave the text.
+    const joinedPoints = points.join('; ');
+    const tag = joinedReason.endsWith(joinedPoints) ? joinedReason.slice(0, joinedReason.length - joinedPoints.length) : '';
+    task.blockedReason = tag + kept.join('; ');
+  }
+  if (result.blockedStage) task.blockedStage = result.blockedStage;
 }
 
 async function main() {

@@ -534,6 +534,59 @@ test('a route that finds the task moved on closes the question as overtaken, nev
   assert.match(writes[0][2].refusal, /fix it/);
 }));
 
+// FF-54: a rewrite goes through the real takeAction with the old text and list of the record; only the routes are fakes.
+const OLD_PC = { rawText: 'Do A.\nNever skip the guard.', acceptanceCriteria: ['A returns 1', 'B is wrong'] };
+const REWRITE = { action: 'rewrite', text: 'Do A well.\nNever skip the guard.', reason: 'line B was refused twice', acceptanceCriteria: ['A returns 1'], dropped: [{ line: 'B is wrong', shownBy: 'src/b.js:7' }] };
+
+async function runRewrite(wanted, pc = OLD_PC, answer = { ok: true }) {
+  const task = stalledClaim();
+  const sent = [];
+  const record = { history: [], promptContext: JSON.parse(JSON.stringify(pc)) };
+  const res = await handleQuestion(task, {
+    env: pages(),
+    provider: { call: async () => { throw new Error('provider.call used for a stalled critical question'); } },
+    claude: fakeClaude(doReply({ do: wanted })),
+    projects: OPS,
+    actionRoutes: () => ({ readChain: () => ({ ownerOnlyKinds: [] }), appendHistory: () => true, rewrite: async (t, args) => { sent.push([t.id, args]); return answer; } }),
+    find: async () => ({ data: record, state: 'blocked', path: '' }),
+  });
+  assert.deepStrictEqual(record.promptContext, pc);
+  return { task, res, sent };
+}
+
+test('a rewrite sends the new text and list once, and never the dropped list', () => withModel(undefined, async () => {
+  const { task, res, sent } = await runRewrite(REWRITE);
+  assert.strictEqual(res.outcome, 'acted');
+  assert.strictEqual(task.question.state, 'answered');
+  assert.deepStrictEqual(sent, [[STALL.id, { reason: REWRITE.reason, rawText: REWRITE.text, acceptanceCriteria: ['A returns 1'] }]]);
+}));
+
+test('a rewrite that loses a line of the old text or list is refused before the route and goes to the CEO', () => withModel(undefined, async () => {
+  for (const [change, why] of [[{ dropped: [] }, /rewrite refused: unlisted-drop/], [{ text: 'Do A well.' }, /rewrite refused: text-drop/], [{ acceptanceCriteria: undefined }, /rewrite refused: text and a non-empty/]]) {
+    const { task, res, sent } = await runRewrite({ ...REWRITE, ...change });
+    assert.strictEqual(res.outcome, 'passed-up');
+    assert.strictEqual(task.question.holder, 'ceo');
+    assert.match(task.question.passes[0].reason, why);
+    assert.strictEqual(sent.length, 0);
+  }
+}));
+
+test('a rewrite of a task without a readable old text is refused: nothing could be compared', () => withModel(undefined, async () => {
+  for (const pc of [{}, { rawText: '  ', acceptanceCriteria: ['A returns 1'] }]) {
+    const { task, sent } = await runRewrite(REWRITE, pc);
+    assert.match(task.question.passes[0].reason, /no text to compare/);
+    assert.strictEqual(sent.length, 0);
+  }
+}));
+
+test('when the amend route refuses a rewrite the task is unchanged and the question goes to the CEO with the refusal', () => withModel(undefined, async () => {
+  const { task, res, sent } = await runRewrite(REWRITE, OLD_PC, { ok: false, reason: 'HTTP 409' });
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /rewrite refused: HTTP 409/);
+}));
+
 test('a refusal that is not a move still goes up to the CEO with its reason', () => withModel(undefined, async () => {
   const task = stalledClaim();
   const res = await runActing(task, doReply(), async () => ({ ok: false, reason: 'HTTP 409' }));
@@ -917,4 +970,68 @@ test('a stalled project not in projects.json goes up as project not registered, 
   assert.strictEqual(got.calls.length, 0);
   assert.match(got.passes[0].reason, /project not registered/);
 });
+
+// FF-3: the plain rules settle a stalled dev-manager question before any model is called.
+const RULE_ASKED = '2026-01-01T00:00:00.000Z';
+function ruleRecord(record, state = 'pending', history = []) {
+  return async () => ({ data: { history, ...record }, state, path: '' });
+}
+function runRuled(task, extra = {}) {
+  const provider = { call: async () => { throw new Error('provider.call used for a stalled critical question'); } };
+  return handleQuestion(task, { env: pages(), provider, projects: OPS, actionRoutes: () => ({}), ...extra });
+}
+
+test('an unclaimed stall of a task that is not premium is settled by its rule, with no model call', () => withModel(undefined, async () => {
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  const calls = [];
+  const takes = [];
+  const takeAction = async (args) => { takes.push(args); return { ok: true }; };
+  const res = await runRuled(task, { claude: fakeClaude(GOOD, calls), takeAction, find: ruleRecord({ premiumPriority: false }) });
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(takes.length, 1);
+  assert.strictEqual(takes[0].action, 'premium');
+  assert.strictEqual(takes[0].by, 'dev-manager (rule: premium-unclaimed)');
+  assert.strictEqual(res.outcome, 'acted');
+}));
+
+test('a stall whose record is in the blocked folder still makes the model call', () => withModel(undefined, async () => {
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  const calls = [];
+  const takes = [];
+  const takeAction = async (args) => { takes.push(args); return { ok: true }; };
+  await runRuled(task, { claude: fakeClaude(GOOD, calls), takeAction, find: ruleRecord({ premiumPriority: false }, 'blocked') });
+  assert.strictEqual(takes.length, 0);
+  assert.strictEqual(calls.length, 1);
+}));
+
+test('two rule entries do not send the case to the CEO, two model entries do, and a model entry naming a rule later still counts', () => withModel(undefined, async () => {
+  const rule = { stage: 'manager-action', at: '', detail: 'dev-manager (rule: premium-unclaimed): premium: unclaimed and not premium' };
+  const calls = [];
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  await runRuled(task, { claude: fakeClaude(GOOD, calls), find: ruleRecord({ premiumPriority: true }, 'pending', [rule, rule]) });
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].model, 'sonnet');
+  const modelTask = stalledClaim({ stage: 'unclaimed' });
+  modelTask.createdAt = RULE_ASKED;
+  const modelCalls = [];
+  const res = await runRuled(modelTask, { claude: fakeClaude(GOOD, modelCalls), find: ruleRecord({ premiumPriority: true }, 'pending', [
+    MANAGER_ACTION('dev-manager (sonnet): pin: lane was busy (rule: premium-unclaimed)'),
+    MANAGER_ACTION('dev-manager (opus): correction: wrong path'),
+  ]) });
+  assert.strictEqual(modelCalls.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(modelTask.question.holder, 'ceo');
+}));
+
+test('a ruleFacts that throws still makes the model call, and the reason is on the question history', () => withModel(undefined, async () => {
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  const calls = [];
+  await runRuled(task, { claude: fakeClaude(GOOD, calls), ruleFacts: () => { throw new Error('facts broke'); }, find: ruleRecord({ premiumPriority: false }) });
+  assert.strictEqual(calls.length, 1);
+  assert.ok(task.history.some((h) => h.stage === 'question-rule-failed' && h.detail.includes('facts broke')));
+}));
 

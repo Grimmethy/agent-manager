@@ -22,8 +22,7 @@ if ! "$ONCE"; then export AGENT_MANAGER_DAEMON_PID="$$"; fi
 # resumes, seeds and claims premium tasks only, so it can never take (or generate) that project's regular work. Ignored without --once.
 PREMIUM_ONLY=false
 if "$ONCE" && [[ "${AGENT_MANAGER_PREMIUM_ONLY_TICK:-}" == "true" ]]; then PREMIUM_ONLY=true; fi
-# Critical reach recursion guard + stuck backoff: a borrowed tick must not itself borrow (nested borrowing), and a critical task that is stuck
-# in another project must not cause a nested spawn every tick (backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS, default 300, 0 = no backoff).
+# Critical reach recursion guard: a borrowed tick must not itself borrow (nested borrowing).
 CRITICAL_BORROW_TICKS=0
 if "$ONCE" && [[ "${AGENT_MANAGER_CRITICAL_BORROW_TICK:-}" == "true" ]]; then CRITICAL_BORROW_TICKS=1; fi
 # Exit 0 when the task file's top-level premiumPriority is true (same test as pool-projects.js hasPremium).
@@ -923,21 +922,12 @@ pinned_project_draft() {
 # borrow_premium_from_projects does. Inside that tick the claim order already puts the critical task and its hub pieces first. Returns 0 when the borrowed tick did work,
 # 1 otherwise (no critical task elsewhere, or it claimed nothing) so the home tick runs as usual. A slot naming home, or an empty slot, is skipped.
 # Recursion guard: a borrowed tick must not itself borrow (CRITICAL_BORROW_TICKS > 0 means we are in a borrowed tick).
-# Backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS (default 300, 0 = no backoff). If the critical task is stuck in another project, skip borrowing for the backoff period.
+# Only a project with a critical task a lane can start on is visited (critical-state.js criticalTaskIsWorkable): a blocked or held one would give every lane an ordinary
+# tick there at each turn and keep it from the work at home. A record that cannot be read is one log line and no visit.
 borrow_critical_from_project() {
   [[ "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick never leaves its task for a critical one
   [[ -z "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]] || return 1   # a dispatched tick does its one dispatched task and nothing else (no borrow, no review)
   if (( CRITICAL_BORROW_TICKS > 0 )); then printf 'critical-borrow %s: recursion guard (already in a borrowed tick)\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 1; fi
-  local backoff_secs=$(( ${AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS:-300} ))
-  if (( backoff_secs > 0 && CRITICAL_BORROW_TICKS > 0 )); then
-    local last_borrow="${CRITICAL_BORROW_LAST_AT:-0}"
-    local now_secs
-    now_secs="$(date +%s)"
-    if (( now_secs - last_borrow < backoff_secs )); then
-      printf 'critical-borrow %s: backoff (last borrow %s secs ago, backoff %s secs)\n' "$INSTANCE_ID" "$(( now_secs - last_borrow ))" "$backoff_secs" >>"$LOG_FILE"
-      return 1
-    fi
-  fi
   local target='' env_args=() rc=0
   target="$(node -e '
     const fs = require("fs");
@@ -945,17 +935,20 @@ borrow_critical_from_project() {
     const pp = require(process.argv[1] + "/src/pool-projects.js");
     const list = cs.readCriticalList(process.argv[2]);
     const home = fs.realpathSync(process.argv[2]);
-    const seen = new Set();
     const out = [];
+    const unreadable = new Map();
     for (const slot of list) {
-      if (!slot || !slot.project || seen.has(slot.project)) continue;
-      seen.add(slot.project);
+      if (!slot || !slot.project) continue;
       const hit = pp.registeredProjects().find((p) => p.repoRoot === slot.project);
-      if (!hit || fs.realpathSync(hit.pipelineDir) === home) continue;
-      out.push(hit.pipelineDir);
+      if (!hit || out.includes(hit.pipelineDir) || fs.realpathSync(hit.pipelineDir) === home) continue;
+      let reason;
+      try { reason = cs.criticalTaskIsWorkable(hit.pipelineDir, slot).reason; } catch (err) { reason = "unreadable"; }
+      if (reason === "workable") out.push(hit.pipelineDir);
+      else if (reason === "unreadable" && !unreadable.has(hit.pipelineDir)) unreadable.set(hit.pipelineDir, slot.id);
     }
+    for (const [dir, id] of unreadable) console.error("critical-borrow " + process.argv[3] + ": not visiting " + dir + ": the record of critical task " + id + " is unreadable");
     process.stdout.write(out.join("\n"));
-  ' "${SCRIPT_DIR}/.." "$PIPELINE_DIR" 2>>"$LOG_FILE")" || return 1
+  ' "${SCRIPT_DIR}/.." "$PIPELINE_DIR" "$INSTANCE_ID" 2>>"$LOG_FILE")" || return 1
   local -a targets=()
   local t
   mapfile -t targets <<<"$target"
@@ -966,7 +959,6 @@ borrow_critical_from_project() {
     (( ${#env_args[@]} > 0 )) || continue
     printf '[worker-%s] the critical task lives in another project -- borrowing a tick from %s\n' "$INSTANCE_ID" "$t"
     CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS + 1))
-    CRITICAL_BORROW_LAST_AT="$(date +%s)"
     rc=0
     env "${env_args[@]}" AGENT_MANAGER_DISPATCH_TASK_ID= AGENT_MANAGER_CRITICAL_BORROW_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once </dev/null || rc=$?
     CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS - 1))
@@ -997,7 +989,10 @@ borrow_critical_from_project() {
 # the borrow lines: the seeding block's lock fd is opened inside a `{ exec ...; } 2>/dev/null` group so the silence does not stay on the whole worker.
 declare -A DISPATCH_SKIP_UNTIL=()                                              # task id -> epoch until which this lane passes over that dispatch entry (FF-12)
 DISPATCH_QUEUE_STALE=''                                                        # '' = not yet seen, 'yes' = in a stale episode, 'no' = fresh (FF-13)
+# dispatch_claim_tick [urgent]: with 'urgent' only a pinned or critical entry is taken (src/dispatch-claim.js urgentOnly).
 dispatch_claim_tick() {
+  local urgent_only=false
+  [[ "${1:-}" != urgent ]] || urgent_only=true
   [[ "${AGENT_MANAGER_DISPATCH_CLAIM:-on}" != "off" ]] || return 1
   dispatch_queue_fresh || return 1
   local pin_file="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${INSTANCE_ID}.json"
@@ -1017,7 +1012,7 @@ dispatch_claim_tick() {
   while :; do
     skip_csv=''
     for id in "${!DISPATCH_SKIP_UNTIL[@]}"; do skip_csv+="${skip_csv:+,}${id}"; done
-    entry="$(AGENT_MANAGER_DISPATCH_SKIP="$skip_csv" node "${SCRIPT_DIR}/dispatch-claim.js" "$INSTANCE_ID" "$lane_type" 2>>"$LOG_FILE")" || entry=""
+    entry="$(AGENT_MANAGER_DISPATCH_SKIP="$skip_csv" AGENT_MANAGER_DISPATCH_URGENT_ONLY="$urgent_only" node "${SCRIPT_DIR}/dispatch-claim.js" "$INSTANCE_ID" "$lane_type" 2>>"$LOG_FILE")" || entry=""
     [[ -n "$entry" ]] || return 1
     task_id="$(printf '%s' "$entry" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.taskId||"")}catch(e){}' 2>/dev/null)"
     [[ -n "$task_id" ]] || return 1
@@ -1051,15 +1046,36 @@ dispatch_claim_tick() {
     rc=0
     env ${env_args[@]+"${env_args[@]}"} AGENT_MANAGER_DISPATCH_TASK_ID="$task_id" bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once || rc=$?
     stage="$(node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --waiting "$target" "$task_id" 2>>"$LOG_FILE")" || stage=""
+    if (( rc == 12 )); then
+      # The host was short of memory, which says nothing about this task: release it WITHOUT the skip window, so it is still the first entry when the host
+      # is calm. The next tick meets the same pressure check at its top and waits there.
+      printf '[worker-%s] dispatch queue: %s was not started (host RAM pressure) -- released, it keeps its place\n' "$INSTANCE_ID" "$task_id"
+      node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --release "$task_id" "$INSTANCE_ID" >>"$LOG_FILE" 2>&1 || true
+      did_work=true
+      return 0
+    fi
     if [[ -n "$stage" ]]; then dispatch_pass_over "$task_id" "still waits in $target/queue/$stage -- not claimed this tick"; fi
     if (( rc == 10 || rc == 11 )); then
       did_work=true
       if (( rc == 11 )); then TICK_HAD_INFRA_FAILURE=true; fi
       return 0
     fi
+    # Ended without a fault and without its task: end this lane tick, so the next one takes the NEXT entry (this one is on the skip list). Going on
+    # here gave the lane to home, borrowed or premium work while pinned entries waited (seen 2026-12-25: a borrowed task held the lane for over an hour).
+    if (( rc == 0 )) && [[ -n "$stage" ]]; then did_work=true; return 0; fi
     if (( rc != 0 )); then printf '[worker-%s] dispatch tick in %s exited %s (continuing with the home tick)\n' "$INSTANCE_ID" "$target" "$rc"; fi
     return 1
   done
+}
+
+# A waiting critical or pinned task goes before an ordinary review (owner 2026-12-22: a waiting critical task gets the next available lane). Seen 2026-12-26: with
+# LANE_DOES_REVIEW on, a lane did 24 reviews in an hour and started one build while seven pinned steps waited, because every waiting review came first.
+# Asked only when home review/ holds a file; with none, the ordinary dispatch step below is reached at once. A critical draft in home review/ still goes first:
+# reviewing it is the shorter way to finish critical work. Returns 0 when an urgent entry was worked (the caller ends the tick).
+urgent_before_review_tick() {
+  compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
+  if node -e 'const {pickCriticalReview}=require(process.argv[1]);const p=process.argv[2];process.exit(pickCriticalReview(p,process.argv[3],{projects:[{pipelineDir:p}]})?0:1)' "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE"; then return 1; fi
+  dispatch_claim_tick urgent
 }
 
 # FF-13: 0 when the dispatch queue is fresh, 1 when stale. Logs once when a stale episode starts and once when it ends.
@@ -1258,10 +1274,13 @@ while :; do                                                                     
   if mem_pressure_high; then
     printf '[worker-%s] yielding this tick -- host RAM pressure (see mem-guard in the log).\n' "$INSTANCE_ID" >&2
     write_heartbeat_file "$INSTANCE_ID" "paused" "$HEARTBEAT_MODEL" "" "ram" "$STARTED_AT"   # status paused, pass ram: the Workers tab and the cloud-dial counts can tell a RAM hold from a GPU-session pause (pass gpu-session) and from idle
+    if "$ONCE" && [[ -n "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]]; then exit 12; fi   # tells dispatch_claim_tick: the host paused, the task was not looked at
     if "$ONCE" && [[ "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]]; then exit 0; fi   # a one-shot lane has one task and no later tick: it waits out the pressure (its runner bounds the wait)
     sleep "${ORC_TICK_SECS:-30}"
     continue
   fi
+
+  if ! "$ONCE" && ! "$PREMIUM_ONLY" && urgent_before_review_tick; then end_of_tick_pause; continue; fi   # a pinned or critical task before an ordinary review
 
   # Cloud agents review before they draft (cloud_take_review, scripts/agent-manager-common.sh): when queue/review/ holds an item no live reviewer has claimed, this cloud lane
   # reviews ONE item and ends the tick; when every waiting review is already claimed (or there is none) it goes on to draft. A premium-only borrowed tick never reviews.

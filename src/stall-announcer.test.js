@@ -39,6 +39,48 @@ function writeRecord(p, stage, name, rec) {
 
 const quiet = () => {};
 
+// One needs-clarification record through a started announcer; returns the reason of the one task_stalled event.
+function clarificationReason(rec) {
+  const p = mkPipeline();
+  const fw = fakeWatch();
+  const s = start({ projects: [{ pipelineDir: p }], watch: fw.watch, log: quiet });
+  writeRecord(p, 'needs-clarification', 'T-NC.json', Object.assign({ taskId: 'T-NC' }, rec));
+  fw.fire(p, 'needs-clarification', 'T-NC.json');
+  const evs = stallsOf(p);
+  s.stop();
+  assert.equal(evs.length, 1);
+  return evs[0].reason;
+}
+
+test('needs-clarification: reason and openQuestions give "reason: openQuestions"', () => {
+  assert.equal(
+    clarificationReason({ needsClarification: { reason: 'ambiguous-scope', openQuestions: 'Which branch should this land on?' } }),
+    'ambiguous-scope: Which branch should this land on?',
+  );
+});
+
+test('needs-clarification: reason and openQuestions are cut to 1000 characters', () => {
+  const r = clarificationReason({ needsClarification: { reason: 'kind', openQuestions: 'q'.repeat(3000) } });
+  assert.equal(r.length, 1000);
+  assert.ok(r.startsWith('kind: qqq'));
+});
+
+test('needs-clarification: only a question gives that text', () => {
+  assert.equal(clarificationReason({ needsClarification: { question: 'Only the question?' } }), 'Only the question?');
+});
+
+test('needs-clarification: no usable text gives "no reason recorded"', () => {
+  assert.equal(clarificationReason({ needsClarification: {} }), 'no reason recorded');
+  assert.equal(clarificationReason({}), 'no reason recorded');
+});
+
+test('needs-clarification: no usable text with a last history detail gives "no reason recorded: <detail>"', () => {
+  assert.equal(
+    clarificationReason({ needsClarification: { reason: '', openQuestions: '' }, history: [{ detail: 'first' }, { detail: 'asked the owner' }] }),
+    'no reason recorded: asked the owner',
+  );
+});
+
 test('a record moved into queue/blocked gives exactly one task_stalled event with its blockedReason', () => {
   const p = mkPipeline();
   const fw = fakeWatch();

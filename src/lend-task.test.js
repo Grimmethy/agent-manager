@@ -263,6 +263,49 @@ test('applyNodeBlock with a detail: an empty priorPartialDiff does not replace a
   assert.equal(rec.history.at(-1).detail, 'grimm: plan limit');
 });
 
+test('applyNodeBlock with isAgenticContinuation true writes node-continued, clears the lease and keeps the partial work', () => {
+  const w = world();
+  const f = w.put('pending', 'tk1', { leasedTo: 'grimm', priorPartialDiff: 'old' });
+  const changed = applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'tk1', nodeId: 'grimm', reason: 'continue', detail: { reason: 'continue', priorPartialDiff: 'partial-work', agenticContinuationNote: 'n1', agenticContinuationCount: 1, isAgenticContinuation: true } });
+  assert.equal(changed.length, 1);
+  const rec = read(f);
+  assert.equal('leasedTo' in rec, false);
+  assert.equal(rec.priorPartialDiff, 'partial-work');
+  assert.equal(rec.isAgenticContinuation, true);
+  assert.equal(rec.history.at(-1).stage, 'node-continued grimm');
+  assert.equal(rec.history.at(-1).detail, 'grimm: continue');
+});
+
+test('applyNodeBlock with no detail, or a flag missing or false, writes node-blocked and the flag false', () => {
+  const w = world();
+  const a = w.put('pending', 'nb1', { leasedTo: 'grimm' });
+  applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'nb1', nodeId: 'grimm', reason: 'x' });
+  assert.equal(read(a).history.at(-1).stage, 'node-blocked grimm');
+  assert.equal(read(a).isAgenticContinuation, false);
+  const b = w.put('pending', 'nb2', { leasedTo: 'grimm' });
+  applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'nb2', nodeId: 'grimm', reason: 'r', detail: { reason: 'r' } });
+  assert.equal(read(b).history.at(-1).stage, 'node-blocked grimm');
+  assert.equal(read(b).isAgenticContinuation, false);
+  const c = w.put('pending', 'nb3', { leasedTo: 'grimm' });
+  applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'nb3', nodeId: 'grimm', reason: 'r', detail: { reason: 'r', isAgenticContinuation: false } });
+  assert.equal(read(c).history.at(-1).stage, 'node-blocked grimm');
+  assert.equal(read(c).isAgenticContinuation, false);
+});
+
+test('a real block after an earlier continuation writes node-blocked and sets the flag false', () => {
+  const w = world();
+  const f = w.put('pending', 'nb4', { leasedTo: 'grimm' });
+  applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'nb4', nodeId: 'grimm', reason: 'c', detail: { reason: 'c', isAgenticContinuation: true } });
+  assert.equal(read(f).isAgenticContinuation, true);
+  const rec = read(f);
+  rec.leasedTo = 'grimm';
+  fs.writeFileSync(f, JSON.stringify(rec));
+  applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'nb4', nodeId: 'grimm', reason: 'b', detail: { reason: 'b', isAgenticContinuation: false } });
+  const after = read(f);
+  assert.equal(after.history.at(-1).stage, 'node-blocked grimm');
+  assert.equal(after.isAgenticContinuation, false);
+});
+
 // --- step 1 of 3: async record walk (heartbeat-safe) and P-4 failures ---
 
 test('releaseStaleLeasedToAsync answers a heartbeat before a 500-record pass resolves', async () => {

@@ -3420,3 +3420,29 @@ test('checkBlockSymbols: the same words from a voted block are still dropped and
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Fake verifier: a claim that mentions 'add' is disproved by the base ref, anything else is kept.
+function verifyDisprovesAdd(claims) {
+  return {
+    verifiedReasons: claims.filter((c) => !/\badd\b/.test(c)),
+    droppedClaims: claims.filter((c) => /\badd\b/.test(c)).map((c) => ({ originalReason: c, symbol: 'add' })),
+  };
+}
+
+test('checkBlockSymbols: a two-point refusal with one disproved claim stays blocked with the other point as its reason', () => {
+  const joined = '[spec] the function add does not exist here; the plan forbids timers';
+  const task = { reviewProvider: 'local', blockedReason: joined };
+  const result = { succeeded: true, verdict: 'blocked', blockedReason: joined, blockedReasons: ['the function add does not exist here', 'the plan forbids timers'] };
+  checkBlockSymbols(task, result, '/unused', verifyDisprovesAdd);
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(task.blockedReason, '[spec] the plan forbids timers');
+  assert.equal(task.droppedClaims.length, 1);
+});
+
+test('checkBlockSymbols: a refusal whose only point is a disproved claim is approved', () => {
+  const task = { reviewProvider: 'local', blockedReason: 'the function add does not exist here' };
+  const result = { succeeded: true, verdict: 'blocked', blockedReason: 'the function add does not exist here', blockedReasons: ['the function add does not exist here'] };
+  checkBlockSymbols(task, result, '/unused', verifyDisprovesAdd);
+  assert.equal(result.verdict, 'approved');
+  assert.equal(task.blockedReason, undefined);
+});

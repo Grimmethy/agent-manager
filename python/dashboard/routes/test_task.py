@@ -147,6 +147,39 @@ class AnswerClarificationTest(unittest.TestCase):
 
 
 
+class RequeueFeatureSlugTest(AnswerClarificationTest):
+    """POST /api/task/blocked/<id>/requeue keeps featureSlug on the new pending record (Feature Forge link)."""
+
+    def _blocked(self, task_id, extra=None):
+        (self.queue / "blocked").mkdir(parents=True, exist_ok=True)
+        (self.queue / "pending").mkdir(parents=True, exist_ok=True)
+        task = {
+            "id": task_id,
+            "domain": "adhoc",
+            "source": "manual",
+            "status": "blocked",
+            "blockedReason": "old",
+            "promptContext": {"rawText": "original task text"},
+            **(extra or {}),
+        }
+        (self.queue / "blocked" / f"{task_id}.json").write_text(json.dumps(task))
+
+    def test_blocked_requeue_keeps_feature_slug_on_the_new_pending_record(self):
+        self._blocked("t1", {"featureSlug": "my-feature"})
+        resp = self.client.post("/api/task/blocked/t1/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertFalse((self.queue / "blocked" / "t1.json").exists())
+        pending = json.loads((self.queue / "pending" / "t1.json").read_text())
+        self.assertEqual(pending["featureSlug"], "my-feature")
+
+    def test_blocked_requeue_without_feature_slug_writes_no_featureSlug_key(self):
+        self._blocked("t2")
+        resp = self.client.post("/api/task/blocked/t2/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        pending = json.loads((self.queue / "pending" / "t2.json").read_text())
+        self.assertNotIn("featureSlug", pending)
+
+
 class RequeueCauseFixedTest(AnswerClarificationTest):
     """POST /api/task/needs-clarification/<id>/requeue with {"causeFixed": ...} for an adhoc-shaped task."""
 

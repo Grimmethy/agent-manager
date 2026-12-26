@@ -54,6 +54,43 @@ test('two daemons racing for the same item: exactly one wins', () => {
   assert.equal((r.stdout.match(/^win /gm) || []).length, 1, r.stdout + r.stderr);
 });
 
+// The commands a claim is made of are slowed down by a random moment, so the gaps between them are wide enough for the others to step in.
+const SLOW = 'nap() { sleep "0.$(( RANDOM % 4 ))"; }\nprintf() { nap; builtin printf "$@"; }\nrm() { nap; command rm "$@"; }\nmkdir() { command mkdir "$@"; local rc=$?; nap; return $rc; }\n';
+function race(dir) {
+  const script = `set -u\nINSTANCES_DIR=${JSON.stringify(dir)}\n${BLOCK}\n${SLOW}for n in 1 2 3 4 5 6 7 8; do ( INSTANCE_ID=d$n; claim_review_item task-race.json && echo "win d$n"; sleep 4 ) & done; wait`;
+  const r = spawnSync('bash', ['-c', script], { encoding: 'utf8' });
+  return { wins: (r.stdout.match(/^win d\d/gm) || []).map((w) => w.slice(4)), out: r.stdout + r.stderr, left: fs.readdirSync(path.join(dir, 'review-claims')) };
+}
+
+test('eight slow daemons on a free item: one wins, it is the recorded owner, and nothing is left beside the claim', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-claim-slow-'));
+  const { wins, out, left } = race(dir);
+  assert.equal(wins.length, 1, out);
+  assert.match(fs.readFileSync(path.join(dir, 'review-claims', 'task-race.json.d', 'owner'), 'utf8'), new RegExp(` ${wins[0]}\n$`));
+  assert.deepEqual(left, ['task-race.json.d']);
+});
+
+test('eight slow daemons on a claim whose owner is dead: one takes it over', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-claim-slow-dead-'));
+  fs.mkdirSync(path.join(dir, 'review-claims', 'task-race.json.d'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'review-claims', 'task-race.json.d', 'owner'), '999999 reviewer\n');
+  const { wins, out, left } = race(dir);
+  assert.equal(wins.length, 1, out);
+  assert.match(fs.readFileSync(path.join(dir, 'review-claims', 'task-race.json.d', 'owner'), 'utf8'), new RegExp(` ${wins[0]}\n$`));
+  assert.deepEqual(left, ['task-race.json.d']);
+});
+
+test('a claim older than three hours is taken over even when its owner still runs or a takeover was cut short', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-claim-old-'));
+  const d = path.join(dir, 'review-claims', 'task-7.json.d');
+  fs.mkdirSync(path.join(d, '.takeover'), { recursive: true });
+  fs.writeFileSync(path.join(d, 'owner'), `${process.pid} reviewer\n`);
+  const old = new Date(Date.now() - 4 * 3600 * 1000); fs.utimesSync(d, old, old);
+  const r = runBash(dir, 'reviewer-p40', 'claim_review_item task-7.json; echo rc=$?; cat "$CLAIM_DIR/task-7.json.d/owner"');
+  assert.match(r.stdout, /rc=0/, r.stderr);
+  assert.match(r.stdout, /reviewer-p40/);
+});
+
 test('review-runner.sh releases the claim at the top of each item, after the loop and on exit', () => {
   assert.match(SRC, /for name in "\$\{items\[@\]\}"; do\s*\n\s*release_current_claim/);
   assert.match(SRC, /\n  done\n  release_current_claim/);

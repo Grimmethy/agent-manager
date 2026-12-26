@@ -157,6 +157,39 @@ test('appendHistory returns false for a missing record', () => {
   assert.strictEqual(routes.appendHistory('nope', 'manager-action', { by: 'dm', action: 'pin', reason: 'why' }), false);
 });
 
+test('rewrite posts once to the amend route with rawText and acceptanceCriteria, and never sends dropped', async () => {
+  const request = fakeRequest();
+  const routes = actionRoutes({ text: 'hello', project: 'other-repo', pipelineDir: 'pd', request, find: fakeQueue({ 'T-1': { id: 'T-1', history: [] } }).find, update: fakeQueue({}).update });
+  const out = await routes.rewrite({ id: 'T-1' }, {
+    reason: 'contradiction',
+    rawText: 'new text',
+    acceptanceCriteria: ['a', 'b'],
+    dropped: [{ line: 'old line', shownBy: 'x.md:3' }],
+  });
+  assert.deepStrictEqual(out, { ok: true });
+  assert.strictEqual(request.calls.length, 1);
+  assert.strictEqual(request.calls[0].method, 'POST');
+  assert.strictEqual(request.calls[0].path, '/api/task/blocked/T-1/amend');
+  assert.deepStrictEqual(request.calls[0].body, {
+    project: 'other-repo',
+    reason: 'contradiction',
+    rawText: 'new text',
+    acceptanceCriteria: ['a', 'b'],
+    acceptanceReason: 'contradiction',
+  });
+  assert.ok(!('dropped' in request.calls[0].body));
+});
+
+test('a non-2xx amend response is a refusal carrying the server message', async () => {
+  const request = fakeRequest({ status: 409, json: { error: 'task is being implemented' } });
+  const routes = routesWith(request);
+  assert.deepStrictEqual(
+    await routes.rewrite({ id: 'T-1' }, { reason: 'r', rawText: 'x', acceptanceCriteria: [] }),
+    { ok: false, reason: 'task is being implemented' },
+  );
+  assert.strictEqual(request.calls.length, 1);
+});
+
 test('takeAction ends ok for a 200 and refused for a 409', async () => {
   for (const [reply, want] of [[{ status: 200, json: {} }, true], [{ status: 409, json: { error: 'busy' } }, false]]) {
     const routes = routesWith(fakeRequest(reply));

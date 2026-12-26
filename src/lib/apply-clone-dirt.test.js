@@ -179,8 +179,8 @@ test('classifyDirtyPaths: splits porcelain into recoverable (known prefixes) and
     ' M py/__pycache__/a.pyc',
   ].join('\n');
   const { recoverable, unattributable } = classifyDirtyPaths(out);
-  assert.deepEqual(recoverable.sort(), ['Docs/CHANGE_REVIEW_CANDIDATES.md', 'Docs/CHANGE_REVIEW_CANDIDATES.md.bak']);
-  assert.deepEqual(unattributable.sort(), ['py/__pycache__/a.pyc', 'src/app.js']);
+  assert.deepEqual(recoverable.sort(), ['Docs/CHANGE_REVIEW_CANDIDATES.md']);
+  assert.deepEqual(unattributable.sort(), ['Docs/CHANGE_REVIEW_CANDIDATES.md.bak', 'py/__pycache__/a.pyc', 'src/app.js']);
 });
 
 test('classifyDirtyPaths: empty input returns empty arrays', () => {
@@ -194,6 +194,13 @@ test('classifyDirtyPaths: exact match and prefix match both classify as recovera
   const { recoverable, unattributable } = classifyDirtyPaths(out);
   assert.deepEqual(recoverable, ['Docs/CHANGE_REVIEW_CANDIDATES.md']);
   assert.deepEqual(unattributable, ['Docs/OTHER.md']);
+});
+
+test('classifyDirtyPaths: a path nested under a known prefix followed by / stays recoverable', () => {
+  const out = ' M Docs/CHANGE_REVIEW_CANDIDATES.md/nested/file.md';
+  const { recoverable, unattributable } = classifyDirtyPaths(out);
+  assert.deepEqual(recoverable, ['Docs/CHANGE_REVIEW_CANDIDATES.md/nested/file.md']);
+  assert.deepEqual(unattributable, []);
 });
 
 test('restoreKnownPaths: restores tracked known paths via git checkout HEAD', () => {

@@ -138,3 +138,44 @@ test('the projects list gives each repo the folder its task records go into', (t
   const { registeredRepos } = require('./state.js');
   assert.deepStrictEqual(registeredRepos({ AGENT_MANAGER_PROJECTS_PATH: list }).map((r) => r.pipelineDir), ['/a-pipeline', undefined]);
 });
+
+test('a codebase map that is only in the checkout, not on origin, is still pending-map', async (t) => {
+  const w = world(t);
+  const origin = path.join(w.dir, 'origin-checkout-map.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+  git(w.own, 'config', 'user.name', 't');
+  git(w.own, 'config', 'user.email', 't@example.invalid');
+  git(w.own, 'remote', 'add', 'origin', origin);
+  git(w.own, 'push', '-q', 'origin', 'main');
+  put(w.own, { [MAP_REL]: '# Codebase Map\n' });
+  const env = { ...w.env, WIKI_INDEX: 'on', WIKI_INDEX_ROLLOUT: 'on' };
+  const repos = [{ name: 'own', repoRoot: w.own, pipelineDir: path.join(w.dir, 'pipeline') }];
+  const out = await rollout({ env, repos, call: w.call });
+  assert.strictEqual(out.rows[0].reach.state, 'pending-map', JSON.stringify(out));
+});
+
+test('a repo with no origin counts its codebase map from its own folder, not pending-map', async (t) => {
+  const w = world(t);
+  put(w.own, { [MAP_REL]: '# Codebase Map\n' });
+  const env = { ...w.env, WIKI_INDEX: 'on', WIKI_INDEX_ROLLOUT: 'on' };
+  const repos = [{ name: 'own', repoRoot: w.own, pipelineDir: path.join(w.dir, 'pipeline') }];
+  const out = await rollout({ env, repos, call: w.call });
+  assert.ok(out.rows[0].reach, JSON.stringify(out));
+  assert.notStrictEqual(out.rows[0].reach.state, 'pending-map', JSON.stringify(out));
+});
+
+test('each repo row counts its files whose model call failed; the other repos still run, in the same order', async (t) => {
+  const w = world(t);
+  const second = makeRepo(path.join(w.dir, 'second'), { 'b.js': 'b\n' });
+  const repos = [w.repos[0], w.repos[1], { name: 'second', repoRoot: second }, w.repos[3]];
+  const call = async (o) => {
+    if (o.prompt.includes('a.js')) throw new Error('boom');
+    return /one JSON object per line/.test(o.prompt) ? { response: '{"id":1,"d":"Does a thing."}' } : { response: 'Does a thing.' };
+  };
+  const seen = [];
+  const out = await rollout({ env: w.env, repos, call, onRow: (r) => seen.push(r.name) });
+  assert.deepStrictEqual(seen, ['own', 'copied', 'second', 'gone'], 'the roll-out order is unchanged');
+  assert.deepStrictEqual(out.rows.map((r) => [r.name, r.failedFiles]), [['own', 1], ['copied', 0], ['second', 0], ['gone', 0]], JSON.stringify(out));
+  assert.strictEqual(out.rows[0].ok, false, 'a failed file makes its repo not clean');
+  assert.strictEqual(out.rows[2].ok, true, 'the next repo still runs and succeeds');
+});

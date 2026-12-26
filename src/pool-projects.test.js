@@ -57,6 +57,49 @@ test('orderPoolPipes breaks ties by original index and puts a missing facts entr
   assert.deepEqual(orderPoolPipes(['n', 'c'], { c: { critical: true } }), ['c', 'n']);
 });
 
+test('orderPoolPipes keeps original index order for tied lastPass and orders untied values by value', () => {
+  const facts = { p3: { lastPass: 5 }, p1: { lastPass: 5 }, p2: { lastPass: 2 }, p0: { lastPass: 5 } };
+  assert.deepEqual(orderPoolPipes(['p3', 'p1', 'p2', 'p0'], facts), ['p2', 'p3', 'p1', 'p0']);
+});
+
+test('orderPoolPipes parses ISO strings, sorts unparseable strings last, and ignores non-string Date objects', () => {
+  const facts = {
+    a: { lastPass: '2026-01-02T00:00:00Z' },
+    b: { lastPass: 'not a date' },
+    c: { lastPass: '2026-01-01T00:00:00Z' },
+  };
+  assert.deepEqual(orderPoolPipes(['a', 'b', 'c'], facts), ['c', 'a', 'b']);
+  const dateFacts = { x: { lastPass: new Date('2026-01-01T00:00:00Z') }, y: { lastPass: '2026-02-01T00:00:00Z' }, z: {} };
+  assert.deepEqual(orderPoolPipes(['z', 'y', 'x'], dateFacts), ['y', 'z', 'x']);
+});
+
+test('premiumMayRunUnderPressure allows only tight pressure with a premium review waiting, and the kill switch forces false', () => {
+  const { premiumMayRunUnderPressure } = require('./pool-projects.js');
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: true, env: {} }), true);
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: false, env: {} }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'critical', hasPremiumReview: true, env: {} }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'ok', hasPremiumReview: true, env: {} }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: true, env: { AGENT_MANAGER_PREMIUM_REVIEW_UNDER_TIGHT: 'false' } }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: true, env: { AGENT_MANAGER_PREMIUM_REVIEW_UNDER_TIGHT: 'FALSE' } }), false);
+});
+
+test('stalledReviews reports a review record only once it is at least minAgeMs old (the boundary is inclusive)', () => {
+  const { stalledReviews } = require('./pool-projects.js');
+  const fx = fixture([{ name: 'a', pool: true }]);
+  const reviewDir = path.join(fx.list[0].pipelineDir, 'queue', 'review');
+  fs.mkdirSync(reviewDir, { recursive: true });
+  const minAgeMs = 600000;
+  const now = new Date('2026-12-01T12:00:00Z');
+  const ages = { 'young.json': minAgeMs - 1000, 'exact.json': minAgeMs, 'old.json': minAgeMs + 1000 };
+  for (const [name, ageMs] of Object.entries(ages)) {
+    const when = new Date(now.getTime() - ageMs);
+    fs.writeFileSync(path.join(reviewDir, name), '{}');
+    fs.utimesSync(path.join(reviewDir, name), when, when);
+  }
+  const got = stalledReviews({ projectsPath: fx.projectsPath, now, minAgeMs }).map((r) => r.file).sort();
+  assert.deepEqual(got, ['exact.json', 'old.json']);
+});
+
 test('orderPoolPipes does not mutate its inputs and rejects a non-array', () => {
   const pipes = ['b', 'a'];
   const facts = { a: { critical: true, lastPass: 3 }, b: { critical: true, lastPass: 1 } };
@@ -68,6 +111,51 @@ test('orderPoolPipes does not mutate its inputs and rejects a non-array', () => 
   assert.equal(JSON.stringify(pipes), pipesBefore);
   assert.equal(JSON.stringify(facts), factsBefore);
   assert.throws(() => orderPoolPipes('not-an-array', {}), TypeError);
+});
+
+test('orderPoolPipes orders several tied lastPass values by index, and sorts string dates by parsed time with unparseable ones last', () => {
+  const facts = { q1: { lastPass: 5 }, q2: { lastPass: 2 }, q3: { lastPass: 5 }, q4: { lastPass: 2 } };
+  assert.deepEqual(orderPoolPipes(['q1', 'q2', 'q3', 'q4'], facts), ['q2', 'q4', 'q1', 'q3']);
+  const dated = { a: { lastPass: '2026-01-02T00:00:00Z' }, b: { lastPass: '2026-01-01T00:00:00Z' }, c: { lastPass: 'not a date' }, d: {}, e: { lastPass: 'garbage' } };
+  assert.deepEqual(orderPoolPipes(['a', 'b', 'c', 'd', 'e'], dated), ['b', 'a', 'c', 'd', 'e']);
+});
+
+test('stalledReviews: a record is listed at exactly the age threshold, a non-positive claim owner does not protect it, and a live owner does', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stall-threshold-'));
+  const home = path.join(root, 'home-pipeline');
+  const dir = path.join(home, 'queue', 'review');
+  fs.mkdirSync(dir, { recursive: true });
+  const now = new Date('2026-09-20T12:00:00Z');
+  const min = 10 * 60 * 1000;
+  const mk = (name, ageMs) => { const f = path.join(dir, name); fs.writeFileSync(f, '{}'); const t = new Date(now.getTime() - ageMs); fs.utimesSync(f, t, t); };
+  mk('below.json', min - 1000); mk('exact.json', min); mk('above.json', min + 1000);
+  const projectsPath = path.join(root, 'nope.json');
+  const names = (extra = {}) => stalledReviews({ homePipelineDir: home, projectsPath, now, ...extra }).map((x) => x.file).sort();
+  assert.deepEqual(names(), ['above.json', 'exact.json']);
+  const claimDir = path.join(root, 'claims');
+  fs.mkdirSync(path.join(claimDir, 'exact.json.d'), { recursive: true });
+  fs.writeFileSync(path.join(claimDir, 'exact.json.d', 'owner'), '0 zero-owner\n');
+  fs.mkdirSync(path.join(claimDir, 'above.json.d'), { recursive: true });
+  fs.writeFileSync(path.join(claimDir, 'above.json.d', 'owner'), `${process.pid} live\n`);
+  assert.deepEqual(names({ claimDir }), ['exact.json']);
+});
+
+test('a project found empty stays skipped while its queue signature is unchanged, is revisited at the reconcile window, and comes back once a task lands', () => {
+  const { markEmpty } = require('./pool-projects.js');
+  const fx = fixture([{ name: 'active' }, { name: 'a', pool: true }]);
+  const active = { repoRoot: fx.list[0].repoRoot, pipelineDir: fx.list[0].pipelineDir };
+  const pipe = fx.list[1].pipelineDir;
+  const pendingDir = path.join(pipe, 'queue', 'pending');
+  fs.mkdirSync(pendingDir, { recursive: true });
+  const past = new Date('2026-09-01T00:00:00Z');
+  fs.utimesSync(pendingDir, past, past);   // a fixed old mtime, so the later write is a real, distinct change to the signature
+  const t0 = new Date('2026-09-20T10:00:00Z');
+  markEmpty(pipe, { now: t0, file: fx.stateFile, ttlMs: 0 });   // flat timer off: only the queue signature can hold it
+  const list = (now) => poolProjects({ projectsPath: fx.projectsPath, stateFile: fx.stateFile, active, now }).map((p) => p.label);
+  assert.deepEqual(list(new Date(t0.getTime() + 1000)), [], 'unchanged queue: still backed off');
+  assert.deepEqual(list(new Date(t0.getTime() + 31 * 60 * 1000)), ['a'], 'past the 30 min reconcile window: visited again');
+  fs.writeFileSync(path.join(pipe, 'queue', 'pending', 'new-task.json'), '{}');
+  assert.deepEqual(list(new Date(t0.getTime() + 2000)), ['a'], 'a task landed in the queue: visited again');
 });
 
 // The CLI tests run pool-projects.js from a temp copy of the package. Every module it loads must be in the copy, including the ones under src/lib:
@@ -148,13 +236,13 @@ test('poolEnvFor sets the project paths, PINS the lane\'s home instances dir, an
   assert.ok(args.includes('-u') && args.includes('AGENT_MANAGER_APPLY_REPO_ROOT') && args.includes(`AGENT_MANAGER_INSTANCES_DIR=${home}`));
 });
 
-test('AGENT_MANAGER_APPLY_MODE is set only for applyMode exactly dedicated; every other value or none clears it', () => {
+test('AGENT_MANAGER_APPLY_MODE is set only for applyMode exactly dedicated or in-place; every other value or none clears it', () => {
   const base = { repoRoot: '/r', pipelineDir: '/p', domainsPath: '/d', label: 'x' };
   const home = '/home/instances';
   const dedicated = poolEnvFor({ ...base, applyMode: 'dedicated' }, home);
   assert.equal(dedicated.set.AGENT_MANAGER_APPLY_MODE, 'dedicated');
   assert.ok(!dedicated.unset.includes('AGENT_MANAGER_APPLY_MODE'));
-  for (const applyMode of ['in-place', 'Dedicated', ' dedicated', '']) {
+  for (const applyMode of ['IN-PLACE', 'Dedicated', ' dedicated', '']) {
     const e = poolEnvFor({ ...base, applyMode }, home);
     assert.ok(!('AGENT_MANAGER_APPLY_MODE' in e.set), `set for applyMode ${JSON.stringify(applyMode)}`);
     assert.ok(e.unset.includes('AGENT_MANAGER_APPLY_MODE'), `unset for applyMode ${JSON.stringify(applyMode)}`);
@@ -163,8 +251,10 @@ test('AGENT_MANAGER_APPLY_MODE is set only for applyMode exactly dedicated; ever
   assert.ok(!('AGENT_MANAGER_APPLY_MODE' in none.set));
   assert.ok(none.unset.includes('AGENT_MANAGER_APPLY_MODE'));
   assert.ok(poolEnvArgs({ ...base, applyMode: 'dedicated' }, home).includes('AGENT_MANAGER_APPLY_MODE=dedicated'));
-  const off = poolEnvArgs({ ...base, applyMode: 'in-place' }, home);
-  assert.ok(off.some((t, i) => t === '-u' && off[i + 1] === 'AGENT_MANAGER_APPLY_MODE'));
+  const inPlace = poolEnvFor({ ...base, applyMode: 'in-place' }, home);
+  assert.equal(inPlace.set.AGENT_MANAGER_APPLY_MODE, 'in-place');
+  assert.ok(!inPlace.unset.includes('AGENT_MANAGER_APPLY_MODE'));
+  assert.ok(poolEnvArgs({ ...base, applyMode: 'in-place' }, home).includes('AGENT_MANAGER_APPLY_MODE=in-place'));
 });
 
 test('sharedInstancesDir follows the pipeline dir by default and is pinned by AGENT_MANAGER_INSTANCES_DIR', () => {

@@ -28,9 +28,9 @@ test('the slot: empty at first, set, read back, cleared', () => withInstances((d
   assert.deepEqual(r, { ok: true, state: { type: 'task', id: 'adhoc-one-1796000000001', setAt: '2026-12-01T08:00:00.000Z', setBy: 'operator-ui' } });
   assert.deepEqual(cs.readCritical(dir), r.state);
   assert.equal(fs.existsSync(path.join(dir, cs.FILE_NAME)), true, 'one file in the shared instances dir');
-  assert.deepEqual(cs.clearCritical(dir), { ok: true, cleared: r.state });
+  assert.deepEqual(cs.clearCritical(dir, r.state.id), { ok: true, cleared: r.state });
   assert.equal(cs.readCritical(dir), null);
-  assert.deepEqual(cs.clearCritical(dir), { ok: true, cleared: null });
+  assert.deepEqual(cs.clearCritical(dir, r.state.id), { ok: true, cleared: null });
 }));
 
 const owner = (type, id) => ({ type, id, setBy: 'operator-ui' });
@@ -55,8 +55,28 @@ test('five items are accepted in order; a sixth is refused and the refusal names
   assert.equal(cs.clearCritical(dir, 'not-listed').cleared, null);
   assert.equal(cs.readCriticalList(dir).length, 4);
   assert.equal(cs.setCritical(owner('task', 'adhoc-f-6'), dir, NOW).ok, true, 'after a clear the next one is accepted');
-  assert.equal(cs.clearCritical(dir).cleared.id, 'adhoc-a-1');
-  assert.deepEqual(cs.readCriticalList(dir), [], 'a clear with no id empties the list');
+  const beforeNoId = cs.readCriticalList(dir);
+  const noId = cs.clearCritical(dir);
+  assert.deepEqual([noId.ok, noId.refused, noId.cleared], [false, true, null], 'a clear with no id is refused');
+  assert.deepEqual(cs.readCriticalList(dir), beforeNoId, 'a refused clear with no id leaves the list unchanged');
+  assert.equal(cs.clearCritical(dir, 'adhoc-a-1').cleared.id, 'adhoc-a-1');
+}));
+
+test('a clear with no id is refused: the list file is byte-identical and no slot-change line is logged; an id clear removes only that item', () => withInstances((dir) => {
+  cs.setCritical(owner('task', 'adhoc-a-1'), dir, NOW);
+  cs.setCritical(owner('task', 'adhoc-b-2'), dir, NOW);
+  const file = path.join(dir, cs.FILE_NAME);
+  const before = fs.readFileSync(file, 'utf8');
+  const logFile = path.join(path.dirname(cs._statePath(dir)), cs.AUDIT_FILE);
+  const logBefore = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
+  const r = cs.clearCritical(dir);
+  assert.deepEqual([r.ok, r.refused, r.cleared], [false, true, null]);
+  assert.equal(fs.readFileSync(file, 'utf8'), before, 'the list file is unchanged');
+  const logAfter = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
+  assert.equal(logAfter, logBefore, 'a refused clear writes no log line');
+  assert.deepEqual(ids(cs.readCriticalList(dir)), ['adhoc-a-1', 'adhoc-b-2']);
+  assert.equal(cs.clearCritical(dir, 'adhoc-b-2').cleared.id, 'adhoc-b-2');
+  assert.deepEqual(ids(cs.readCriticalList(dir)), ['adhoc-a-1']);
 }));
 
 test('AGENT_MANAGER_CRITICAL_MAX sets the size; an unusable value keeps five', () => withInstances((dir) => {
@@ -196,7 +216,7 @@ for (const folder of ['pending', 'adhoc', 'review']) {
     assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: true, reason: 'workable' });
   });
 }
-for (const [label, extra] of [['claimed', { claimedBy: 'lane-1' }], ['leased', { leasedBy: 'lane-1' }], ['held', { held: true }]]) {
+for (const [label, extra] of [['leased', { leasedTo: 'node-2' }], ['held', { hold: { active: true, id: 'adhoc-crit-1' } }]]) {
   test(`criticalTaskIsWorkable: a ${label} critical task in queue/pending is not workable`, () => {
     const pipe = taskFixture([['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', ...extra }]]);
     assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: false, reason: 'not-workable' });
@@ -209,6 +229,21 @@ test('criticalTaskIsWorkable: a blocked critical task whose dependsOn task is in
   ]);
   assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: true, reason: 'workable' });
 });
+for (const [name, files, reason] of [
+  ['a hold that is over does not count', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', hold: { active: false, id: 'adhoc-crit-1' } }]], 'workable'],
+  ['its dependency is merged', [['adhoc', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['done', 'd1', { id: 'd1', mergedAt: '2026-01-01T00:00:00Z', terminalDisposition: 'merged' }]], 'workable'],
+  ['its dependency is done but not merged', [['adhoc', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['done', 'd1', { id: 'd1', history: [{ stage: 'pending-merge' }] }]], 'not-workable'],
+  ['its dependency is free in adhoc', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['adhoc', 'd1', { id: 'd1' }]], 'workable'],
+  ['the free task is two steps down', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['adhoc', 'd1', { id: 'd1', dependsOn: ['d2'] }], ['pending', 'd2', { id: 'd2' }]], 'workable'],
+  ['its dependency is being drafted', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['drafting', 'd1', { id: 'd1' }]], 'not-workable'],
+  ['its dependency is lent to another node', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['pending', 'd1', { id: 'd1', leasedTo: 'node-2' }]], 'not-workable'],
+  ['a circle ends', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['pending', 'd1', { id: 'd1', dependsOn: ['adhoc-crit-1'] }]], 'not-workable'],
+  ['its dependency cannot be read', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['pending', 'd1', '{broken']], 'unreadable'],
+]) {
+  test(`criticalTaskIsWorkable: ${name} -> ${reason}`, () => {
+    assert.deepEqual(cs.criticalTaskIsWorkable(taskFixture(files), CRIT), { workable: reason === 'workable', reason });
+  });
+}
 test('criticalTaskIsWorkable: an unreadable critical record gives reason unreadable', () => {
   const pipe = taskFixture([['pending', 'adhoc-crit-1', '{broken']]);
   assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: false, reason: 'unreadable' });
@@ -332,7 +367,7 @@ test('command line: status, set-task, a refused set exits 3, clear', () => withI
   assert.equal(run('status').out.critical.id, 'adhoc-five-1796000000005');
   assert.equal(run('set-feature', 'feature-a', '--by', 'operator-ui').code, 0);
   assert.equal(run('clear', 'feature-a', '--by', 'operator-ui').out.cleared.id, 'feature-a');
-  assert.equal(run('clear', '--by', 'operator-ui').out.cleared.id, 'adhoc-five-1796000000005');
+  assert.equal(run('clear', 'adhoc-five-1796000000005', '--by', 'operator-ui').out.cleared.id, 'adhoc-five-1796000000005');
   assert.equal(run('bogus').code, 2);
 }));
 
@@ -377,7 +412,7 @@ test('cli status: every item in the order added, critical is the first one, and 
   assert.equal(out.ok, true);
   assert.deepEqual(ids(out.items), ['adhoc-first-1', 'feature-second', 'adhoc-third-3']);
   assert.deepEqual(out.critical, out.items[0]);
-  assert.deepEqual(out.items, JSON.parse(JSON.stringify(cs.readCriticalList(dir))));
+  assert.deepEqual(out.items, JSON.parse(JSON.stringify(cs.positionCriticalList(cs.readCriticalList(dir)))));
   assert.deepEqual(out.suggestions, JSON.parse(JSON.stringify(cs.readSuggestions(dir))));
   assert.deepEqual(ids(out.suggestions), ['adhoc-asked-4']);
   assert.equal(out.suggestions[0].setBy, 'a session');
@@ -404,7 +439,7 @@ test('shared dir: a slot set from one project is the slot every other project re
     assert.equal(fs.existsSync(path.join(shared, cs.FILE_NAME)), true, 'the one file is in the shared dir');
     assert.equal(fs.existsSync(path.join(a, 'instances', cs.FILE_NAME)), false, 'nothing per project');
     assert.equal(cs.setCritical({ type: 'task', id: 'adhoc-shared-1796000000009', setBy: 'operator-ui' }, b, NOW).unchanged, true, 'B reads the same list');
-    assert.deepEqual(cs.clearCritical(b), { ok: true, cleared: r.state });
+    assert.deepEqual(cs.clearCritical(b, r.state.id), { ok: true, cleared: r.state });
     process.env.AGENT_MANAGER_INSTANCES_DIR = path.join(a, 'instances');
     assert.equal(cs.readCritical(a), null, 'cleared for A too');
   } finally {
@@ -422,7 +457,7 @@ test('shared dir: the CLI run under two different pipeline dirs reads and writes
   const on = { AGENT_MANAGER_CRITICAL_STATE_DIR: shared };
   assert.equal(run(a, on, 'set-task', 'adhoc-cli-shared-1796000000011', '--by', 'operator-ui').ok, true);
   assert.equal(run(b, on, 'status').critical.id, 'adhoc-cli-shared-1796000000011');
-  assert.equal(run(b, on, 'clear').cleared.id, 'adhoc-cli-shared-1796000000011');
+  assert.equal(run(b, on, 'clear', 'adhoc-cli-shared-1796000000011').cleared.id, 'adhoc-cli-shared-1796000000011');
   assert.equal(run(a, on, 'status').critical, null);
   const off = { AGENT_MANAGER_CRITICAL_STATE_DIR: '' };
   assert.equal(run(a, off, 'set-task', 'adhoc-cli-a-only-1796000000012', '--by', 'operator-ui').ok, true);

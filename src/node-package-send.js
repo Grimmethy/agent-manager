@@ -26,7 +26,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { buildRecordPackage, sendPackage, httpPost } = require('./review-package.js');
+const { buildRecordPackage, sendPackage, httpPost, isStopRecord } = require('./review-package.js');
 
 const USAGE = 'usage: node src/node-package-send.js --url <package intake url> --token-file <file> --node-id <id> --outbox <queue/node-outbox dir>\n';
 
@@ -197,6 +197,34 @@ async function archiveNoDraft(outbox, apply, deps, out, err) {
   return failed ? 3 : 0;
 }
 
+const NO_QUESTION_REASON = 'no-draft-no-question';
+
+// A question the primary can read: a version 2 stop record (isStopRecord, the same test the review gate uses) with a non-blank openQuestions.
+function isQuestionStop(record) {
+  return isStopRecord(record) && typeof record.needsClarification.openQuestions === 'string' && record.needsClarification.openQuestions.trim() !== '';
+}
+
+// A record with neither a draft nor a usable question is not sent. Its one history line goes to node-undeliverable/history.jsonl with noticeSent false, so
+// deliverPendingNotices tells the primary once; the outbox record gets reportedNoQuestion and stays where it is (nothing is moved or deleted). Returns true when reported now.
+async function reportNoQuestion(name, file, record, ctx) {
+  if (record.reportedNoQuestion) return false;
+  const at = iso(ctx.now());
+  const entry = { task: record.id, name, reason: NO_QUESTION_REASON, at, draftSha: draftSha(record), diff: '', noticeSent: false };
+  const notice = await postNotice(entry, ctx);
+  entry.noticeSent = notice.ok;
+  if (!notice.ok) ctx.err(`notice for ${record.id} not delivered (${notice.why}); it is posted again on the next run\n`);
+  try {
+    fs.mkdirSync(ctx.undeliverableDir, { recursive: true });
+    fs.appendFileSync(path.join(ctx.undeliverableDir, HISTORY_FILE), `${JSON.stringify(entry)}\n`);
+  } catch (e) {
+    ctx.err(`history for ${name} not written: ${e.message}\n`);
+    return false;
+  }
+  try { fs.writeFileSync(file, JSON.stringify({ ...record, reportedNoQuestion: at })); } catch (e) { ctx.err(`marker for ${name} not written: ${e.message}; it is reported again on the next run\n`); }
+  ctx.err(`no draft and no question ${name}: reported to the primary; it stays in the outbox\n`);
+  return true;
+}
+
 async function main(argv, env = process.env, deps = {}, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(s)) {
   const url = flag(argv, '--url');
   const tokenFile = flag(argv, '--token-file');
@@ -226,6 +254,7 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
   let skippedUndrafted = 0;
   let backedOff = 0;
   let undeliverable = 0;
+  let reported = 0;
   const backoffFile = path.join(parent, BACKOFF_FILE);
   const backoff = readBackoff(backoffFile);
   const backoffAfter = positive(env.AGENT_MANAGER_NODE_SEND_BACKOFF_AFTER, 3);
@@ -249,7 +278,11 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
     if (backoff[name] && Number(backoff[name].nextTryAt) > now()) { backedOff += 1; continue; }
     const record = readJson(file);
     if (!record || typeof record.id !== 'string' || !record.id) { fail(name, 'not a JSON record with a string id'); continue; }
-    if (!hasDraft(record)) { skippedUndrafted += 1; err(`skipped ${name}: the record has no draft (implementResponse is empty); it stays in the outbox\n`); continue; }
+    if (!hasDraft(record) && !isQuestionStop(record)) {
+      skippedUndrafted += 1;
+      if (await reportNoQuestion(name, file, record, ctx)) reported += 1;
+      continue;
+    }
     if (backoff[name] && Number(backoff[name].permFails) >= PERMANENT_AFTER) {
       await park(name, file, record, `HTTP 409 at ${iso(now())}: ${String(backoff[name].reason || '(permanent)').slice(0, 300)}`);
       continue;
@@ -277,6 +310,7 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
       fail(name, reasonOf(r));
     }
   }
+  // Reports of this run are posted once by reportNoQuestion and moveToUndeliverable; a notice that failed is posted again by the next run's deliverPendingNotices.
   for (const name of Object.keys(backoff)) if (!fs.existsSync(path.join(outbox, name))) delete backoff[name];
   writeBackoff(backoffFile, backoff);
   // The node-send log line: every record parked in node-undeliverable/ with its task id, reason and since when (read from history.jsonl; nothing is moved here).

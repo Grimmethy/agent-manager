@@ -213,6 +213,14 @@
     var d = new Date(iso);
     return !isNaN(d.getTime()) && d.toDateString() === new Date().toDateString();
   }
+  // FF-10: what settled a case = the step of its last entry that passed. The small steps settled it only when the last of them ('text') passed.
+  function settledBy(c) {
+    var passed = c.usageLog.filter(function (e) { return e.step && e.passed === true; });
+    var last = passed.length ? passed[passed.length - 1].step : '';
+    if (last === 'rule') return 'rule';
+    if (last === 'bigger read') return 'bigger';
+    return last === 'text' ? 'small' : 'none';
+  }
   function caseCard(c) {
     var box = el('div', undefined, 'card');
     box.appendChild(el('strong', c.title || c.id));
@@ -230,7 +238,9 @@
     });
     c.usageLog.forEach(function (e) {
       var t = tokensOf(e.usage);
-      box.appendChild(el('div', 'Model ' + (e.model || 'unknown') + ' · tokens ' + (t === null ? 'not recorded' : t), 'meta'));
+      var row = 'Model ' + (e.model || 'unknown') + ' · tokens ' + (t === null ? 'not recorded' : t);
+      if (e.step) row = 'Step ' + e.step + ' · ' + row + ' · ' + (e.passed === true ? 'passed' : 'failed');
+      box.appendChild(el('div', row, 'meta'));
     });
     if (!c.usageLog.length) box.appendChild(el('div', 'Tokens: not recorded', 'meta'));
     box.appendChild(el('div', 'Outcome: ' + c.outcome, 'meta'));
@@ -271,9 +281,12 @@
         if (isToday(e.at) && t !== null) { tokens += t; known += 1; }
       });
     });
+    var by = { rule: 0, small: 0, bigger: 0, none: 0 };
+    today.forEach(function (c) { by[settledBy(c)] += 1; });
     var notMerged = sorted.filter(function (c) { return c.outcome !== 'merged'; }).length;
     var line = cases.length
       ? 'Stalled critical cases: ' + cases.length + ', ' + notMerged + ' not merged · today: ' + today.length + ' case(s), ' + (known ? tokens + ' tokens recorded' : 'tokens not recorded')
+        + ' · settled by: rule ' + by.rule + ', small steps (local) ' + by.small + ', bigger model ' + by.bigger + ', not settled ' + by.none
       : 'Stalled critical cases: 0';
     box.appendChild(el('summary', line));
     sorted.forEach(function (c) {

@@ -937,10 +937,19 @@ def reviewer_instance_ids() -> list[str]:
 
 def _expected_instance_ids() -> list[str]:
     """Every daemon scripts/launch.sh starts: one worker lane per GPU (worker_lane_ids()), the
-    review daemons (reviewer_instance_ids()), and the queue-watchdog. apply-task-loop is deliberately excluded -- it's a single-shot
+    review daemons (reviewer_instance_ids()) and the queue-watchdog, which are listed only when an active repo root is set
+    (get_active_repo_root()). The worker lanes come from this machine's own registry (worker_lane_defs(), src/lanes.js), so a
+    machine only gets cards for lanes it runs. apply-task-loop is deliberately excluded -- it's a single-shot
     pass with no heartbeat file of its own (see launch.sh's own comment), so it never has a slot to
     be "offline" in."""
-    return [*worker_lane_ids(), *reviewer_instance_ids(), "watchdog"]
+    # Worker lanes come from this machine's registry (worker_lane_defs(), src/lanes.js). worker_lane_defs() is [] when lanes.js or node
+    # is unavailable, so such a machine shows no worker cards rather than a guessed one. Reviewers and the watchdog only run where a
+    # project (repo root) is active, so they are listed only then.
+    ids = [lane["id"] for lane in worker_lane_defs() if lane.get("id")]
+    if get_active_repo_root():
+        ids += reviewer_instance_ids()
+        ids.append("watchdog")
+    return ids
 
 
 def _is_live_worker_instance(instance_id: str) -> bool:
@@ -2536,6 +2545,84 @@ def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_
     return branches
 
 
+def _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo, full_ref, head_sha, pushed_at, subject):
+    """One branch's row for the unmerged list, or None when the branch is skipped (fully merged, landed by squash, or its ahead-count unreadable).
+    Moved out of _build_unmerged_branch_list's loop unchanged in behaviour; memo is passed in so the shared branch_git_memo cache stays owned by the caller."""
+    branch = full_ref.removeprefix("origin/")
+    task_id = branch.removeprefix("agent/")
+
+    try:
+        ahead = memo(repo_root, base_sha, head_sha, "ahead",
+                     lambda: int(_run_git(["rev-list", "--count", f"origin/{main_branch}..{full_ref}"], repo_root).strip() or "0"))
+    except (RuntimeError, ValueError) as exc:
+        logger.warning("Skipping branch %s: failed to compute ahead-count (%s: %s)", full_ref, type(exc).__name__, exc)
+        return None
+    if ahead == 0:
+        # Already fully merged (e.g. landed by hand, or a stale ref pending prune on
+        # the remote) -- nothing for a human to act on, would just be clutter here.
+        return None
+    if memo(repo_root, base_sha, head_sha, "squashed", lambda: _branch_content_state(repo_root, main_branch, full_ref), final=lambda v: v is not None) is True:
+        # Landed by SQUASH (or an identical hand-applied change): the commits are "ahead" by ancestry but there is nothing left to merge.
+        return None
+
+    try:
+        behind = memo(repo_root, base_sha, head_sha, "behind",
+                      lambda: int(_run_git(["rev-list", "--count", f"{full_ref}..origin/{main_branch}"], repo_root).strip() or "0"))
+    except (RuntimeError, ValueError):
+        behind = None
+
+    # The real merge in a checkout runs only when it can have changed: branch_conflict_carry keeps the answer while main moves without touching the branch's files.
+    conflict = branch_conflict_carry.conflict_answer(
+        repo_root, branch, base_sha, head_sha, run_git=_run_git,
+        check=lambda: memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True))
+
+    try:
+        label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
+        candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label)
+        try:
+            trailers = memo(repo_root, base_sha, head_sha, "trailers", lambda: branch_trailer_ids(_run_git, repo_root, main_branch, full_ref))
+        except (RuntimeError, subprocess.SubprocessError, OSError):
+            trailers = []
+        hub = get_hub_data_provider().hub_for_branch(qdir, branch, list(dict.fromkeys([task_id, *trailers])))
+    except Exception as exc:  # noqa: BLE001 -- one malformed task record must not blank the whole project's list
+        print(f"[branches] label/hub for {branch} failed (non-fatal): {type(exc).__name__}: {exc}", file=sys.stderr)
+        label = {"title": subject.strip(), "domain": None, "source": None, "matchedTaskState": None, "description": None}
+        candidate_count = 0
+        hub = None
+    return {
+        "branch": branch,
+        "taskId": task_id,
+        "title": f"Triage batch: {candidate_count} candidate-doc update(s)" if candidate_count else label["title"],
+        "domain": label["domain"],
+        "source": label["source"],
+        "matchedTaskState": label["matchedTaskState"],
+        "description": label["description"],
+        "subject": subject.strip(),
+        "headSha": head_sha,
+        **({"candidateCount": candidate_count} if candidate_count else {}),
+        "pushedAt": pushed_at,
+        "ahead": ahead,
+        "behind": behind,
+        "mainBranch": main_branch,
+        "willConflict": conflict["willConflict"],
+        "conflictFiles": conflict["conflictFiles"],
+        # Present only when a coordinator hub owns this branch -- carries progress +
+        # integration-gate status + a `readyToMerge` flag the UI uses to warn before a
+        # premature merge (a stacked file-decompose branch merged before its wiring
+        # task 404s the moved routes).
+        "hub": hub,
+    }
+
+
+def _scan_progress_safe(fn, *args):
+    """Calls one branch_scan_progress function. Progress is observability only: any failure is logged here and ignored, so the branch list is never changed by it."""
+    try:
+        import branch_scan_progress as bsp  # lazy, like branch_verdicts below
+        getattr(bsp, fn)(*args)
+    except Exception:  # noqa: BLE001 -- progress must never change the listing
+        logger.warning("branch scan progress %s failed (non-fatal)", fn, exc_info=True)
+
+
 def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
     """The ACTIVE project's list by default. repo_root/pipeline_dir name another registered project (branch_projects.py): it always fetches (the caller owns that
     project's timer) and leaves the active project's held-hub cache and fetch timer alone."""
@@ -2549,114 +2636,75 @@ def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=N
     if other:
         pipeline_dir = Path(pipeline_dir) if pipeline_dir else repo_root
 
-    # The fetch is the single slowest step (14-16 s measured at load 13) and moves no state a recompute depends on within a minute, so it has its own timer.
-    with _branch_cache_lock:
-        fetch_due = other or force_fetch or (time.time() - _branch_fetch_state["at"]) >= _BRANCH_FETCH_TTL_SECONDS
-    if fetch_due:
-        _run_git(["fetch", "origin", "--prune"], repo_root, timeout=fetch_timeout)
-        if not other:
-            with _branch_cache_lock:
-                _branch_fetch_state["at"] = time.time()
-    main_branch = _detect_main_branch(repo_root)
-    qdir = (pipeline_dir / "queue") if pipeline_dir else None
-
-    raw = _run_git(
-        ["for-each-ref", "--format=%(refname:short)%09%(objectname)%09%(committerdate:iso-strict)%09%(subject)", "refs/remotes/origin/agent/"],
-        repo_root,
-    )
-    # The per-branch git facts below depend only on the branch head and the base head: branch_git_memo keeps them while neither moved. An unreadable base sha bypasses the memo.
+    _scan_progress_safe("begin", repo_root)
+    error = None
     try:
-        base_sha = _run_git(["rev-parse", "--verify", "--quiet", f"origin/{main_branch}"], repo_root).strip()
-    except (RuntimeError, subprocess.SubprocessError, OSError):
-        base_sha = ""
-    memo = branch_git_memo.get
-    branches = []
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        parts = line.split("\t")
-        if len(parts) != 4:
-            continue
-        full_ref, head_sha, pushed_at, subject = parts
-        branch = full_ref.removeprefix("origin/")
-        task_id = branch.removeprefix("agent/")
-
-        try:
-            ahead = memo(repo_root, base_sha, head_sha, "ahead",
-                         lambda: int(_run_git(["rev-list", "--count", f"origin/{main_branch}..{full_ref}"], repo_root).strip() or "0"))
-        except (RuntimeError, ValueError) as exc:
-            logger.warning("Skipping branch %s: failed to compute ahead-count (%s: %s)", full_ref, type(exc).__name__, exc)
-            continue
-        if ahead == 0:
-            # Already fully merged (e.g. landed by hand, or a stale ref pending prune on
-            # the remote) -- nothing for a human to act on, would just be clutter here.
-            continue
-        if memo(repo_root, base_sha, head_sha, "squashed", lambda: _branch_content_state(repo_root, main_branch, full_ref), final=lambda v: v is not None) is True:
-            # Landed by SQUASH (or an identical hand-applied change): the commits are "ahead" by ancestry but there is nothing left to merge.
-            continue
-
-        try:
-            behind = memo(repo_root, base_sha, head_sha, "behind",
-                          lambda: int(_run_git(["rev-list", "--count", f"{full_ref}..origin/{main_branch}"], repo_root).strip() or "0"))
-        except (RuntimeError, ValueError):
-            behind = None
-
-        # The real merge in a checkout runs only when it can have changed: branch_conflict_carry keeps the answer while main moves without touching the branch's files.
-        conflict = branch_conflict_carry.conflict_answer(
-            repo_root, branch, base_sha, head_sha, run_git=_run_git,
-            check=lambda: memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True))
-
-        try:
-            label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
-            candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label)
+        # The fetch is the single slowest step (14-16 s measured at load 13) and moves no state a recompute depends on within a minute, so it has its own timer.
+        with _branch_cache_lock:
+            fetch_due = other or force_fetch or (time.time() - _branch_fetch_state["at"]) >= _BRANCH_FETCH_TTL_SECONDS
+        if fetch_due:
+            _scan_progress_safe("step", repo_root, "fetching")
             try:
-                trailers = memo(repo_root, base_sha, head_sha, "trailers", lambda: branch_trailer_ids(_run_git, repo_root, main_branch, full_ref))
-            except (RuntimeError, subprocess.SubprocessError, OSError):
-                trailers = []
-            hub = get_hub_data_provider().hub_for_branch(qdir, branch, list(dict.fromkeys([task_id, *trailers])))
-        except Exception as exc:  # noqa: BLE001 -- one malformed task record must not blank the whole project's list
-            print(f"[branches] label/hub for {branch} failed (non-fatal): {type(exc).__name__}: {exc}", file=sys.stderr)
-            label = {"title": subject.strip(), "domain": None, "source": None, "matchedTaskState": None, "description": None}
-            candidate_count = 0
-            hub = None
-        branches.append({
-            "branch": branch,
-            "taskId": task_id,
-            "title": f"Triage batch: {candidate_count} candidate-doc update(s)" if candidate_count else label["title"],
-            "domain": label["domain"],
-            "source": label["source"],
-            "matchedTaskState": label["matchedTaskState"],
-            "description": label["description"],
-            "subject": subject.strip(),
-            "headSha": head_sha,
-            **({"candidateCount": candidate_count} if candidate_count else {}),
-            "pushedAt": pushed_at,
-            "ahead": ahead,
-            "behind": behind,
-            "mainBranch": main_branch,
-            "willConflict": conflict["willConflict"],
-            "conflictFiles": conflict["conflictFiles"],
-            # Present only when a coordinator hub owns this branch -- carries progress +
-            # integration-gate status + a `readyToMerge` flag the UI uses to warn before a
-            # premature merge (a stacked file-decompose branch merged before its wiring
-            # task 404s the moved routes).
-            "hub": hub,
-        })
+                _run_git(["fetch", "origin", "--prune"], repo_root, timeout=fetch_timeout)
+            except subprocess.TimeoutExpired:
+                error = f"git fetch origin --prune timed out after {fetch_timeout}s"
+                raise
+            if not other:
+                with _branch_cache_lock:
+                    _branch_fetch_state["at"] = time.time()
+        main_branch = _detect_main_branch(repo_root)
+        qdir = (pipeline_dir / "queue") if pipeline_dir else None
 
-    delta = branch_git_memo.take_delta()
-    if delta["misses"]:
-        print(f"[branches] git memo for {repo_root}: {delta['hits']} hit(s), {delta['misses']} miss(es)", file=sys.stderr)
-    branches, held = partition_held_hub_branches(branches)
-    with _branch_cache_lock:
-        if other:
-            _branch_cache.setdefault("held_other", {})[str(repo_root)] = held
-        else:
-            _branch_cache["held"] = held
-    _annotate_hub_sibling_conflicts(repo_root, branches)
-    import branch_verdicts  # lazy: keeps app.py's import block untouched
-    branch_verdicts.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
-    branches.sort(key=lambda b: b["pushedAt"])
-    return branches
+        raw = _run_git(
+            ["for-each-ref", "--format=%(refname:short)%09%(objectname)%09%(committerdate:iso-strict)%09%(subject)", "refs/remotes/origin/agent/"],
+            repo_root,
+        )
+        _scan_progress_safe("step", repo_root, "checking branches")
+        scan_lines = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) != 4:
+                continue
+            scan_lines.append(parts)
+        _scan_progress_safe("total", repo_root, len(scan_lines))
+        # The per-branch git facts below depend only on the branch head and the base head: branch_git_memo keeps them while neither moved. An unreadable base sha bypasses the memo.
+        try:
+            base_sha = _run_git(["rev-parse", "--verify", "--quiet", f"origin/{main_branch}"], repo_root).strip()
+        except (RuntimeError, subprocess.SubprocessError, OSError):
+            base_sha = ""
+        memo = branch_git_memo.get
+        branches = []
+        for full_ref, head_sha, pushed_at, subject in scan_lines:
+            started = time.time()
+            try:
+                row = _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo, full_ref, head_sha, pushed_at, subject)
+                if row is not None:
+                    branches.append(row)
+            finally:
+                _scan_progress_safe("branch_done", repo_root, full_ref, time.time() - started)
+
+        delta = branch_git_memo.take_delta()
+        if delta["misses"]:
+            print(f"[branches] git memo for {repo_root}: {delta['hits']} hit(s), {delta['misses']} miss(es)", file=sys.stderr)
+        branches, held = partition_held_hub_branches(branches)
+        with _branch_cache_lock:
+            if other:
+                _branch_cache.setdefault("held_other", {})[str(repo_root)] = held
+            else:
+                _branch_cache["held"] = held
+        _annotate_hub_sibling_conflicts(repo_root, branches)
+        import branch_verdicts  # lazy: keeps app.py's import block untouched
+        branch_verdicts.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
+        branches.sort(key=lambda b: b["pushedAt"])
+        return branches
+    except Exception as exc:
+        if error is None:
+            error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        _scan_progress_safe("end", repo_root, error)
 
 
 _parked_apply_active = False
@@ -2699,6 +2747,7 @@ def _store_branch_list(branches):
         _branch_cache["at"] = time.time()
         _branch_cache["branches"] = branches
         _branch_cache["filled"] = True   # a list was computed at least once: an invalidated cache still has a last good list to serve
+        _branch_cache["stored_at"] = _branch_cache["at"]   # survives invalidation (at is reset to 0), so a served older answer can say how old it is
         fingerprint = event_stream.digest([branches, _branch_cache.get("held"), _branch_cache.get("held_other")])
         changed = fingerprint != _branch_cache.get("digest")
         _branch_cache["digest"] = fingerprint
@@ -2718,28 +2767,32 @@ def _refresh_branch_list_in_background():
             _branch_fetch_state["refreshing"] = False
 
 
-def list_unmerged_branches(force=False, stale_ok=False):
+def list_unmerged_branches(force=False, stale_ok=False, wait=True):
     """Fresh cache -> it. force=True or no cache yet (including right after _invalidate_branch_cache) -> synchronous recompute. A STALE non-empty cache is returned
     immediately while ONE background thread refreshes it (stale-while-revalidate): the full recompute costs ~37 s under load, longer than the tab's 30 s timeout.
 
     stale_ok=True (the read-only listing endpoint, 2026-11-02): the request NEVER recomputes. An invalidated cache (a merge, discard or verdict just reset its
     timestamp) still holds its last good list, which is served at once while the one background refresh runs. Before the very first list exists there is nothing to
     serve, so that one request computes it (as before). Callers that must see their own change in the list (the verdict, merge and discard routes) keep stale_ok=False
-    and recompute."""
+    and recompute.
+
+    wait=False (the polled summary counts): like stale_ok, and before the very first list exists it returns None at once while the one background refresh computes it."""
+    stale_ok = stale_ok or not wait
     with _branch_cache_lock:
         age = time.time() - _branch_cache["at"]
         have_cache = _branch_cache["at"] > 0
         filled = bool(_branch_cache.get("filled")) or have_cache
         if not force and age < _BRANCH_CACHE_TTL_SECONDS:
             return _branch_cache["branches"]
-        if not force and (have_cache or (stale_ok and filled)):
-            stale = _branch_cache["branches"]
+        never = not wait and not filled      # nothing computed yet and the caller does not wait for it
+        if not force and (have_cache or (stale_ok and filled) or never):
+            stale = None if never else _branch_cache["branches"]
             start_refresh = not _branch_fetch_state["refreshing"]
             if start_refresh:
                 _branch_fetch_state["refreshing"] = True
         else:
-            stale, start_refresh = None, False
-    if stale is not None:
+            stale, start_refresh, never = None, False, False
+    if stale is not None or never:
         if start_refresh:
             t = threading.Thread(target=_refresh_branch_list_in_background, name="branch-list-refresh", daemon=True)
             with _branch_cache_lock:
@@ -2765,10 +2818,17 @@ def branch_list_refreshing():
         return bool(_branch_fetch_state["refreshing"]) or (time.time() - _branch_cache["at"]) >= _BRANCH_CACHE_TTL_SECONDS     # an invalidated cache (at = 0) is older than any TTL
 
 
+def held_hub_cache_age():
+    """Seconds since the served held-hub groups were last computed (0 when never)."""
+    with _branch_cache_lock:
+        stored = _branch_cache.get("stored_at") or _branch_cache["at"]
+    return max(0, int(time.time() - stored)) if stored else 0
+
+
 def list_held_hub_groups(include_other_projects=False):
     """Hubs whose built children are pushed but not listed yet (see partition_held_hub_branches). include_other_projects adds the groups the background
     refresh found in every other registered project, each tagged with its `project` ({label, repoRoot}); a project not scanned yet contributes nothing."""
-    list_unmerged_branches(force=False)
+    list_unmerged_branches(force=False, stale_ok=True)      # an older answer is served at once while ONE background refresh runs; only a never-computed cache waits
     with _branch_cache_lock:
         groups = list(_branch_cache.get("held") or [])
         others = dict(_branch_cache.get("held_other") or {})
@@ -3621,6 +3681,7 @@ from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
 from routes.failures import failures_bp  # noqa: E402
 from routes.concerns import concerns_bp  # noqa: E402
+from routes.ceo_rules import ceo_rules_bp  # noqa: E402
 from routes.schedule import schedule_bp; from routes.nav_usage import nav_usage_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
 from routes.stranded_sources import stranded_sources_bp  # noqa: E402
@@ -3653,13 +3714,14 @@ app.register_blueprint(plugin_proxy_bp)
 app.register_blueprint(unlaunched_workers_bp)
 app.register_blueprint(failures_bp)
 app.register_blueprint(concerns_bp)
+app.register_blueprint(ceo_rules_bp)
 app.register_blueprint(schedule_bp); app.register_blueprint(nav_usage_bp)
 app.register_blueprint(lane_idle_bp)
 app.register_blueprint(stranded_sources_bp)
 app.register_blueprint(project_bp)
 app.register_blueprint(task_anywhere_1_more_bp)
 app.register_blueprint(task_anywhere_other_pipelines_bp)
-app.register_blueprint(pipeline_1_more_bp)
+app.register_blueprint(pipeline_1_more_bp); from routes.merge_batch import merge_batch_bp; app.register_blueprint(merge_batch_bp)  # noqa: E402
 app.register_blueprint(branch_verdicts_bp)
 app.register_blueprint(plugins_bp)
 app.register_blueprint(new_task_bp)
@@ -3789,5 +3851,9 @@ if __name__ == "__main__":
     threading.Thread(target=_chat_reservation_watchdog, daemon=True).start()
     from routes.internal_chat import start_internal_chat_reservation_watchdog
     start_internal_chat_reservation_watchdog()
+
+    # Hold the stat reloader's restart until in-flight requests have been sent (reload_hold.py).
+    from reload_hold import install_gate
+    install_gate()
 
     app.run(host=host, port=port, debug=False, use_reloader=True, threaded=True, ssl_context=ssl_context)

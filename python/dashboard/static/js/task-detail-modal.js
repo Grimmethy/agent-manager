@@ -3,7 +3,15 @@
 
 // The needs-clarification reasons treated as a design decision: aliased from the global DESIGN_DECISION_REASONS in nc-reasons.js (which must load before this script). Aliased to NC_DESIGN_DECISION_REASONS so the
 // existing callers below (renderClarificationPicker) keep working without a rename pass.
-var NC_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
+// Guarded: if nc-reasons.js did not load first, log it and fall back to an empty list instead of throwing a
+// ReferenceError at parse time that would take the whole task detail modal down.
+var NC_DESIGN_DECISION_REASONS;
+if (typeof DESIGN_DECISION_REASONS !== 'undefined') {
+  NC_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
+} else {
+  console.error('task-detail-modal.js: DESIGN_DECISION_REASONS is not defined -- nc-reasons.js must load before task-detail-modal.js. Design-decision reasons will not be recognised until it does.');
+  NC_DESIGN_DECISION_REASONS = [];
+}
 
 function trajectoryLinkHtml(taskId) {
   return `<a href="/trajectory/${encodeURIComponent(taskId)}" target="_blank" rel="noopener" title="Agent-run trajectories: every recorded tool-loop run of this task as a timeline">trajectories</a>`;
@@ -534,12 +542,18 @@ async function wireTaskCriticalControl(task) {
       showError('');
       try {
         const res = state.action === 'clear'
-          ? await fetch('/api/critical/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: task.id }) })
+          ? await fetch('/api/critical/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: task.id, by: 'operator-ui' }) })
           : await fetch('/api/critical', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'task', id: task.id, by: 'operator-ui' }) });
         const data = await res.json().catch(() => ({}));
         if (res.status === 409) { showError(data.error || 'Refused: another task or feature is critical.'); draw(data.current || critical); return; }
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        showToast(state.action === 'clear' ? 'Critical cleared' : 'Critical set: every lane that is on takes this task first', 'info');
+        let message = 'Critical cleared';
+        if (state.action !== 'clear') {
+          // read the list again so the line names the number this task got (1 = oldest)
+          const listed = await fetch('/api/critical').then((r) => r.json()).catch(() => ({}));
+          message = criticalSetMessage(listed.items, task.id);
+        }
+        showToast(message, 'info');
         draw(state.action === 'clear' ? null : (data.state || null));
       } catch (e) {
         showError('Could not change the critical state: ' + e.message);
@@ -553,7 +567,11 @@ async function wireTaskCriticalControl(task) {
     if (!res.ok || data.ok !== true) throw new Error(data.error || `HTTP ${res.status}`);
     if (document.getElementById('task-critical') === btn) draw(data.critical || null);   // the modal may have been redrawn meanwhile
   } catch (e) {
+    // The slot is unknown, so offer Set (the server still refuses with 409 if something else holds it). draw(null) re-enables the button and wires its click;
+    // it overwrites btn.title, so the tooltip is set again after it, and the reason is also shown as visible text under the buttons.
+    draw(null);
     btn.title = 'The critical slot could not be read: ' + e.message;
+    showError('Could not read the critical slot: ' + e.message);
   }
 }
 

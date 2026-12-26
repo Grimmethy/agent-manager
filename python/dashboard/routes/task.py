@@ -26,6 +26,15 @@ REQUEUE_CORRECTION_BY = "operator terminal"
 _REQUEUE_FEEDBACK_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
+def _caller_name(body):
+    # Who asked for this change: the body's optional "caller" key (a person, session, overseer, hub worker or carry).
+    # A missing, empty or non-string value is stored as "unknown"; the request is never refused over it (P-4).
+    raw = body.get("caller") if isinstance(body, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "unknown"
+
+
 def _clean_requeue_feedback(raw):
     # Strip C0 control characters and DEL, trim, cap the length. None when nothing usable remains.
     cleaned = _REQUEUE_FEEDBACK_CONTROL_RE.sub("", raw).strip()
@@ -37,7 +46,8 @@ def _is_apply_only_failure(task):
     
     A carried task whose apply failed keeps its rawDiff across requeue only when:
     - The failure was at apply stage (blockedStage == 'apply')
-    - The record carried a reviewed diff (localVerdict == 'approved' with 2+ votes)
+    - The record carried a reviewed diff (localVerdict 'approved' with 2+ votes, or the review's
+      'Confident majority APPROVE ...' text with 2+ votes whose verdict is APPROVE)
     - The task has a rawDiff field
     
     Otherwise the rawDiff was cleared and the task went to pending/drafting, losing
@@ -47,13 +57,19 @@ def _is_apply_only_failure(task):
         return False
     if task.get('blockedStage') != 'apply':
         return False
-    # Check if this is an approved record (localVerdict 'approved' with 2+ real votes)
-    if task.get('localVerdict') != 'approved':
-        return False
     local_votes = task.get('localVotes', [])
-    if not isinstance(local_votes, list) or len(local_votes) < 2:
+    if not isinstance(local_votes, list):
         return False
-    return True
+    verdict = task.get('localVerdict')
+    # Legacy exact shape: localVerdict 'approved' with two or more votes.
+    if verdict == 'approved':
+        return len(local_votes) >= 2
+    # The shape the review really writes: 'Confident majority APPROVE (votes: N/M real) ...'
+    # with at least two votes whose verdict is APPROVE. Any other verdict text is not approved.
+    if not isinstance(verdict, str) or not verdict.startswith('Confident majority APPROVE'):
+        return False
+    approve_votes = [v for v in local_votes if isinstance(v, dict) and v.get('verdict') == 'APPROVE']
+    return len(approve_votes) >= 2
 
 
 def _registered_project_entry(value, registry):
@@ -1211,6 +1227,7 @@ def api_task_requeue(state, task_id):
         "stage": "requeued",
         "at": now_iso,
         "note": f"manually requeued from {state}/",
+        "caller": _caller_name(_requeue_body),
         # The exact fields a fresh rebuild used to drop silently -- carried into the log
         # entry itself so they're never lost even though the rebuilt task below won't
         # carry them forward as live working state.
@@ -1253,6 +1270,9 @@ def api_task_requeue(state, task_id):
         fresh["premiumSetBy"] = data["premiumSetBy"]
     if "premiumSetAt" in data:
         fresh["premiumSetAt"] = data["premiumSetAt"]
+    # Feature Forge link (FF-1/1e): without it a requeued task loses its feature and ranks as unranked.
+    if "featureSlug" in data:
+        fresh["featureSlug"] = data["featureSlug"]
     # Acceptance-criteria replacement record (acceptance_override.py): top-level, never in promptContext,
     # so the old list is kept on the record without reaching the reviewer or the planner.
     if "acceptanceCriteriaReplaced" in data:
@@ -1438,6 +1458,7 @@ def api_task_answer_clarification(task_id):
         })
     data.setdefault("history", []).append({
         "stage": "needs-clarification-resolved", "at": datetime.now(timezone.utc).isoformat(),
+        "caller": _caller_name(body),
         "detail": "Answered directly from the dashboard's multiple-choice/Other picker -- requeued to adhoc/ for a fresh draft pass.",
     })
 

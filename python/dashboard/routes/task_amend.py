@@ -65,7 +65,7 @@ def _files_line(files):
     return "Files: " + ", ".join(files)
 
 
-def _apply_amendment(record, raw_text, files, reason, from_state=None):
+def _apply_amendment(record, raw_text, files, reason, from_state=None, acceptance=None):
     pc = record.setdefault("promptContext", {})
     text = pc.get("rawText", "")
     if raw_text:
@@ -79,9 +79,11 @@ def _apply_amendment(record, raw_text, files, reason, from_state=None):
     record.pop("priorRejectionFeedback", None)
     record["localRejectCount"] = 0
     history = record.setdefault("history", [])
-    event = {"stage": "amended", "reason": reason, "files": files or None}
+    event = {"stage": "amended", "at": datetime.now(timezone.utc).isoformat(), "reason": reason, "files": files or None}
     if from_state:
         event["from"] = from_state
+    if acceptance:
+        event["acceptance"] = acceptance
     history.append(event)
     return record
 
@@ -309,6 +311,21 @@ def api_task_amend(state, task_id):
         return jsonify({"ok": False, "error": f"no task '{task_id}' in {state}"}), 404
     original = record_file.read_bytes()
     record = json.loads(original.decode("utf-8"))
+    # A stored acceptance list is kept by a text-only amend and replaced by one that carries acceptanceCriteria.
+    stored_list = (record.get("promptContext") or {}).get("acceptanceCriteria")
+    had_stored_list = isinstance(stored_list, list) and len(stored_list) > 0
+    acceptance_note = None
+    if had_stored_list:
+        if "acceptanceCriteria" in body:
+            acceptance_note = "acceptance list replaced"
+        elif raw_text:
+            acceptance_note = "acceptance list kept"
+    kept_fields = {}
+    if acceptance_note == "acceptance list kept":
+        kept_fields = {
+            "acceptanceKept": stored_list,
+            "acceptanceKeptNote": "This acceptance list was kept as it was; it still decides what review and planning check. Send acceptanceCriteria to replace it.",
+        }
     if state in UNCLAIMED_STATES and record.get("claimedBy"):
         return jsonify({"ok": False, "error": f"task '{task_id}' is claimed by {record['claimedBy']}; amend only applies to unclaimed tasks"}), 400
     # A node holding the task is drafting it: an amend written now would be overwritten when that draft comes back.
@@ -330,7 +347,7 @@ def api_task_amend(state, task_id):
         )
         if status != 200:
             return jsonify({"ok": False, "error": msg}), status
-    _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state)
+    _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state, acceptance=acceptance_note)
     if blocks_ids is not None:
         old_blocks = record.get("blocks") or []
         record["blocks"] = blocks_ids
@@ -353,7 +370,9 @@ def api_task_amend(state, task_id):
     # An unclaimed pending/adhoc task is already where a requeue would put it (the requeue view refuses it with 409
     # "already has a task in <state>/" after the text was written, so a caller read the 409 as a failed amend, friction 2503).
     if state in UNCLAIMED_STATES:
-        return jsonify({"ok": True, "id": task_id, "amended": True, "state": state}), 200
+        payload = {"ok": True, "id": task_id, "amended": True, "state": state}
+        payload.update(kept_fields)
+        return jsonify(payload), 200
 
     # Delegate the requeue to the existing view (same request context; it honors ?project= like this route).
     # A requeue that is refused must leave the record as it was: put the original bytes back, then answer with the refusal.
@@ -365,6 +384,11 @@ def api_task_amend(state, task_id):
         raise
     if response.status_code >= 400:
         _restore_record(record_file, amended, original)
+    elif kept_fields:
+        data = response.get_json(silent=True)
+        if isinstance(data, dict):
+            data.update(kept_fields)
+            response = make_response(jsonify(data), response.status_code)
     return response
 
 
