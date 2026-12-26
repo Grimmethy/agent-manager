@@ -196,5 +196,6 @@ module.exports = { start, reasonOf, newestStall, STAGES };
 
 if (require.main === module) {
   const s = start({});
+  require('./exit-on-new-code.js').exitOnNewCode({ name: 'stall-announcer' });
   console.error(`stall-announcer: watching ${s.folders.length} folder(s)`);
 }
