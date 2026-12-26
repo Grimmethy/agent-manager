@@ -60,3 +60,37 @@ test('output buffer rejects an unknown tag', () => {
   const buf = createOutputBuffer();
   assert.throws(() => buf.record('planner', 'x'), /unknown tag 'planner'/);
 });
+
+test('output buffer clear() empties every tag and later records are the only entries', () => {
+  const buf = createOutputBuffer();
+  buf.record('worker', 'w1');
+  buf.record('reviewer', 'r1');
+  buf.clear();
+  assert.deepEqual(buf.entries(), []);
+  assert.deepEqual(buf.byTag('worker'), []);
+  buf.record('worker', 'w2');
+  assert.deepEqual(buf.entries(), [{ tag: 'worker', entry: 'w2' }]);
+});
+
+test('output buffer entries() returns a copy, not the internal array', () => {
+  const buf = createOutputBuffer();
+  buf.record('worker', 'w1');
+  buf.entries().push({ tag: 'worker', entry: 'injected' });
+  assert.equal(buf.entries().length, 1);
+  assert.deepEqual(buf.byTag('worker'), ['w1']);
+});
+
+test('output buffer byTag() returns only that tag and [] when none were recorded', () => {
+  const buf = createOutputBuffer();
+  buf.record('worker', 'w1');
+  assert.deepEqual(buf.byTag('reviewer'), []);
+  assert.deepEqual(buf.byTag('worker'), ['w1']);
+});
+
+test('each stubHost() gets its own output buffer', () => {
+  const a = stubHost();
+  const b = stubHost();
+  a.output.record('worker', 'only in a');
+  assert.equal(a.output.entries().length, 1);
+  assert.deepEqual(b.output.entries(), []);
+});
