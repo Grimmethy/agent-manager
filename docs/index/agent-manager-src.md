@@ -300,7 +300,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## concern
 
 - `src/concern-handler.js`
-- `src/concern-handler.test.js` -- Tests that verify the CEO concern handler: its script-handler registration, how it builds its prompt from the skill's goals and owner sections, how it parses and applies the model's decision, and how it rejects unusable answers.
+- `src/concern-handler.test.js`
 - `src/concern-roles.json` -- A JSON array of 16 concern-role objects, each with an id, a label, and most with a hex colour, where "conversational" is marked chatsOnly.
 - `src/concern.js` -- Defines CEO concern records, queue items to split or hand to a role; this file alone writes their state.
 - `src/concern.test.js` -- This file is a Node.js test suite that checks a concern-filing module's behavior, including filing, handing off, refiling, noting, asking, and breaking concerns into pieces, but the text is cut off mid-test.
@@ -309,6 +309,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/config.js` -- This file is a JavaScript configuration module that resolves environment-variable settings and graph and coverage file paths for a consumer repository.
 - `src/config.test.js` -- Unit tests for config.js's graph and community-coverage path resolution, verifying that resolveGraphPath and resolveCommunityCoveragePath prefer the dashboard's cache locations and fall back correctly.
+
+## configuration
+
+- `src/configuration-failure.js`
+- `src/configuration-failure.test.js`
 
 ## conflict
 
@@ -598,6 +603,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/fact-check-gate-audit.test.js` -- Tests for the fact-check gate audit sweep, checking that it correctly classifies whether fact-check hard-blocks were later proven false positives by their eventual task outcomes.
 - `src/fact-checker-citation-gate.test.js` -- Unit tests for the citation gate in fact-checker.js, verifying that cited file paths and line numbers match the harness-search file checklist.
 - `src/fact-checker-outside-repo.test.js` -- This file contains three Node.js tests for a fact-checker that check whether draft text flags missing files, covering an existing outside-repo file, a non-existent outside-repo file, and a non-existent repo-relative file.
+- `src/fact-checker-split-create.test.js`
 - `src/fact-checker.js`
 - `src/fact-checker.later-list.test.js`
 - `src/fact-checker.new-identifier.test.js`
@@ -765,9 +771,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## heartbeat
 
 - `src/heartbeat-loop.test.js` -- It's a test file that checks the watchdog heartbeat loop keeps writing beats during slow sweeps, stops when the watchdog exits, and is started before the main loop in queue-watcher.sh.
-- `src/heartbeat-pass-contract.test.js` -- This test file checks that every pass label used by call sites to 'maybeLocked'/'maybeLockedOn' is on the heartbeat's approved 'currentPass' allowlist, which is also mirrored in the shell script's case list.
+- `src/heartbeat-pass-contract.test.js`
 - `src/heartbeat-thresholds.js` -- Shared module that defines the heartbeat staleness and worker zombie-process timeout thresholds, so other scripts use one source of truth.
-- `src/heartbeat.js` -- Writes the per-instance heartbeat JSON file (status, queued/working pass, liveness timestamps) for a worker lane, a JS port of the bash version.
+- `src/heartbeat.js`
 - `src/heartbeat.test.js` -- Unit tests for heartbeat.js verifying that writeHeartbeatFile writes the correct status, pid, and timestamps, and preserves or carries forward fields like stateSince, startedAt, and daemonPid.
 
 ## hit
@@ -1095,6 +1101,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/node-code-apply.test.js` -- Unit tests for 'src/node-code-apply.js', covering each branch with fake dependencies plus one end-to-end run against real temp repositories.
 - `src/node-code-drain-no-pipeline.js` -- Returns true only when the machine has a real node ID and AGENT_MANAGER_CODE_RESTART_PIPELINE is exactly 'off', so the drain skips only the launch.sh step.
 - `src/node-code-drain.js`
+- `src/node-code-drain.lanes.test.js`
 - `src/node-code-drain.test.js`
 - `src/node-code-drift.js` -- Compares each node's code version against wok's master sha to report whether it is current, behind, or unknown, and gates nodes that lag too far.
 - `src/node-code-drift.test.js` -- Its unit tests for 'codeDrift', which reports how far each node's code SHA trails the master SHA, covering the current, behind, and unknown states and input validation.
@@ -1330,7 +1337,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/pipeline-health-audit-sweep.js` -- Runs the pipeline health audit directly from the queue watchdog tick, so it executes regardless of task backlog priority.
 - `src/pipeline-health-audit-sweep.test.js` -- Unit and wiring tests for the pipeline health audit sweep, which checks injected or default next/write behavior, core-scope skipping, and error handling.
 - `src/pipeline-health-audit.js`
-- `src/pipeline-health-audit.test.js` -- It contains Node.js unit tests for pipeline health checks including due scheduling, completion counting, daemon validation, and anomaly detection.
+- `src/pipeline-health-audit.test.js`
 - `src/pipeline-history.js` -- Writes and reads a unified NDJSON pipeline history log that replaces four separate audit-logging helpers, with best-effort writes and filtered reads.
 - `src/pipeline-history.test.js` -- Unit tests for pipeline-history.js, checking that the unified pipeline history log writes, reads, and filters events by type, taskId, and timestamp correctly.
 - `src/pipeline-self-audit-inconclusive.test.js` -- Tests that verify the audit text builder labels all-inconclusive gate clusters neutrally, omitting the "OWN code" conclusion, while keeping it for mixed and genuine clusters.
@@ -1472,8 +1479,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/question-handler.js`
 - `src/question-handler.small-steps.test.js`
 - `src/question-handler.test.js`
-- `src/question-notify.js` -- Node.js module that delivers a recorded answer to a chat via a POST to the chat plugin's answer endpoint, finding the plugin's URL from an environment variable or a plugins.json file.
-- `src/question-notify.test.js` -- The file has tests checking answers are marked pending, sent once, retried after failure, and skipped for closed chats.
+- `src/question-notify.js`
+- `src/question-notify.test.js`
 - `src/question-trust.js` -- A Node.js module that tracks per-kind trust counts for question checks, stored in a JSON file, where a kind becomes trusted after a threshold of consecutive clean checks and any correction resets only that kind's count.
 - `src/question-trust.test.js` -- Node.js test file that uses the built-in test runner to check the isTrusted and recordCheck functions, which track clean checks per kind against a configurable threshold, with each test using a temporary trust file.
 - `src/question-usage.test.js`
@@ -1879,6 +1886,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/stall-rule-facts.test.js`
 - `src/stall-rules.js`
 - `src/stall-rules.test.js`
+- `src/stall-step-misses.js`
+- `src/stall-step-misses.test.js`
 - `src/stall-steps.js`
 - `src/stall-steps.test.js`
 

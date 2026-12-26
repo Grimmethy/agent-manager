@@ -50,6 +50,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/routes/test_task.py`
 - `python/dashboard/routes/test_task_anywhere_depends_on.py`
 - `python/dashboard/routes/test_task_anywhere_link_replaced_by.py`
+- `python/dashboard/routes/test_task_requeue_redo_split.py`
 - `python/dashboard/routes/test_unlaunched_workers.py` -- Contains unittest tests for the GET /api/workers/unlaunched route, mocking subprocess.run for success, nonzero exit, and unparseable output cases.
 - `python/dashboard/routes/test_verdict_supersede.py` -- A Python unittest module for dashboard route tests checks that a merge verdict posted through the verdict endpoint is refused with a 409 when it would silently replace a standing needs-work or hold verdict on the same commit, unless a replaces_time and supersede_reason are supplied.
 - `python/dashboard/routes/test_work_queue_timeout.py`
