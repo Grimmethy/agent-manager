@@ -56,6 +56,27 @@ test('rotate makes a new token; the token never appears in nodes.json', () => {
   assert.ok(!fs.readFileSync(path.join(dir, 'nodes.json'), 'utf8').includes(b.token));
 });
 
+test('a corrupt nodes.json makes registerNode throw and leaves the file bytes unchanged', () => {
+  const { env, dir } = setup();
+  const file = path.join(dir, 'nodes.json');
+  fs.writeFileSync(file, '{');
+  assert.throws(() => registerNode(spec(), env), (e) => e.message.includes(file));
+  assert.equal(fs.readFileSync(file, 'utf8'), '{');
+  assert.equal(fs.existsSync(path.join(dir, 'nodes-tokens.json')), false);
+});
+
+test('a corrupt nodes-tokens.json makes registerNode throw, leaves both files unchanged, and the error holds no token', () => {
+  const { env, dir } = setup();
+  const { token } = registerNode(spec(), env);
+  const tokensFile = path.join(dir, 'nodes-tokens.json');
+  fs.writeFileSync(tokensFile, `{"grimm": "${token}"`);
+  const tokensBefore = fs.readFileSync(tokensFile, 'utf8');
+  const nodesBefore = fs.readFileSync(path.join(dir, 'nodes.json'), 'utf8');
+  assert.throws(() => registerNode(spec({ id: 'wok' }), env), (e) => e.message.includes(tokensFile) && !e.message.includes(token));
+  assert.equal(fs.readFileSync(tokensFile, 'utf8'), tokensBefore);
+  assert.equal(fs.readFileSync(path.join(dir, 'nodes.json'), 'utf8'), nodesBefore);
+});
+
 test('the token file is private to the owner (mode 600)', () => {
   const { env, dir } = setup();
   registerNode(spec(), env);
