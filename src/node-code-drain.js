@@ -5,6 +5,10 @@
 // ready once every lane heartbeat is idle or disabled and no drafting folder holds a task. It never kills a lane, never
 // restarts anything, and never touches a pause owned by someone else. There is no timer: the heartbeat is the trigger and
 // the wait is bounded by AGENT_MANAGER_CODE_DRAIN_MAX_MIN (default 30) measured from the record's since.
+//
+// Lane-based drain (2026-12-24): the pause marker carries a `lanes` list of lanes still being held. Each heartbeat the
+// drain checks which of those lanes are idle and have no draft; idle lanes are restarted and leave the list. The node
+// is held only until every lane has been restarted; a lane that is still building is not interrupted.
 
 const fs = require('fs');
 const path = require('path');
@@ -133,7 +137,28 @@ function blockingText(laneList, draftBusy) {
   return parts.length ? `Still blocking: ${parts.join('; ')}.` : 'Nothing was blocking at the last check.';
 }
 
-function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = workerSwitch, lanes, drafts, notify = defaultNotify, procReader } = {}) {
+// The unit a lane's worker runs under: am-node-worker-<lane without the worker- prefix>.service.
+function laneUnit(laneId) {
+  return `am-node-worker-${String(laneId).replace(/^worker-/, '')}.service`;
+}
+
+// Is this lane's drafting folder holding a task? An injected drafts() answers for every lane. A missing folder is empty; any other read error counts as busy.
+function laneDraftBusy(pipelineDir, laneId, drafts) {
+  if (drafts) return drafts();
+  try {
+    return fs.readdirSync(path.join(pipelineDir, 'queue', 'drafting', laneId)).some((name) => !name.startsWith('.'));
+  } catch (e) {
+    return e.code !== 'ENOENT';
+  }
+}
+
+// The lanes switched on in src/lanes.js (injectable as laneIds()).
+function switchedOnLaneIds(env, laneIds) {
+  if (laneIds) return laneIds();
+  return require('./lanes.js').getLanes(env).map((lane) => lane.id);
+}
+
+function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = workerSwitch, lanes, laneIds, drafts, notify = defaultNotify, procReader, run = defaultRun } = {}) {
   if (!pipelineDir) return 'none';
   const file = path.join(pipelineDir, 'instances', PENDING_FILE);
   const record = readRecord(file);
@@ -170,12 +195,49 @@ function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = wo
     return 'blocked';
   }
 
-  pauses.setPause('node', { source: OWN_SOURCE, reason: `code-restart pending for ${sha8}`, ttlMin: DRAIN_PAUSE_TTL_MIN }, env, nowMs);
-
-  const laneList = normalizeLanes(lanes ? lanes() : readLanes(pipelineDir, procReader));
-  const draftBusy = drafts ? drafts() : draftingHasTask(pipelineDir);
-  const allIdle = laneList.every((lane) => lane.status === 'idle' || lane.status === 'disabled');
-  return allIdle && !draftBusy ? 'ready' : 'waiting';
+  const ids = switchedOnLaneIds(env, laneIds);
+  const statusList = normalizeLanes(lanes ? lanes() : readLanes(pipelineDir, procReader));
+  const statusOf = new Map(statusList.map((lane) => [lane.laneId, lane.status]));
+  // record.lanesLeft is the list the marker still holds; null on the first step, before this drain has written one.
+  const previous = Array.isArray(record.lanesLeft) ? record.lanesLeft : null;
+  const held = previous || [];
+  const seen = Array.isArray(record.lanesSeen) ? record.lanesSeen : [];
+  const laneFree = (id) => {
+    const status = statusOf.get(id);
+    return (status === 'idle' || status === 'disabled') && !laneDraftBusy(pipelineDir, id, drafts);
+  };
+  // A lane held at the previous heartbeat, idle and with no draft, is restarted now. A lane seen for the first time now waits one heartbeat.
+  const restarted = held.filter(laneFree);
+  const firstSeen = ids.filter((id) => !held.includes(id) && !seen.includes(id));
+  const units = [];
+  if (previous === null) {
+    for (const unit of restartUnits(env)) units.push(unit);
+  }
+  for (const id of restarted) {
+    const unit = laneUnit(id);
+    if (!units.includes(unit)) units.push(unit);
+  }
+  for (const unit of units) {
+    try {
+      run('systemctl', ['--user', 'restart', unit]);
+    } catch (e) {
+      const lane = restarted.find((id) => laneUnit(id) === unit);
+      if (lane) {
+        send(`code-restart-failed:${sha8}:${lane}`, 'Node code restart failed', `The restart of lane ${lane} for ${sha8} failed (${e.message}). Its build was not stopped and the other lanes go on.`);
+      }
+    }
+  }
+  // A lane whose restart failed leaves the list too: it may claim again, and the notice above is the operator's route.
+  const left = [...held.filter((id) => !restarted.includes(id)), ...firstSeen];
+  const lanesSeen = [...new Set([...seen, ...ids, ...restarted])];
+  const done = left.length === 0;
+  writeRecord(file, { ...record, lanesLeft: left, lanesSeen, ...(done ? { restartAttempted: true, restartAt: new Date(nowMs).toISOString() } : {}) });
+  if (done) {
+    if (current && current.source === OWN_SOURCE) pauses.clearPause('node', env);
+    return 'ready';
+  }
+  pauses.setPause('node', { source: OWN_SOURCE, reason: `code-restart pending for ${sha8}`, ttlMin: DRAIN_PAUSE_TTL_MIN, lanes: left }, env, nowMs);
+  return 'waiting';
 }
 
 const DEFAULT_RESTART_UNITS = ['am-node-pull.service'];
