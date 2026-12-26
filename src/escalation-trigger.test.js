@@ -48,11 +48,11 @@ test('state and file-change notices reach task-state-change listeners synchronou
   trigger.dispose();
 });
 
-test('retry emits at most retryLimit times, one timer pending at a time, then onFailure once', () => {
+test('onFailure runs only when requestRetry is asked for a task whose retries are all used, and that call returns false; never before a retry result exists', () => {
   const clock = fakeClock();
   const failures = [];
   const trigger = createEscalationTrigger({
-    retryLimit: 3,
+    retryLimit: 2,
     retryDelayMs: 100,
     now: clock.now,
     timers: clock.timers,
@@ -62,25 +62,28 @@ test('retry emits at most retryLimit times, one timer pending at a time, then on
   trigger.on('retry', (e) => retries.push(e));
 
   assert.equal(trigger.requestRetry('T1'), true);
-  assert.equal(trigger.requestRetry('T1'), false);
+  assert.equal(trigger.requestRetry('T1'), false, 'one timer pending at a time');
   assert.equal(clock.pending(), 1);
   clock.advance(99);
   assert.deepEqual(retries, []);
+  assert.deepEqual(failures, [], 'no onFailure before a retry result exists');
   clock.advance(1);
   assert.deepEqual(retries, [{ taskId: 'T1', attempt: 1 }]);
-  assert.equal(clock.pending(), 0);
+  assert.deepEqual(failures, [], 'a retry firing does not trigger onFailure');
 
   assert.equal(trigger.requestRetry('T1'), true);
   clock.advance(100);
-  assert.equal(trigger.requestRetry('T1'), true);
-  clock.advance(100);
-  assert.deepEqual(retries.map((r) => r.attempt), [1, 2, 3]);
-  assert.deepEqual(failures, [['T1', 3]]);
+  assert.deepEqual(retries.map((r) => r.attempt), [1, 2]);
+  assert.deepEqual(failures, [], 'the last retry firing does not trigger onFailure');
+
+  assert.equal(trigger.requestRetry('T1'), false, 'all retries used: the call returns false');
+  assert.deepEqual(failures, [['T1', 2]]);
   assert.equal(trigger.requestRetry('T1'), false);
+  assert.equal(trigger.requestRetry('T1'), false);
+  assert.deepEqual(failures, [['T1', 2]], 'onFailure runs once per task however often it is asked');
   assert.equal(clock.pending(), 0);
   clock.advance(10000);
-  assert.equal(retries.length, 3);
-  assert.deepEqual(failures, [['T1', 3]]);
+  assert.equal(retries.length, 2);
   trigger.dispose();
 });
 

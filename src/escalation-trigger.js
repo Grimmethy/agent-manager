@@ -14,15 +14,15 @@
 // Methods:
 //   notifyTaskStateChange(taskId, from, to)  emit a state transition
 //   notifyFileChange(path)                   emit a file-change notice (this module does no file I/O)
-//   requestRetry(taskId)                     arm one retry timer for the task unless one is pending or the limit is reached -> boolean
+//   requestRetry(taskId)                     arm one retry timer for the task unless one is pending -> boolean. When all retries are used it returns false and runs onFailure once for the task (never from a retry event).
 //   scheduleDeadline(taskId, atMs)           arm a deadline for the task, replacing an earlier one -> boolean
 //   cancelDeadline(taskId)                   cancel the task's deadline -> boolean
 //   dispose()                                clear every pending timer and listener; safe to call twice
 //
 // Options (checked when the trigger is created; bad values throw):
-//   retryLimit     positive integer: retries allowed per task. When the limit is reached, onFailure(taskId, attempts) runs once.
+//   retryLimit     positive integer: retries allowed per task.
 //   retryDelayMs   non-negative finite number: delay before each retry timer fires.
-//   onFailure      optional function(taskId, attempts).
+//   onFailure      optional function(taskId, retryLimit). Runs once per task, when requestRetry is asked for a task whose retries are all used.
 //   now            optional clock, default Date.now.
 //   timers         optional { setTimeout, clearTimeout }, default the global ones.
 //
@@ -45,6 +45,7 @@ function createEscalationTrigger(options = {}) {
   const attempts = new Map(); // taskId -> retries fired so far
   const pendingRetries = new Map(); // taskId -> timer handle
   const deadlines = new Map(); // taskId -> timer handle
+  const failedTasks = new Set(); // tasks whose onFailure already ran
   let disposed = false;
 
   function notifyTaskStateChange(taskId, from, to) {
@@ -57,14 +58,20 @@ function createEscalationTrigger(options = {}) {
 
   function requestRetry(taskId) {
     if (disposed) return false;
-    if ((attempts.get(taskId) || 0) >= retryLimit) return false;
     if (pendingRetries.has(taskId)) return false;
+    if ((attempts.get(taskId) || 0) >= retryLimit) {
+      // All retries are used: onFailure runs once for the task, however often it is asked again.
+      if (!failedTasks.has(taskId)) {
+        failedTasks.add(taskId);
+        onFailure(taskId, retryLimit);
+      }
+      return false;
+    }
     const handle = timers.setTimeout(() => {
       pendingRetries.delete(taskId);
       const attempt = (attempts.get(taskId) || 0) + 1;
       attempts.set(taskId, attempt);
       emitter.emit('retry', { taskId, attempt });
-      if (attempt === retryLimit) onFailure(taskId, attempt);
     }, retryDelayMs);
     pendingRetries.set(taskId, handle);
     return true;
@@ -99,6 +106,7 @@ function createEscalationTrigger(options = {}) {
     pendingRetries.clear();
     deadlines.clear();
     attempts.clear();
+    failedTasks.clear();
     emitter.removeAllListeners();
   }
 
