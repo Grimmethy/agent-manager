@@ -453,7 +453,13 @@ async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
     if (!res || !res.ok) return refused(`claim request failed with HTTP ${res ? res.status : 'no response'}`);
     const body = await res.json();
     if (!body || body.ok !== true) return refused((body && body.reason) || 'claim response was not ok');
-    if (!body.task || body.task.id !== taskId) return refused(body.reason || `wok did not hand out task ${taskId}`);
+    if (!body.task) return refused(body.reason || `wok did not hand out task ${taskId}`);
+    if (body.task.id !== taskId) {
+      // wok lent a different task for a claim naming taskId: release only the task that came, then log and refuse.
+      await releaseLease(d, claimUrl, token, nodeId, body.task.id);
+      d.log(`wok lent ${body.task.id} for a claim naming ${taskId}; leaving it to lease expiry`);
+      return refused(body.reason || `wok did not hand out task ${taskId}`);
+    }
     claimed = true;
     const remoteUrl = String((body.repo && body.repo.remoteUrl) || '').trim();
     if (!remoteUrl) {

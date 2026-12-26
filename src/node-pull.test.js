@@ -723,6 +723,53 @@ test('an unstamped claim archives old copies just like a stamped one', async (t)
   assert.equal(written.leasedTo, NODE_ID);
 });
 
+test('pullTaskOnce mismatch: releases only the task that came, logs it, and refuses', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const posts = [];
+  const logs = [];
+  const written = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0003', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async (url, init) => {
+      posts.push({ url, body: JSON.parse(init.body) });
+      if (url === 'stub://claim') return { ok: true, status: 200, json: async () => ({ ok: true, task: { id: 'HUB0009', title: 'other' }, repo: { remoteUrl: 'https://example.invalid/r.git' } }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: (line) => logs.push(line),
+  } });
+  assert.equal(out.result, 'refused');
+  const releases = posts.filter((p) => p.url === 'stub://release');
+  assert.equal(releases.length, 1);
+  assert.deepEqual(releases[0].body, { id: 'node-a', taskId: 'HUB0009' });
+  assert.equal(posts.filter((p) => p.url === 'stub://claim').length, 1);
+  assert.ok(logs.includes('wok lent HUB0009 for a claim naming HUB0003; leaving it to lease expiry'), JSON.stringify(logs));
+  assert.equal(written.length, 0);
+});
+
+test('pullTaskOnce null task: sends no release and writes no mismatch log', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const posts = [];
+  const logs = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0004', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async (url, init) => {
+      posts.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200, json: async () => ({ ok: true, task: null }) };
+    },
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: () => true,
+    log: (line) => logs.push(line),
+  } });
+  assert.equal(out.result, 'refused');
+  assert.equal(posts.length, 1);
+  assert.equal(posts.filter((p) => p.url === 'stub://release').length, 0);
+  assert.equal(logs.filter((l) => l.includes('wok lent')).length, 0);
+});
+
 // FF-10 targeted pull: fetch and the other side effects are injected, so no test reaches a live claim URL.
 function taskEnv(t, dir) {
   const tokenDir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
