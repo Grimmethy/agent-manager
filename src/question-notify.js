@@ -53,4 +53,25 @@ async function deliver(record, { pipelineDir, env = process.env, fetch: send = f
   return { ok: false, reason: `the chat plugin answered ${response.status}` };
 }
 
-module.exports = { deliver, chatPluginUrl, HEADER, PLUGIN };
+// What was said in the chat that asked: { ok: true, turns: [{ role: 'user' | 'assistant', text }] } in time order, or { ok: false, reason }. Turns with no
+// text, still being written, failed, or markers of the page itself are left out. Never throws.
+async function readChat(chatId, { pipelineDir, env = process.env, fetch: send = fetch, timeoutMs = TIMEOUT_MS } = {}) {
+  const url = chatPluginUrl(pipelineDir, env);
+  if (!url) return { ok: false, reason: 'no chat plugin address is configured' };
+  let session;
+  try {
+    const response = await send(`${url}/api/chat/${encodeURIComponent(chatId)}`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (response.status === 404) return { ok: false, reason: 'that chat is closed or unknown' };
+    if (!response.ok) return { ok: false, reason: `the chat plugin answered ${response.status}` };
+    session = await response.json();
+  } catch (e) {
+    return { ok: false, reason: `the chat plugin did not answer: ${(e && e.message) || e}` };
+  }
+  if (!session || !Array.isArray(session.transcript)) return { ok: false, reason: 'the chat plugin answered without a transcript' };
+  const turns = session.transcript
+    .filter((t) => t && (t.role === 'user' || t.role === 'assistant') && typeof t.text === 'string' && t.text.trim() && !t.pending && !t.error && !t.marker)
+    .map((t) => ({ role: t.role, text: t.text.trim() }));
+  return { ok: true, turns };
+}
+
+module.exports = { deliver, readChat, chatPluginUrl, HEADER, PLUGIN };
