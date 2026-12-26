@@ -449,8 +449,9 @@ test('readLaneStatuses reports a lane whose process is gone as disabled, however
 
 test('readLaneStatuses never touches a live lane, even with a very old heartbeat', () => {
   withDir((dir) => {
-    writeBeat(dir, 'worker-live.json', { status: 'working', pid: process.pid, lastHeartbeat: '2020-01-01T00:00:00.000Z' });
-    assert.deepStrictEqual(readLaneStatuses(dir), ['working']);
+    writeBeat(dir, 'worker-live.json', { status: 'working', pid: 4242, lastHeartbeat: '2020-01-01T00:00:00.000Z' });
+    const proc = procTable({ 4242: { startMs: Date.parse('2019-12-31T00:00:00.000Z') } });
+    assert.deepStrictEqual(readLaneStatuses(dir, proc), ['working']);
   });
 });
 
@@ -488,6 +489,63 @@ test('isPidAlive counts a process we may not signal (EPERM) as alive and any oth
   } finally {
     process.kill = real;
   }
+});
+
+// --- lane owner check (checkLaneOwner) through an injected process table: reused pid, live lane, stuck notice ---
+const BOOT_SEC = Date.parse('2026-11-01T00:00:00.000Z') / 1000;
+
+// A fake /proc: table maps pid -> { startMs, cmd }. A pid not in the table reads as ENOENT (the process has exited).
+function procTable(table) {
+  const gone = (pid) => {
+    const e = new Error(`no /proc/${pid}`);
+    e.code = 'ENOENT';
+    return e;
+  };
+  return {
+    readStat: (pid) => {
+      if (!table[pid]) throw gone(pid);
+      return { startTicks: (table[pid].startMs / 1000 - BOOT_SEC) * 100 };
+    },
+    readCmdline: (pid) => {
+      if (!table[pid]) throw gone(pid);
+      return table[pid].cmd || '';
+    },
+    readBootTime: () => BOOT_SEC,
+  };
+}
+
+test('a lane whose pid was reused by a later process does not block the drain', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    writeBeat(dir, 'worker-reused.json', { status: 'working', pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    const proc = procTable({ 4242: { startMs: NOW - 30000 } });
+    assert.deepStrictEqual(readLaneStatuses(dir, proc), ['disabled']);
+    const f = fakes({ draft: false });
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc }), 'ready');
+  });
+});
+
+test('a live lane whose process started before its heartbeat holds the drain at waiting', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    writeBeat(dir, 'worker-live.json', { status: 'working', pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    const proc = procTable({ 4242: { startMs: NOW - 3600000 } });
+    assert.deepStrictEqual(readLaneStatuses(dir, proc), ['working']);
+    const f = fakes({ draft: false });
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc }), 'waiting');
+  });
+});
+
+test('the stuck notice names the blocking lane and its status', () => {
+  withDir((dir) => {
+    writeRecord(dir, { since: new Date(NOW - 31 * 60 * 1000).toISOString() });
+    writeBeat(dir, 'worker-stuck.json', { status: 'working', pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    const proc = procTable({ 4242: { startMs: NOW - 3600000 } });
+    const f = fakes({ draft: false });
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc }), 'stuck');
+    assert.strictEqual(f.calls.notify.length, 1);
+    assert.match(f.calls.notify[0].text, /worker-stuck: working/);
+  });
 });
 
 // --- finishDrain records restartAttemptedAt on the rollback marker through the REAL rollback module (carried): the wiring no test covered ---
