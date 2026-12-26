@@ -39,6 +39,7 @@ const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { nextHolder, holderFor, hasManagerLine } = require('./chain.js');
 const concerns = require('./concern.js');
 const notify = require('./question-notify.js');
+const manager = require('./manager-report.js');
 
 const SOURCE = 'role_question';
 const PREFIX = 'question-';
@@ -305,7 +306,23 @@ function settle(recordFile, opts = {}) {
   if (!record) return null;
   const pipelineDir = path.resolve(path.dirname(recordFile), '..', '..');
   delete record.terminalDisposition;
-  return place(pipelineDir, record, recordFile, opts);
+  const target = place(pipelineDir, record, recordFile, opts);
+  const reportDir = opts.reportDir || process.env.AGENT_MANAGER_REPORT_DIR;
+  if (reportDir && path.basename(path.dirname(target)) === 'done') {
+    try {
+      const records = [];
+      for (const dir of ['pending', 'questions', 'done']) {
+        for (const file of questionFiles(path.join(pipelineDir, 'queue', dir))) {
+          const { record: found } = readRecord(file);
+          if (found) records.push(found);
+        }
+      }
+      manager.writeManagerReport(reportDir, manager.buildManagerReport(records));
+    } catch (e) {
+      console.error(`question: the manager report was not written: ${e && e.message ? e.message : e}`);
+    }
+  }
+  return target;
 }
 
 // The question files in one queue folder. A folder that does not exist is empty; any other error is the caller's to see.
