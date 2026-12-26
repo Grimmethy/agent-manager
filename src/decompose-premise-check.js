@@ -42,7 +42,7 @@ const { extractAnchors, relocateTarget } = require('./decompose-anchor.js');
 // backtick-per-citation convention candidate-fulfillment markdown docs use.
 // bin/, test/, tests/, tools/, plugins/, web/, public/ and server/ count too (2026-12-04: a line cited in bin/post-merge-check-drain.js was
 // credited to the src/ file named before it, because bin/ paths were invisible here, and the piece was blocked as stale four times).
-const PATH_RE = /`?((?:src|python|scripts|lib|docs|bin|test|tests|tools|plugins|web|public|server)\/[\w./-]+\.\w{1,5})`?/g;
+const PATH_RE = /`?((?<![\w.-])(?:\.{1,2}\/)*(?:src|python|scripts|lib|docs|bin|test|tests|tools|plugins|web|public|server)\/[\w./-]+\.\w{1,5})`?/g;
 // Cited line refs: "line N", "~line N", or a ".ext:N" suffix (path.js:22). A bare key:digits
 // pair such as num_ctx:49152 or port:8080 is not a citation -- the colon must follow an extension.
 const LINE_REF_RE = /(?:~?\s*line\s+|\.[A-Za-z]\w{0,4}:)(\d{2,6})\b/gi;
@@ -194,7 +194,7 @@ const SUFFIX_MATCH_CAP = 200; // findByBasename defaults to 10; a common basenam
 function resolveCitedFile(repoRoot, relPath, { findFn } = {}) {
   try {
     const find = findFn || require('./fact-checker.js').findByBasename;
-    const cited = String(relPath).replace(/\\/g, '/').replace(/^\.?\//, '');
+    const cited = String(relPath).replace(/\\/g, '/').replace(/^(?:\.{1,2}\/|\/)+/, '');
     const hits = find(repoRoot, path.basename(cited), SUFFIX_MATCH_CAP) || [];
     const matches = [...new Set(hits
       .map((h) => path.relative(repoRoot, h).replace(/\\/g, '/'))
@@ -648,4 +648,4 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   };
 }
 
-module.exports = { detectStaleDecomposePremise, citedFileOnHub, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath };
+module.exports = { detectStaleDecomposePremise, citedFileOnHub, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath, feedbackFilePaths };
