@@ -19,6 +19,13 @@ function world() {
 }
 const stages = (r) => r.history.map((h) => h.stage);
 
+// A real-shaped task record in one of the queue folders of a temp pipeline dir.
+function taskRecord(pipelineDir, folder, id, extra) {
+  const dir = path.join(pipelineDir, 'queue', folder);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({ id, title: 'A task', ...extra }));
+}
+
 test('a handler question with an entry starts with that entry\'s developer and carries the entry', () => {
   const r = world().file({ entry: 'my-entry' });
   assert.strictEqual(r.question.holder, 'developer:my-entry');
@@ -68,5 +75,37 @@ test('the question worker answers for an entry\'s developer with the developer p
   await handleQuestion(r, { env: { QUESTION_ROLE_SKILLS_DIR: skills }, provider, label: 'm' });
   assert.match(prompt, /page of developer/);
   assert.match(prompt, /You are the developer:my-entry/);
+  assert.strictEqual(r.question.holder, 'dev-manager');
+});
+
+test('a task with a featureSlug stores that slug as the entry', () => {
+  const w = world();
+  taskRecord(w.pipelineDir, 'pending', 'HUB9001', { featureSlug: 'my-entry' });
+  const r = questions.fileQuestion({ fromRole: 'reviewer', title: 'Which path?', body: 'a or b' }, { ...w.opts, taskId: 'HUB9001' });
+  assert.strictEqual(r.question.entry, 'my-entry');
+  assert.strictEqual(r.question.holder, 'developer:my-entry');
+});
+
+test('a task with no feature whose piece\'s hub has the slug stores the hub slug', () => {
+  const w = world();
+  taskRecord(w.pipelineDir, 'pending', 'piece-1', { parentHub: 'HUB9002' });
+  taskRecord(w.pipelineDir, 'coordinating', 'HUB9002', { featureSlug: 'hub-entry' });
+  const r = questions.fileQuestion({ fromRole: 'reviewer', title: 'Which path?', body: 'a or b' }, { ...w.opts, taskId: 'piece-1' });
+  assert.strictEqual(r.question.entry, 'hub-entry');
+});
+
+test('a task with no feature and an unknown taskId is filed with no entry and a not-resolved line', () => {
+  const w = world();
+  const r = questions.fileQuestion({ fromRole: 'reviewer', title: 'Which path?', body: 'a or b' }, { ...w.opts, taskId: 'no-such-task' });
+  assert.ok(!('entry' in r.question));
+  assert.strictEqual(r.question.holder, 'developer');
+  assert.match(r.history.find((h) => h.stage === 'entry-not-resolved').detail, /entry: not resolved \(task not found\)/);
+});
+
+test('a stalled-task question with a resolved entry keeps the dev manager as holder', () => {
+  const w = world();
+  taskRecord(w.pipelineDir, 'pending', 'stalled-1', { featureSlug: 'my-entry' });
+  const r = questions.fileQuestion({ fromRole: 'developer', title: 'Stalled?', body: 'why' }, { ...w.opts, stalledTask: { id: 'stalled-1', project: w.pipelineDir } });
+  assert.strictEqual(r.question.entry, 'my-entry');
   assert.strictEqual(r.question.holder, 'dev-manager');
 });

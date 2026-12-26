@@ -223,7 +223,15 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry } = {}
   const pipelineDir = opts.pipelineDir || defaultPipelineDir();
   const now = new Date().toISOString();
   const from = need(fromRole, 'fromRole');
-  const asked = entry === undefined || entry === null ? '' : String(entry).trim();
+  const given = entry === undefined || entry === null ? '' : String(entry).trim();
+  // No entry given: resolve it from the task the question is about (opts.taskId), or from opts.stalledTask.
+  let resolution = null;
+  if (!given) {
+    const st = opts.stalledTask && typeof opts.stalledTask === 'object' ? opts.stalledTask : null;
+    if (opts.taskId) resolution = entryForTask(pipelineDir, opts.taskId);
+    else if (st && st.id && st.project) resolution = entryForTask(st.project, st.id);
+  }
+  const asked = resolution && resolution.entry ? resolution.entry : given;
   const slugOk = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(asked);
   const holder = holderFor(from, slugOk ? asked : '');
   if (!holder) throw new Error('question: the owner has nobody to ask');
@@ -249,6 +257,8 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry } = {}
   // A role with no line in src/chain.json falls back to the ceo silently; the gap is recorded on this same write.
   if (!hasManagerLine(from)) appendHistoryEvent(record, 'chain-gap', `no manager line for ${from}; routed to ${holder}`);
   if (slugOk) record.question.entry = asked;
+  // Filed anyway with no entry; the history says why the entry was not found.
+  if (resolution && !resolution.entry) appendHistoryEvent(record, 'entry-not-resolved', `entry: not resolved (${resolution.reason})`.slice(0, 200));
   if (asked && !slugOk) appendHistoryEvent(record, 'entry-refused', `not an entry slug: ${asked.slice(0, 80)}; the general holder has it`);
   place(pipelineDir, record, null, opts);
   return record;
@@ -401,6 +411,24 @@ function findTaskFile(pipelineDir, id) {
     if (fs.existsSync(file)) return { file, where: 'drafting' };
   }
   return null;
+}
+
+// The Feature Forge entry of a task: its own featureSlug, else its piece's hub's slug (resolveFeatureSlug). Never throws: { entry, reason }.
+// feature-rank is required here, not at the top, so loading this module never pulls it in.
+function entryForTask(pipelineDir, taskId) {
+  try {
+    const dir = pipelineDir || defaultPipelineDir();
+    const found = findTaskFile(dir, taskId);
+    if (!found) return { entry: null, reason: 'task not found' };
+    const rec = JSON.parse(fs.readFileSync(found.file, 'utf8'));
+    const { resolveFeatureSlug } = require('./feature-rank.js');
+    const slug = resolveFeatureSlug(dir, rec);
+    if (!slug) return { entry: null, reason: 'no feature' };
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) return { entry: null, reason: 'not an entry slug' };
+    return { entry: slug, reason: '' };
+  } catch (e) {
+    return { entry: null, reason: e && e.message ? e.message : String(e) };
+  }
 }
 
 // FF-46: the outcome of a stalled case, worked out when it is read from the task's own record. Nothing is stored.
