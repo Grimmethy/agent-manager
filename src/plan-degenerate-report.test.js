@@ -26,6 +26,17 @@ function writeTask(dir, name, task) {
   fs.writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(task));
 }
 
+test('taskId is the record id, and falls back to the file name when the record has no id', () => {
+  const dir = queue();
+  const attempt = { attemptNo: 1, lane: 'worker-p40', outcome: 'error', plan: { chars: 0, degenerate: 'x', attempts: 1 } };
+  writeTask(dir, 'file-name-a', { id: 'record-id-a', draftAttempts: [attempt] });
+  writeTask(dir, 'file-name-b', { draftAttempts: [attempt] });
+  const report = planDegenerateReport({ queueDirs: [dir] });
+  assert.equal(report.rows.length, 2);
+  assert.ok(report.rows.some((r) => r.taskId === 'record-id-a'), 'record id not used as taskId');
+  assert.ok(report.rows.some((r) => r.taskId === 'file-name-b'), 'file name not used as fallback taskId');
+});
+
 test('returns rows only for degenerate attempts on the asked lane, with planChars equal to plan.chars', () => {
   const dir = queue();
   writeTask(dir, 't-p40', {
