@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 import app  # noqa: E402
+from routes.task import _is_apply_only_failure  # noqa: E402
 
 
 class RequeueApplyOnlyTest(unittest.TestCase):
@@ -103,6 +104,17 @@ class RequeueApplyOnlyTest(unittest.TestCase):
         self.assertTrue(requeued_event.get("at"), "history event must carry a time")
 
 
+    def test_legacy_approved_record_with_one_vote_is_not_carried(self):
+        task_id = "adhoc-requeue-legacy-one-vote-1"
+        resp = self._requeue_with(
+            task_id,
+            "approved",
+            [{"verdict": "APPROVE"}],
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertFalse((self.pipeline_dir / "queue" / "approved" / f"{task_id}.json").exists())
+        self.assertNotIn("diffCarried", resp.get_json())
+
     def _requeue_with(self, task_id, verdict, votes):
         data = {
             "id": task_id,
@@ -161,6 +173,79 @@ class RequeueApplyOnlyTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
         self.assertFalse((self.pipeline_dir / "queue" / "approved" / f"{task_id}.json").exists())
         self.assertNotIn("diffCarried", resp.get_json())
+
+
+class ApplyOnlyFailurePredicateTest(unittest.TestCase):
+    """Direct checks of _is_apply_only_failure, one case per branch its docstring names."""
+
+    def _task(self, **overrides):
+        task = {
+            "rawDiff": "diff --git a/x b/x\n",
+            "blockedStage": "apply",
+            "localVerdict": "approved",
+            "localVotes": ["approve", "approve"],
+        }
+        task.update(overrides)
+        return task
+
+    def test_no_raw_diff_returns_false(self):
+        task = self._task()
+        del task["rawDiff"]
+        self.assertFalse(_is_apply_only_failure(task))
+
+    def test_empty_raw_diff_returns_false(self):
+        self.assertFalse(_is_apply_only_failure(self._task(rawDiff="")))
+
+    def test_blocked_stage_other_than_apply_returns_false(self):
+        self.assertFalse(_is_apply_only_failure(self._task(blockedStage="review")))
+
+    def test_missing_blocked_stage_returns_false(self):
+        task = self._task()
+        del task["blockedStage"]
+        self.assertFalse(_is_apply_only_failure(task))
+
+    def test_local_votes_not_a_list_returns_false(self):
+        self.assertFalse(_is_apply_only_failure(self._task(localVotes="approve, approve")))
+
+    def test_legacy_approved_with_one_vote_returns_false(self):
+        self.assertFalse(_is_apply_only_failure(self._task(localVotes=["approve"])))
+
+    def test_legacy_approved_with_two_votes_returns_true(self):
+        self.assertTrue(_is_apply_only_failure(self._task()))
+
+    def test_confident_approve_text_with_two_approve_votes_returns_true(self):
+        task = self._task(
+            localVerdict="Confident majority APPROVE (votes: 2/3 real)\n\nok",
+            localVotes=[{"verdict": "APPROVE"}, {"verdict": "APPROVE"}],
+        )
+        self.assertTrue(_is_apply_only_failure(task))
+
+    def test_confident_approve_text_with_one_approve_and_one_reject_returns_false(self):
+        task = self._task(
+            localVerdict="Confident majority APPROVE (votes: 1/2 real)\n\nok",
+            localVotes=[{"verdict": "APPROVE"}, {"verdict": "REJECT"}],
+        )
+        self.assertFalse(_is_apply_only_failure(task))
+
+    def test_confident_approve_text_with_string_votes_returns_false(self):
+        task = self._task(
+            localVerdict="Confident majority APPROVE (votes: 2/2 real)\n\nok",
+            localVotes=["APPROVE", "APPROVE"],
+        )
+        self.assertFalse(_is_apply_only_failure(task))
+
+    def test_reject_text_returns_false(self):
+        task = self._task(
+            localVerdict="Confident majority REJECT (votes: 2/2 real)\n\nno",
+            localVotes=[{"verdict": "REJECT"}, {"verdict": "REJECT"}],
+        )
+        self.assertFalse(_is_apply_only_failure(task))
+
+    def test_other_verdict_text_returns_false(self):
+        self.assertFalse(_is_apply_only_failure(self._task(localVerdict="looks fine to me")))
+
+    def test_non_string_verdict_returns_false(self):
+        self.assertFalse(_is_apply_only_failure(self._task(localVerdict=None)))
 
 
 if __name__ == "__main__":
