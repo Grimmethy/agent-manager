@@ -133,7 +133,12 @@ def api_internal_chat_register_repo():
     from app import _chat_roots, get_registry_warnings, read_project_registry, record_project_registry_entry, validate_project_entry
 
     body = request.get_json(silent=True) or {}
-    raw_path = (body.get("path") or "").strip()
+    raw_path = body.get("path") or ""
+    if not isinstance(raw_path, str):
+        abort(400, description="path must be a string")
+    raw_path = raw_path.strip()
+    if "\x00" in raw_path:
+        abort(400, description="path must not contain NUL bytes")
     if not raw_path:
         abort(400, description="path is required")
     repo_root = os.path.normpath(os.path.abspath(raw_path))
@@ -171,9 +176,14 @@ def api_internal_chat_run_command():
     import chat_command_runner
     from app import get_pipeline_dir
 
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        abort(400, description="request body must be a JSON object")
+    argv = body.get("argv")
+    if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+        abort(400, description="argv must be a list of strings")
     result = chat_command_runner.run_approved(
-        body.get("argv"), body.get("repo"), body.get("proposalId"), body.get("confirmedAt"), body.get("sessionId"),
+        argv, body.get("repo"), body.get("proposalId"), body.get("confirmedAt"), body.get("sessionId"),
         pipeline_dir=get_pipeline_dir(),
     )
     return jsonify(result)
