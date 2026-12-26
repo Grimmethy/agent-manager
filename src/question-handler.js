@@ -483,12 +483,38 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
 }
 
 
+// The moved-on check for a stalled-task question, read from the task's record now. Never throws: a record that cannot be found or read, or a
+// question with no snapshot, gives { moved: false } and the question is answered as before, in the same tick.
+async function stalledTaskMovedOnNow(stalledTask, ctx) {
+  if (typeof stalledTask.folder !== 'string' || !('lastHistoryAt' in stalledTask)) return { moved: false, why: 'no snapshot on the question' };
+  let loc;
+  try {
+    let project = null;
+    try { project = registeredFor(stalledTask, ctx); } catch { project = null; }
+    const pipelineDir = (project && project.pipelineDir) || String(stalledTask.project || '');
+    if (!pipelineDir) return { moved: false, why: 'no project folder' };
+    const find = ctx.find || require('./queue-owner.js').find;
+    loc = await find(stalledTask.id, { pipelineDir });
+  } catch (e) {
+    console.error(`question worker: ${stalledTask.id} could not be read for the moved-on check (${(e && e.message) || e}); answered as before`);
+    return { moved: false, why: 'the task record cannot be read' };
+  }
+  return questions.stalledTaskMovedOn(stalledTask, loc);
+}
+
 async function handleQuestion(task, ctx = {}) {
   if (!questions.isQuestion(task)) throw new Error('question worker: not a question record');
   const q = task.question;
   // Nothing for a lane to decide (answered or the owner's while the claim was on its way): settle puts it back where it belongs.
   if (q.state === 'answered' || q.holder === OWNER) {
     return { outcome: 'nothing-to-do', summary: `${q.state}, held by ${q.holder}`, detail: { state: q.state, holder: q.holder } };
+  }
+  // A stalled-task question whose task moved on since it was asked is closed here, at the claim, before any model call (no timer, no sweep).
+  const movedOn = q.stalledTask ? await stalledTaskMovedOnNow(q.stalledTask, ctx) : null;
+  if (movedOn && movedOn.moved) {
+    questions.closeMovedOn(task, { folder: movedOn.folder });
+    console.error(`question worker: ${task.id} closed at the claim: ${q.stalledTask.id} moved on to ${movedOn.folder}`);
+    return { outcome: 'closed', summary: `closed, the task moved on: ${movedOn.folder}: ${task.title}`.slice(0, 300), detail: { state: q.state, holder: q.holder, folder: movedOn.folder } };
   }
   const env = ctx.env || process.env;
   const page = readRolePage(q.holder, env);
