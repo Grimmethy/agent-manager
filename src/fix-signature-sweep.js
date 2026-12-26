@@ -23,6 +23,7 @@ const path = require('path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { KNOWN_FIXED } = require('./known-fixed-failures.js');
 const { isDesignDecisionReason } = require('./nc-reasons.js');
+const { baseBranchFor } = require('./chat-projects.js');
 
 const STATE_FILE = 'fix-signature-state.json';
 const COORDINATION_FIELDS = ['stacked', 'dependsOn', 'prerequisiteHubs', 'softDependsOn', 'atomic', 'noDecompose', 'parentHub', 'premiumPriority', 'hubPriority', 'humanQueued'];
@@ -133,7 +134,7 @@ function emitDiscardVerdictForBranch(queueDir, repoRoot, branch, headSha, reason
   return true;
 }
 
-async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new Date(), dryRun = false } = {}) {
+async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new Date(), dryRun = false, baseBranch } = {}) {
   const summary = { checked: 0, emitted: [], skipped: 0 };
   if (!pipelineDir) return summary;
   const queueDir = path.join(pipelineDir, 'queue');
@@ -157,7 +158,7 @@ async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new
     const headSha = branchHeadSha(pipelineDir, branch);
     if (!headSha) { summary.skipped += 1; continue; }
     // Gate: only emit when the replacement's branch is merged onto origin/main (or origin/master).
-    const mainBranch = process.env.AGENT_MANAGER_MAIN_BRANCH || 'main';
+    const mainBranch = baseBranch || process.env.AGENT_MANAGER_MAIN_BRANCH || 'main';
     if (!isBranchMerged(pipelineDir, branch, mainBranch)) { summary.skipped += 1; continue; }
     // Build the rule-2 evidence line: hub label (if any), function/symbol, merge commit.
     const hubLabel = task.hubLabel || task.promptContext && task.promptContext.hubLabel || '';
@@ -185,8 +186,9 @@ async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new
   return summary;
 }
 
-async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now = new Date(), dryRun = false } = {}) {
-  const summary = { checked: 0, requeued: [], skipped: 0, newEntries: [], mergedDiscards: await emitDiscardVerdictsForMergedReplacements({ pipelineDir, now, dryRun }) };
+async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now = new Date(), dryRun = false, repoRoot } = {}) {
+  const baseBranch = repoRoot ? baseBranchFor(repoRoot) : undefined;
+  const summary = { checked: 0, requeued: [], skipped: 0, newEntries: [], mergedDiscards: await emitDiscardVerdictsForMergedReplacements({ pipelineDir, now, dryRun, baseBranch }) };
   if (!enabled() || !pipelineDir) return summary;
   const queueDir = path.join(pipelineDir, 'queue');
   const statePath = path.join(queueDir, STATE_FILE);

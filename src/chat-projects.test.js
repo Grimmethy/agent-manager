@@ -112,6 +112,20 @@ test('baseBranchFor: the matching entry value, or undefined', () => {
   }
 });
 
+test('baseBranchFor: devel entry resolves to devel, entry without the field resolves to undefined (so env/main fallback applies)', () => {
+  const { dir, registryPath } = fixture([]);
+  const f = mk(dir, 'fork'), u = mk(dir, 'upstream');
+  fs.writeFileSync(registryPath, JSON.stringify([{ label: 'fork', repoRoot: f, baseBranch: 'devel' }, { label: 'upstream', repoRoot: u }]));
+  const prev = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+  process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = registryPath;
+  try {
+    assert.equal(baseBranchFor(f), 'devel');
+    assert.equal(baseBranchFor(u), undefined);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH; else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prev;
+  }
+});
+
 test('module exports: the four existing functions plus baseBranchFor', () => {
   const mod = require('./chat-projects.js');
   assert.deepEqual(Object.keys(mod).sort(), ['baseBranchFor', 'listProjects', 'pipelineFor', 'projectForText', 'resolveProject']);

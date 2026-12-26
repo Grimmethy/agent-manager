@@ -16,7 +16,7 @@ const { ungatedMainPushAllowed, assertMainWriteAllowed } = require('./lib/main-p
 const { healGeneratedDirt, isCandidateCommitPath, buildRuntimeDataHoldText, buildNoOriginHoldText, hasOriginRemote } = require('./lib/apply-clone-dirt.js');
 const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
 const { notifyDirtyEpisode } = require('./dirty-episode-notify.js');
-const { resolveProject } = require('./chat-projects.js');
+const { resolveProject, baseBranchFor } = require('./chat-projects.js');
 
 // Subject of the single commit that gathers generated candidate docs left dirty in the apply clone.
 const GENERATED_COMMIT_SUBJECT = 'Triage batch: generated candidate docs (auto)';
@@ -85,7 +85,7 @@ function detectDefaultBranch(repoRoot) {
     const ref = String(execFileSync('git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { cwd: repoRoot, stdio: 'pipe', encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs() })).trim();
     if (ref.startsWith('origin/')) headBranch = ref.slice('origin/'.length);
   } catch { /* no origin/HEAD recorded */ }
-  const candidates = [process.env.AGENT_MANAGER_MAIN_BRANCH, headBranch, 'main', 'master'].filter(Boolean);
+  const candidates = [baseBranchFor(repoRoot), process.env.AGENT_MANAGER_MAIN_BRANCH, headBranch, 'main', 'master'].filter(Boolean);
   for (const branch of candidates) {
     try {
       execFileSync('git', ['rev-parse', '--verify', `origin/${branch}`], { cwd: repoRoot, stdio: 'pipe', encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs() });
