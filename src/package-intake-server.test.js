@@ -419,6 +419,54 @@ test('a stop-shaped record for an unleased task returns 409: nothing is stored o
   } finally { await srv.close(); }
 });
 
+// --- filings (kind 'filing'): a node asks the primary to queue a task; duplicates are dismissed, a missing title is refused ---
+
+const filing = (over = {}) => ({ kind: 'filing', nodeId: 'grimm', title: 'Fix the widget spin', description: 'The widget spins forever when the queue is empty and nothing reports why.', ...over });
+const adhocDir = (s) => path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'queue', 'adhoc');
+function withDomains(s) {
+  fs.mkdirSync(s.env.AGENT_MANAGER_PIPELINE_DIR, { recursive: true });
+  fs.writeFileSync(path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'task-domains.json'), JSON.stringify({ adhoc: {} }));
+  return s;
+}
+
+test('a second identical filing is dismissed: the matched id comes back and no second task is created', async () => {
+  const s = withDomains(setup());
+  const srv = await start(s);
+  try {
+    const first = await call(srv.port, { token: s.token, body: filing() });
+    assert.equal(first.status, 200);
+    assert.equal(first.json.ok, true);
+    const id = first.json.taskId;
+    assert.equal(fs.readdirSync(adhocDir(s)).length, 1);
+    const second = await call(srv.port, { token: s.token, body: filing() });
+    assert.equal(second.status, 200);
+    assert.equal(second.json.taskId, id);
+    assert.equal(second.json.dismissedAsDuplicateOf, id);
+    assert.equal(fs.readdirSync(adhocDir(s)).length, 1);
+  } finally { await srv.close(); }
+});
+
+test('a filing with no title is a 400 and queues nothing', async () => {
+  const s = setup();
+  const srv = await start(s);
+  try {
+    const r = await call(srv.port, { token: s.token, body: filing({ title: '   ' }) });
+    assert.equal(r.status, 400);
+    assert.equal(fs.existsSync(adhocDir(s)), false);
+  } finally { await srv.close(); }
+});
+
+test('a version 2 package without kind and without a lease is still a 409', async () => {
+  const s = setup();
+  const srv = await start(s);
+  try {
+    const pkg = buildRecordPackage({ record: DRAFT_RECORD, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+    assert.equal(pkg.kind, 'record');
+    const r = await call(srv.port, { token: s.token, body: pkg });
+    assert.equal(r.status, 409);
+  } finally { await srv.close(); }
+});
+
 // GET /code/latest: the list wok published, read-only and token checked.
 const PUBLISHED = [{ repo: 'agent-manager', sha: 'd'.repeat(40), bundle: 'agent-manager-dddddddd.bundle', branch: 'master' }];
 const publishDir = (s) => path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'code-publish');
