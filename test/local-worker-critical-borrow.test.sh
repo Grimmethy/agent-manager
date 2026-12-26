@@ -196,7 +196,7 @@ test_02_skipped_when_empty() {
   # Clear the critical slot
   node -e "
     const cs = require('$PACKAGE_SRC_DIR/critical-state.js');
-    cs.clearCritical('$HOME_PIPE');
+    for (const item of cs.readCriticalList('$HOME_PIPE')) cs.clearCritical('$HOME_PIPE', item.id);
   "
 
   # Run the worker

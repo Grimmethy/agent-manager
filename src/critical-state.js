@@ -243,13 +243,15 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
   return lookup ? { ok: true, state, ...lookup } : { ok: true, state };
 }
 
-// Remove the item with this id, or every item when no id is given. -> { ok: true, cleared: the first item removed, or null }.
+// Remove the item with this id. -> { ok: true, cleared: the item removed, or null }. A call with no id is refused and changes nothing: an empty
+// selector must never wipe the list (2026-12-21 friction report: a three-item owner list was emptied this way).
 function clearCritical(pipelineDir, id, by) {
   assertExplicitSlotDir(pipelineDir);
+  if (!id) return { ok: false, refused: true, cleared: null, error: 'refused: clear needs an id; the critical list is not cleared without one.' };
   const list = readCriticalList(pipelineDir);
-  const keep = id ? list.filter((item) => item.id !== id) : [];
+  const keep = list.filter((item) => item.id !== id);
   const cleared = list.find((item) => !keep.includes(item)) || null;
-  if (cleared || !id) writeList(keep, pipelineDir);
+  if (cleared) writeList(keep, pipelineDir);
   // A clear that removed nothing changes nothing and is not logged. The slot is already changed when this line runs; a failed log throws to the caller.
   if (cleared) logSlotChange(pipelineDir, { pid: process.pid, prevId: cleared.id, newId: keep[0] ? keep[0].id : null, setBy: by || null });
   return { ok: true, cleared };
@@ -498,7 +500,7 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
     // cleared = the item removed (or null), remaining = every item still listed after the clear.
     const r = clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined, setBy);
     print({ ok: r.ok, cleared: r.cleared, remaining: readCriticalList(pipelineDir) });
-    return 0;
+    return r.ok ? 0 : 3;
   }
   if (cmd === 'set-task' || cmd === 'set-feature') {
     if (projIdx >= 0 && (!project || project.startsWith('--'))) {
