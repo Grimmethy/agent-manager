@@ -726,7 +726,10 @@ def _compute_summary_counts(qdir):
     # the nav badge cycle, and a live `git fetch` on every single poll would be both slow
     # and needlessly hammer the remote. The dedicated /api/git/unmerged-branches route
     # (used when the tab is actually open) always forces a fresh fetch instead.
-    counts["branches"] = len(list_unmerged_branches(force=False))
+    # wait=False: a merge or a restart drops the list, and rebuilding it here made /api/summary time out. Not computed yet -> no count this time.
+    branches = list_unmerged_branches(wait=False)
+    if branches is not None:
+        counts["branches"] = len(branches)
     if not qdir:
         return counts
 

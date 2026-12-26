@@ -2758,28 +2758,32 @@ def _refresh_branch_list_in_background():
             _branch_fetch_state["refreshing"] = False
 
 
-def list_unmerged_branches(force=False, stale_ok=False):
+def list_unmerged_branches(force=False, stale_ok=False, wait=True):
     """Fresh cache -> it. force=True or no cache yet (including right after _invalidate_branch_cache) -> synchronous recompute. A STALE non-empty cache is returned
     immediately while ONE background thread refreshes it (stale-while-revalidate): the full recompute costs ~37 s under load, longer than the tab's 30 s timeout.
 
     stale_ok=True (the read-only listing endpoint, 2026-11-02): the request NEVER recomputes. An invalidated cache (a merge, discard or verdict just reset its
     timestamp) still holds its last good list, which is served at once while the one background refresh runs. Before the very first list exists there is nothing to
     serve, so that one request computes it (as before). Callers that must see their own change in the list (the verdict, merge and discard routes) keep stale_ok=False
-    and recompute."""
+    and recompute.
+
+    wait=False (the polled summary counts): like stale_ok, and before the very first list exists it returns None at once while the one background refresh computes it."""
+    stale_ok = stale_ok or not wait
     with _branch_cache_lock:
         age = time.time() - _branch_cache["at"]
         have_cache = _branch_cache["at"] > 0
         filled = bool(_branch_cache.get("filled")) or have_cache
         if not force and age < _BRANCH_CACHE_TTL_SECONDS:
             return _branch_cache["branches"]
-        if not force and (have_cache or (stale_ok and filled)):
-            stale = _branch_cache["branches"]
+        never = not wait and not filled      # nothing computed yet and the caller does not wait for it
+        if not force and (have_cache or (stale_ok and filled) or never):
+            stale = None if never else _branch_cache["branches"]
             start_refresh = not _branch_fetch_state["refreshing"]
             if start_refresh:
                 _branch_fetch_state["refreshing"] = True
         else:
-            stale, start_refresh = None, False
-    if stale is not None:
+            stale, start_refresh, never = None, False, False
+    if stale is not None or never:
         if start_refresh:
             t = threading.Thread(target=_refresh_branch_list_in_background, name="branch-list-refresh", daemon=True)
             with _branch_cache_lock:
