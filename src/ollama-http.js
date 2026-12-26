@@ -279,7 +279,7 @@ async function retryOn429(call, maxAttempts, baseDelayMs) {
     } catch (err) {
       if (err && err.statusCode === 429) {
         err.rateLimitClass = classify429(err);
-        if (attempt < maxAttempts - 1) {
+        if (attempt < maxAttempts - 1 && err.rateLimitClass !== 'plan-limit') {
           lastError = err;
           log429('rate-limit-retry', { attempt: attempt + 1, class: err.rateLimitClass });
           // Fixed one-shot wait before the retry (setTimeout only, ADR-0024).
@@ -506,4 +506,4 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
   }).finally(() => unguard());
 }
 
-module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, isServerKilled, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };
+module.exports = { postJson, postJsonStream, classify429, OLLAMA_ERROR_CODES, taggedError, isServerKilled, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };
