@@ -26,6 +26,15 @@ REQUEUE_CORRECTION_BY = "operator terminal"
 _REQUEUE_FEEDBACK_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
+def _caller_name(body):
+    # Who asked for this change: the body's optional "caller" key (a person, session, overseer, hub worker or carry).
+    # A missing, empty or non-string value is stored as "unknown"; the request is never refused over it (P-4).
+    raw = body.get("caller") if isinstance(body, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "unknown"
+
+
 def _clean_requeue_feedback(raw):
     # Strip C0 control characters and DEL, trim, cap the length. None when nothing usable remains.
     cleaned = _REQUEUE_FEEDBACK_CONTROL_RE.sub("", raw).strip()
@@ -1218,6 +1227,7 @@ def api_task_requeue(state, task_id):
         "stage": "requeued",
         "at": now_iso,
         "note": f"manually requeued from {state}/",
+        "caller": _caller_name(_requeue_body),
         # The exact fields a fresh rebuild used to drop silently -- carried into the log
         # entry itself so they're never lost even though the rebuilt task below won't
         # carry them forward as live working state.
@@ -1448,6 +1458,7 @@ def api_task_answer_clarification(task_id):
         })
     data.setdefault("history", []).append({
         "stage": "needs-clarification-resolved", "at": datetime.now(timezone.utc).isoformat(),
+        "caller": _caller_name(body),
         "detail": "Answered directly from the dashboard's multiple-choice/Other picker -- requeued to adhoc/ for a fresh draft pass.",
     })
 
