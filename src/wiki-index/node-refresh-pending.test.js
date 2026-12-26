@@ -46,13 +46,18 @@ test('a failing add is a row on the merge, and the merge stays ok', async (t) =>
   const repoRoot = path.join(w.dir, 'sample-repo');
   fs.mkdirSync(repoRoot);
   const env = { ...w.env, WIKI_INDEX: 'on' };
+  const publishCalls = [];
+  const publishResult = { ok: true, reason: 'stub' };
   const row = await runOnMerge(repoRoot, {
     env,
     generate: async () => ({ changed: [], failed: [], missing: [] }),
     writeMap: async () => ({ ok: true, written: false }),
-    publish: () => ({ ok: true }),
+    publish: (...args) => { publishCalls.push(args); return publishResult; },
     addPending: () => { throw new Error('boom'); },
   });
+  assert.strictEqual(publishCalls.length, 1);
+  assert.strictEqual(publishCalls[0][0], repoRoot);
+  assert.deepStrictEqual(row.published, { ok: true, reason: 'stub' });
   assert.strictEqual(row.published.ok, true);
   assert.strictEqual(row.pending.error, 'boom');
 });
