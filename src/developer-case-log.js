@@ -17,6 +17,8 @@ const { parseEnumEnv } = require('./config.js');
 
 const DEVELOPER_CASES_ENV = 'AGENT_MANAGER_DEVELOPER_CASES';
 const AUDIT_FILENAME = 'developer-case-audit.log';
+const ESCALATION_AUDIT_FILENAME = 'developer-escalation-audit.log';
+const CUT_SMALLER_OUTCOME = 'cut-smaller';
 const DEVELOPER_CASES_ALLOWED = ['on', 'off', '0', 'false'];
 const FIELDS = ['at', 'type', 'taskId', 'featureId', 'level', 'causeClass', 'action', 'outcome'];
 const LEVELS = ['feature-developer', 'general-developer', 'design-gap'];
@@ -59,6 +61,34 @@ function logDeveloperCase(entry, pipelineDir = defaultPipelineDir()) {
     return true;
   } catch (err) {
     console.warn(`developer-case-log: could not append a case (${err && err.code ? err.code : 'error'}); the case was not logged`);
+    return false;
+  }
+}
+
+function escalationAuditPath(pipelineDir) {
+  return path.join(pipelineDir, 'instances', ESCALATION_AUDIT_FILENAME);
+}
+
+// One escalation step (outcome: 'escalate', 'cut-smaller', 'failed', or 'diagnosed-with-better-task' when a bigger model returns a diagnosis and a better task).
+// Writes only the six escalation fields, to its own file. caseToShrink is true only for 'cut-smaller'. Same switch as logDeveloperCase. Best-effort: never throws.
+function logEscalationStep(entry, pipelineDir = defaultPipelineDir()) {
+  try {
+    if (!isDeveloperCaseLogEnabled()) return false;
+    const e = entry || {};
+    const record = {
+      at: e.at || new Date().toISOString(),
+      taskId: e.taskId,
+      level: e.level,
+      findings: Array.isArray(e.findings) ? e.findings.slice() : [],
+      outcome: e.outcome,
+      caseToShrink: e.outcome === CUT_SMALLER_OUTCOME,
+    };
+    const file = escalationAuditPath(pipelineDir);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify(record)}\n`);
+    return true;
+  } catch (err) {
+    console.warn(`developer-case-log: could not append an escalation step (${err && err.code ? err.code : 'error'}); the step was not logged`);
     return false;
   }
 }
@@ -151,7 +181,7 @@ function printRows(title, rows) {
 
 module.exports = {
   DEVELOPER_CASES_ENV, AUDIT_FILENAME, FIELDS, LEVELS, isDeveloperCaseLogEnabled, developerCaseAuditPath,
-  logDeveloperCase, readDeveloperCaseLog, countSolves, formatSolveRateLine, solveRateLineFor,
+  logDeveloperCase, logEscalationStep, escalationAuditPath, ESCALATION_AUDIT_FILENAME, readDeveloperCaseLog, countSolves, formatSolveRateLine, solveRateLineFor,
 };
 
 if (require.main === module && process.argv[2] === '--line') {
