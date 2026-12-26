@@ -17,6 +17,8 @@ CODE_CHECKED_PREFIX = CHECKER_PREFIX + " (deterministic): code-checked: class ot
 CODE_CHECKED_FOLLOW_UP_PREFIX = CHECKER_PREFIX + " (deterministic): code-checked: class other, trial merge clean of new failures, merged with a test follow-up"
 CODE_CHECKED_PREFIXES = (CODE_CHECKED_PREFIX, CODE_CHECKED_FOLLOW_UP_PREFIX)
 SAFE_WORKER_CLASSES = ("docs-only", "tests-only", "new-files-only")
+# Generated index pages under docs/index/: their names contain design keywords (e.g. `-design-`, `-adr.md`), but they are docs, so the design match skips this prefix.
+DOCS_INDEX_PREFIX = "docs/index/"
 
 _DOC = re.compile(r"\.(md|txt|rst)$", re.I)
 _TEST_DIR = re.compile(r"(^|/)tests?/")
@@ -38,6 +40,13 @@ def _is_test(path):
     return bool(_TEST_DIR.search(path) or _TEST_FILE.search(path))
 
 
+def _design_match(path):
+    """True when the design-keyword regex applies to `path`. The docs/index/ prefix is tested first and exempts the path."""
+    if path.startswith(DOCS_INDEX_PREFIX):
+        return False
+    return bool(DESIGN_PATH.search(path))
+
+
 def classify_changes(changes, deletions=0):
     """The diff class of `changes`, a list of (status letter, path) pairs from `git diff --name-status --no-renames`; `deletions` is the number of deleted lines."""
     added = [p for s, p in changes if s == "A"]
@@ -46,7 +55,7 @@ def classify_changes(changes, deletions=0):
     everything = added + edited + deleted
     if not everything:
         return "other"
-    if all(_is_doc(p) and not DESIGN_PATH.search(p) for p in everything):
+    if all(_is_doc(p) and not _design_match(p) for p in everything):
         return "docs-only"
     if all(_TEST_FILE.search(p) for p in everything) and not deletions > 0:
         return "tests-only"
