@@ -588,6 +588,87 @@ test('a route that finds the task moved on closes the question as overtaken, nev
   assert.match(writes[0][2].refusal, /fix it/);
 }));
 
+// FF-48: a rewrite refused for its form gets one more call of the same model. Its corrected answer is carried out; a second refusal, or a failed second call, goes up with the reasons.
+const RETRY_PC = { rawText: 'Do A.\nNever skip the guard.', acceptanceCriteria: ['A returns 1', 'B is wrong'] };
+const RETRY_TEXT = 'Do A well.\nNever skip the guard.';
+const RETRY_DROP = [{ line: 'B is wrong', shownBy: 'src/b.js:7' }];
+
+function retryClaude(replies, calls) {
+  return {
+    callOnce: async (opts) => {
+      calls.push(opts);
+      const reply = replies[calls.length - 1];
+      if (reply instanceof Error) throw reply;
+      return { response: JSON.stringify(reply) };
+    },
+  };
+}
+
+function retryRun(replies, pc, calls, sent = []) {
+  const task = stalledClaim();
+  const record = { data: { history: [], promptContext: JSON.parse(JSON.stringify(pc)) }, state: 'blocked', path: '' };
+  return handleQuestion(task, {
+    env: pages(),
+    provider: { call: async () => { throw new Error('provider.call used for a stalled critical question'); } },
+    claude: retryClaude(replies, calls),
+    projects: OPS,
+    actionRoutes: () => ({
+      readChain: () => ({ ownerOnlyKinds: [] }),
+      appendHistory: () => true,
+      rewrite: async (t, args) => { sent.push(args); return { ok: true }; },
+    }),
+    find: async () => record,
+  }).then((res) => ({ res, task }));
+}
+
+test('a rewrite refused for its form is retried once with the same model, and the corrected answer is carried out', () => withModel(undefined, async () => {
+  const calls = [];
+  const sent = [];
+  const first = doReply({ do: { action: 'rewrite', text: RETRY_TEXT, reason: 'why' } });
+  const second = doReply({ do: { action: 'rewrite', text: RETRY_TEXT, reason: 'why', acceptanceCriteria: ['A returns 1'], dropped: RETRY_DROP } });
+  const { res, task } = await retryRun([first, second], RETRY_PC, calls, sent);
+  assert.strictEqual(calls.length, 2);
+  assert.match(calls[1].prompt, /THE REFUSAL/);
+  assert.match(calls[1].prompt, /a non-empty acceptanceCriteria are required/);
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(res.outcome, 'acted');
+  assert.strictEqual(task.question.state, 'answered');
+}));
+
+test('two refusals of a rewrite for its form pass the question up with both reasons', () => withModel(undefined, async () => {
+  const calls = [];
+  const sent = [];
+  const refused = doReply({ do: { action: 'rewrite', text: RETRY_TEXT, reason: 'why' } });
+  const { res, task } = await retryRun([refused, refused], RETRY_PC, calls, sent);
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(sent.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /rewrite refused: text and a non-empty acceptanceCriteria are required \| then refused: text and a non-empty acceptanceCriteria are required/);
+}));
+
+test('an owner-line refusal of a rewrite makes no second call', () => withModel(undefined, async () => {
+  const calls = [];
+  const sent = [];
+  const pc = { rawText: 'Do A.', acceptanceCriteria: ['A returns 1', 'owner signs off on B'] };
+  const reply = doReply({ do: { action: 'rewrite', text: 'Do A well.', reason: 'why', acceptanceCriteria: ['A returns 1'] } });
+  const { res, task } = await retryRun([reply, reply], pc, calls, sent);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(sent.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.match(task.question.passes[0].reason, /owner-line/);
+}));
+
+test('a second call that fails passes the question up with the first refusal only', () => withModel(undefined, async () => {
+  const calls = [];
+  const sent = [];
+  const first = doReply({ do: { action: 'rewrite', text: RETRY_TEXT, reason: 'why' } });
+  const { res, task } = await retryRun([first, new Error('model down')], RETRY_PC, calls, sent);
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.passes[0].reason, 'rewrite refused: text and a non-empty acceptanceCriteria are required');
+}));
+
 // FF-54: a rewrite goes through the real takeAction with the old text and list of the record; only the routes are fakes.
 const OLD_PC = { rawText: 'Do A.\nNever skip the guard.', acceptanceCriteria: ['A returns 1', 'B is wrong'] };
 const REWRITE = { action: 'rewrite', text: 'Do A well.\nNever skip the guard.', reason: 'line B was refused twice', acceptanceCriteria: ['A returns 1'], dropped: [{ line: 'B is wrong', shownBy: 'src/b.js:7' }] };
