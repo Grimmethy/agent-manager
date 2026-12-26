@@ -36,6 +36,10 @@ function assertNoLeftovers(dir, id) {
   assert.strictEqual(status.trim(), '', 'git status should be clean for the candidate');
 }
 
+function latestSubject(dir) {
+  return execFileSync('git', ['log', '-1', '--format=%s'], { cwd: dir }).toString().trim();
+}
+
 test('pre-commit hook rejection removes the candidate and temp files', async () => {
   const dir = makeRepo();
   try {
@@ -73,6 +77,63 @@ test('failed unstage after a staged commit failure keeps the file and names its 
       return true;
     });
     assert.strictEqual(fs.existsSync(finalPath), true, 'final file should be kept when unstage fails');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('successful write resolves to { success: true }, keeps the JSON file, leaves no temp file, and commits', async () => {
+  const dir = makeRepo();
+  try {
+    const candidate = { id: 'ok-1', title: 'Ok candidate' };
+    const result = await writeCandidateDoc(candidate, dir);
+    assert.deepStrictEqual(result, { success: true });
+    const finalPath = path.join(dir, 'candidate-ok-1.json');
+    assert.strictEqual(fs.existsSync(finalPath), true, 'final candidate file should exist');
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(finalPath, 'utf8')), candidate);
+    assert.strictEqual(fs.existsSync(path.join(dir, '.candidate-ok-1-temp')), false, 'temp file should be gone');
+    assert.strictEqual(latestSubject(dir), 'apply: candidate ok-1');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('commit message interpolates the candidate id', async () => {
+  const dir = makeRepo();
+  try {
+    await writeCandidateDoc({ id: 'msg-2' }, dir);
+    assert.strictEqual(latestSubject(dir), 'apply: candidate msg-2');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('missing user.name rejects naming the key and leaves no candidate file', async () => {
+  const dir = makeRepo();
+  try {
+    // An empty value makes git config --get print nothing, so the check fails even when a global identity exists.
+    execFileSync('git', ['config', 'user.name', ''], { cwd: dir });
+    const candidate = { id: 'no-name-1' };
+    await assert.rejects(writeCandidateDoc(candidate, dir), (err) => {
+      assert.ok(err.message.includes('git config user.name is not set'), `got: ${err.message}`);
+      return true;
+    });
+    assert.strictEqual(fs.existsSync(path.join(dir, 'candidate-no-name-1.json')), false, 'no candidate file should be written');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('missing user.email rejects naming the key and leaves no candidate file', async () => {
+  const dir = makeRepo();
+  try {
+    execFileSync('git', ['config', 'user.email', ''], { cwd: dir });
+    const candidate = { id: 'no-email-1' };
+    await assert.rejects(writeCandidateDoc(candidate, dir), (err) => {
+      assert.ok(err.message.includes('git config user.email is not set'), `got: ${err.message}`);
+      return true;
+    });
+    assert.strictEqual(fs.existsSync(path.join(dir, 'candidate-no-email-1.json')), false, 'no candidate file should be written');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
