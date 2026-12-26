@@ -22,6 +22,7 @@ const { taskIdOfBranch } = require('./branch-defect-readmit-sweep.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { execFileSync, spawnSync } = require('child_process');
 const { rankForTask } = require('./feature-rank.js');
+const { onPieceFinished } = require('./manager-check.js');
 
 const CONSUMER = 'stalled-task-question';
 // The general developer role (src/chain.js): holds a failure case when the stalled task has no entry developer.
@@ -178,6 +179,20 @@ function pass(pipelineDir, deps = {}) {
     const mergedTask = typeof ev.taskId === 'string' ? ev.taskId : '';
     if (!mergedTask) continue;
     const eventId = `${ev.at || ''}|${mergedTask}`;
+    // The manager check of the finished piece (src/manager-check.js). A failure is answered through deps.onCheckFailed; the next-step check below runs either way.
+    try {
+      onPieceFinished({ pipelineDir, taskId: mergedTask, fs });
+    } catch (e) {
+      log(`stalled-task-question: manager check of ${mergedTask} in ${pipelineDir} failed: ${e.message}`);
+      if (deps.onCheckFailed) {
+        try {
+          deps.onCheckFailed({ pipelineDir, taskId: mergedTask, error: e });
+        } catch (callbackError) {
+          log(`stalled-task-question: manager check failure of ${mergedTask} in ${pipelineDir} not filed: ${callbackError.message}`);
+          allHandled = false;
+        }
+      }
+    }
     try {
       const openTasks = readOpenTasks(fs, pipelineDir);
       const dependents = openTasks.filter((t) => t.dependsOn.includes(mergedTask));
@@ -553,7 +568,16 @@ function start(opts = {}) {
       if (!ok) allHandled = false;
     }
     if (allHandled) drained.commit();
-    runNextSteps(pipelineDir, { events, fs, log });
+    runNextSteps(pipelineDir, { events, fs, log, onCheckFailed });
+  }
+
+  // P-4: a failed manager check files one question for the dev manager. The marker names the task and the error, so the same failure while its question is open files nothing more.
+  function onCheckFailed({ pipelineDir, taskId, error }) {
+    const message = oneLine(error && error.message ? error.message : error);
+    const marker = `Manager check key: ${taskId} | ${message}`;
+    if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(marker))) return;
+    const body = [`Task: ${taskId}`, `Project folder: ${pipelineDir}`, `Error: ${message}`, marker].join('\n');
+    questions.fileQuestion({ fromRole: 'overseer', title: `Manager check failed: ${taskId}`, body }, { pipelineDir: homeDir });
   }
 
   function closeWatcher(folder) {
