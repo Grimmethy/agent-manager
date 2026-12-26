@@ -18,6 +18,7 @@ const questionStore = require('./question.js');
 const failureCase = require('./failure-case.js');
 const { checkNextSteps } = require('./next-step-check.js');
 const { readBaseSha } = require('./base-ref-sha.js');
+const { taskIdOfBranch } = require('./branch-defect-readmit-sweep.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { execFileSync, spawnSync } = require('child_process');
 
@@ -450,12 +451,23 @@ function start(opts = {}) {
     return true;
   }
 
+  // The first reason recorded with a verdict, from queue/branch-verdicts.json; '' when the file, the branch or the head is not there (the question then names the verdict and its source only).
+  function recordedReason(pipelineDir, branch, head) {
+    try {
+      const all = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'branch-verdicts.json'), 'utf8'));
+      const entry = ((all.verdicts || all)[branch] || {})[head];
+      return String((entry && Array.isArray(entry.reasons) && entry.reasons[0]) || '');
+    } catch { return ''; }
+  }
+
   // Handles one verdict_recorded event: a needs-work verdict, or a system hold, on a critical task (or one a critical task waits on) files one question for the dev manager. Merge verdicts and a person's hold are skipped. true = filed or skipped; false = not handled, so the pass is not committed.
   function handleVerdict(pipelineDir, ev, scope) {
     const verdict = typeof ev.verdict === 'string' ? ev.verdict : '';
     const source = typeof ev.source === 'string' ? ev.source : '';
     if (verdict !== 'needs-work' && !(verdict === 'hold' && !HUMAN_SOURCES.includes(source))) return true;
-    const taskId = typeof ev.taskId === 'string' ? ev.taskId : '';
+    if (ev.refused === true) return true;   // the writer refused it: nothing was recorded
+    // The writer (python/dashboard/branch_verdicts.py) names the branch and leaves taskId null; the branch is agent/<task id>.
+    const taskId = typeof ev.taskId === 'string' && ev.taskId ? ev.taskId : taskIdOfBranch(typeof ev.branch === 'string' ? ev.branch : '');
     if (!taskId) return true;
     const found = findTask(pipelineDir, taskId, ALL_FOLDERS);
     if (found.error) { log(`stalled-task-question: verdict on ${taskId} in ${pipelineDir} cannot be read: ${found.error}`); return false; }
@@ -467,7 +479,7 @@ function start(opts = {}) {
     });
     if (!critical) return true;
     const head = typeof ev.sha === 'string' ? ev.sha : '';
-    const reason = oneLine(typeof ev.reason === 'string' && ev.reason ? ev.reason : `${verdict} verdict from ${source || 'unknown source'}`).slice(0, KEY_REASON_CHARS);
+    const reason = oneLine(typeof ev.reason === 'string' && ev.reason ? ev.reason : recordedReason(pipelineDir, ev.branch, head) || `${verdict} verdict from ${source || 'unknown source'}`).slice(0, KEY_REASON_CHARS);
     const marker = `Verdict key sha256: ${sha256(`Verdict key: ${taskId} | ${head} | ${reason}`)}`;
     try {
       if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(marker))) return true;
