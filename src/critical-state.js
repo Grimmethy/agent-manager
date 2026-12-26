@@ -323,37 +323,45 @@ function readQueueRecord(pipelineDir, folder, id) {
   } catch { return 'unreadable'; }
 }
 
-// A claim, a lease or a hold on the record: a lane may not take the task.
-const isHeld = (record) => !!(record.claimedBy || record.leasedBy || record.leaseUntil || record.held || record.hold);
+// A record a lane may not take: lent to another node (leasedTo, src/node-affinity.js) or on an active hold of its own (hold, the same test as in
+// src/next-claimable-task.js). A claim needs no field here: claiming moves the file to queue/drafting.
+const isHeld = (record) => !!(record.leasedTo || (record.hold && record.hold.active === true && record.hold.id === record.id));
 
-// Is the critical task (slot = { type, id }, or the id string) free for a lane to take? -> { workable, reason }, reason 'workable' | 'not-workable' |
-// 'unreadable'. A copy in pending, adhoc or review that nothing holds is workable. A blocked copy is workable only when one of its dependsOn tasks is
-// in queue/pending. Anything else (blocked, done, approved, drafting, claimed, leased or held) is not workable. A damaged record is 'unreadable'.
-function criticalTaskIsWorkable(pipelineDir, slot) {
-  // A damaged critical-state file is 'unreadable' too: it cannot say what is critical, so the slot cannot be trusted as empty.
-  if (readCriticalState(pipelineDir).unreadable) return { workable: false, reason: 'unreadable' };
-  const id = typeof slot === 'string' ? slot : (slot && slot.id);
-  if (!id || typeof id !== 'string') return { workable: false, reason: 'not-workable' };
+const DEPENDENCY_FREE_FOLDERS = ['pending', 'adhoc'];
+
+// Can a lane start on this task, or on something it waits for? -> 'workable' | 'not-workable' | 'unreadable'. A copy in one of `freeFolders` that nothing
+// holds is workable when every dependsOn task is merged (task-sources.js isDependencySatisfied); otherwise, as for a blocked task named in the critical
+// list, the tasks it waits for are looked at the same way. `seen` ends a circle.
+function chainState(pipelineDir, id, { freeFolders, throughBlocked, seen, cache }) {
+  if (seen.has(id)) return 'not-workable';
+  seen.add(id);
   const copies = [];
   for (const folder of WORK_FOLDERS) {
     const record = readQueueRecord(pipelineDir, folder, id);
-    if (record === 'unreadable') return { workable: false, reason: 'unreadable' };
+    if (record === 'unreadable') return 'unreadable';
     if (record) copies.push({ folder, record });
   }
-  if (!copies.length) return { workable: false, reason: 'not-workable' };
-  if (copies.every((c) => FREE_FOLDERS.includes(c.folder) && !isHeld(c.record))) return { workable: true, reason: 'workable' };
-  if (copies.every((c) => c.folder === 'blocked' && !isHeld(c.record))) {
-    for (const c of copies) {
-      const deps = Array.isArray(c.record.dependsOn) ? c.record.dependsOn : [];
-      for (const dep of deps) {
-        if (typeof dep !== 'string') continue;
-        const pendingDep = readQueueRecord(pipelineDir, 'pending', dep);
-        if (pendingDep === 'unreadable') return { workable: false, reason: 'unreadable' };
-        if (pendingDep) return { workable: true, reason: 'workable' };
-      }
-    }
-  }
-  return { workable: false, reason: 'not-workable' };
+  if (!copies.length || copies.some((c) => isHeld(c.record))) return 'not-workable';
+  const free = copies.every((c) => freeFolders.includes(c.folder));
+  if (!free && !(throughBlocked && copies.every((c) => c.folder === 'blocked'))) return 'not-workable';
+  const deps = [...new Set(copies.flatMap((c) => (Array.isArray(c.record.dependsOn) ? c.record.dependsOn : [])))].filter((d) => typeof d === 'string');
+  // Required here: task-sources.js requires this file at its top.
+  const { isDependencySatisfied } = require('./task-sources.js');
+  const unmet = deps.filter((dep) => !isDependencySatisfied(pipelineDir, dep, cache));
+  if (free && !unmet.length) return 'workable';
+  const states = unmet.map((dep) => chainState(pipelineDir, dep, { freeFolders: DEPENDENCY_FREE_FOLDERS, throughBlocked: false, seen, cache }));
+  return states.find((s) => s === 'workable') || states.find((s) => s === 'unreadable') || 'not-workable';
+}
+
+// Is there work a lane can take for the critical task (slot = { type, id }, or the id string)? -> { workable, reason }, reason 'workable' |
+// 'not-workable' | 'unreadable'. The task itself may be in pending, adhoc or review, or blocked behind a task that is free; a damaged record, or a
+// damaged critical-state file (it cannot say what is critical), is 'unreadable'.
+function criticalTaskIsWorkable(pipelineDir, slot) {
+  if (readCriticalState(pipelineDir).unreadable) return { workable: false, reason: 'unreadable' };
+  const id = typeof slot === 'string' ? slot : (slot && slot.id);
+  if (!id || typeof id !== 'string') return { workable: false, reason: 'not-workable' };
+  const reason = chainState(pipelineDir, id, { freeFolders: FREE_FOLDERS, throughBlocked: true, seen: new Set(), cache: new Map() });
+  return { workable: reason === 'workable', reason };
 }
 
 const isOpen = (pipelineDir, id) => OPEN_FOLDERS.some((folder) => fs.existsSync(path.join(pipelineDir, 'queue', folder, `${id}.json`)));
