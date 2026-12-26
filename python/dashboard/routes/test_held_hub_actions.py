@@ -2,6 +2,7 @@
 
 Route tests through app.test_client(). The queue dir is a temporary directory, never the real queue.
 """
+import os
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,11 @@ class HeldHubHistoryTests(unittest.TestCase):
         dash_app.app.config["QDIR"] = self.qdir
         self.addCleanup(lambda: dash_app.app.config.__setitem__("QDIR", prev))
         self.client = dash_app.app.test_client()
+        # Every existing test posts repo /tmp/repo; treat it as the one registered project root.
+        registry = mock.patch("routes.held_hub_actions._registered_project_roots",
+                              return_value=[os.path.realpath("/tmp/repo")])
+        registry.start()
+        self.addCleanup(registry.stop)
 
     def _seed(self, pieces, **extra):
         hub = {
@@ -153,6 +159,45 @@ class HeldHubHistoryTests(unittest.TestCase):
             discard_mock.assert_not_called()
         events = [e["event"] for e in self._reload()["history"]]
         self.assertNotIn("hub_discarded", events)
+
+    def _post_discard(self, repo):
+        with mock.patch("routes.held_hub_actions.hub_child_is_held", return_value=True):
+            with mock.patch("routes.held_hub_actions.discard_branch") as discard_mock:
+                resp = self.client.post("/api/held-hub/discard", json={
+                    "repo": repo, "hubId": HUB_ID, "confirm": "yes",
+                })
+        return resp, discard_mock
+
+    def test_unregistered_repo_is_refused_and_not_discarded(self):
+        self._seed([], branch="agent/x", match="x")
+        resp, discard_mock = self._post_discard("/tmp/elsewhere")
+        self.assertEqual(resp.status_code, 403)
+        discard_mock.assert_not_called()
+        events = [e["event"] for e in self._reload()["history"]]
+        self.assertNotIn("hub_discarded", events)
+
+    def test_sibling_prefix_and_parent_paths_are_refused(self):
+        self._seed([], branch="agent/x", match="x")
+        for repo in ("/tmp/repo-evil", "/tmp/repo/../other"):
+            with self.subTest(repo=repo):
+                resp, discard_mock = self._post_discard(repo)
+                self.assertEqual(resp.status_code, 403)
+                discard_mock.assert_not_called()
+
+    def test_registered_repo_is_discarded_with_same_arguments(self):
+        self._seed([], branch="agent/x", match="x")
+        resp, discard_mock = self._post_discard("/tmp/repo")
+        self.assertEqual(resp.status_code, 200)
+        discard_mock.assert_called_once_with("agent/x", "x", "/tmp/repo", "all", reason="held-discarded")
+
+    def test_empty_or_unreadable_registry_is_refused(self):
+        self._seed([], branch="agent/x", match="x")
+        for roots in ([], None):
+            with self.subTest(roots=roots):
+                with mock.patch("routes.held_hub_actions._registered_project_roots", return_value=roots):
+                    resp, discard_mock = self._post_discard("/tmp/repo")
+                self.assertEqual(resp.status_code, 403)
+                discard_mock.assert_not_called()
 
     def test_missing_field_returns_400_and_writes_nothing(self):
         self._seed([{"id": "p1", "status": "open"}])
