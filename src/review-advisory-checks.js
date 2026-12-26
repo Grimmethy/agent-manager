@@ -64,7 +64,10 @@ function undefinedRemovalWhere(u) {
 
 function undefinedRemovalBlockReason(summary) {
   const items = (summary && summary.uses) || [];
-  return `Deterministic gate: undefined identifier after removal -- the change deletes the declaration of ${items.length} name(s) that the file still uses, so the code would throw a ReferenceError when that line runs: ${items.map(undefinedRemovalWhere).join('; ')}. Either keep the declaration, or replace every remaining use with the new form.`;
+  // The retained list is capped (summariseUndefinedRemoval keeps 8); the count must come from the true total.
+  const total = Math.max(Number(summary && summary.total) || 0, items.length);
+  const more = total > items.length ? ` (and ${total - items.length} more not listed here)` : '';
+  return `Deterministic gate: undefined identifier after removal -- the change deletes the declaration of ${total} name(s) that the file still uses, so the code would throw a ReferenceError when that line runs: ${items.map(undefinedRemovalWhere).join('; ')}${more}. Either keep the declaration, or replace every remaining use with the new form.`;
 }
 
 function summariseInertAdditions(r, hubChild) {
