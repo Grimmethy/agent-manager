@@ -63,6 +63,36 @@ test('printed-and-read marker: a name read back but never printed stays flagged'
   assert.ok(hit);
   assert.equal(hit.type, 'ungrounded-field');
 });
+// --- printed-marker reader: newline splits shell parts, cut previews, last-attempt gate reader ---
+const { extractRecordedPrintMarkers, recordedPrintMarkersForGate } = require('./fact-checker.js');
+
+test('extractRecordedPrintMarkers: a newline splits parts, so a $( on a later line does not erase an earlier line marker', () => {
+  const cmd = 'echo "ALPHA_ONE"\necho "BETA_TWO" $(date)';
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd)], ['ALPHA_ONE']);
+});
+
+test('extractRecordedPrintMarkers: echo and printf markers on two newline-joined lines are both read', () => {
+  const cmd = 'echo "ALPHA_ONE"\nprintf "BETA_TWO %s\\n" 3';
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd)].sort(), ['ALPHA_ONE', 'BETA_TWO']);
+});
+
+test('extractRecordedPrintMarkers: a cut preview ignores its unfinished last part', () => {
+  const cmd = 'echo "ALPHA_ONE"\necho "BETA_TW';
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd, { cut: true })], ['ALPHA_ONE']);
+});
+
+test('recordedPrintMarkersForGate: reads only the last attempt run_bash calls, the prints list first, and never read_file calls', () => {
+  const task = { draftAttempts: [
+    { tiers: [{ toolCalls: { calls: [{ tool: 'run_bash', prints: ['OLD_ONE'] }] } }] },
+    { tiers: [{ toolCalls: { calls: [
+      { tool: 'run_bash', prints: ['NEW_ONE', 'NEW_ONE'] },
+      { tool: 'run_bash', preview: 'echo "NEW_TWO"\necho "NEW_ONE"' },
+      { tool: 'read_file', preview: 'echo "READ_ONLY_X"' },
+    ] } }] },
+  ] };
+  assert.deepEqual([...recordedPrintMarkersForGate(task)].sort(), ['NEW_ONE', 'NEW_TWO']);
+});
+
 const { extractDiffCreateTargets, checkFilePaths, extractFilePaths, checkDraft, resolveAgainstRepo, findByBasename, extractCreateModeTargets, checkCommitClaims, extractClaimedCommits, checkGroundedValues, checkFileLineCitations, checkRevertsAPriorFix, checkCompletionClaimsInNote, getCompletionClaimDismissals, stripVendoredDiffSections } = require('./fact-checker.js');
 
 // Real git repo fixture with exactly one real commit -- needed to test checkCommitClaims
