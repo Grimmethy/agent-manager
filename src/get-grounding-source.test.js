@@ -67,6 +67,32 @@ test('extractLiveRepoGrounding truncates a file over the per-file char cap', () 
   assert.match(found[0].content, /\.\.\.\[truncated\]$/);
 });
 
+test('extractLiveRepoGrounding bounds a fetched file to exactly the per-file char cap plus the truncation marker', () => {
+  const repoRoot = makeRepoWithFile('src/huge.js', 'x'.repeat(20000));
+  const found = extractLiveRepoGrounding('mentions src/huge.js', repoRoot);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].content, `${'x'.repeat(4000)}\n...[truncated]`);
+});
+
+test('extractLiveRepoGrounding refuses a REAL file outside repoRoot even when the path matches the allowed shape', () => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-test-repo-'));
+  const name = `grounding-outside-${process.pid}-${Date.now()}.md`;
+  const outside = path.join(path.dirname(repoRoot), name);
+  fs.writeFileSync(outside, 'SECRET_OUTSIDE_CONTENT\n');
+  try {
+    const found = extractLiveRepoGrounding(`see src/../../${name} for details`, repoRoot);
+    assert.equal(found.length, 0, 'a real file outside repoRoot must never be returned as grounding');
+  } finally {
+    fs.rmSync(outside, { force: true });
+  }
+});
+
+test('extractLiveRepoGrounding skips a nonexistent cited path and still returns the real file beside it', () => {
+  const repoRoot = makeRepoWithFile('src/real.js', 'real\n');
+  const found = extractLiveRepoGrounding('src/missing.js and src/real.js', repoRoot);
+  assert.deepEqual(found.map((f) => f.path), ['src/real.js']);
+});
+
 test('extractLiveRepoGrounding caps the number of files fetched', () => {
   const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-test-repo-'));
   fs.mkdirSync(path.join(repoRoot, 'src'));
