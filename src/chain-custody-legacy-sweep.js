@@ -99,4 +99,77 @@ async function runLegacySweep(pipelineDir, opts) {
   return { before, after, cases, unclassified: first.unclassified, failed, durationMs: Date.now() - startedAt };
 }
 
-module.exports = { runLegacySweep };
+// Event-only rules watch (shaped like watchHostPause): an fs.watch, no timer, no poll.
+// onChange(rulesPath) runs when the rules file's hash differs from the last one seen. Events that arrive
+// during a run set one pending flag, which triggers one re-check after the run. A watch error is logged
+// as 'rules watch down' and the handle reports status 'down'; nothing is closed or re-armed.
+function hashText(buf) { return require('crypto').createHash('sha256').update(buf).digest('hex'); }
+
+function watchRules(rulesPath, onChange, deps = {}) {
+  const fsImpl = deps.fs || fs;
+  const hash = deps.hash || hashText;
+  const log = deps.log || ((msg) => console.error(msg));
+  const handle = { status: 'up', close: () => {} };
+  let watcher = null;
+  let lastHash;
+  let running = false;
+  let pending = false;
+
+  const down = (err) => {
+    handle.status = 'down';
+    log(`rules watch down: ${rulesPath}: ${err && err.message ? err.message : err}`);
+  };
+
+  const check = () => {
+    let h;
+    try { h = hash(fsImpl.readFileSync(rulesPath)); } catch (err) { down(err); return; }
+    if (h === lastHash) return;
+    lastHash = h;
+    running = true;
+    try { onChange(rulesPath); } catch (err) { log(`rules watch: onChange failed: ${err && err.message ? err.message : err}`); }
+    finally { running = false; }
+    if (pending) { pending = false; check(); }
+  };
+
+  const onEvent = (eventType) => {
+    if (eventType === 'rename') reopen();
+    if (running) { pending = true; return; }
+    check();
+  };
+
+  const open = () => {
+    watcher = fsImpl.watch(rulesPath, onEvent);
+    if (watcher && typeof watcher.on === 'function') watcher.on('error', down);
+  };
+
+  const reopen = () => {
+    try { if (watcher && typeof watcher.close === 'function') watcher.close(); } catch (_) { /* already closed */ }
+    watcher = null;
+    try { open(); } catch (err) { down(err); }
+  };
+
+  handle.close = () => {
+    try { if (watcher && typeof watcher.close === 'function') watcher.close(); } catch (_) { /* already closed */ }
+    watcher = null;
+  };
+
+  try { open(); } catch (err) { down(err); }
+  return handle;
+}
+
+module.exports = { runLegacySweep, watchRules };
+
+// CLI: node src/chain-custody-legacy-sweep.js <pipelineDir>
+// Dry run: no hand-off is wired in this step, so every case is reported as not handed off and nothing moves.
+if (require.main === module) {
+  const dir = process.argv[2];
+  if (!dir) {
+    process.stderr.write('usage: node src/chain-custody-legacy-sweep.js <pipelineDir>\n');
+    process.exitCode = 2;
+  } else {
+    runLegacySweep(dir, { handOff: async () => false }).then(
+      (out) => { process.stdout.write(`${JSON.stringify(out)}\n`); },
+      (err) => { process.stderr.write(`${err && err.message ? err.message : err}\n`); process.exitCode = 1; }
+    );
+  }
+}
