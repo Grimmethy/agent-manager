@@ -145,3 +145,26 @@ test('a detached run keeps the arbiter in this checkout instances folder', async
   await onBranchMerged(w.repo, { ...w.options, detach: true, spawn });
   assert.strictEqual(spawned[0].AGENT_MANAGER_INSTANCES_DIR, path.join(PACKAGE_ROOT, 'instances'));
 });
+
+test('a detached run does no git work in the caller: the status page and the scope check belong to the new process', async (t) => {
+  const w = world(t);
+  const spawn = () => ({ on() {}, unref() {} });
+  // With an origin that cannot be reached any fetch in the caller would fail loudly or hang; the folder does not even exist here.
+  const refresh = () => { throw new Error('the caller must not refresh'); };
+  assert.deepStrictEqual(await onBranchMerged(path.join(w.repo, 'not-there'), { ...w.options, detach: true, spawn, refresh }), { action: 'started' });
+});
+
+test('the status page is refreshed by one run at a time; a merge meanwhile makes the running one read again', (t) => {
+  const w = world(t);
+  const { refreshOneAtATime } = require('./on-merge.js');
+  const lock = path.join(w.env.WIKI_INDEX_STATE_DIR, 'feature-status.lock');
+  fs.mkdirSync(w.env.WIKI_INDEX_STATE_DIR, { recursive: true });
+  fs.writeFileSync(lock, '4242');
+  let runs = 0;
+  assert.deepStrictEqual(refreshOneAtATime(w.env, { alive: () => true, refresh: () => { runs += 1; } }), { queued: true });
+  assert.strictEqual(runs, 0);
+  const refresh = () => { runs += 1; if (runs === 1) fs.writeFileSync(`${lock}.again`, ''); return { ok: true }; };
+  assert.deepStrictEqual(refreshOneAtATime(w.env, { alive: () => false, refresh }), { ok: true });   // the holder is gone: taken over, and the mark left meanwhile is honoured
+  assert.strictEqual(runs, 2);
+  assert.ok(!fs.existsSync(lock) && !fs.existsSync(`${lock}.again`));
+});

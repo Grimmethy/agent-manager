@@ -198,26 +198,55 @@ async function runLocked(repoRoot, options = {}) {
   }
 }
 
+// The status page covers every repo, so one run at a time is enough: merges that arrive while it runs leave an `again` mark, and the running one reads once more.
+function refreshOneAtATime(env, options) {
+  const lock = path.join(state.stateDir(env), 'feature-status.lock');
+  const again = `${lock}.again`;
+  const alive = options.alive || running;
+  fs.mkdirSync(state.stateDir(env), { recursive: true });
+  const take = () => {
+    try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); return true; } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let holder = NaN;
+      try { holder = Number(fs.readFileSync(lock, 'utf8')); } catch { /* released just now: taken over below */ }
+      if (holder !== process.pid && alive(holder)) return false;
+      fs.writeFileSync(lock, String(process.pid));
+      return true;
+    }
+  };
+  if (!take()) { fs.writeFileSync(again, ''); return { queued: true }; }
+  let out;
+  do {
+    fs.rmSync(again, { force: true });
+    try { out = (options.refresh || refreshFeatureStatus)(env, options); } finally { fs.rmSync(lock, { force: true }); }
+  } while (fs.existsSync(again) && take());
+  try { fs.rmdirSync(state.stateDir(env)); } catch { /* only an empty folder goes: a run with nothing to write leaves nothing behind */ }
+  return out;
+}
+
 // The merge event's entry. options: { env?, pipelineDir, detach? } -> { action: 'skipped' | 'started' | 'ran' | 'queued', ... }
 async function onBranchMerged(repoRoot, options = {}) {
   const env = options.env || process.env;
   if (state.indexMode(env) === 'off') return { action: 'skipped', reason: 'mode-off' };
+  // Detached: nothing below runs in the caller. The status page and the scope check fetch every registered repo, which held the re-admission sweeps for minutes per project.
+  if (options.detach) {
+    const child = (options.spawn || spawn)(process.execPath, [__filename, repoRoot, '--pipeline-dir', options.pipelineDir || ''], {
+      detached: true,
+      stdio: 'ignore',
+      env: state.pinArbiter({ ...env, AGENT_MANAGER_PIPELINE_DIR: options.pipelineDir || env.AGENT_MANAGER_PIPELINE_DIR || '' }),
+    });
+    child.on('error', (e) => console.error(`wiki-index on-merge did not start: ${e.message}`));
+    child.unref();
+    return { action: 'started' };
+  }
   // A merge is also when a checklist line is ticked: the feature status page is read again, whichever repo merged.
-  refreshFeatureStatus(env, options);
+  refreshOneAtATime(env, options);
   // The roll-out indexes a repo for the first time, so it asks past this.
   if (!options.force && !inScope(repoRoot)) return { action: 'skipped', reason: 'the repo has no index pages yet' };
-  if (!options.detach) return runLocked(repoRoot, options);
-  const child = (options.spawn || spawn)(process.execPath, [__filename, repoRoot, '--pipeline-dir', options.pipelineDir || ''], {
-    detached: true,
-    stdio: 'ignore',
-    env: state.pinArbiter({ ...env, AGENT_MANAGER_PIPELINE_DIR: options.pipelineDir || env.AGENT_MANAGER_PIPELINE_DIR || '' }),
-  });
-  child.on('error', (e) => console.error(`wiki-index on-merge did not start: ${e.message}`));
-  child.unref();
-  return { action: 'started' };
+  return runLocked(repoRoot, options);
 }
 
-module.exports = { refreshFeatureStatus, onBranchMerged, runOnMerge, fileFriction, inScope };
+module.exports = { refreshFeatureStatus, refreshOneAtATime, onBranchMerged, runOnMerge, fileFriction, inScope };
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
