@@ -92,4 +92,4 @@ async function runSteps(facts, code, call) {
   }
 }
 
-module.exports = { runSteps, REPLY_ROOM_TOKENS, PROMPT_LIMIT_TOKENS, STEPS };
+module.exports = { runSteps, estimateTokens, REPLY_ROOM_TOKENS, PROMPT_LIMIT_TOKENS, STEPS };
