@@ -326,6 +326,31 @@ test('an answered P-4 does not excuse another principle on the same diff', () =>
   assert.deepEqual(r.findings.map((f) => [f.principle, f.passed]), [['P-4', true], ['P-1', false]]);
 });
 
+test('runPrincipleCheck: P-9 fails on a new numeric limit constant', () => {
+  const check = runPrincipleCheck({ id: 'P-9', reviewCheck: 'no new limits' }, 'const MAX_RETRIES = 3;', []);
+  assert.equal(check.passed, false);
+  assert.match(check.reason, /P-9/);
+});
+
+test('runPrincipleCheck: P-9 fails on a limit constant whose value is a bare word', () => {
+  const check = runPrincipleCheck({ id: 'P-9', reviewCheck: 'no new limits' }, 'const MAX_RETRIES = three;', []);
+  assert.equal(check.passed, false);
+  assert.match(check.reason, /P-9/);
+});
+
+test('runPrincipleCheck: P-9 fails on a setTimeout with a millisecond literal', () => {
+  const check = runPrincipleCheck({ id: 'P-9', reviewCheck: 'no new limits' }, 'setTimeout(tick, 500ms);', []);
+  assert.equal(check.passed, false);
+  assert.match(check.reason, /P-9/);
+});
+
+test('runPrincipleCheck: P-9 passes on clean code and on a non-limit constant', () => {
+  const p9 = { id: 'P-9', reviewCheck: 'no new limits' };
+  assert.equal(runPrincipleCheck(p9, 'console.log("hello");', []).passed, true);
+  assert.equal(runPrincipleCheck(p9, "const NAME = 'foo';", []).passed, true);
+  assert.equal(runPrincipleCheck(p9, 'const count = 3;', []).passed, true);
+});
+
 test('P-9: a limit name assigned a quoted string with no digit passes; a number, call, digit string or next-line value is flagged', () => {
   const p9 = (body) => runPrincipleReview({ task: cite('P-9'), repoRoot: dir, rawDiff: fileDiff('src/foo.js', body) }).findings.find((x) => x.principle === 'P-9');
   assert.equal(p9("const TIMEOUT_FAILURE_KIND = 'timeout';").passed, true);
