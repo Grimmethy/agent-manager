@@ -551,7 +551,10 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // Best-effort fetch of one non-main branch (stacked decompose: pick up a prior step's
     // commit if this host's local ref is behind or missing). A failure is non-fatal.
     fetchBranch: (name) => {
-      try { return run(['fetch', 'origin', name]); } catch { return ''; }
+      try { return run(['fetch', 'origin', name]); } catch (e) {
+        console.error(`[git-runner] fetchBranch(${name}) failed: ${e && e.message}`);
+        return null;
+      }
     },
     // Batched fetch: ONE `git fetch origin <branches...>` for the whole list. Returns Map<branch, boolean>. `timeoutMs` is required and is the limit for this
     // call; run()'s own fetch retry does not change it. Git fails the whole command when ANY listed ref is missing, so the result cannot say which ref failed:
