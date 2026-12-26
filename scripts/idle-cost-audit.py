@@ -72,7 +72,7 @@ def origin_of(root, pid):
                 return name + (' ' + inst[0] if inst else '')
         if 'dashboard/app.py' in joined:
             return 'dashboard app.py'
-        if 'plugin' in joined and 'server' in joined:
+        if 'forge' in joined and 'plugin' in joined and 'server' in joined:
             return 'forge plugin server'
         if 'ollama' in joined:
             return 'ollama'
