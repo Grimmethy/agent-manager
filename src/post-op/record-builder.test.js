@@ -46,9 +46,9 @@ for (const name of GETTERS) {
   });
 }
 
-const EMPTY_CASES = [['undefined', undefined], ['null', null], ['an empty array', []], ['an empty object', {}]];
+const MISSING_CASES = [['undefined', undefined], ['null', null]];
 for (const name of GETTERS) {
-  for (const [label, value] of EMPTY_CASES) {
+  for (const [label, value] of MISSING_CASES) {
     test(`throws naming ${name} when it returns ${label}`, () => {
       const sources = fixtureSources();
       sources[name] = () => value;
@@ -56,6 +56,22 @@ for (const name of GETTERS) {
     });
   }
 }
+
+test('empty stalls and empty earlier fixes give a record (acceptance line 5)', () => {
+  const sources = fixtureSources();
+  sources.stalls = () => [];
+  sources.earlierFixes = () => [];
+  const record = buildPostOpRecord('feat-1', sources);
+  assert.deepStrictEqual(record.stalls, []);
+  assert.deepStrictEqual(record.earlierFixes, []);
+  assert.equal(record.featureId, 'feat-1');
+});
+
+test('an empty object from a getter is data, not missing', () => {
+  const sources = fixtureSources();
+  sources.tokensByModel = () => ({});
+  assert.deepStrictEqual(buildPostOpRecord('feat-1', sources).tokensByModel, {});
+});
 
 test('a numeric zero is data, not an empty result', () => {
   const sources = fixtureSources();

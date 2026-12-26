@@ -8,24 +8,44 @@ const { ROLES } = require('../roles.js');
 
 afterEach(() => setEscalationSink(null));
 
-function fakeClient(failingRoles = []) {
+// Fake client: answers with text, or with an empty response for roles in emptyRoles.
+function fakeClient(failingRoles = [], emptyRoles = []) {
   const calls = [];
   return {
     calls,
     async callOnce(opts) {
       calls.push(opts);
       if (failingRoles.includes(opts.source)) throw new Error(`${opts.source} unavailable`);
-      return { text: 'ok' };
+      if (emptyRoles.includes(opts.source)) return { response: '   ' };
+      return { response: `answer from ${opts.source}` };
     },
   };
 }
 
-test('calls callOnce once per role in the roles argument', async () => {
+test('calls callOnce once per role and keeps each answer text in its sent status', async () => {
   const client = fakeClient();
   const statuses = await dispatchPostOp('f1', { featureId: 'f1' }, ['a', 'b', 'c'], client);
   assert.equal(client.calls.length, 3);
   assert.deepEqual(client.calls.map((c) => c.source), ['a', 'b', 'c']);
-  assert.deepEqual(statuses, { a: { status: 'sent' }, b: { status: 'sent' }, c: { status: 'sent' } });
+  assert.deepEqual(statuses, {
+    a: { status: 'sent', answer: 'answer from a' },
+    b: { status: 'sent', answer: 'answer from b' },
+    c: { status: 'sent', answer: 'answer from c' },
+  });
+});
+
+test('an empty answer is reported as failed with the error no answer, and escalated once', async () => {
+  const cases = [];
+  setEscalationSink((record) => cases.push(record));
+  const client = fakeClient([], ['ceo']);
+  const statuses = await dispatchPostOp('f1', { featureId: 'f1' }, ROLES, client);
+  assert.equal(statuses.ceo.status, 'failed');
+  assert.equal(statuses.ceo.error, 'no answer');
+  assert.equal(statuses['dev-manager'].status, 'sent');
+  assert.equal(statuses['dev-manager'].answer, 'answer from dev-manager');
+  assert.equal(cases.length, 1);
+  assert.equal(cases[0].role, 'ceo');
+  assert.equal(cases[0].error, 'no answer');
 });
 
 test('one role erroring does not stop the other; only the failed role is escalated', async () => {
