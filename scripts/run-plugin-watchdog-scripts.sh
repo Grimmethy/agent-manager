@@ -9,6 +9,10 @@ PACKAGE_SRC_DIR="${PACKAGE_SRC_DIR:-${SCRIPT_DIR}/../src}"
 HOME_LOGS="${HOME_LOGS:-${TMPDIR:-/tmp}}"
 TIMEOUT_SECS="${AGENT_MANAGER_PLUGIN_WATCHDOG_TIMEOUT_SECS:-20}"
 
+# The scheduler worker (src/scheduler.js) is kept running from here: this file is read fresh on every tick, so it needs no watchdog restart.
+# It starts only where a pipeline is running and has its own switch, AGENT_MANAGER_SCHEDULER=off.
+bash "${SCRIPT_DIR}/scheduler-ensure.sh" </dev/null >/dev/null 2>&1 || true
+
 [[ "${AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS:-on}" == "off" ]] && exit 0
 
 while IFS=$'\t' read -r _name _script; do

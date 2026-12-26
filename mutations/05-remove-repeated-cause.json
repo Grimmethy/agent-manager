@@ -1,0 +1,8 @@
+[
+  {
+    "name": "M5: remove repeated-cause branch from routeVerdict",
+    "file": "src/lib/verification-failure-signature.js",
+    "find": "  // If we've seen this exact signature before, the task is in a retry loop\n  if (previousSignature && previousSignature === newSignature) {\n    return {\n      state: 'needs-fix',\n      cause: 'repeated-failure: same executed-verification failure detected on retry',\n      signature: newSignature,\n    };\n  }\n  \n  ",
+    "replace": ""
+  }
+]

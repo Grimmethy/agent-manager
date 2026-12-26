@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression (2026-10-14): POST /api/pipeline/stop shells out to `scripts/stop.sh --keep-dashboard`, which
 // killed EVERY pidfile in the pids folder -- including the plugin servers' plugin-<name>.pid (promptforge,

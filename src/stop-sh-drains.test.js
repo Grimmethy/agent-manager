@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // scripts/stop.sh and scripts/launch.sh and the plugin drains (2026-11-12): after POST /api/pipeline/stop eleven detached drains (pipeline-ops, context-ops, pf-loops workers) kept running
 // because nothing told them the pipeline was stopped. A drain writes ~/.local/state/agent-manager/pids/drain-<name>.pid; stop.sh already loops over every pidfile, so a drain is stopped like

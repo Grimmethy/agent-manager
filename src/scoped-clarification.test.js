@@ -1,3 +1,4 @@
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // scoped-clarification.test.js -- verify the acceptance criteria for brain-dump task clarification
 // Run: node --test src/scoped-clarification.test.js
 

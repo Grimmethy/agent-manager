@@ -19,11 +19,28 @@ const http = require('http');
 const { taggedError, OLLAMA_ERROR_CODES } = require('./ollama-http.js');
 
 const DEFAULT_TIMEOUT_MS = 5000; // 5s -- a healthy local endpoint answers in <100ms; generous, but this is a pre-flight, not a generation call (far below ollama-http.js's 5-minute ceiling).
+// The proxy port (default 11436). When the endpoint URL's port matches this, the probe must call
+// /__proxy/upstream-health instead of the lane's normal endpoint -- the proxy itself is healthy but
+// the upstream Ollama is down, and we need to report the upstream's true state.
+const DEFAULT_PROXY_PORT = 11436;
+
+function isProxyUrl(url, proxyPort = DEFAULT_PROXY_PORT) {
+  try {
+    const parsed = new URL(url);
+    return String(parsed.port) === String(proxyPort);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Resolve when the Ollama endpoint at `url` answers HTTP 200 to GET /, reject
  * (with a tagged error carrying one of ollama-http.js's OLLAMA_ERROR_CODES) on
  * an invalid URL, timeout, connection failure, or a non-200 status.
+ *
+ * If the URL is a proxy URL (port matches DEFAULT_PROXY_PORT), the probe calls
+ * /__proxy/upstream-health instead. The proxy answers even when Ollama is dead,
+ * so we check the upstream's reachable flag.
  *
  * NORMATIVE URL SPEC (sub-task-2, corrected): the `url` argument MUST be the
  * result of the env-var-first expression
@@ -67,6 +84,35 @@ function checkOllamaReachable(url, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     // here keeps the helper honest instead of needing an https module import.
     return Promise.reject(taggedError(`checkOllamaReachable: only http:// endpoints are supported, got ${url}`, OLLAMA_ERROR_CODES.CONNECTION_ERROR));
   }
+  // If the URL is a proxy URL, probe /__proxy/upstream-health instead of GET /.
+  if (isProxyUrl(url)) {
+    return new Promise((resolve, reject) => {
+      const req = http.get({
+        hostname: parsed.hostname, port: parsed.port || 80,
+        path: '/__proxy/upstream-health', agent: false, timeout: timeoutMs,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (body.reachable) resolve({ ok: true, url });
+            else reject(taggedError(`Ollama upstream is not reachable through proxy at ${url}`, OLLAMA_ERROR_CODES.CONNECTION_ERROR, { statusCode: res.statusCode }));
+          } catch (e) {
+            reject(taggedError(`Ollama endpoint ${url} answered with invalid JSON to /__proxy/upstream-health`, OLLAMA_ERROR_CODES.HTTP_ERROR, { statusCode: res.statusCode }));
+          }
+        });
+      });
+      req.on('timeout', () => {
+        req.destroy(taggedError(`Ollama endpoint ${url} did not answer within ${timeoutMs}ms`, OLLAMA_ERROR_CODES.TIMEOUT, { timeoutMs }));
+      });
+      req.on('error', (e) => {
+        reject(e && e.code && Object.values(OLLAMA_ERROR_CODES).includes(e.code)
+          ? e
+          : taggedError(`Ollama endpoint ${url} is not reachable (${e && e.code || 'unknown error'}: ${e && e.message})`, OLLAMA_ERROR_CODES.CONNECTION_ERROR));
+      });
+    });
+  }
   return new Promise((resolve, reject) => {
     const req = http.get({ hostname: parsed.hostname, port: parsed.port || 80, path: parsed.pathname || '/', agent: false, timeout: timeoutMs }, (res) => {
       // Drain and finish the response so the socket closes cleanly either way.
@@ -89,4 +135,4 @@ function checkOllamaReachable(url, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   });
 }
 
-module.exports = { checkOllamaReachable };
+module.exports = { checkOllamaReachable, isProxyUrl };

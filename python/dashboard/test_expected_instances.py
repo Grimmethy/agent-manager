@@ -31,16 +31,50 @@ class ExpectedInstancesTest(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_expected_ids_are_lanes_plus_reviewer_and_watchdog(self):
-        with mock.patch.object(app, "worker_lane_ids", return_value=["worker-3090", "worker-p40"]):
-            with mock.patch.object(app, "worker_lane_defs", return_value=[]):
-                self.assertEqual(app._expected_instance_ids(), ["worker-3090", "worker-p40", "reviewer", "watchdog"])
+        # reviewer and watchdog rows now require an active repo root (get_active_repo_root), so this case sets one.
+        defs = [{"id": "worker-3090"}, {"id": "worker-p40"}]
+        with mock.patch.object(app, "worker_lane_defs", return_value=defs), \
+             mock.patch.object(app, "get_active_repo_root", return_value="/tmp/repo"):
+            self.assertEqual(app._expected_instance_ids(), ["worker-3090", "worker-p40", "reviewer", "watchdog"])
+
+    def test_no_repo_root_and_one_cloud_lane_gives_just_that_lane(self):
+        # Reviewer and watchdog need an active repo root, so a machine with no project shows only its own lane.
+        defs = [{"id": "worker-cloud-claude", "provider": "cloud", "cloud": True}]
+        with mock.patch.object(app, "worker_lane_defs", return_value=defs), \
+             mock.patch.object(app, "get_active_repo_root", return_value=None):
+            self.assertEqual(app._expected_instance_ids(), ["worker-cloud-claude"])
+
+    def test_repo_root_adds_reviewer_and_watchdog(self):
+        defs = [{"id": "worker-cloud-claude", "provider": "cloud", "cloud": True}]
+        with mock.patch.object(app, "worker_lane_defs", return_value=defs), \
+             mock.patch.object(app, "get_active_repo_root", return_value="/tmp/repo"):
+            ids = app._expected_instance_ids()
+        self.assertIn("reviewer", ids)
+        self.assertIn("watchdog", ids)
+
+    def test_unknown_lane_ids_never_appear(self):
+        # worker-local and reviewer-ghost are not in the registry, so they must never become cards, with or without a repo root.
+        defs = [{"id": "worker-3090"}]
+        for root in (None, "/tmp/repo"):
+            with mock.patch.object(app, "worker_lane_defs", return_value=defs), \
+                 mock.patch.object(app, "get_active_repo_root", return_value=root):
+                ids = app._expected_instance_ids()
+            self.assertNotIn("worker-local", ids)
+            self.assertNotIn("reviewer-ghost", ids)
+
+    def test_empty_registry_and_no_repo_root_gives_no_placeholders(self):
+        with mock.patch.object(app, "worker_lane_defs", return_value=[]), \
+             mock.patch.object(app, "get_active_repo_root", return_value=None):
+            self.assertEqual(app._expected_instance_ids(), [])
 
     def test_a_lane_that_opts_in_adds_its_review_daemon(self):
         defs = [{"id": "worker-3090", "reviewer": True, "reviewerId": "reviewer"},
                 {"id": "worker-p40", "reviewer": True, "reviewerId": "reviewer-p40"},
                 {"id": "worker-rx580", "reviewer": False, "reviewerId": "reviewer-rx580"}]
+        # reviewer and watchdog rows now require an active repo root (get_active_repo_root), so this case sets one.
         with mock.patch.object(app, "worker_lane_ids", return_value=["worker-3090", "worker-p40", "worker-rx580"]), \
-             mock.patch.object(app, "worker_lane_defs", return_value=defs):
+             mock.patch.object(app, "worker_lane_defs", return_value=defs), \
+             mock.patch.object(app, "get_active_repo_root", return_value="/tmp/repo"):
             self.assertEqual(app.reviewer_instance_ids(), ["reviewer", "reviewer-p40"])
             self.assertEqual(app._expected_instance_ids(), ["worker-3090", "worker-p40", "worker-rx580", "reviewer", "reviewer-p40", "watchdog"])
 

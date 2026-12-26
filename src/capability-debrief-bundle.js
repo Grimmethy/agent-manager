@@ -77,6 +77,13 @@ function pendingClusters(clusters, instancesDir) {
   return clusters.filter((c) => !c.suspect && !state[clusterKey(c)]);
 }
 
+// True when a debrief is already recorded for this source on this model (any signature). Reads the state file only when called.
+function isClusterDebriefed(source, model, instancesDir) {
+  const state = readState(instancesDir);
+  const prefix = `${source}|${model}|`;
+  return Object.keys(state).some((k) => k.startsWith(prefix));
+}
+
 function markDebriefed(instancesDir, cluster, extra = {}) {
   const state = readState(instancesDir);
   state[clusterKey(cluster)] = { at: new Date().toISOString(), failures: cluster.failures, ...extra };
@@ -188,7 +195,7 @@ function readLedgerEntries(pipelineDir, { windowDays = DEFAULT_WINDOW_DAYS, now 
 }
 
 module.exports = {
-  failureSignature, clusterKey, collectFailureClusters, pendingClusters, markDebriefed, markDebriefedByKey, resetCluster,
+  failureSignature, clusterKey, collectFailureClusters, pendingClusters, isClusterDebriefed, markDebriefed, markDebriefedByKey, resetCluster,
   buildCapabilityDebriefBundle, readLedgerEntries, DEFAULT_MIN_FAILURES, STATE_FILE,
 };
 

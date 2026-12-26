@@ -6,9 +6,55 @@ const assert = require('node:assert/strict');
 const { resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions } = require('./acceptance-criteria.js');
 const { runAcceptanceCommand } = require('./acceptance-command-gate.js');
 
+test('resolveAcceptanceCriteria: a plan criterion naming a file outside a "Change nothing else" closed list is dropped and recorded', () => {
+  const task = {
+    promptContext: { rawText: 'Change nothing else. Edit src/x.js and run `node --test src/x.test.js`.' },
+    planResponse: '1. edit\n\nCRITERIA:\n- `src/x.js` contains foo\n- `src/other.js` has bar',
+  };
+  const r = resolveAcceptanceCriteria(task);
+  assert.deepEqual(r.criteria, ['`src/x.js` contains foo']);
+  assert.deepEqual(r.scopeDropped, [{ criterion: '`src/other.js` has bar', rule: 'closed file list (task text)' }]);
+});
+
+test('resolveAcceptanceCriteria: git show | git apply -- a plan criterion naming a file absent from the ref diff is dropped, one in the diff is kept', () => {
+  const task = {
+    promptContext: { rawText: 'Apply the change with `git show abc123 | git apply`. Also src/y.js gets a note.' },
+    planResponse: '1. apply\n\nCRITERIA:\n- `src/y.js` has foo\n- `src/z.js` has bar\n- no file named here',
+  };
+  const r = resolveAcceptanceCriteria(task, { refFiles: () => ['src/y.js'] });
+  assert.deepEqual(r.criteria, ['`src/y.js` has foo', 'no file named here']);
+  assert.deepEqual(r.scopeDropped, [{ criterion: '`src/z.js` has bar', rule: 'diff of abc123' }]);
+});
+
+test('resolveAcceptanceCriteria: a list written on the task is never scope-dropped', () => {
+  const task = {
+    promptContext: { rawText: 'Change nothing else. Edit src/x.js.', acceptanceCriteria: ['`src/other.js` has foo'] },
+  };
+  assert.deepEqual(resolveAcceptanceCriteria(task), { criteria: ['`src/other.js` has foo'], source: 'promptContext', afterMergeChecks: [] });
+});
+
+test('resolveAcceptanceCriteria: when every plan criterion is dropped, the task test command is the acceptance line', () => {
+  const task = {
+    promptContext: { rawText: 'Change nothing else. Edit src/x.js. Run `node --test src/x.test.js`.' },
+    planResponse: '1. edit\n\nCRITERIA:\n- `src/other.js` has foo',
+  };
+  const r = resolveAcceptanceCriteria(task);
+  assert.deepEqual(r.criteria, ['`node --test src/x.test.js` passes']);
+  assert.equal(r.source, 'plan-derived');
+});
+
+test('resolveAcceptanceCriteria: a promptContext list is capped at 8 criteria, and each criterion at 240 characters', () => {
+  const many = Array.from({ length: 11 }, (_, i) => 'c' + i + ' passes');
+  const r = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: many } });
+  assert.deepEqual(r.criteria, many.slice(0, 8));
+  const r2 = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: ['x'.repeat(300), 'y'.repeat(240)] } });
+  assert.equal(r2.criteria[0], 'x'.repeat(240));
+  assert.equal(r2.criteria[1], 'y'.repeat(240));
+});
+
 test('resolveAcceptanceCriteria: promptContext array', () => {
   const r = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: ['x passes', 'y is 200'] } });
-  assert.deepEqual(r, { criteria: ['x passes', 'y is 200'], source: 'promptContext' });
+  assert.deepEqual(r, { criteria: ['x passes', 'y is 200'], source: 'promptContext', afterMergeChecks: [] });
 });
 
 test('resolveAcceptanceCriteria: promptContext newline string, bullet-stripped', () => {
@@ -25,12 +71,31 @@ test('resolveAcceptanceCriteria: falls back to a trailing CRITERIA: block in the
 });
 
 test('resolveAcceptanceCriteria: none -> empty + null source', () => {
-  assert.deepEqual(resolveAcceptanceCriteria({ planResponse: '1. just a plan' }), { criteria: [], source: null });
+  assert.deepEqual(resolveAcceptanceCriteria({ planResponse: '1. just a plan' }), { criteria: [], source: null, afterMergeChecks: [] });
+});
+
+test('resolveAcceptanceCriteria: AFTER MERGE line is returned as afterMergeChecks, not as a criterion', () => {
+  const plan = '1. edit\n\nCRITERIA:\n- first criterion\n- second criterion\n- AFTER MERGE: open the page in a browser';
+  const r = resolveAcceptanceCriteria({ promptContext: {}, planResponse: plan });
+  assert.equal(r.criteria.length, 2);
+  assert.deepEqual(r.afterMergeChecks, ['open the page in a browser']);
 });
 
 test('parseCriteriaBlock: stops at a blank line after the bullets', () => {
   const r = parseCriteriaBlock('CRITERIA:\n- one\n- two\n\nunrelated trailing prose');
   assert.deepEqual(r, ['one', 'two']);
+});
+
+// AFTER MERGE lines (2026-12-22, SAW): the plan prompt tells the model to put checks
+// that need a browser / live service / network on a separate line starting with the
+// literal "AFTER MERGE:"; the parser must not treat those as criteria.
+test('parseCriteriaBlock: AFTER MERGE lines are not read as criteria', () => {
+  const plan = '1. do a thing\n2. do another\n\nCRITERIA:\n- first criterion\n- second criterion\n- third criterion\n- AFTER MERGE: open in browser to verify layout';
+  const r = parseCriteriaBlock(plan);
+  assert.deepEqual(r, ['first criterion', 'second criterion', 'third criterion']);
+  for (const c of r) {
+    assert.doesNotMatch(c, /AFTER MERGE/);
+  }
 });
 
 test('parseAcceptanceBlock: three-part lines, PASS/FAIL detection', () => {
@@ -199,4 +264,70 @@ test('resolveAcceptanceCriteria drops criteria that depend on git history writte
   assert.deepEqual(criteria, ['`.env.tower.example` contains a comment stating six Prices', '`grep -c STRIPE_PRICE_ .env.tower.example` returns 6']);
   const fromCtx = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: ['File X updated', 'Merged into main'] } });
   assert.deepEqual(fromCtx.criteria, ['File X updated']);
+});
+
+// Python test commands follow what the repo really has (pytest by habit -> unittest when pytest is not declared or used).
+function withTempRepo(setup, fn) {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-py-'));
+  try {
+    fs.mkdirSync(path.join(root, 'tests'), { recursive: true });
+    setup({ fs, path, root });
+    fn(root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+const withVenv = ({ fs, path, root }) => {
+  fs.mkdirSync(path.join(root, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.venv', 'bin', 'python'), '');
+};
+const taskWith = (...criteria) => ({ promptContext: { acceptanceCriteria: criteria } });
+
+test('resolveAcceptanceCriteria: pytest criterion becomes unittest via .venv/bin/python when pytest is not declared', () => {
+  withTempRepo(withVenv, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python -m pytest tests/test_a.py` passes', '`pytest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`.venv/bin/python -m unittest tests/test_a.py` passes', '`.venv/bin/python -m unittest tests/test_a.py` passes']);
+  });
+});
+
+test('resolveAcceptanceCriteria: no .venv -> python3 -m unittest', () => {
+  withTempRepo(() => {}, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python3 -m pytest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`python3 -m unittest tests/test_a.py` passes']);
+  });
+});
+
+test('resolveAcceptanceCriteria: plain python3 -m unittest uses the .venv when the repo has one', () => {
+  withTempRepo(withVenv, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python3 -m unittest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`.venv/bin/python -m unittest tests/test_a.py` passes']);
+  });
+  withTempRepo(() => {}, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python3 -m unittest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`python3 -m unittest tests/test_a.py` passes']);
+  });
+});
+
+test('resolveAcceptanceCriteria: a repo that declares pytest keeps its pytest criterion', () => {
+  withTempRepo((ctx) => { withVenv(ctx); ctx.fs.writeFileSync(ctx.path.join(ctx.root, 'requirements.txt'), 'flask\npytest\n'); }, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python -m pytest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`python -m pytest tests/test_a.py` passes']);
+  });
+});
+
+test('resolveAcceptanceCriteria: a sentence that only mentions pytest, or a flagged pytest command, is unchanged', () => {
+  withTempRepo(withVenv, (root) => {
+    const input = ['pytest is not available here, so use the unittest style', '`pytest -k foo tests/test_a.py` passes', '`pytest` passes'];
+    const r = resolveAcceptanceCriteria(taskWith(...input), { repoRoot: root });
+    assert.deepEqual(r.criteria, input);
+  });
+});
+
+test('resolveAcceptanceCriteria: unknown or unreadable repo root leaves the criterion as it was', () => {
+  const c = '`python -m pytest tests/test_a.py` passes';
+  assert.deepEqual(resolveAcceptanceCriteria(taskWith(c)).criteria, [c]);
+  assert.deepEqual(resolveAcceptanceCriteria(taskWith(c), { repoRoot: 'no-such-dir-ac-py-xyz' }).criteria, [c]);
 });

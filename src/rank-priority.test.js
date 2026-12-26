@@ -59,3 +59,13 @@ test('task-sources.js no longer requires next-claimable-task.js; the leaf does n
   assert.equal(graph.all['src/task-sources.js'].includes('src/next-claimable-task.js'), false);
   assert.equal(graph.all['src/rank-priority.js'].includes('src/workflow-priority.js'), false);
 });
+
+test('effectivePriority: an owner-captured brain_dump_sort task goes one place ahead of a machine-filed one; premium still wins', () => {
+  const sort = () => 'brain_dump_sort';
+  assert.equal(leaf.OWNER_SORT_BUMP, 1);
+  assert.equal(leaf.effectivePriority({ ownerCaptured: true }, 42, sort), 41);
+  assert.equal(leaf.effectivePriority({}, 42, sort), 42);
+  assert.equal(leaf.effectivePriority({ ownerCaptured: true, premiumPriority: true }, 42, sort), -Infinity);
+  // the stamp means nothing on another source
+  assert.equal(leaf.effectivePriority({ ownerCaptured: true, humanQueued: true }, 40, () => 'adhoc'), 40);
+});

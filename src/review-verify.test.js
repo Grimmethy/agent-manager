@@ -82,3 +82,131 @@ describe('capFailureMessages', () => {
     assert.equal(result[1].message, '');
   });
 });
+
+describe('capFailureMessages with test names (plain strings)', () => {
+  it('passes every name through as the same string, in order', () => {
+    const names = ['first red test', 'end to end with real git: stale checkout', 'x'.repeat(5000)];
+    const result = capFailureMessages(names, 10);
+    assert.deepEqual(result, names);
+    for (const n of result) assert.equal(typeof n, 'string');
+  });
+
+  it('keeps the differential check working: a name that also fails on the base is not new', () => {
+    const { parseNodeTestFailures } = require('./scoped-test-runner.js');
+    const withDiff = capFailureMessages(parseNodeTestFailures('not ok 1 - already red on the base\nok 2 - fine\nnot ok 3 - broken by the diff\n'), 4000);
+    const onBase = parseNodeTestFailures('not ok 1 - already red on the base\nok 2 - fine\nok 3 - broken by the diff\n');
+    assert.deepEqual(withDiff.filter((n) => !onBase.includes(n)), ['broken by the diff']);
+    assert.deepEqual(withDiff.filter((n) => onBase.includes(n)), ['already red on the base']);
+  });
+
+  it('unwraps an object message to its text, never [object Object]', () => {
+    const result = capFailureMessages([{ name: 'test1', message: { message: 'inner text' } }], 100);
+    assert.equal(result[0].name, 'test1');
+    assert.equal(result[0].message, 'inner text');
+    assert.ok(!result[0].message.includes('[object Object]'));
+  });
+
+  it('caps objects and leaves names alone in a mixed list', () => {
+    const result = capFailureMessages(['a name', { name: 't', message: 'y'.repeat(30) }], 10);
+    assert.equal(result[0], 'a name');
+    assert.equal(result[1].name, 't');
+    assert.match(result[1].message, /^y{10}\n\[Gate output truncated: 20 characters dropped\]$/);
+  });
+});
+
+describe('pythonSandboxUnresolvedDependency', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { pythonSandboxUnresolvedDependency } = require('./review-verify.js');
+  const tmpRepo = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rv-py-repo-'));
+
+  it('a module missing in the sandbox but importable on the host is named (the inconclusive case)', () => {
+    const probed = [];
+    const got = pythonSandboxUnresolvedDependency(['flask'], tmpRepo(), (n) => { probed.push(n); return n === 'flask'; });
+    assert.equal(got, 'flask');
+    assert.deepEqual(probed, ['flask']);
+  });
+
+  it('a module missing everywhere is not named (stays failed)', () => {
+    const got = pythonSandboxUnresolvedDependency(['no_such_pkg_xyz'], tmpRepo(), () => false);
+    assert.equal(got, null);
+  });
+
+  it('the repo own module is never named, even when the probe would confirm it (stays failed)', () => {
+    const repo = tmpRepo();
+    fs.writeFileSync(path.join(repo, 'feature_mod.py'), 'X = 1\n');
+    let asked = false;
+    const got = pythonSandboxUnresolvedDependency(['feature_mod'], repo, () => { asked = true; return true; });
+    assert.equal(got, null);
+    assert.equal(asked, false);
+  });
+
+  it('a repo package directory is also the repo own module', () => {
+    const repo = tmpRepo();
+    fs.mkdirSync(path.join(repo, 'featpkg'));
+    const got = pythonSandboxUnresolvedDependency(['featpkg'], repo, () => true);
+    assert.equal(got, null);
+  });
+
+  it('a dotted name is judged by its top-level package', () => {
+    const probed = [];
+    const got = pythonSandboxUnresolvedDependency(['flask.sub'], tmpRepo(), (n) => { probed.push(n); return true; });
+    assert.equal(got, 'flask');
+    assert.deepEqual(probed, ['flask']);
+  });
+});
+
+describe('verifyDiff: a Python module missing only in the review sandbox', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { verifyDiff } = require('./review-verify.js');
+  const PY_DIFF = 'diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n';
+
+  // A Python covering test that passes on the base and fails WITH the diff, dying on `No module named '<missing>'`.
+  function pyDeps({ missing, probe }) {
+    let applied = false;
+    return {
+      resolvePy: () => 'python3',
+      prepare: (_repoRoot, _main, worktreeDir) => {
+        fs.mkdirSync(path.join(worktreeDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(worktreeDir, 'src', 'a.py'), 'x = 2\n');
+        fs.writeFileSync(path.join(worktreeDir, 'src', 'test_a.py'), 'import unittest\n');
+        return { ok: true };
+      },
+      relink: () => [],
+      precheck: { check: () => ({ ok: true }) },
+      applyDiff: () => { applied = true; return { applied: true }; },
+      unapplyDiff: () => { applied = false; return { applied: true }; },
+      cleanup: () => {},
+      findTests: () => ({ js: [], py: ['src/test_a.py'] }),
+      pyProbe: () => probe,
+      run: ({ bin, args }) => {
+        // Only the unittest run dies on the missing module; the py_compile syntax check passes.
+        if (bin !== 'python' || !(args || []).includes('unittest')) return { ran: true, exitCode: 0, timedOut: false, output: '', fullOutput: '', missingModules: [] };
+        if (!applied) return { ran: true, exitCode: 0, timedOut: false, output: 'OK\n', fullOutput: 'OK\n', missingModules: [] };
+        const out = `ERROR: test_a\nModuleNotFoundError: No module named '${missing}'\n`;
+        return { ran: true, exitCode: 1, timedOut: false, output: out, fullOutput: out, missingModules: [missing] };
+      },
+    };
+  }
+
+  it('a module the host imports but the sandbox lacks gives inconclusive, naming the module', () => {
+    const r = verifyDiff({ taskId: `pyfix-flask-${process.pid}`, rawDiff: PY_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps: pyDeps({ missing: 'flask', probe: (n) => n === 'flask' }) });
+    assert.equal(r.status, 'inconclusive');
+    assert.ok(r.reasons.join('\n').includes('flask'), `reasons: ${r.reasons.join(' | ')}`);
+  });
+
+  it('a module missing everywhere gives failed', () => {
+    const r = verifyDiff({ taskId: `pyfix-nowhere-${process.pid}`, rawDiff: PY_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps: pyDeps({ missing: 'no_such_pkg_xyz', probe: () => false }) });
+    assert.equal(r.status, 'failed');
+  });
+
+  it('the repo own module gives failed even when the probe would confirm it', () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-py-own-'));
+    fs.writeFileSync(path.join(repo, 'feature_mod.py'), 'X = 1\n');
+    const r = verifyDiff({ taskId: `pyfix-own-${process.pid}`, rawDiff: PY_DIFF, repoRoot: repo, mainBranch: 'main', deps: pyDeps({ missing: 'feature_mod', probe: () => true }) });
+    assert.equal(r.status, 'failed');
+  });
+});

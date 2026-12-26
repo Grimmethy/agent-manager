@@ -72,12 +72,21 @@ function readPause(scope, env = process.env, now = Date.now()) {
   return marker;
 }
 
+// The lanes list a node pause is scoped to (step 1 of the lane-scoped node pause). [] = no list: the pause holds every lane, as before. A list must be an
+// array of non-empty worker ids; any other value throws. Duplicates are removed.
+function lanesList(lanes) {
+  if (lanes === undefined || lanes === null) return [];
+  if (!Array.isArray(lanes) || !lanes.every((id) => typeof id === 'string' && id.trim() !== '')) throw new Error(`invalid lanes ${JSON.stringify(lanes)}`);
+  return [...new Set(lanes.map((id) => id.trim()))];
+}
+
 // Writes the pause marker for a scope (replacing any existing one) and returns it. ttlMin makes expiresAt = now + ttlMin minutes; without it the pause
 // never expires. An unknown scope or a ttlMin that is not a positive number throws.
-function setPause(scope, { reason, source, ttlMin } = {}, env = process.env, now = Date.now()) {
+function setPause(scope, { reason, source, ttlMin, lanes } = {}, env = process.env, now = Date.now()) {
   if (!isPauseScope(scope)) throw new Error(`invalid pause scope ${JSON.stringify(scope)}`);
   if (ttlMin !== undefined && ttlMin !== null && !(Number.isFinite(Number(ttlMin)) && Number(ttlMin) > 0)) throw new Error(`invalid ttlMin ${JSON.stringify(ttlMin)}`);
   const at = toMs(now);
+  const list = lanesList(lanes);
   const marker = {
     scope,
     reason: reason == null ? '' : String(reason),
@@ -86,6 +95,7 @@ function setPause(scope, { reason, source, ttlMin } = {}, env = process.env, now
     expiresAt: ttlMin === undefined || ttlMin === null ? null : new Date(at + Number(ttlMin) * 60 * 1000).toISOString(),
   };
   fs.mkdirSync(switchDir(env), { recursive: true });
+  if (list.length) marker.lanes = list;
   writeJsonAtomicSync(pausePath(scope, env), marker);
   return marker;
 }
@@ -102,20 +112,122 @@ function clearPause(scope, env = process.env) {
   }
 }
 
-function isDisabled(id, env = process.env, now = Date.now()) {
+// --- 'on until': a lane switched on for a set time (owner 2026-11-30) ---------------------------------------------------------------------------------
+// <switch dir>/<id>.until holds {until, setAt, source}. No file means NO limit: the lane is on until someone switches it off, as before. There is no
+// maximum and no default time. Nothing here runs on a timer: the lane's own tick asks is-disabled (scripts/agent-manager-common.sh worker_switched_off),
+// and that question first turns a time that has passed into the normal disabled marker (expireIfDue). A missing, unreadable or malformed file, or an
+// `until` that is not a date, counts as NO limit: a broken file must never switch a lane off, and it never switches one on either (the disabled marker
+// alone decides off).
+function untilPath(id, env) {
+  return path.join(switchDir(env), `${id}.until`);
+}
+
+// {until, setAt, source} or null.
+function readEnabledUntil(id, env = process.env) {
+  if (!isValidWorkerId(id)) return null;
+  let marker;
+  try {
+    marker = JSON.parse(fs.readFileSync(untilPath(id, env), 'utf8'));
+  } catch (e) {
+    return null;
+  }
+  if (!marker || typeof marker !== 'object' || typeof marker.until !== 'string' || !Number.isFinite(Date.parse(marker.until))) return null;
+  return { until: new Date(Date.parse(marker.until)).toISOString(), setAt: typeof marker.setAt === 'string' ? marker.setAt : null, source: typeof marker.source === 'string' ? marker.source : null };
+}
+
+// Writes the 'on until' time (replacing any other) and returns the marker. It does not switch the lane on: the caller does that (setDisabled(id, false)).
+function setEnabledUntil(id, untilIso, source, env = process.env, now = Date.now()) {
+  if (!isValidWorkerId(id)) throw new Error(`invalid worker id ${JSON.stringify(id)}`);
+  const ms = Date.parse(untilIso);
+  if (typeof untilIso !== 'string' || !Number.isFinite(ms)) throw new Error('until must be a date and time (ISO 8601)');
+  const marker = { until: new Date(ms).toISOString(), setAt: new Date(toMs(now)).toISOString(), source: source === undefined || source === null || source === '' ? 'operator' : String(source) };
+  fs.mkdirSync(switchDir(env), { recursive: true });
+  writeJsonAtomicSync(untilPath(id, env), marker);
+  return marker;
+}
+
+// Removes the 'on until' time (a no-op when there is none): the lane then has no limit.
+function clearEnabledUntil(id, env = process.env) {
+  if (!isValidWorkerId(id)) throw new Error(`invalid worker id ${JSON.stringify(id)}`);
+  try {
+    fs.unlinkSync(untilPath(id, env));
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+}
+
+// When the lane's 'on until' time has passed: write the normal disabled marker (with the reason and the time, so the log and the Workers tab can say why),
+// remove the .until file and return true. Otherwise false. Never throws: a failure counts as not expired, and the next tick asks again.
+function expireIfDue(id, env = process.env, now = Date.now()) {
+  try {
+    const marker = readEnabledUntil(id, env);
+    if (!marker || Date.parse(marker.until) > toMs(now)) return false;
+    fs.mkdirSync(switchDir(env), { recursive: true });
+    fs.writeFileSync(path.join(switchDir(env), id), `${JSON.stringify({ disabledAt: new Date(toMs(now)).toISOString(), reason: 'on-until-passed', until: marker.until })}\n`);
+    clearEnabledUntil(id, env);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// The lane's OWN switch only: its Workers-tab marker, or an 'on until' time that has passed. A node or global pause is not counted here (isDisabled adds
+// those): a pause lets running tasks finish, while a cloud lane that was switched off must stop spending at once (src/ollama-http.js cloudLaneOffError).
+function isSwitchedOff(id, env = process.env, now = Date.now()) {
   if (!isValidWorkerId(id)) return false;
   if (fs.existsSync(path.join(switchDir(env), id))) return true;
-  return readPause('node', env, now) !== null || readPause('global', env, now) !== null;
+  const limit = readEnabledUntil(id, env);                       // a time that has passed is off even before a tick turned it into the marker
+  return !!(limit && Date.parse(limit.until) <= toMs(now));
+}
+
+// Does this node pause marker hold this lane? (owner 2026-12-23, design-rx580-site-yield R1-R4 are about lanes whose model runs on this machine's graphics card.)
+// A pause whose source is exactly 'site-traffic' (a website visitor, src/site-traffic-monitor.js) holds only lanes whose model runs on the node: a cloud lane
+// (src/lanes.js provider 'cloud', lane.cloud === true) keeps working. Every other pause (operator, dashboard, global, site-backstop for load or low RAM, a
+// missing or unknown source) holds every lane, and so does a lane that is unknown or whose kind cannot be read. No marker = holds nothing.
+const LOCAL_ONLY_PAUSE_SOURCES = ['site-traffic'];
+function pauseHoldsLane(marker, lane) {
+  if (!marker) return false;
+  try {
+    if (typeof marker !== 'object' || !LOCAL_ONLY_PAUSE_SOURCES.includes(marker.source)) return true;
+    return !(lane && typeof lane === 'object' && lane.cloud === true);
+  } catch (e) {
+    return true;
+  }
+}
+
+// Does the node pause hold the lane with this id? The lane is looked up (lazily: src/lanes.js requires a module that requires this one) only for a site-traffic
+// pause, so every other pause costs what it did before. A lookup that fails holds the lane.
+function nodePauseHolds(id, env = process.env, now = Date.now(), deps = {}) {
+  const marker = readPause('node', env, now);
+  if (!marker) return false;
+  if (Array.isArray(marker.lanes) && marker.lanes.length) return marker.lanes.includes(id);
+  if (!LOCAL_ONLY_PAUSE_SOURCES.includes(marker.source)) return true;
+  let lane = null;
+  try {
+    lane = (deps.laneById || ((laneId) => require('./lanes.js').laneById(laneId, env)))(id);
+  } catch (e) {
+    return true;
+  }
+  return pauseHoldsLane(marker, lane);
+}
+
+function isDisabled(id, env = process.env, now = Date.now(), deps = {}) {
+  if (!isValidWorkerId(id)) return false;
+  if (isSwitchedOff(id, env, now)) return true;
+  return nodePauseHolds(id, env, now, deps) || readPause('global', env, now) !== null;
 }
 
 // disabled true writes the marker, false removes it (a no-op when there is none). Returns the new disabled state. An invalid id throws.
-function setDisabled(id, disabled, env = process.env) {
+function setDisabled(id, disabled, env = process.env, reason) {
   if (!isValidWorkerId(id)) throw new Error(`invalid worker id ${JSON.stringify(id)}`);
   const dir = switchDir(env);
   const marker = path.join(dir, id);
   if (disabled) {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(marker, `${JSON.stringify({ disabledAt: new Date().toISOString() })}\n`);
+    const body = { disabledAt: new Date().toISOString() };
+    if (reason !== undefined) body.reason = reason;
+    fs.writeFileSync(marker, `${JSON.stringify(body)}\n`);
+    clearEnabledUntil(id, env);                                   // off clears the limit: a later switch-on is not undone by a stale time
     return true;
   }
   try {
@@ -139,7 +251,7 @@ function pauseStatus(env = process.env, now = Date.now()) {
   return { node: readPause('node', env, now), global: readPause('global', env, now), workers: listDisabled(env) };
 }
 
-module.exports = { switchDir, isValidWorkerId, isDisabled, setDisabled, listDisabled, PAUSE_SCOPES, readPause, setPause, clearPause, pauseStatus };
+module.exports = { readEnabledUntil, setEnabledUntil, clearEnabledUntil, expireIfDue, switchDir, isValidWorkerId, isSwitchedOff, isDisabled, setDisabled, listDisabled, PAUSE_SCOPES, LOCAL_ONLY_PAUSE_SOURCES, readPause, setPause, clearPause, pauseStatus, pauseHoldsLane, nodePauseHolds };
 
 function flagValue(args, name) {
   const i = args.indexOf(name);
@@ -150,7 +262,11 @@ if (require.main === module) {
   const args = process.argv.slice(2);
   const [cmd, id] = args;
   try {
-    if (cmd === 'is-disabled') process.exit(isDisabled(id) ? 0 : 1);
+    if (cmd === 'is-disabled') { expireIfDue(id); process.exit(isDisabled(id) ? 0 : 1); }   // the lane's tick asks this: a passed 'on until' time becomes the marker here
+    else if (cmd === 'until') { const m = setEnabledUntil(id, args[2], flagValue(args, '--source')); console.log(JSON.stringify(m)); }
+    else if (cmd === 'until-clear') clearEnabledUntil(id);
+    else if (cmd === 'until-show') console.log(JSON.stringify(readEnabledUntil(id)));
+    else if (cmd === 'expire') console.log(JSON.stringify(expireIfDue(id)));
     else if (cmd === 'disable') setDisabled(id, true);
     else if (cmd === 'enable') setDisabled(id, false);
     else if (cmd === 'list') console.log(JSON.stringify(listDisabled()));
@@ -165,7 +281,7 @@ if (require.main === module) {
       }
     }
     else if (cmd === 'pause-status') console.log(JSON.stringify(pauseStatus()));
-    else { console.error('usage: worker-switch.js is-disabled|disable|enable <worker-id> | pause|resume <node|global> | pause-status | list | dir'); process.exit(2); }
+    else { console.error('usage: worker-switch.js is-disabled|disable|enable <worker-id> | until <worker-id> <iso time> [--source <text>] | until-clear|until-show|expire <worker-id> | pause|resume <node|global> | pause-status | list | dir'); process.exit(2); }
   } catch (e) {
     console.error(e.message);
     process.exit(1);

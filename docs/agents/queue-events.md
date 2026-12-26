@@ -39,6 +39,26 @@ Follow the three converted sweeps (`src/redo-supersede-sweep.js`, `src/branch-de
 5. Call `commit()` and save the scan time only after a run with no errors. Unfinished work must be read again.
 6. Honour `AGENT_MANAGER_QUEUE_EVENTS=off` by doing the old full scan on every run and writing no journal files.
 
+### stalled-task-question
+
+A listener for every registered project's pipeline (`src/stalled-task-question.js`, `start({ projects, homeDir, fs, watch, events, critical, questions, log })`). It turns a `task_stalled` event into one question for the dev manager, when the stalled task is critical or a listed critical task waits on it. It is triggered by `fs.watch` on `<pipelineDir>/queue-events/` and one pass at start; nothing runs on a clock.
+
+- **Name:** `stalled-task-question`.
+- **Event filter:** `task_stalled` only, plus `verdict_recorded` with verdict `needs-work` or `hold` (and a non-human source) on a branch whose task is critical or waited on by a critical task. The `task_stalled` event carries `taskId`, `project`, `stage`, `reason`, `since` (`src/queue-events.js`, `enterStall` and `append`). Emitted by `enterStall` in `src/queue-events.js` and by `src/dispatch-claim.js`. The `verdict_recorded` event carries `taskId`, `branch`, `sha`, `verdict`, `source`, `reason` (`src/queue-events.js`, `append`). A branch that waits with no verdict emits no event today: it gets no question and no timer was added. The verifier's order is a separate task in `agent-manager-pipeline-ops`.
+- **Criticality rule:** `isCritical(record, list, ctx)` from `src/critical-state.js` covers a listed task, a task that is a hub piece of one, and a task of a listed feature. The listed items are read from `critical-state.json`. The consumer also counts a listed task's dependency chain (`dependsOn`, followed transitively) and checklist-linked ids of listed features. A stall that is not critical is logged to `stalled-task-question.log.jsonl` with code `not-critical` and no question is filed.
+- **Idempotency rule:** one question per `(taskId, stage, reason)` triple while the first is open. The key is the line `Stall key: <taskId> | <stage> | <reason>` in the question body (`stallKey` in `src/stalled-task-question.js`), checked against `questions.listOpen`. A repeat is logged as `already-asked`. The helper is `stallKey`, not `hasOpenQuestion`; `src/question.js` does not export `hasOpenQuestion`.
+- **Filing:** `questions.fileQuestion({ fromRole: 'overseer', title, body, stalledTask }, { pipelineDir })` from `src/question.js`.
+- **Failure handling:**
+  - The journal unreadable, or a task record that exists but cannot be read: the error is logged and the pass is not committed, so the same events are read again on the next pass. No timer retries it.
+  - The fileQuestion fails: the error is logged by the pass, the event is not counted as handled, and the journal position is not committed, so the event is tried again on the next pass. This differs from a plain "log and continue": the event is not skipped.
+- **Cross-references:** `src/stalled-task-question.js`, `src/stalled-task-question.test.js` (the test file is in `src/`, not `tests/`).
+
+## Other consumers
+
+| Consumer name | Module | Reacts to | What it does |
+|---|---|---|---|
+| `size-refactor` | `src/size-refactor-on-merge.js` | `branch_merged` | Measures only the files that changed on the checkout since the commit it saw last, checks them against the size allowlist with the check's own rule, and hands the offenders to `src/size-refactor-filer.js` (one deduped refactor task per file). Mode `AGENT_MANAGER_SIZE_REFACTOR` = `off`, `dry-run` (default: files nothing, records the would-file list) or `on`. Called from the readmit sweep's "main moved" branch; no event means no git call. It has no full-scan safety net: `node src/size-refactor-on-merge.js --catch-up [--apply] [--max-new N]` is the one-pass catch-up, run by a person. State: `size-refactor-on-merge-state.json` and `size-refactor-on-merge.log` in the pipeline dir. |
+
 ## The counter on the dashboard
 
 `/api/summary` carries `queueEvents`: `{ total, byConsumer, lastAt, journalBytes }`, read by `python/dashboard/queue_events_status.py` (two tiny file reads per refresh, no timer, never raises). `total` is how many times a safety-net pass found work no producer announced.

@@ -1,0 +1,13 @@
+# Runs one check of the RX 580 lane against the gateways' weekly plan limits. Started by rx580-on-limit.path on each change. A failed run (a switch that
+# did not take) is retried by systemd, at most 5 times in 600 seconds. Installed by hand; nothing here enables anything.
+[Unit]
+Description=RX 580 lane on/off at a Claude weekly plan limit
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+ExecStart=/usr/bin/env node src/rx580-automation.js check
+Restart=on-failure
+RestartSec=30

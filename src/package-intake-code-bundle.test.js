@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-5/5b: GET /code/<name>.bundle on the package intake (src/package-intake-server.js). Helpers mirror src/package-intake-server.test.js.
 

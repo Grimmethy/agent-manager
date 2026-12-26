@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for pipeline-health-audit.js -- see its own header for the real incident
 // this automates (a session-long manual investigation that found a structurally-broken
@@ -55,6 +56,13 @@ test('isDue is false immediately after markChecked, true again once the interval
   assert.equal(isDue(dir, new Date('2026-08-24T13:00:01.000Z')), true, 'a full hour elapsed -- due again');
 });
 
+test('isDue fires at exactly the interval boundary, not 1ms before', () => {
+  const dir = tempDir('health-audit-due-test-');
+  markChecked(dir, new Date('2026-08-24T12:00:00.000Z'));
+  assert.equal(isDue(dir, new Date('2026-08-24T12:59:59.999Z')), false, 'one millisecond short of an hour -- not due');
+  assert.equal(isDue(dir, new Date('2026-08-24T13:00:00.000Z')), true, 'exactly one hour elapsed -- due');
+});
+
 // --- countRecentCompletions / countPending -----------------------------------------------
 
 test('countRecentCompletions only counts done/ files modified within the window', () => {
@@ -66,6 +74,15 @@ test('countRecentCompletions only counts done/ files modified within the window'
   writeDoneTask(doneDir, 'old-1', new Date('2026-08-24T10:00:00.000Z'));
 
   assert.equal(countRecentCompletions(dir, now, 60 * 60 * 1000), 2);
+});
+
+test('countRecentCompletions counts a file modified exactly at the window edge, but not one 1ms older', () => {
+  const dir = tempDir('health-audit-count-test-');
+  const doneDir = path.join(dir, 'queue', 'done');
+  const now = new Date('2026-08-24T12:00:00.000Z');
+  writeDoneTask(doneDir, 'at-edge', new Date('2026-08-24T11:00:00.000Z'));
+  writeDoneTask(doneDir, 'just-outside', new Date('2026-08-24T10:59:59.999Z'));
+  assert.equal(countRecentCompletions(dir, now, 60 * 60 * 1000), 1);
 });
 
 test('countRecentCompletions returns 0, not a throw, when queue/done/ does not exist', () => {
@@ -97,6 +114,18 @@ test('countPending counts real pending/ files, 0 when the dir is absent', () => 
 });
 
 // --- checkDaemonCounts --------------------------------------------------------------------
+
+// A digit-suffixed id (worker-30901) must not satisfy worker-3090: the (?![\w-]) lookahead blocks a trailing word char, not only a hyphen.
+test('checkDaemonCounts does not let a digit-extended id (worker-30901) satisfy the worker-3090 lane', () => {
+  const findings = checkDaemonCounts([
+    { pid: 1, ppid: 0, cmd: 'bash scripts/local-worker.sh worker-30901' },
+    { pid: 2, ppid: 0, cmd: 'bash scripts/local-worker.sh worker-p40' },
+    { pid: 3, ppid: 0, cmd: 'bash scripts/queue-watcher.sh watchdog' },
+    { pid: 4, ppid: 0, cmd: 'bash scripts/review-runner.sh reviewer' },
+  ]);
+  const f = findings.find((x) => x.startsWith('worker-3090:'));
+  assert.ok(f && f.includes('no process found'), 'worker-30901 must not count as worker-3090');
+});
 
 test('checkDaemonCounts flags a missing daemon', () => {
   const findings = checkDaemonCounts([
@@ -235,6 +264,24 @@ test('tailLogErrorSignatures does not throw when the log dir does not exist -- i
   const out = tailLogErrorSignatures('/nonexistent/path/xyz');
   assert.equal(out.length, 1);
   assert.match(out[0], /unreadable/);
+});
+
+test('tailLogErrorSignatures reads only a bounded tail of an oversized log and reports the skipped bytes', () => {
+  const dir = tempDir('health-audit-logs-test-');
+  const filler = 'x'.repeat(99) + '\n';
+  const body = filler.repeat(30000); // ~3 MB of filler
+  fs.writeFileSync(path.join(dir, 'queue-watchdog.log'), body + 'Ollama request timed out after 300s\n');
+  const findings = tailLogErrorSignatures(dir, 200, 1024 * 1024);
+  assert.ok(findings.some((f) => f.startsWith('queue-watchdog.log: tail read,') && /bytes skipped/.test(f)));
+  assert.ok(findings.some((f) => f === 'queue-watchdog.log: 1 recent line(s) matching "ollama-request-timeout"'));
+  assert.equal(findings.length, 2);
+});
+
+test('tailLogErrorSignatures yields exactly one finding for one ollama-request-timeout line, naming the file', () => {
+  const dir = tempDir('health-audit-logs-test-');
+  fs.writeFileSync(path.join(dir, 'local-worker-worker-once1.log'), 'tick\nOllama request timed out\ntick\n');
+  const findings = tailLogErrorSignatures(dir);
+  assert.deepEqual(findings, ['local-worker-worker-once1.log: 1 recent line(s) matching "ollama-request-timeout"']);
 });
 
 // --- checkPipelineHealth (integration) ------------------------------------------------------

@@ -1,5 +1,7 @@
 'use strict';
 
+const { checkDraftGrounding } = require('./file-path-grounding.js');
+
 // Unified fault-side classifier registry (2026-09-06, Blocked-task root-cause
 // classification concept, Design option A -- Grimmethy: "we have a lot of repeat
 // offenders that keep ending up in blocked... if we get this working we can stop
@@ -122,7 +124,10 @@ function buildPolicyChangeQuestion(task) {
 // live: 3 qwen passes all re-inventing `src/agent-manager/task-queue.js`). Escalate after
 // ONE rejection instead. blockedReason shape: "Ungrounded draft: fabricated file path(s): ...".
 function hasFabricatedFilePath(task) {
-  return /^ungrounded draft:\s*fabricated file path/i.test(String(task.blockedReason || '').trim());
+  const draft = task.draft || '';
+  const searchResults = (task.promptContext && task.promptContext.searchResults) || [];
+  const unfoundPaths = checkDraftGrounding(draft, searchResults);
+  return unfoundPaths.length > 0;
 }
 
 function buildFabricatedFilePathQuestion(task) {
@@ -441,7 +446,21 @@ function isDegeneratePlanPass(task) {
   return /plan pass degenerate/i.test(String(task.blockedReason || ''));
 }
 
+// HUB0957 · 2/2: the exact wording an ungrounded-path report must keep. `<path>` is the
+// placeholder for one cited path that the harness search did not find. Kept as one constant
+// so every report uses identical wording.
+const UNGROUNDED_PATH_TEMPLATE = 'Ungrounded draft: the draft cites `<path>` as a real file, but that path is not among the files the harness search actually found';
+
+// Fills the template for one unfound path. Uses split/join rather than a regex replace so
+// `$` characters in a path are taken literally. Throws TypeError for a non-string path.
+function formatUngroundedPathMessage(path) {
+  if (typeof path !== 'string') throw new TypeError('formatUngroundedPathMessage: path must be a string');
+  return UNGROUNDED_PATH_TEMPLATE.split('<path>').join(path);
+}
+
 module.exports = {
+  UNGROUNDED_PATH_TEMPLATE,
+  formatUngroundedPathMessage,
   CLASSIFIERS,
   REASON_CATEGORIES,
   classifyBlockedTask,

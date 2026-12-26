@@ -80,6 +80,8 @@ function fileHub({ pipelineDir, requestFile, request, sections, now }) {
   fs.mkdirSync(coordDir, { recursive: true });
   const nowIso = new Date(now).toISOString();
 
+  // The request's Feature Forge feature, when it names one, goes onto every child and onto the hub record (FF-1/1e part B).
+  const featureSlug = request && typeof request.featureSlug === 'string' && request.featureSlug.trim() ? request.featureSlug.trim() : null;
   const children = [];
   for (const sec of sections) {
     const id = `adhoc-spec-${slugify(request.id)}-${sec.id.toLowerCase()}-${slugify(sec.title)}`.slice(0, 120);
@@ -94,6 +96,7 @@ function fileHub({ pipelineDir, requestFile, request, sections, now }) {
         decomposedFrom: `product-spec:${request.id}`,
         specSection: sec.id,
       },
+      ...(featureSlug ? { featureSlug } : {}),
     };
     fs.writeFileSync(path.join(adhocDir, `${id}.json`), `${JSON.stringify(record, null, 2)}\n`);
     children.push({ id, title: record.title, status: 'pending' });
@@ -110,6 +113,7 @@ function fileHub({ pipelineDir, requestFile, request, sections, now }) {
     createdAt: nowIso,
     promptContext: { rawText: `Coordinator for the ${children.length} sections of product spec "${request.id}".`, decomposedFrom: `product-spec:${request.id}` },
     subTasks: children,
+    ...(featureSlug ? { featureSlug } : {}),
     progress: { done: 0, total: children.length },
     history: [{ stage: 'created', at: nowIso, detail: `product-spec-to-hub: filed ${children.length} child task(s) from filled spec sections` }],
   };

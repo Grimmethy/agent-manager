@@ -21,11 +21,13 @@ that the thing to remove.)
 2. Add an entry to `lanes.json`:
 
    ```json
-   { "gpu": "rx580", "ollamaUrl": "http://100.96.112.78:11434", "model": "qwen3-vl:8b-instruct",
+   { "gpu": "rx580", "ollamaUrl": "http://192.0.2.10:11434", "model": "qwen3-vl:8b-instruct",
      "taskClasses": ["brain_dump_sort", "change_review"] }
    ```
-3. **Restart the pipeline** (`launch.sh`) so the lane is started. The watchdog only restarts lanes that already have a heartbeat; a lane that has
-   never run is started by `launch.sh`. Lane env is frozen when a worker launches, so editing `lanes.json` never changes a running lane.
+3. **Wait one watchdog tick** (`ORC_TICK_SECS`, 60 s). `src/dead-process-check.js` starts every defined lane and `reviewer-<gpu>` that has no heartbeat
+   file, with the same env `launch.sh` would give it, and writes a `lane-reconcile` line to `pipeline-history.log`. It starts nothing while the
+   pipeline is stopped or `lanes.json` is malformed; `AGENT_MANAGER_LANE_HOTPLUG=off` turns this off (then restart with `launch.sh`). It does not
+   stop lanes, and lane env is frozen when a worker launches, so editing `lanes.json` never changes a running lane.
 4. Check the Workers tab shows the new `worker-<gpu>` lane with a recent heartbeat.
 
 ## Entry fields
@@ -40,13 +42,26 @@ that the thing to remove.)
 | `numCtx` | no | whole number 2048..131072: the one `num_ctx` this lane's calls use. **Set it for any card smaller than the 24 GB ones**: the pipeline pins `49152` (sized for the 3090/P40) and an 8 GB card cannot hold that next to an 8B model. Measured on an RX 580 8 GB, qwen3-vl:8b: `49152` -> 10.6 tok/s at 80% GPU; `16384` -> 26.2 tok/s at 100% GPU (with a q8 KV cache; f16 KV: 8.0 tok/s at `49152`). It is exported as `AGENT_MANAGER_LANE_NUM_CTX` to that lane's processes only |
 | `numBatch` | no | whole number 32..8192: the `num_batch` (prompt-processing batch) this lane's calls use, exported as `AGENT_MANAGER_LANE_NUM_BATCH` to that lane only. Absent = Ollama's default. Measured on the RX 580 (qwen3-vl:8b, Vulkan, q8 KV, 4.4k-token prompt): default 26 tok/s prompt processing (169 s before the first token); **1024 -> 178 tok/s (26 s)** with generation unchanged at 25 tok/s; 2048 -> 177 tok/s but generation halves to 13; 256 -> 34. Flash attention and the q8 KV cache are NOT the cause (f16 KV was slower on both) |
 | `taskClasses` | no for cloud lanes, yes for script lanes | allowlist of task **source** names (`brain_dump_sort`, `change_review`, `observability_review`, `staleness_audit`, ...). Ollama lanes: absent = claims any task. **Cloud lanes: allowlist optional**: absent or `null` = any task source; a non-empty array is an allowlist. **Script lanes still require** a non-empty array (absent or `null` skips the entry). If present as an array it must be non-empty |
+| `profession` | no | slug matching `^[a-z0-9-]+$`: the profession group this lane is shown under on the Workers tab. Absent = the lane gets no profession row; nothing else changes |
 | `reviews` | no | cloud lanes only, optional boolean, default `true`. Carried on the lane object (`reviews`); absent on script and Ollama lanes. A non-boolean value drops the entry with a warning. Nothing reads it yet |
 | `preempt` | no | `always` \| `age-gated` \| `never` (default `never`): whether an interactive chat turn may kill this lane's in-flight call. Only the host lane is `always`: the chat takes over the host GPU only |
 | `tier` | no | positive number, billions of parameters. Defaults to the size parsed from `model` (`qwen3-vl:8b-instruct` -> 8); set it when the tag carries no size. Capability routing only compares tiers; a lane with an unknown tier is never reserved around |
 | `reserve` | no | `"auto"` (default: this lane is reserved for a source once the capability ledger shows it handles it), `"always"` (reserved for everything in its `taskClasses`, no evidence needed), or `false` (never reserve work for this lane) |
 | `reviewer` | no | `true` also runs a **review daemon** on this lane's GPU (`reviewer-<gpu>`, `scripts/review-runner.sh`), so its three CONFIRM/DENY votes go to this lane's Ollama instead of queueing behind the host GPU. Default `false`. The host lane always has the plain `reviewer`; the legacy P40 lane (not in the registry) opts in with `AGENT_MANAGER_P40_REVIEWER=true` in `agent-manager.env`. Needs a pipeline restart. See "Review daemons" below |
-| `provider` | no | `ollama` (default), `cloud` or `script`. A **cloud lane** points at the cloud-providers gateway instead of a GPU and takes an optional `taskClasses` allowlist (see the `taskClasses` row; absent = any task source); it also requires `preempt` `never`, cannot have `reviewer: true`, and ignores `numCtx` / `numBatch`. See `docs/agents/cloud-lane.md` A **script lane** (`script`, 2026-11-02) runs a script handler instead of a model: it is bounded like a cloud lane (non-empty `taskClasses`, `preempt` `never`, no reviewer, `numCtx`/`numBatch` ignored), `model` is optional (default `script`), and `ollamaUrl` is the service the script talks to; it is never health-probed, Forge-leased or offered to chat. |
+| `provider` | no | `ollama` (default), `cloud` or `script`. A **cloud lane** points at the cloud-providers gateway instead of a GPU and takes an optional `taskClasses` allowlist (see the `taskClasses` row; absent = any task source); it also requires `preempt` `never`, cannot have `reviewer: true`, and ignores `numCtx` / `numBatch`. Billing is the subscription adapter only (`claude-subscription` provider, no API key); the dial (`src/cloud-dial.js`) controls how many cloud lanes run. See `docs/agents/cloud-lane.md` A **script lane** (`script`, 2026-11-02) runs a script handler instead of a model: it is bounded like a cloud lane (non-empty `taskClasses`, `preempt` `never`, no reviewer, `numCtx`/`numBatch` ignored), `model` is optional (default `script`), and `ollamaUrl` is the service the script talks to; it is never health-probed, Forge-leased or offered to chat. |
 | `slow` | no | `true` for a categorically slower endpoint (the P40 is the model case): longer per-call timeout ceiling and watchdog zombie threshold, so a slow-but-alive lane is not killed mid-call. Default `false` |
+
+## Preliminary size check and Haiku lanes
+
+The preliminary size check runs before a draft and may split a too-large task. It is decided per lane by the lane's `model`:
+
+- **Haiku-family lanes skip it.** A lane whose model starts with `AGENT_MANAGER_SIZE_CHECK_SKIP_MODEL_PREFIX` (default `claude-haiku`) drafts the task whole. The match is a prefix match on the model string, not a substring or lane-name match, so a local model whose name merely contains "haiku" is still checked.
+- **Local lanes keep the check.**
+- **`AGENT_MANAGER_PRELIMINARY_DECOMPOSE=false`** still turns the check off for every lane.
+- **The split after a failed or too-large attempt still applies** to Haiku lanes. The skip covers only the preliminary check, so a redo after a rejected split still runs.
+- **Every skip is recorded** in `pipeline-history.log` as a `size-check-skipped` event with fields `taskId`, `laneId`, `model` and `reason`.
+
+The decision lives in `src/lib/size-check-policy.js` (`decideSizeCheck`). Until the draft gate calls it, the preliminary check still follows only the global switch, so this describes the target behavior.
 
 ## Behaviours worth knowing
 
@@ -105,6 +120,24 @@ Needs known tiers on both lanes; the biggest lane never escalates. Caveat: `avoi
 
 The P40 lane's `llama-server` runs in a libvirt VM with the card passed through, so its RAM is pinned and the virtio balloon cannot hand it back to the host. The virtio-mem design, the pre-checks, the operator runbook and the rollback are in `docs/agents/p40-vm-memory.md` (tooling in `scripts/p40-vm-memory/`).
 
+## ornith:35b memory (measured 2026-10-27)
+
+Source for constants in `scripts/provision-node.sh`.
+
+| Metric | Value |
+|---|---|
+| Weights (on disk) | 21.2 GB |
+| Loaded VRAM (num_ctx 49152) | 22.1 GB |
+| Total system RAM (RTX 3090, 24 GB card) | 24.6 GB |
+| Total system RAM (Tesla P40, 24 GB card) | 23.0 GB (21.3 GB used) |
+| Per-context cost | ~0.9 GB |
+| Two-context estimate | ~23.0 GB |
+
+Notes:
+- On the RTX 3090 the model uses 22.1 GB of VRAM at `num_ctx=49152`, leaving 2.5 GB headroom before the 24.6 GB total system footprint.
+- On the Tesla P40 the same model uses 21.3 GB of VRAM (23.0 GB total system), with ~0.9 GB per additional context.
+- `scripts/provision-node.sh` derives `ORNITH_35B_HEADROOM_MIB=1024` from this measured per-context cost.
+
 ## Review daemons (2026-10-18)
 
 Reviews (the three-vote gate in `src/review-task.js`) used to run on ONE daemon on the host GPU, queueing behind the host lane's drafts; the 3090 is the busiest card, and
@@ -133,7 +166,7 @@ the gpu-arbiter: a reviewer vote takes no arbiter ticket, so an arbiter place ti
 A lease may now be **scoped to some cards**, so a plugin that reserves one card (a KaggleForge eval on the P40) does not pause the lanes on the others:
 
 ```json
-{ "holder": "kaggleforge", "family": "forge", "owner": "KAG-gemma-dev-0009", "endpoints": ["http://192.168.122.29:11434"],
+{ "holder": "kaggleforge", "family": "forge", "owner": "KAG-gemma-dev-0009", "endpoints": ["http://192.0.2.20:11434"],
   "acquiredAt": "2026-10-18T09:00:00Z", "refreshedAt": "2026-10-18T09:00:20Z" }
 ```
 
@@ -160,7 +193,7 @@ logs `answers again`. `AGENT_MANAGER_ENDPOINT_PROBE=off` disables it. Before thi
 fail: 540 failed ticks in 12 h and six tasks parked in `blocked/`. Tasks parked that way earlier are requeued once by the known-fixed entry `lane-endpoint-outage-parked`
 (`src/known-fixed-failures.js`), and only when the endpoint they name answers.
 
-**Finding the cause (the RX 580 on grimm).** `~/.local/state/agent-manager/logs/worker-rx580.log`, then `curl http://100.96.112.78:11434/api/version`, `tailscale ping grimm-linux`,
+**Finding the cause (the RX 580 on grimm).** `~/.local/state/agent-manager/logs/worker-rx580.log`, then `curl http://192.0.2.10:11434/api/version`, `tailscale ping grimm-linux`,
 and over `ssh grimm`: `systemctl status ollama`, `systemctl --failed`, `journalctl -k -b 0 | grep ntfs`. The 2026-10-23 cause: grimm hard-reset, `/workspace` (NTFS, the models'
 disk) came back dirty, `ntfs3` refused to mount it (`volume is dirty and "force" flag is not set`), and `ollama.service` (`RequiresMountsFor=/workspace`) never started.
 
@@ -179,6 +212,12 @@ Any worker lane (`worker-<gpu>`, including `worker-cloud`) can be switched off b
 - **Fails open.** If the switch cannot be read (node missing, bad directory) the worker is treated as on: a broken switch must never stall the pipeline.
 - **Dashboard API.** `GET /api/instances` marks every worker lane with `switchable: true` and `disabled: true|false` (reviewers and the watchdog carry neither key); a worker switched off while it is still finishing a task shows its real status with `disabled: true`, and once idle its status is `disabled`. `POST /api/instances/<id>/enabled` with `{"enabled": true|false}` switches one worker (`python/dashboard/worker_switch.py` shells out to the node CLI so the rule lives once): 400 for a bad body or a non-worker id, 404 when switching OFF an id that is not a defined lane, always allowed when switching ON (clears a stale marker). The route only writes or removes the marker; it never starts, stops or restarts the pipeline.
 - **Workers tab button.** Every worker card has a **Turn off** / **Turn on** button (`python/dashboard/static/js/worker-switch-ui.js`; reviewers and the watchdog have none). Off dims the card. A worker that is still on a task shows **turning off after this task** and finishes it; an idle one shows **turning off…** until its next tick (seconds), then its status badge reads `disabled`. **Turn on** takes effect within about one tick, and the worker logs that it is back on. The button appears after the dashboard restarts onto code that has it (the Werkzeug reloader does that on its own when the Python files change). Failures show a toast with the server's reason.
+
+Spec for the Workers tab list view when several cloud workers are offline or disabled: the view shows at most one offline or disabled cloud (Haiku) worker or cloud reviewer row, the first one in natural lane order. The other offline or disabled cloud rows are hidden behind a `+N more offline hidden` note, and hovering that note lists the hidden ids. The kept row's **Turn on** button is the add-one-more control: pressing it enables one more hidden lane. This collapse is display-only and does not change any switch state, the marker files or the pipeline. `/api/instances` is unchanged and still returns every worker lane with its `switchable` and `disabled` fields.
+
+**Follow-ups:**
+- **Workers graph view.** The python-side `workflow-graph-view.js` should apply the same one-offline-cloud-row rule.
+- **Merge workers and reviewers.** Merge the worker and reviewer lists; touches `scripts/review-runner.sh`, `src/review-task.js`, `src/lanes.js`, and the Workers tab.
 
 ## Pausing a machine (2026-11-11)
 

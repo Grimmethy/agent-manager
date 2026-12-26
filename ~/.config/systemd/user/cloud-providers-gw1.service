@@ -1,0 +1,13 @@
+[Unit]
+Description=Agent Manager cloud-providers gateway (loopback only)
+
+[Service]
+WorkingDirectory=/opt/cloud-providers
+Environment=CLOUD_PROVIDERS_PORT=7450
+Environment=CLOUD_PROVIDER=claude-subscription
+ExecStart=/opt/cloud-providers/run.sh
+Restart=on-failure
+Nice=10
+
+[Install]
+WantedBy=default.target

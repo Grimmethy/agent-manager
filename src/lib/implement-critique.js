@@ -161,6 +161,31 @@ async function runCritiqueAndRevision(task, {
       } catch (e) {
         console.warn('[local-draft] grounding check failed (advisory):', (e && e.message) || e);
       }
+      // One correction attempt before an ungrounded draft is blocked (owner 2026-12-20): name the ungrounded citations, ask the
+      // model to remove or ground them, re-run the check; only a still-ungrounded revision reaches the single block below.
+      if (groundingVerdict && groundingVerdict.verdict === 'ungrounded' && !(regEntry && regEntry.candidateDocFormat && !symbolCheckBlocks())) {
+        try {
+          const dd = require('../deep-dive-grounding-check.js');
+          const fixed = await require('./grounding-correction.js').attemptGroundingCorrection(task.implementResponse, groundingVerdict, {
+            callModel: async (prompt) => {
+              const t0 = new Date().toISOString(); const ms = Date.now();
+              const r = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt, think: profileSupportsThink, temperature: 0.2, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
+              if (recordModelCall) recordModelCall({ taskId: task.id, model: labelFor(task), startedAt: t0, latencyMs: Date.now() - ms, result: r, source: task.source, stage: 'revise' });
+              return r;
+            },
+            recheck: (text) => dd.runGroundingCheck(task, text, { call: resolvedLocalCall }),
+            keepsShape: (text) => revisionKeepsAnswerShape(task, text),
+          });
+          if (fixed.revised) {
+            task.implementResponse = fixed.revised;
+            appendHistoryEvent(task, 'advisory', `grounding correction: one revision asked to remove or ground the cited names; recheck ${fixed.verdict && fixed.verdict.verdict === 'ungrounded' ? 'still ungrounded' : 'passed'}`);
+          }
+          groundingVerdict = fixed.verdict;
+        } catch (e) {
+          if (require('../gpu-guard.js').isForgePause(e)) throw e;
+          console.warn('[local-draft] grounding correction failed (advisory):', (e && e.message) || e);
+        }
+      }
       // The generic check below was written for deep_dive write-ups. On the arch candidate
       // generators (candidateDocFormat: arch_discovery/arch_import) it hard-blocked real drafts:
       // it greps backticked filenames (`legalContent.tsx` -- TS imports omit the extension, so
@@ -238,7 +263,7 @@ async function runCritiqueAndRevision(task, {
     // what the critique actually found, even when a revision WAS applied and the
     // reviewer might want to verify it really addressed those specific points.
     task.critiqueText = critiqueResult.response;
-    const revisePrompt = buildRevisionPrompt(task, task.planResponse, task.implementResponse, critiqueResult.response);
+    const revisePrompt = buildRevisionPrompt(task);
     startedAt = new Date().toISOString();
     startMs = Date.now();
     const reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
@@ -299,12 +324,13 @@ async function recheckFinalEdits(task, { maybeLocked, resolvedCallIsLocal, resol
     const first = problemsOf(items);
     if (first.none) { stamp(first.syntax); return false; }
     const repeat = task.findRecheckBlocked === first.sig;
-    if (first.mode === 'advisory' || repeat) {
-      appendHistoryEvent(task, 'advisory', `${first.kind === 'syntax' ? 'edit-set syntax' : 'find-string'} recheck (${repeat ? 'same failure blocked before, not blocking again' : 'advisory mode'}): ${first.feedback}`.slice(0, 600));
+    if (first.mode === 'advisory') {
+      appendHistoryEvent(task, 'advisory', `${first.kind === 'syntax' ? 'edit-set syntax' : 'find-string'} recheck (advisory mode): ${first.feedback}`.slice(0, 600));
       delete task.findRecheckBlocked;
       return false;
     }
-    if (typeof resolvedLocalCall === 'function') {
+    if (repeat) appendHistoryEvent(task, 'advisory', `${first.kind === 'syntax' ? 'edit-set syntax' : 'find-string'} recheck (same failure blocked before, blocking again -- no fix call): ${first.feedback}`.slice(0, 600));
+    if (!repeat && typeof resolvedLocalCall === 'function') {
       const prompt = [
         first.kind === 'syntax'
           ? 'The edit set below leaves a file that DOES NOT PARSE after it is applied, so it would break the module.'
@@ -346,6 +372,9 @@ async function recheckFinalEdits(task, { maybeLocked, resolvedCallIsLocal, resol
     return false;
   }
 }
+
+// Sources whose implement pass writes a full report over an evidence blob with a tiny plan.
+const WHOLE_DOC_REPORT_SOURCES = new Set(['pipeline_forensics', 'pipeline_debrief']);
 
 function computeImplementBudget(task, implPrompt) {
   // A fixedLiterals task must reproduce that content verbatim, character for
@@ -411,7 +440,7 @@ function computeImplementBudget(task, implPrompt) {
   // truncated" back to back, one of them AFTER its plan pass succeeded -- the implement
   // pass alone still exhausted the un-widened 2800 floor. Belongs in this class for the
   // exact reason pipeline_forensics does.
-  const isWholeDocReport = task.source === 'pipeline_forensics' || task.source === 'pipeline_debrief';
+  const isWholeDocReport = WHOLE_DOC_REPORT_SOURCES.has(task.source);
   // change_review (2026-09-19, ghost-in-the-machine retroactive audit of the blocked/
   // bucket): the SAME "how much output" signal is the evidence blob, not the plan" shape
   // pipeline_forensics/pipeline_debrief already document above -- its implement pass must

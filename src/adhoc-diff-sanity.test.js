@@ -26,6 +26,29 @@ const createDiff = (p) => `diff --git a/${p} b/${p}\nnew file mode 100644\nindex
 const deleteDiff = (p) => `diff --git a/${p} b/${p}\ndeleted file mode 100644\nindex abc1234..0000000\n--- a/${p}\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n`;
 const adhoc = (rawText, planResponse) => ({ source: 'manual', promptContext: { rawText }, planResponse });
 
+// 2026-12-24: a research task with no Files: line whose acceptance criteria name one document. The criteria declare that document as its target, so a diff that creates
+// exactly it is the deliverable; a criterion naming a code file as changed keeps the task refused with a docs-only diff.
+test('criteria-declared doc: a docs-only diff creating the document named in the criteria (no Files: line) PASSES', () => {
+  const t = adhoc(
+    'Write the research note comparing mixture-of-experts benchmarking approaches.',
+    '# PLAN\nWrite the note.\n## CRITERIA:\n'
+      + '- docs/research/mixture-of-experts-benchmarking.md exists and compares the routing strategies.\n'
+      + '- The note cites its sources.',
+  );
+  assert.equal(adhocDiffSubstanceProblem(t, createDiff('docs/research/mixture-of-experts-benchmarking.md')), null);
+});
+
+test('criteria-declared doc: the same docs-only diff is REFUSED when a criterion names src/x.js as changed', () => {
+  const t = adhoc(
+    'Write the research note comparing mixture-of-experts benchmarking approaches.',
+    '# PLAN\nWrite the note and change the code.\n## CRITERIA:\n'
+      + '- docs/research/mixture-of-experts-benchmarking.md exists and compares the routing strategies.\n'
+      + '- src/x.js is changed to record the routing counter.',
+  );
+  const p = adhocDiffSubstanceProblem(t, createDiff('docs/research/mixture-of-experts-benchmarking.md'));
+  assert.equal(p.code, 'docs-only');
+});
+
 test('parseChangedFiles classifies create / edit / delete', () => {
   const d = createDiff('a.js') + editDiff('b/c.py') + deleteDiff('d.txt');
   assert.deepEqual(parseChangedFiles(d), [
@@ -1177,4 +1200,68 @@ test('gate-override: a docs-only override does not suppress a forbidden-path fin
   const t = { ...adhoc(FORBIDDEN_TEXT), gateOverrides: [overrideEntry('docs-only')] };
   const p = adhocDiffSubstanceProblem(t, editDiff('src/protected.js'));
   assert.equal(p.code, 'forbidden-path');
+});
+
+// 2026-12-04 (adhoc-ff-3-3b-3b-cleanup-entry-on-task-state-change-1796383549307, blocked on `diff touches scripts/local-worker.sh (matches forbidden
+// "scripts/local-worker.sh") -- the task explicitly says not to`): the task body opens "In scripts/local-worker.sh, when task moves ...:" and puts its edit
+// verb in the list after the colon; the lane's own plan caution about ONE block of that file ("Do not touch the 3a claim block at scripts/local-worker.sh:1104")
+// then banned the whole file.
+const COLON_LIST_TEXT = [
+  'Repo: agent-manager.',
+  '',
+  'In scripts/local-worker.sh, when task moves to review/done/blocked:',
+  '- Remove its entry from dispatch queue (if present) using writeQueue with filtered entries',
+  '- Trigger: Task state change event (when task moves stage)',
+].join('\n');
+const COLON_LIST_PLAN = '1. Add the cleanup after the stage move.\nDo not touch the 3a claim block at `scripts/local-worker.sh:1104`.';
+
+test('extractDeclaredTargets: a leading "In <path>, ...:" clause whose edit verb is in the list after the colon names the target', () => {
+  const t = { ...adhoc(COLON_LIST_TEXT, COLON_LIST_PLAN), title: 'FF-3/3b 3b: Cleanup entry on task state change' };
+  assert.ok(extractDeclaredTargets(t, COLON_LIST_PLAN).includes('scripts/local-worker.sh'));
+});
+
+test('forbidden-path: a plan caution about one block of the task body\'s own "In <path>, ...:" target does not ban the file', () => {
+  const t = { ...adhoc(COLON_LIST_TEXT, COLON_LIST_PLAN), title: 'FF-3/3b 3b: Cleanup entry on task state change' };
+  assert.equal(adhocDiffSubstanceProblem(t, editDiff('scripts/local-worker.sh')), null);
+});
+
+test('forbidden-path: "Edit src/a.js. Do not touch src/b.js" still blocks a diff on src/b.js', () => {
+  const t = adhoc('Edit src/a.js. Do not touch src/b.js.');
+  const p = adhocDiffSubstanceProblem(t, editDiff('src/b.js'));
+  assert.equal(p && p.code, 'forbidden-path');
+  assert.match(p.reason, /src\/b\.js/);
+});
+
+test('extractDeclaredTargets: the colon-list rule stays narrow -- no list, a restriction-only list, or a verb outside the list adds nothing', () => {
+  const isTarget = (raw) => extractDeclaredTargets(adhoc(raw), '').includes('scripts/x.sh');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves:\n- Do not remove the claim block'), 'a list item that is a restriction never supplies the verb');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves:\nThe queue is described in the docs. Remove nothing.'), 'only list items directly after the colon count');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves:\n- Trigger: a task stage event'), 'a list with no edit verb adds nothing');
+  assert.ok(isTarget('In scripts/x.sh, when task moves:\n- Trigger: on change\n- Remove its entry'), 'a later item in the same list supplies the verb');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves:\nA note about the queue.\n- Remove its entry'), 'a list that starts after a plain line is not the colon clause\'s list');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves.\n- Remove its entry'), 'without the colon the next list is not read');
+});
+
+// 2026-12-24, chat plugin task ...-1798068430022: a python task whose run names two test modules, one created by the diff and one already on master.
+// The status count (40) covers both modules, so it is not comparable to the diff's 22 added defs.
+const defsDiff = (p, n) => createDiff(p) + Array.from({ length: n }, (_, i) => `+def test_case_${i}(self):\n`).join('');
+const grillRawText = 'Add the grill round tests in python/test_cletus_grill_round.py. Run python3 -m unittest test_cletus_grill_round test_cletus_grill_store to confirm.';
+
+test('false-test-count: a unittest run naming a module already on master does not refuse a status claim', () => {
+  const t = adhoc(grillRawText);
+  assert.equal(adhocDiffSubstanceProblem(t, defsDiff('python/test_cletus_grill_round.py', 22), 'All 40 tests pass OK.'), null);
+});
+
+test('false-test-count: a status claim whose command names only the created test file is still refused', () => {
+  const t = adhoc('Add the grill round tests in python/test_cletus_grill_round.py. Run python3 -m unittest test_cletus_grill_round to confirm.');
+  const p = adhocDiffSubstanceProblem(t, defsDiff('python/test_cletus_grill_round.py', 22), 'All 40 tests pass OK.');
+  assert.equal(p.code, 'false-test-count-claim');
+  assert.match(p.reason, /40 tests/);
+});
+
+test('false-test-count: an N tests added claim above the diff count is still refused', () => {
+  const t = adhoc(grillRawText);
+  const p = adhocDiffSubstanceProblem(t, defsDiff('python/test_cletus_grill_round.py', 22), '30 tests added.');
+  assert.equal(p.code, 'false-test-count-claim');
+  assert.match(p.reason, /claims 30 tests/);
 });

@@ -1,4 +1,5 @@
 'use strict';
+require('./src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for fact-checker.js's preValidateCitedPaths -- the pre-fact-check gate for
 // project_search/arch_import prose drafts (see that function's own header comment for

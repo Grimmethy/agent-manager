@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // find-recheck.js and recheckFinalEdits (implement-critique.js): the FINAL edit set must apply, in apply order.
 // Run: node --test src/lib/find-recheck.test.js
@@ -122,13 +123,31 @@ test('recheckFinalEdits: a fix that still fails (or is degenerate / prose) block
     // prose answer: not a valid fix either
     const prose = mkTask('fr-2b');
     assert.equal(await recheckFinalEdits(prose, ctx(['The find string is wrong, sorry.'])), true);
-    // the retry produces the same failure: waved through as an advisory, no model call
+    // the retry produces the same failure: blocked again (no downgrade), and no fix call is made
     const calls = [];
     const again = mkTask('fr-3', { findRecheckBlocked: task.findRecheckBlocked });
-    assert.equal(await recheckFinalEdits(again, ctx([GOOD], calls)), false);
+    assert.equal(await recheckFinalEdits(again, ctx([GOOD], calls)), true);
     assert.equal(calls.length, 0);
-    assert.ok(again.history.some((h) => h.stage === 'advisory' && /not blocking again/.test(h.detail || '')));
-    assert.equal(again.findRecheckBlocked, undefined);
+    assert.equal(again.blockedStage, 'review');
+    assert.ok(again.history.some((h) => h.stage === 'advisory' && /blocking again/.test(h.detail || '')));
+    assert.equal(again.findRecheckBlocked, task.findRecheckBlocked);
+  });
+});
+
+test('recheckFinalEdits: advisory mode, a repeat failure is still only an advisory and not blocked', async () => {
+  await withRepo({ 'a.py': FILE }, async () => {
+    const seed = mkTask('fr-adv-seed');
+    assert.equal(await recheckFinalEdits(seed, ctx([BAD])), true);
+    const prev = process.env.AGENT_MANAGER_FIND_RECHECK;
+    process.env.AGENT_MANAGER_FIND_RECHECK = 'advisory';
+    try {
+      const again = mkTask('fr-adv', { findRecheckBlocked: seed.findRecheckBlocked });
+      assert.equal(await recheckFinalEdits(again, ctx([GOOD])), false);
+      assert.ok(again.history.some((h) => h.stage === 'advisory' && /advisory mode/.test(h.detail || '')));
+      assert.equal(again.findRecheckBlocked, undefined);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MANAGER_FIND_RECHECK; else process.env.AGENT_MANAGER_FIND_RECHECK = prev;
+    }
   });
 });
 
@@ -191,7 +210,7 @@ test('recheckFinalEdits: an edit set that leaves a file unparsable (AC-271) gets
   });
 });
 
-test('recheckFinalEdits: a fix that still does not parse blocks the draft (edit-syntax-failed) with the parser error for the redraft; the same failure twice downgrades', async () => {
+test('recheckFinalEdits: a fix that still does not parse blocks the draft (edit-syntax-failed) with the parser error for the redraft; the same failure twice is blocked again', async () => {
   await withRepo({ 'a.py': PYFILE }, async () => {
     const task = mkTask('syn-2', { implementResponse: SPLIT });
     assert.equal(await recheckFinalEdits(task, ctx([SPLIT])), true);
@@ -201,9 +220,10 @@ test('recheckFinalEdits: a fix that still does not parse blocks the draft (edit-
     assert.match(task.priorRejectionFeedback.join('\n'), /syntax error/);
     const calls = [];
     const again = mkTask('syn-3', { implementResponse: SPLIT, findRecheckBlocked: task.findRecheckBlocked });
-    assert.equal(await recheckFinalEdits(again, ctx([FIXED], calls)), false);
+    assert.equal(await recheckFinalEdits(again, ctx([FIXED], calls)), true);
     assert.equal(calls.length, 0);
-    assert.ok(again.history.some((h) => h.stage === 'advisory' && /edit-set syntax recheck \(same failure blocked before/.test(h.detail || '')));
+    assert.equal(again.blockedStage, 'review');
+    assert.ok(again.history.some((h) => h.stage === 'advisory' && /edit-set syntax recheck \(same failure blocked before, blocking again/.test(h.detail || '')));
   });
 });
 
@@ -235,5 +255,46 @@ test('recheckFinalEdits: a sound set is stamped with its coverage (checked and s
     assert.equal(await recheckFinalEdits(task, ctx([])), false);
     assert.deepEqual(task.editSetSyntax.checked, ['a.py']);
     assert.deepEqual(task.editSetSyntax.skipped, [{ file: 'n.md', reason: 'no syntax checker for this file type' }]);
+  });
+});
+
+// --- mutant-killing tests for recheckFinalEdits ---
+
+test('recheckFinalEdits: a set whose later edit depends on an earlier one passes, replayed in apply order, and is stamped', async () => {
+  await withRepo({ 'a.py': FILE }, async () => {
+    const calls = [];
+    const set = JSON.stringify([
+      { mode: 'edit', file: 'a.py', find: 'return x + 1', replace: 'return helper(x)' },
+      { mode: 'edit', file: 'a.py', find: 'return helper(x)', replace: 'return helper(x, 2)' },
+    ]);
+    const task = mkTask('ord-1', { implementResponse: set });
+    assert.equal(await recheckFinalEdits(task, ctx([], calls)), false);
+    assert.equal(calls.length, 0);
+    assert.equal(task.implementResponse, set, 'a sound set is never rewritten');
+    assert.equal(task.findRecheckBlocked, undefined);
+    assert.deepEqual(task.editSetSyntax.checked, ['a.py']);
+  });
+});
+
+test('recheckFinalEdits: a failing LAST item is still reported, and the block names its file', async () => {
+  await withRepo({ 'a.py': FILE }, async () => {
+    const set = JSON.stringify([
+      { mode: 'edit', file: 'a.py', find: 'return x + 1', replace: 'return x + 2' },
+      { mode: 'edit', file: 'a.py', find: 'from django.conf import settings', replace: 'x' },
+    ]);
+    const task = mkTask('ord-2', { implementResponse: set });
+    assert.equal(await recheckFinalEdits(task, ctx([BAD])), true);
+    assert.equal(task.critiqueOutcome, 'find-recheck-failed');
+    assert.match(task.blockedReason, /find string not found in a\.py/);
+  });
+});
+
+test('recheckFinalEdits: the block reason is built from the real file lines (the excerpt), not a fixed string', async () => {
+  await withRepo({ 'a.py': FILE }, async () => {
+    const near = JSON.stringify([{ mode: 'edit', file: 'a.py', find: 'def run(x, y):\n    return x + 1', replace: 'x' }]);
+    const task = mkTask('fb-1', { implementResponse: near });
+    assert.equal(await recheckFinalEdits(task, ctx([near])), true);
+    assert.match(task.blockedReason, /3\| def run\(x\):/, 'the reason carries the real line to copy');
+    assert.equal(task.priorRejectionFeedback[task.priorRejectionFeedback.length - 1], task.blockedReason);
   });
 });

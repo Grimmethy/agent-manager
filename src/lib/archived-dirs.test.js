@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // archived-dirs.js and the three core walkers that use it (fact-checker findByBasename, grep-codebase-tool, file-grounding relocateStaleAnchor):
 // a directory named archive / archived is never walked, so retired code neither gets cited as live nor makes a live lookup look ambiguous.

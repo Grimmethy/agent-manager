@@ -45,10 +45,14 @@ projects_json, repo_dir, pipeline_dir, name = sys.argv[1:5]
 try:
     with open(projects_json) as f:
         entries = json.load(f)
-    if not isinstance(entries, list):
-        entries = []
-except (FileNotFoundError, json.JSONDecodeError):
+except FileNotFoundError:
     entries = []
+except json.JSONDecodeError as e:
+    print(f"[register-project] refusing to rewrite malformed {projects_json}: {e}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(entries, list):
+    print(f"[register-project] refusing to rewrite {projects_json}: top-level value is not a list", file=sys.stderr)
+    sys.exit(1)
 
 norm = os.path.normpath(repo_dir)
 entries = [e for e in entries if os.path.normpath(e.get("repoRoot", "")) != norm]
@@ -78,10 +82,14 @@ links_path, name, repo_dir = sys.argv[1:4]
 try:
     with open(links_path) as f:
         links = json.load(f)
-    if not isinstance(links, dict):
-        links = {}
-except (FileNotFoundError, json.JSONDecodeError):
+except FileNotFoundError:
     links = {}
+except json.JSONDecodeError as e:
+    print(f"[register-project] refusing to rewrite malformed {links_path}: {e}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(links, dict):
+    print(f"[register-project] refusing to rewrite {links_path}: top-level value is not an object", file=sys.stderr)
+    sys.exit(1)
 
 links[f"Projects/GitHub/{name}.md"] = repo_dir
 
@@ -89,3 +97,9 @@ with open(links_path, "w") as f:
     json.dump(links, f, indent=2)
 print(f"  linked Projects/GitHub/{name}.md -> {repo_dir}")
 PYEOF
+
+# A repo with no codebase map gets one now (FF-22). It never fails the registration.
+echo "[register-project] writing a codebase map if the repo has none"
+if ! node "$SCRIPT_DIR/../src/wiki-index/codebase-map.js" "$REPO_DIR" --pipeline-dir "$PIPELINE_DIR"; then
+  echo "[register-project] the map step failed (the reason is above). The repo stays registered and the Wiki links card lists it without a map." >&2
+fi

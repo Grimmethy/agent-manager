@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -44,11 +45,90 @@ test('freeRamGb uses MemAvailable, falls back to os.freemem, and rounds to two p
 test('the payload has the id, state up, load, free RAM, the paused flag and the time; address only when configured', () => {
   const t = setup();
   const p = buildPayload(config(t.env), t.env, T0, t.deps);
-  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40) });
+  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), loadedSha: null, held_total: null, held_counted: null, duplicates_ignored: null, escalation: null, skillsSha: null });
   setPause('node', { ttlMin: 5 }, t.env, T0);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 1000, t.deps).paused, true);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 10 * 60 * 1000, t.deps).paused, false, 'an expired node pause is not reported');
   assert.equal(buildPayload(config({ ...t.env, AGENT_MANAGER_NODE_ADDRESS: '192.168.40.83' }), t.env, T0, t.deps).address, '192.168.40.83');
+});
+
+test('loadedSha is null when no instances agree, the agreed sha when they match, null when they disagree, and null when the reader throws', () => {
+  const t = setup();
+  const agreedSha = 'a'.repeat(40);
+  const disagreeSha = 'c'.repeat(40);
+  // Default setup: no instances dir -> null
+  assert.equal(buildPayload(config(t.env), t.env, T0, { ...t.deps, instancesDir: path.join(t.dir, 'no-such-instances') }).loadedSha, null);
+  // Two files that agree -> returns the sha
+  const agreeDir = path.join(t.dir, 'agree-instances');
+  fs.mkdirSync(agreeDir, { recursive: true });
+  fs.writeFileSync(path.join(agreeDir, 'loaded-sha-unit-a.json'), JSON.stringify({ sha: agreedSha, timestamp: '2026-01-01T00:00:00.000Z' }));
+  fs.writeFileSync(path.join(agreeDir, 'loaded-sha-unit-b.json'), JSON.stringify({ sha: agreedSha, timestamp: '2026-01-01T00:00:00.000Z' }));
+  const p = buildPayload(config(t.env), t.env, T0, { ...t.deps, instancesDir: agreeDir });
+  assert.equal(p.loadedSha, agreedSha);
+  // Two files that disagree -> null
+  const disagreeDir = path.join(t.dir, 'disagree-instances');
+  fs.mkdirSync(disagreeDir, { recursive: true });
+  fs.writeFileSync(path.join(disagreeDir, 'loaded-sha-unit-a.json'), JSON.stringify({ sha: agreedSha, timestamp: '2026-01-01T00:00:00.000Z' }));
+  fs.writeFileSync(path.join(disagreeDir, 'loaded-sha-unit-b.json'), JSON.stringify({ sha: disagreeSha, timestamp: '2026-01-01T00:00:00.000Z' }));
+  const p2 = buildPayload(config(t.env), t.env, T0, { ...t.deps, instancesDir: disagreeDir });
+  assert.equal(p2.loadedSha, null);
+});
+
+test('loadedSha is read from the pipeline dir the unit-start writer records into (AGENT_MANAGER_PIPELINE_DIR), the way the heartbeat really runs', () => {
+  const { writeLoadedSha } = require('./node-loaded-sha.js');
+  const t = setup();
+  const pipe = path.join(t.dir, 'pipe');
+  const sha = 'e'.repeat(40);
+  assert.equal(writeLoadedSha('am-node-pull', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${sha}\n` }), sha);
+  const env = { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe };
+  assert.equal(buildPayload(config(env), env, T0, t.deps).loadedSha, sha);
+});
+
+test('loadedSha is null in the payload when the units disagree or a record is corrupt, with the pipeline dir read the same way', () => {
+  const { writeLoadedSha } = require('./node-loaded-sha.js');
+  const t = setup();
+  const pipe = path.join(t.dir, 'pipe');
+  const env = { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe };
+  writeLoadedSha('unit-a', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${'1'.repeat(40)}\n` });
+  writeLoadedSha('unit-b', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${'2'.repeat(40)}\n` });
+  assert.equal(buildPayload(config(env), env, T0, t.deps).loadedSha, null, 'two units loaded different shas');
+  writeLoadedSha('unit-b', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${'1'.repeat(40)}\n` });
+  assert.equal(buildPayload(config(env), env, T0, t.deps).loadedSha, '1'.repeat(40), 'they agree again');
+  fs.writeFileSync(path.join(pipe, 'instances', 'loaded-sha-unit-c.json'), '{not json');
+  assert.equal(buildPayload(config(env), env, T0, t.deps).loadedSha, null, 'a corrupt record');
+});
+
+test('a directory named in deps wins over AGENT_MANAGER_PIPELINE_DIR', () => {
+  const { writeLoadedSha } = require('./node-loaded-sha.js');
+  const t = setup();
+  const pipe = path.join(t.dir, 'pipe');
+  const other = path.join(t.dir, 'other');
+  writeLoadedSha('u', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${'3'.repeat(40)}\n` });
+  writeLoadedSha('u', { pipelineDir: other, codeDir: t.dir, execGit: () => `${'4'.repeat(40)}\n` });
+  const env = { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe };
+  assert.equal(buildPayload(config(env), env, T0, { ...t.deps, instancesDir: path.join(other, 'instances') }).loadedSha, '4'.repeat(40));
+  assert.equal(buildPayload(config(env), env, T0, { ...t.deps, pipelineDir: other }).loadedSha, '4'.repeat(40));
+});
+
+test('a reader that throws leaves loadedSha null and the rest of the payload intact', () => {
+  const t = setup();
+  const p = buildPayload(config(t.env), t.env, T0, { ...t.deps, pipelineDir: 12345 });
+  assert.equal(p.loadedSha, null);
+  assert.equal(p.id, 'grimm');
+  assert.equal(p.state, 'up');
+  assert.equal(p.codeSha, 'b'.repeat(40));
+});
+
+test('with a pipeline dir the payload reports held_total, held_counted and duplicates_ignored from the real queue: a stale copy is ignored, a live draft counts', () => {
+  const t = setup();
+  const pipe = path.join(t.dir, 'pipe');
+  for (const d of ['adhoc', 'blocked', path.join('drafting', 'worker-cloud')]) fs.mkdirSync(path.join(pipe, 'queue', d), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'adhoc', 'stale.json'), JSON.stringify({ leasedTo: 'grimm' }));
+  fs.writeFileSync(path.join(pipe, 'queue', 'blocked', 'stale.json'), JSON.stringify({}));
+  fs.writeFileSync(path.join(pipe, 'queue', 'drafting', 'worker-cloud', 'live.json'), JSON.stringify({ leasedTo: 'grimm' }));
+  const env = { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe };
+  const p = buildPayload(config(env), env, T0, t.deps);
+  assert.deepEqual([p.held_total, p.held_counted, p.duplicates_ignored], [2, 1, 1]);
 });
 
 test('readCodeSha returns the sha for a 40-hex answer and passes git -C <dir> rev-parse HEAD', () => {
@@ -123,7 +203,7 @@ test('a run posts the payload to the intake URL with the node token as a Bearer 
   assert.equal(t.sent[0].url, 'http://wok.test:7471/heartbeat');
   assert.equal(t.sent[0].token, TOKEN);
   assert.equal(t.sent[0].body.id, 'grimm');
-  assert.deepEqual(r, { sent: true, applied: 'none', status: 200, globalPause: false });
+  assert.deepEqual(r, { sent: true, applied: 'none', status: 200, globalPause: false, concurrencyCap: null, skillsSha: null });
 });
 
 test('globalPause true sets a global pause from wok with a 3 minute expiry, and every heartbeat refreshes it', async () => {
@@ -279,4 +359,105 @@ test('an invalid intake URL is reported as could not reach wok and changes nothi
   const r = await runOnce({ env: t.env, now: () => T0, deps: t.deps });
   assert.equal(r.sent, false);
   assert.equal(r.reason, 'could not reach wok: invalid AGENT_MANAGER_NODE_URL');
+});
+
+// Escalation lanes (owner 2026-12-09): the payload carries the lane feed's counts, and the run returns the node's concurrencyCap from the reply.
+test('with the lane feed on the payload reports the escalation counts; off, or a failing count, reports null', () => {
+  const t = setup();
+  const counts = { escalationCounts: () => ({ inFlight: 1, freeLanes: 2 }) };
+  assert.deepEqual(buildPayload(config(t.env), { ...t.env, AGENT_MANAGER_LANE_FEED: 'on' }, T0, { ...t.deps, ...counts }).escalation, { inFlight: 1, freeLanes: 2, planLimit: null });
+  assert.equal(buildPayload(config(t.env), t.env, T0, { ...t.deps, ...counts }).escalation, null);
+  assert.equal(buildPayload(config(t.env), { ...t.env, AGENT_MANAGER_LANE_FEED: 'on' }, T0, { ...t.deps, escalationCounts: () => { throw new Error('boom'); } }).escalation, null);
+});
+
+test('the run returns the concurrencyCap the registry replied with, and null for a missing or bad one', async () => {
+  const t = setup();
+  t.reply.body = { ...t.reply.body, concurrencyCap: 3 };
+  assert.equal((await t.run()).concurrencyCap, 3);
+  for (const bad of [0, -1, 2.5, '3', null]) {
+    t.reply.body = { ...t.reply.body, concurrencyCap: bad };
+    assert.equal((await t.run()).concurrencyCap, null, String(bad));
+  }
+});
+
+// Skills sha (owner 2026-12-09, Q14): the payload reports the skills checkout's HEAD, the run returns the sha the registry recorded, and a differing one is pulled.
+const { skillsAfterHeartbeat } = require('./node-heartbeat.js');
+
+test('with AGENT_MANAGER_SKILLS_DIR the payload carries that checkout\'s HEAD; without it, null; the run returns a valid skillsSha from the reply', async () => {
+  const t = setup();
+  const head = 'c'.repeat(40);
+  const deps = { ...t.deps, execGit: (args) => (args[1] === '/skills' ? `${head}\n` : `${'b'.repeat(40)}\n`) };
+  assert.equal(buildPayload(config(t.env), { ...t.env, AGENT_MANAGER_SKILLS_DIR: '/skills' }, T0, deps).skillsSha, head);
+  assert.equal(buildPayload(config(t.env), t.env, T0, deps).skillsSha, null);
+  t.reply.body = { ...t.reply.body, skillsSha: 'd'.repeat(40) };
+  assert.equal((await t.run()).skillsSha, 'd'.repeat(40));
+  t.reply.body = { ...t.reply.body, skillsSha: 'not-a-sha' };
+  assert.equal((await t.run()).skillsSha, null);
+});
+
+function gitRepos() {
+  const { execFileSync } = require('node:child_process');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skills-pull-'));
+  const g = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const origin = path.join(root, 'origin');
+  fs.mkdirSync(origin);
+  g(origin, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(origin, 'SKILL.md'), 'one\n');
+  g(origin, 'add', 'SKILL.md'); g(origin, 'commit', '-q', '-m', 'one');
+  const clone = path.join(root, 'clone');
+  execFileSync('git', ['clone', '-q', origin, clone]);
+  const push = (text) => { fs.writeFileSync(path.join(origin, 'SKILL.md'), text); g(origin, 'commit', '-q', '-am', text.trim()); return g(origin, 'rev-parse', 'HEAD'); };
+  return { root, origin, clone, g, push, head: (d) => g(d, 'rev-parse', 'HEAD') };
+}
+
+test('skills pull: a pushed sha that differs is pulled fast-forward once; the same sha, PULL not on, or wok not answering does nothing', async () => {
+  const r = gitRepos();
+  const env = { AGENT_MANAGER_SKILLS_PULL: 'on', AGENT_MANAGER_SKILLS_DIR: r.clone };
+  const errs = [];
+  const err = (s) => errs.push(s);
+  const pushed = r.push('two\n');
+  const before = r.head(r.clone);
+  for (const [e, res] of [[{ ...env, AGENT_MANAGER_SKILLS_PULL: 'off' }, { sent: true, skillsSha: pushed }], [env, { sent: false, skillsSha: pushed }], [env, { sent: true, skillsSha: null }], [{ AGENT_MANAGER_SKILLS_PULL: 'on' }, { sent: true, skillsSha: pushed }]]) {
+    await skillsAfterHeartbeat(res, e, err);
+    assert.equal(r.head(r.clone), before);
+  }
+  assert.deepEqual(errs, []);
+  await skillsAfterHeartbeat({ sent: true, skillsSha: pushed }, env, err);
+  assert.equal(r.head(r.clone), pushed);
+  assert.match(errs[0], new RegExp(`^skills: ${before.slice(0, 8)} -> ${pushed.slice(0, 8)} \\(pushed ${pushed.slice(0, 8)}\\)$`));
+  let calls = 0;
+  await skillsAfterHeartbeat({ sent: true, skillsSha: pushed }, env, err, { execGit: (args) => { calls += 1; return require('node:child_process').execFileSync('git', args, { encoding: 'utf8' }); } });
+  assert.equal(calls, 1, 'only the rev-parse: nothing to pull');
+  fs.rmSync(r.root, { recursive: true, force: true });
+});
+
+test('skills pull: a checkout that cannot fast-forward stays as it is and the failure is one stderr line', async () => {
+  const r = gitRepos();
+  fs.writeFileSync(path.join(r.clone, 'LOCAL.md'), 'local commit, another file: a merge would succeed\n');
+  r.g(r.clone, 'add', 'LOCAL.md'); r.g(r.clone, 'commit', '-q', '-m', 'local');
+  // an identity in the checkout, so a pull that merged instead of fast-forwarding WOULD succeed and move HEAD: only --ff-only keeps it
+  r.g(r.clone, 'config', 'user.name', 't'); r.g(r.clone, 'config', 'user.email', 't@example.invalid');
+  const local = r.head(r.clone);
+  const pushed = r.push('two\n');
+  const errs = [];
+  await skillsAfterHeartbeat({ sent: true, skillsSha: pushed }, { AGENT_MANAGER_SKILLS_PULL: 'on', AGENT_MANAGER_SKILLS_DIR: r.clone }, (s) => errs.push(s));
+  assert.equal(r.head(r.clone), local);
+  assert.equal(errs.length, 1);
+  assert.match(errs[0], /^skills pull: /);
+  fs.rmSync(r.root, { recursive: true, force: true });
+});
+
+test('with the lane feed on, the run asks the gateways for a plan-limit marker before the payload and reports it in escalation', async () => {
+  const t = setup();
+  const env = { ...t.env, AGENT_MANAGER_LANE_FEED: 'on' };
+  const limit = { window: 'five-hour', resetsAt: '2026-12-10T05:00:00Z', message: 'plan limit reached' };
+  let asked = 0;
+  const deps = { ...t.deps, escalationCounts: () => ({ inFlight: 0, freeLanes: 4 }), gatewaysPlanLimit: async () => { asked += 1; return limit; } };
+  await runOnce({ env, now: () => T0, post: t.post, deps });
+  assert.equal(asked, 1);
+  assert.deepEqual(t.sent.at(-1).body.escalation, { inFlight: 0, freeLanes: 4, planLimit: limit });
+  await runOnce({ env: t.env, now: () => T0, post: t.post, deps });
+  assert.equal(asked, 1, 'lane feed off: the gateways are not asked');
+  await runOnce({ env, now: () => T0, post: t.post, deps: { ...deps, gatewaysPlanLimit: async () => { throw new Error('boom'); } } });
+  assert.equal(t.sent.at(-1).body.escalation.planLimit, null);
 });

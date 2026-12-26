@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -110,6 +111,51 @@ test('a spent budget after the announced reset time is a new episode with its ow
   assert.equal(fs.readFileSync(path.join(dir, 'state', 'hits.jsonl'), 'utf8').trim().split('\n').length, 2);
 });
 
+test('a stored episode whose announced reset time has already passed starts a new episode', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ resetsAt: new Date(T0 - 1000).toISOString() }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), true);
+});
+
+test('a stored episode with an unparseable reset time does not suppress a new episode', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ resetsAt: 'not a date' }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), true);
+});
+
+test('a stored episode still inside its announced window suppresses a second record', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ resetsAt: new Date(T0 + 60 * 1000).toISOString() }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), false);
+  assert.equal(fs.existsSync(path.join(dir, 'state', 'hits.jsonl')), false);
+});
+
+test('an episode whose announced reset time has passed is over: a spent budget then starts a new episode', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ startedAt: '2026-11-11T17:00:00.000Z', resetsAt: new Date(T0 - 1000).toISOString() }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), true);
+  assert.equal(fs.readFileSync(path.join(dir, 'state', 'hits.jsonl'), 'utf8').trim().split('\n').length, 1);
+});
+
+test('an episode with an unparseable reset time does not suppress a new hit', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ startedAt: '2026-11-11T17:00:00.000Z', resetsAt: 'not a date' }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), true);
+});
+
+test('an episode still inside its announced window suppresses a new hit and writes nothing', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ startedAt: '2026-11-11T17:00:00.000Z', resetsAt: new Date(T0 + 60 * 1000).toISOString() }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), false);
+  assert.equal(fs.existsSync(path.join(dir, 'state', 'hits.jsonl')), false);
+});
+
 test('a damaged episode file is treated as no episode', () => {
   const { env, dir } = tmpEnv();
   fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
@@ -217,4 +263,44 @@ test('isTokenBudgetRejection with neither numeric source reports budget but an u
   const r = isTokenBudgetRejection('ollama http 429: ' + JSON.stringify({ error: 'hourly token budget reached' }));
   assert.equal(r.budget, true);
   assert.equal(r.resetsInSec, undefined);
+});
+
+const transientErr = () => Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+
+test('a transient notify failure is recorded with its class and code, and the exit code stays 3', async () => {
+  const { env, dir } = tmpEnv();
+  const code = await checkEndpoint('http://x', { env, now: () => T0, get: async () => SPENT, send: async () => { throw transientErr(); }, out: () => {} });
+  assert.equal(code, EXIT_BUDGET);
+  const lines = fs.readFileSync(path.join(dir, 'state', 'hits.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.slice(1), [{ at: '2026-11-11T18:00:00.000Z', event: 'notify-failed', class: 'transient', code: 'ECONNRESET' }]);
+});
+
+test('a permanent notify failure is recorded as permanent, never throws out, exits 3, and keeps the message out of the state file', async () => {
+  const { env, dir } = tmpEnv();
+  const code = await checkEndpoint('http://x', { env, now: () => T0, get: async () => SPENT, send: async () => { throw new Error('ntfy: 401 bad token'); }, out: () => {} });
+  assert.equal(code, EXIT_BUDGET);
+  const raw = fs.readFileSync(path.join(dir, 'state', 'hits.jsonl'), 'utf8');
+  const lines = raw.trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.slice(1), [{ at: '2026-11-11T18:00:00.000Z', event: 'notify-failed', class: 'permanent', code: null }]);
+  assert.equal(raw.includes('bad token'), false);
+});
+
+test('after a transient failure the episode stays unnotified, so the next check in the same episode sends again', async () => {
+  const { env } = tmpEnv();
+  let calls = 0;
+  const run = (at) => checkEndpoint('http://x', { env, now: () => at, get: async () => SPENT, send: async () => { calls += 1; if (calls === 1) throw transientErr(); }, out: () => {} });
+  assert.equal(await run(T0), EXIT_BUDGET);
+  assert.equal(await run(T0 + 30 * 1000), EXIT_BUDGET);
+  assert.equal(calls, 2);
+  assert.equal(await run(T0 + 60 * 1000), EXIT_BUDGET);
+  assert.equal(calls, 2, 'once a send lands, the episode is notified and stays quiet');
+});
+
+test('after a permanent failure the episode is marked notified, so the next check in the same episode does not send again', async () => {
+  const { env } = tmpEnv();
+  let calls = 0;
+  const run = (at) => checkEndpoint('http://x', { env, now: () => at, get: async () => SPENT, send: async () => { calls += 1; throw new Error('bad config'); }, out: () => {} });
+  assert.equal(await run(T0), EXIT_BUDGET);
+  assert.equal(await run(T0 + 30 * 1000), EXIT_BUDGET);
+  assert.equal(calls, 1);
 });

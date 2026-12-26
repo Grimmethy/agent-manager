@@ -59,11 +59,21 @@ class Age:
 
 class Reasons:
     @staticmethod
+    def marker(b):
+        """The fresh-check marker text when the row carries it (a string set by branch_verdicts.enrich_branches_with_verdicts for a clean branch past the
+        behind limit), else None. A dict left in `reverify` by an earlier scan, or any other string, is not the marker."""
+        from branch_verdicts import REVERIFY_BEHIND_TEXT  # lazy: branch_verdicts imports this module
+        value = b.get("reverify") if isinstance(b, dict) else None
+        return value if isinstance(value, str) and value == REVERIFY_BEHIND_TEXT else None
+
+    @staticmethod
     def of(b, now=None, env=None):
-        """Why this branch's 'merge' verdict is not trustworthy now, as card reasons; [] for a fresh mergeable one or any non-merge verdict."""
+        """Why this branch is not trustworthy now, as card reasons; [] for a fresh mergeable one or a non-merge verdict without the fresh-check marker.
+        A row carrying the marker (no stored verdict: a clean branch too far behind) gets the marker text, so it lands in Needs re-verify."""
+        mark = Reasons.marker(b)
         if not isinstance(b, dict) or b.get("verdict") != "merge" or b.get("stale"):
-            return []
-        main, (max_behind, max_hours), reasons = b.get("mainBranch") or "master", Limits.reverify(env), []
+            return [mark] if mark else []
+        main, (max_behind, max_hours), reasons = b.get("mainBranch") or "master", Limits.reverify(env), [mark] if mark else []
         if b.get("willConflict") is True:
             reasons.append(f"conflicts with {main} now")
         behind, age = b.get("behind"), Age.hours(b.get("verifiedAt"), now)
@@ -96,28 +106,45 @@ class Demotion:
     @staticmethod
     def demote(queue_dir, branch, sha, existing, b):
         """A 'merge' verdict (any source) on a branch that now conflicts becomes a deterministic needs-work; the replaced record is kept under 'supersedes'.
-        The verdict_recorded journal event is what the Needs-Work worker reacts to. Returns the new record."""
+        The verdict_recorded journal event is what the Needs-Work worker reacts to. Returns the new record.
+        Runs under the same flock as record_verdict so a concurrent write cannot lose this demotion."""
         import branch_verdicts as bv
         main, files = b.get("mainBranch") or "master", [f for f in (b.get("conflictFiles") or []) if f]
-        reasons = ["conflicts with " + main + (" on: " + ", ".join(files) if files else ""),
-                   f"the earlier {existing.get('source') or 'unknown'} merge verdict ({existing.get('verifiedAt') or 'unknown time'}) no longer applies: {main} moved"]
-        verdicts = bv.load_verdicts(queue_dir)
+        # Stored reasons go through normalize_reasons so a count that changes on every merge never lands in the record.
+        reasons = bv.normalize_reasons(["conflicts with " + main + (" on: " + ", ".join(files) if files else ""),
+                                        f"the earlier {existing.get('source') or 'unknown'} merge verdict ({existing.get('verifiedAt') or 'unknown time'}) no longer applies: {main} moved"])
         record = {"verdict": "needs-work", "reasons": reasons, "source": "deterministic", "verifiedAt": bv._now_iso(), "supersedes": dict(existing)}
-        verdicts.setdefault(branch, {})[sha] = record
-        bv.save_verdicts(queue_dir, verdicts)
+
+        def _apply(verdicts):
+            # Under the lock: demote only the record that was read as existing; a hold or other write that landed since stands.
+            if (verdicts.get(branch) or {}).get(sha) != existing:
+                return False
+            verdicts.setdefault(branch, {})[sha] = record
+            return True
+
+        if not bv._apply_verdicts_change(queue_dir, _apply):
+            return None
         bv._emit_verdict_event(queue_dir, branch, sha, "needs-work", "deterministic")
         return record
 
     @staticmethod
     def restore(queue_dir, branch, sha, existing):
-        """The conflict is gone: put the superseded 'merge' record back. Returns it, or None when there is nothing to restore."""
+        """The conflict is gone: put the superseded 'merge' record back. Returns it, or None when there is nothing to restore.
+        Runs under the same flock as record_verdict so a concurrent write cannot lose this restore."""
         import branch_verdicts as bv
         old = existing.get("supersedes")
         if not isinstance(old, dict) or old.get("verdict") != "merge":
             return None
-        verdicts = bv.load_verdicts(queue_dir)
-        verdicts.setdefault(branch, {})[sha] = dict(old)
-        bv.save_verdicts(queue_dir, verdicts)
+
+        def _apply(verdicts):
+            # Under the lock: restore only when the demoted record read as existing is still the one stored.
+            if (verdicts.get(branch) or {}).get(sha) != existing:
+                return False
+            verdicts.setdefault(branch, {})[sha] = dict(old)
+            return True
+
+        if not bv._apply_verdicts_change(queue_dir, _apply):
+            return None
         bv._emit_verdict_event(queue_dir, branch, sha, "merge", old.get("source") or "unknown")
         return old
 
@@ -129,6 +156,8 @@ def demote_or_restore(queue_dir, repo_root, branch, sha, existing, b, run_git, h
         return False
     if existing.get("verdict") == "merge" and b.get("willConflict") is True:
         record = Demotion.demote(queue_dir, branch, sha, existing, b)
+        if record is None:
+            return True
         task_ids, hub_id = bv.resolve_owner(repo_root, b.get("mainBranch") or "master", branch, run_git, queue_dir, hub_lookup, b.get("taskId"))
         bv.write_task_log(queue_dir, task_ids, hub_id or (b.get("hub") or {}).get("id"), branch, "needs-work", record["reasons"], "deterministic", sha)
         return True
@@ -140,7 +169,7 @@ def demote_or_restore(queue_dir, repo_root, branch, sha, existing, b, run_git, h
 
 
 def annotate_reverify(branches, now=None, env=None):
-    """Mutates `branches`: verdictAgeHours (when verifiedAt is known), reverify {reasons, verdictAgeHours} for a 'merge' branch with reasons, duplicateOf."""
+    """Mutates `branches`: verdictAgeHours (when verifiedAt is known), reverify {reasons, verdictAgeHours} for a 'merge' or fresh-check-marked branch with reasons, duplicateOf."""
     dupes = Dupes.find(branches)
     for b in branches:
         age = Age.hours(b.get("verifiedAt"), now)
