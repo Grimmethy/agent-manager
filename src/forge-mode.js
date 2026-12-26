@@ -17,6 +17,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { spawnSync } = require('node:child_process');
+const { decideCloudLanes, parseLaneMemReadings } = require('./cloud-lane-gate');
 
 const MIN_AVAIL_MB = 10240;
 const MAX_IO_SOME10 = 50;
@@ -179,7 +180,7 @@ async function on({ vm = 'keep' } = {}, io = realIo()) {
   const state = { since: new Date(io.now()).toISOString(), vm, vmShutDown: false, gpu: false, settling: true, ownerPid: process.pid };
   fs.mkdirSync(stateDir(env), { recursive: true });
   fs.writeFileSync(markerPath(env), JSON.stringify(state));
-  undo.push(async () => { try { fs.unlinkSync(markerPath(env)); io.log('rolled back: marker removed'); } catch { /* gone */ } });
+  undo.push(async () => { try { fs.unlinkSync(markerPath(env)); io.log('rolled back: marker removed (caller: on() rollback)'); } catch { /* gone */ } });
   io.log('step 1: pipeline-paused marker created (drains finish their tick and exit; no trigger starts one)');
   try {
   const acq = await io.pf('POST', '/api/gpu/acquire', { owner: 'forge-mode' });
@@ -229,7 +230,18 @@ async function status(io = realIo()) {
   const g = await io.pf('GET', '/api/gpu/status');
   const mm = await modelsReading(io);
   const age = st ? Math.max(0, Math.round((io.now() - Date.parse(st.since)) / 60000)) : null;
-  return { paused: !!st, since: st ? st.since : null, ageMin: age, expiresInMin: st ? Math.max(0, MAX_AGE_MIN - age) : null, vm: { domain: domain(env), state: vmState(io), shutDownByForgeMode: !!(st && st.vmShutDown) },
+  const markerPresent = fs.existsSync(markerPath(env));
+  const gpuSessionActive = !!(g.json && g.json.active);
+  const state = markerPresent ? 'paused' : (gpuSessionActive ? 'lease-held' : 'off');
+  let cloudLanes = null; let reason = null;
+  try {
+    const proc = env.FORGE_MODE_PROC || '/proc';
+    let text = '';
+    for (const f of [path.join(proc, 'meminfo'), path.join(proc, 'pressure', 'memory')]) { try { text += `${fs.readFileSync(f, 'utf8')}\n`; } catch { /* unreadable: the gate treats it as unknown */ } }
+    const gate = decideCloudLanes(parseLaneMemReadings(text));
+    cloudLanes = gate.cloudLanes; reason = gate.reason;
+  } catch (e) { reason = `cloud-lane gate failed: ${e && e.message ? e.message : e}`; }
+  return { state, markerPresent, gpuSessionActive, cloudLanes, reason, paused: !!st, since: st ? st.since : null, ageMin: age, expiresInMin: st ? Math.max(0, MAX_AGE_MIN - age) : null, vm: { domain: domain(env), state: vmState(io), shutDownByForgeMode: !!(st && st.vmShutDown) },
     gpuSession: { active: !!(g.json && g.json.active), reachable: g.status === 200 }, memAvailMB: rd.availMB === null ? null : Math.round(rd.availMB), ioSome10: rd.io, modelsMB: Math.round(mm.modelsMB), modelsError: mm.modelsError, top: topRss(io.exec, 3), ioTop: rd.io !== null && rd.io !== undefined && rd.io >= MAX_IO_SOME10 ? await ioHolders(io) : [] };
 }
 
