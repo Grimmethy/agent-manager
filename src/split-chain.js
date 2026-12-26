@@ -60,7 +60,7 @@ function becomeLastStep(task, piece, siblingIds = []) {
   task.promptContext = {
     ...task.promptContext,
     // Before a closing `Files:` line, which stays the last line of the step's text.
-    rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${files || ''}`),
+    rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}\n\nIn this chain, every file the earlier steps added has a caller after this step.${files || ''}`),
     acceptanceCriteria: ownCriteria || [],
   };
   if (piece.dependsOn) task.dependsOn = piece.dependsOn;
