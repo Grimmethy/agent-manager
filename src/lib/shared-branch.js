@@ -47,8 +47,66 @@ function readJson(p) { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } ca
 
 // Build a snapshot of all queue files for caching across multiple calls
 // Returns: { [state]: { files: { filename: { content, mtimeMs, size } }, mtime } }
+// Archived records still count (142 branches on origin were named only by an archived hub piece on 2026-12-26), but they rarely change: what the index needs from each one is
+// kept in ARCHIVE_CACHE by path, time and size, so a run reads only the files that are new or changed. A missing or damaged cache file means every file is read again.
+const ARCHIVE_CACHE = 'shared-branch-archive-cache.json';
+const ARCHIVE_CACHE_VERSION = 1;
+
+function readArchiveCache(file) {
+  try {
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return c && c.version === ARCHIVE_CACHE_VERSION && c.files && typeof c.files === 'object' ? c.files : {};
+  } catch { return {}; }
+}
+
+function writeArchiveCache(file, files) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify({ version: ARCHIVE_CACHE_VERSION, files })); fs.renameSync(tmp, file); } catch { try { fs.unlinkSync(tmp); } catch { /* never written */ } }
+}
+
+// The branches a live record was applied to, [] for a terminal or never applied one.
+function branchesOf(task) {
+  if (!task || !task.id || !isLive(task)) return [];
+  const evs = appliedEvents(task);
+  if (!evs.length) return [];
+  const named = evs.map((ev) => bare(String(ev.detail || '').split(/\s/)[0]));
+  if (task.stacked && task.stacked.branch) named.push(bare(task.stacked.branch));
+  return [...new Set(named.filter(Boolean))];
+}
+
 function buildQueueSnapshot(pipelineDir) {
   const snapshot = {};
+  const queueDir = path.join(pipelineDir, 'queue');
+  const cacheFile = path.join(queueDir, ARCHIVE_CACHE);
+  const known = readArchiveCache(cacheFile);
+  const next = {};
+  const archived = [];
+  let changed = false;
+  const collectArchive = (dirPath, state) => {
+    let entries;
+    try { entries = fs.readdirSync(dirPath); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(dirPath, entry);
+      let stat;
+      try { stat = fs.statSync(full); } catch { continue; }
+      if (stat.isDirectory()) { collectArchive(full, state); continue; }
+      if (!entry.endsWith('.json')) continue;
+      const rel = path.relative(queueDir, full);
+      const old = known[rel];
+      let row;
+      if (Array.isArray(old) && old[0] === stat.mtimeMs && old[1] === stat.size) {
+        row = old;
+      } else {
+        let task;
+        try { task = JSON.parse(fs.readFileSync(full, 'utf8')); } catch { continue; }   // not kept: read again next time
+        const branches = branchesOf(task);
+        row = branches.length ? [stat.mtimeMs, stat.size, String(task.id), branches] : [stat.mtimeMs, stat.size];
+        changed = true;
+      }
+      next[rel] = row;
+      if (row[3]) archived.push({ id: row[2], state, branches: row[3] });
+    }
+  };
   for (const state of SCAN_DIRS) {
     const dir = state === 'drafting' ? path.join(pipelineDir, 'queue', 'drafting') : path.join(pipelineDir, 'queue', state);
     const files = {};
@@ -61,8 +119,9 @@ function buildQueueSnapshot(pipelineDir) {
           try {
             const stat = fs.statSync(full);
             if (stat.isDirectory()) {
-              // Only drafting/ keeps live records in subfolders (one per lane). The others are archives, which the scan without a snapshot never read either.
+              // drafting/ keeps live records in subfolders (one per lane); in every other state a subfolder is an archive.
               if (state === 'drafting') collectFiles(full);
+              else collectArchive(full, state);
             } else if (entry.endsWith('.json')) {
               try {
                 const content = fs.readFileSync(full, 'utf8');
@@ -77,6 +136,8 @@ function buildQueueSnapshot(pipelineDir) {
     collectFiles(dir);
     snapshot[state] = { files, mtime: latestMtime };
   }
+  if (changed || Object.keys(known).length !== Object.keys(next).length) writeArchiveCache(cacheFile, next);
+  Object.defineProperty(snapshot, 'archived', { value: archived });   // not a state: loops over the states do not see it
   return snapshot;
 }
 
@@ -112,6 +173,9 @@ function buildSiblingIndex(snapshot) {
     }
   }
   // Convert sets to arrays for easier consumption
+  for (const { id, state, branches } of snapshot.archived || []) {
+    for (const branch of branches) (index[branch] || (index[branch] = new Set())).add(JSON.stringify({ id, state }));
+  }
   const result = {};
   for (const branch of Object.keys(index)) {
     result[branch] = [...index[branch]].map((s) => JSON.parse(s));

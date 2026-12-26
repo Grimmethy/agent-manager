@@ -73,27 +73,43 @@ test('the CLI prints the same JSON and exits 0, or exits 2 with an error', () =>
   assert.equal(code, 2);
 });
 
-test('with a snapshot: the same answers as without one, archived records are not read, and the records are parsed once for any number of branches', () => {
-  const os = require('node:os');
+test('with a snapshot: archived records count, are read once and then only when they change, and the index is built once for any number of branches', () => {
+  const { liveSiblingsOnBranch: ask, buildQueueSnapshot } = require('./shared-branch.js');
   const fsx = require('node:fs');
   const p = require('node:path');
-  const { liveSiblingsOnBranch: ask, buildQueueSnapshot } = require('./shared-branch.js');
-  const dir = fsx.mkdtempSync(p.join(os.tmpdir(), 'sib-snap-'));
+  const dir = fsx.mkdtempSync(p.join(require('node:os').tmpdir(), 'sib-snap-'));
   const put = (rel, id, over = {}) => {
     const f = p.join(dir, 'queue', rel, `${id}.json`);
     fsx.mkdirSync(p.dirname(f), { recursive: true });
     fsx.writeFileSync(f, JSON.stringify({ id, history: [{ stage: 'applied', detail: 'agent/b (x)' }], ...over }));
+    return f;
   };
-  put('done', 'a'); put('done', 'merged', { terminalDisposition: 'merged' }); put('drafting/worker-1', 'd'); put('done/_archived_no_action', 'old');
-  const snapshot = buildQueueSnapshot(dir);
-  assert.deepStrictEqual(Object.keys(snapshot.done.files).sort(), ['a.json', 'merged.json']);
-  const ids = (r) => r.siblings.map((x) => x.id).sort();
-  assert.deepStrictEqual(ids(ask({ pipelineDir: dir, branch: 'agent/b', selfId: 'z', snapshot })), ids(ask({ pipelineDir: dir, branch: 'agent/b', selfId: 'z' })));
-  assert.deepStrictEqual(ids(ask({ pipelineDir: dir, branch: 'agent/b', selfId: 'a', snapshot })), ['d']);
+  const reads = [];
+  const real = fsx.readFileSync;
+  const snap = () => {
+    reads.length = 0;
+    fsx.readFileSync = (f, ...a) => { reads.push(p.basename(String(f))); return real.call(fsx, f, ...a); };
+    try { return buildQueueSnapshot(dir); } finally { fsx.readFileSync = real; }
+  };
+  const ids = (snapshot, selfId = 'z') => ask({ pipelineDir: dir, branch: 'agent/b', selfId, snapshot }).siblings.map((x) => `${x.id}@${x.state}`).sort();
+  put('done', 'a'); put('drafting/worker-1', 'd'); put('done/_archived', 'old'); put('done/_archived/deeper', 'older');
+  const gone = put('done/_archived', 'merged', { terminalDisposition: 'merged' });
+  assert.deepStrictEqual(ids(snap()), ['a@done', 'd@drafting', 'old@done', 'older@done']);
+  assert.ok(reads.includes('old.json') && reads.includes('merged.json'));
+  const second = snap();
+  assert.deepStrictEqual(ids(second), ['a@done', 'd@drafting', 'old@done', 'older@done']);
+  assert.deepStrictEqual(reads.filter((r) => /old|merged/.test(r)), [], 'unchanged archived records are not read again');
+  assert.deepStrictEqual(ids(second, 'old'), ['a@done', 'd@drafting', 'older@done']);
+  put('done/_archived', 'old', { terminalDisposition: 'superseded', note: 'changed' }); fsx.unlinkSync(gone);
+  assert.deepStrictEqual(ids(snap()), ['a@done', 'd@drafting', 'older@done']);
+  assert.deepStrictEqual(reads.filter((r) => /old|merged/.test(r)), ['old.json']);
+  fsx.writeFileSync(p.join(dir, 'queue', 'shared-branch-archive-cache.json'), '{damaged');
+  assert.deepStrictEqual(ids(snap()), ['a@done', 'd@drafting', 'older@done']);
   const parse = JSON.parse;
   let calls = 0;
+  const s = snap(); ids(s);
   JSON.parse = (...a) => { calls += 1; return parse(...a); };
-  try { for (let i = 0; i < 5; i += 1) ask({ pipelineDir: dir, branch: `agent/other${i}`, selfId: 'z', snapshot }); } finally { JSON.parse = parse; }
+  try { for (let i = 0; i < 5; i += 1) ask({ pipelineDir: dir, branch: `agent/other${i}`, selfId: 'z', snapshot: s }); } finally { JSON.parse = parse; }
   assert.strictEqual(calls, 0);
   fsx.rmSync(dir, { recursive: true, force: true });
 });
