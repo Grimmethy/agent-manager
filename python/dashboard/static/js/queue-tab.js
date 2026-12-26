@@ -242,8 +242,10 @@ function wireNcPremium(root) {
 // without a sideways swipe. Clicking it opens the same modal as the task row.
 function ncQuestionRowHtml(t) {
   const q = ncQuestionHtml(t.needsClarification);
+  const st = (typeof QueueView !== 'undefined' && QueueView.ncOwnerStatus) ? QueueView.ncOwnerStatus(t) : '';
+  const statusLine = st ? `<div class="meta nc-owner-status" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:375px">${escapeHtml(st)}</div>` : '';
   const hidden = t.hiddenRepeats > 0 ? `<div class="meta nc-repeats-hidden" style="font-size:12px">+${t.hiddenRepeats} repeats hidden</div>` : '';
-  return `<tr class="clickable nc-question-row" data-id="${escapeAttr(t.id)}" data-state="needs-clarification"><td colspan="9" style="padding-top:0"><div style="position:sticky;left:0;max-width:calc(100vw - 48px)">${q}${hidden}<div class="nc-premium-cell" style="margin-top:4px"><button type="button" class="secondary nc-premium-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Set premium</button> <span class="nc-premium-error" role="alert" style="color:var(--err, #c00);font-size:12px"></span></div></div></td></tr>`;
+  return `<tr class="clickable nc-question-row" data-id="${escapeAttr(t.id)}" data-state="needs-clarification"><td colspan="9" style="padding-top:0"><div style="position:sticky;left:0;max-width:calc(100vw - 48px)">${q}${statusLine}${hidden}<div class="nc-premium-cell" style="margin-top:4px"><button type="button" class="secondary nc-premium-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Set premium</button> <span class="nc-premium-error" role="alert" style="color:var(--err, #c00);font-size:12px"></span></div></div></td></tr>`;
 }
 
 async function renderQueueTab(state) {
