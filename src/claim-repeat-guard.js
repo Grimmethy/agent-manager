@@ -51,6 +51,8 @@ const FINISHED_REVIEW_STAGES = ['approved', 'needs-work', 'blocked'];
 const STOP_STAGES = ['blocked', 'needs-clarification', 'prerequisite-stop', 'node-stop-received'];
 // The detail the guard writes on its own blocked entry; that entry never finishes a claim.
 const GUARD_DETAIL = 'claim-repeat-guard';
+// A release or result record on the task (a history stage) resets the unprogressed-claim count: claims at or before the newest one no longer count.
+const RESET_STAGES = ['released', 'result'];
 
 // The task record, or null when it is missing or unreadable (the guard then counts every claim, as before).
 function lookupTask(taskId, pipelineDir) {
@@ -148,11 +150,25 @@ function finishedStamps(stamps, record) {
   return done;
 }
 
+// The time of the newest release or result record on the task, or -Infinity when there is none.
+function lastResetAt(record) {
+  const history = record && Array.isArray(record.history) ? record.history : [];
+  let at = -Infinity;
+  for (const entry of history) {
+    if (!entry || !RESET_STAGES.includes(entry.stage)) continue;
+    const t = typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
+    if (Number.isFinite(t) && t > at) at = t;
+  }
+  return at;
+}
+
 // Records one claim of taskId. -> { trip, count, limit }. A trip moves the record to blocked (best effort: a failed move never throws) and clears the task's count.
 function noteClaim(taskId, opts = {}) {
   const pipelineDir = opts.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR || process.cwd();
   const env = opts.env || process.env;
   const now = opts.now === undefined ? Date.now() : opts.now;
+  // The claim record's id for the block reason; a caller that has none gets one built from the task and the claim time.
+  const claimId = opts.claimId || `${taskId}@${new Date(now).toISOString()}`;
   const limit = limitOf(env);
   if (limit === 0) return { trip: false, count: 0, limit };
   const windowMs = windowMsOf(env);
@@ -167,7 +183,8 @@ function noteClaim(taskId, opts = {}) {
   kept[taskId] = stamps;
   const loc = lookupTask(taskId, pipelineDir);
   const done = finishedStamps(stamps, loc && loc.data);
-  const count = stamps.filter((t) => !done.has(t)).length;
+  const resetAt = lastResetAt(loc && loc.data);
+  const count = stamps.filter((t) => t > resetAt && !done.has(t)).length;
   const trip = count >= limit;
   if (trip) delete kept[taskId];
   const ids = Object.keys(kept);
@@ -175,7 +192,7 @@ function noteClaim(taskId, opts = {}) {
   try { writeLedger(pipelineDir, kept); } catch { /* the guard must never stop a lane by itself */ }
 
   if (trip) {
-    const detail = `claimed ${count} times in ${Math.round(windowMs / 60000)} minutes with no result (claim-repeat-guard)`;
+    const detail = `claim-repeat-guard: claim ${claimId} had no result (3 claims in 15 min)`;
     try {
       if (loc) {
         const at = new Date(now).toISOString();

@@ -35,7 +35,7 @@ test('a trip moves the record to blocked with a blocked history entry and a reas
   assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'pending', `${id}.json`)), false);
   const rec = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'blocked', `${id}.json`), 'utf8'));
   assert.equal(rec.status, 'blocked');
-  assert.match(rec.blockedReason, /claimed 3 times in 15 minutes with no result/);
+  assert.match(rec.blockedReason, /^claim-repeat-guard: claim .+ had no result \(3 claims in 15 min\)$/);
   const last = rec.history[rec.history.length - 1];
   assert.equal(last.stage, 'blocked');
   assert.equal(rec.history.length, 2);
@@ -125,7 +125,7 @@ test('scripts/local-worker.sh calls the guard before the claim move and skips on
 });
 
 // Guard-counting cases: each history is shortened to its stages, one claim per group, claims stamped 3 minutes apart.
-const GUARD_ENTRY = { stage: 'blocked', detail: 'claimed 3 times in 15 minutes with no result (claim-repeat-guard)' };
+const GUARD_ENTRY = { stage: 'blocked', detail: 'claim-repeat-guard: claim fixture-claim had no result (3 claims in 15 min)' };
 function claimRun(t, id, groups) {
   const history = [];
   groups.forEach((group, c) => group.forEach((e, k) => {
