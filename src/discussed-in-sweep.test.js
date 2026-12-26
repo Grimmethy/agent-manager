@@ -112,6 +112,29 @@ test('FF-5: a chat note under Chat Context Logs appears in the target\'s Discuss
   });
 });
 
+test('a malformed target note is skipped and later targets still get written', () => {
+  withBrain((root) => {
+    const bad = path.join(root, 'Entries', 'Aaa Bad.md');
+    fs.writeFileSync(bad, '# Bad\n\n' + START + '\n');
+    fs.writeFileSync(path.join(root, MACHINE_SUBDIR, 'session-c.md'), 'Links [[Aaa Bad]] and [[Entry X]].\n');
+    const beforeBad = fs.readFileSync(bad, 'utf8');
+    const logs = [];
+    const savedLog = console.log;
+    console.log = (...args) => logs.push(args.join(' '));
+    let r;
+    try {
+      r = rebuildDiscussedIn(path.join(root, MACHINE_SUBDIR, 'session-c.md'));
+    } finally {
+      console.log = savedLog;
+    }
+    assert.equal(r.status, 'rebuilt');
+    assert.deepEqual(Object.keys(r).sort(), ['status', 'updated']);
+    assert.equal(fs.readFileSync(bad, 'utf8'), beforeBad);
+    assert.ok(fs.readFileSync(entryPath(root), 'utf8').includes('## Discussed in'));
+    assert.ok(logs.some((l) => l.startsWith('discussed-in: skipped') && l.includes('Aaa Bad.md')));
+  });
+});
+
 test('the machine directory is excluded from the brain-dump walk', () => {
   withBrain((root) => {
     const rels = walkMd(root);
