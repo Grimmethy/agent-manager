@@ -784,17 +784,19 @@ test('pullTaskOnce found: claims the named task and writes it to adhoc stamped l
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const calls = [];
   const written = [];
+  const ensured = [];
   const out = await pullTaskOnce({ taskId: 'HUB0001', env: taskEnv(t, dir), deps: {
     heldIds: () => [],
     fetch: async (url, init) => {
       calls.push({ url, body: JSON.parse(init.body) });
       return { ok: true, status: 200, json: async () => ({ ok: true, task: { id: 'HUB0001', title: 'x' }, repo: { remoteUrl: 'https://example.invalid/r.git' } }) };
     },
-    ensureRepo: async () => ({ ok: true }),
+    ensureRepo: async (info) => { ensured.push(info); return { ok: true }; },
     writeAdhoc: (p, record) => { written.push(record); return true; },
     log: () => {},
   } });
   assert.deepEqual(out, { taskId: 'HUB0001', result: 'found', reason: null });
+  assert.deepEqual(ensured, [{ remoteUrl: 'https://example.invalid/r.git' }]);
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].body, { id: 'node-a', task: 'HUB0001' });
   assert.equal(written.length, 1);
@@ -827,6 +829,53 @@ test('pullTaskOnce held: a task this node already holds is not claimed again', a
   } });
   assert.deepEqual(out, { taskId: 'HUB0003', result: 'held', reason: 'already held by this node' });
   assert.equal(fetched, 0);
+});
+
+test('pullTaskOnce refuses a claim answer whose ok is not true, even when it names the task', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const written = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0004', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: false, task: { id: 'HUB0004' }, repo: { remoteUrl: 'https://example.invalid/r.git' } }) }),
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: () => {},
+  } });
+  assert.deepEqual(out, { taskId: 'HUB0004', result: 'refused', reason: 'claim response was not ok' });
+  assert.equal(written.length, 0);
+});
+
+test('pullTaskOnce refuses a claim that hands out a different task than the one asked for', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const written = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0005', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, task: { id: 'HUB0006' }, repo: { remoteUrl: 'https://example.invalid/r.git' } }) }),
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: () => {},
+  } });
+  assert.deepEqual(out, { taskId: 'HUB0005', result: 'refused', reason: 'wok did not hand out task HUB0005' });
+  assert.equal(written.length, 0);
+});
+
+test('pullTaskOnce refuses a claim with no repo.remoteUrl and writes nothing', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const written = [];
+  const ensured = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0007', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, task: { id: 'HUB0007' }, repo: {} }) }),
+    ensureRepo: async (info) => { ensured.push(info); return { ok: true }; },
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: () => {},
+  } });
+  assert.deepEqual(out, { taskId: 'HUB0007', result: 'refused', reason: 'claim response has no repo.remoteUrl (task HUB0007)' });
+  assert.equal(ensured.length, 0);
+  assert.equal(written.length, 0);
 });
 
 // --- resume from a gave-up state on a heartbeat.okMarker event (no timers) ---
