@@ -191,10 +191,10 @@ test('case E: a critical task opens a question and no failure case', () => sandb
   assert.equal(openQuestions(dir).length, 1);
   assert.equal(casesOf(dir).length, 0);
 }));
-// A verdict_recorded line as python/dashboard/branch_verdicts.py writes it, with the reason the consumer reads when present.
+// A verdict_recorded line as python/dashboard/branch_verdicts.py writes it: taskId is null and there is no reason. A test may add a reason.
 function verdict(dir, { taskId, verdict: v, source = 'deterministic', reason, sha = 'abc123' }) {
   fs.mkdirSync(path.join(dir, 'queue-events'), { recursive: true });
-  const line = { at: new Date().toISOString(), type: 'verdict_recorded', branch: `agent/${taskId}`, taskId, sha, verdict: v, source, project: dir, reason };
+  const line = { at: new Date().toISOString(), type: 'verdict_recorded', branch: `agent/${taskId}`, taskId: null, sha, verdict: v, source, project: dir, reason };
   fs.appendFileSync(path.join(dir, 'queue-events', 'journal.jsonl'), `${JSON.stringify(line)}\n`);
 }
 
@@ -209,6 +209,20 @@ test('needs-work verdict on a critical task files exactly one question naming th
   assert.equal(open[0].title, 'Verdict on critical task: Verdict task');
   assert.ok(open[0].body.includes('Task: V1'));
   assert.ok(open[0].body.includes('Reason: tests fail'));
+}));
+
+test('a verdict event without a reason takes the one recorded with the verdict, and says who judged when there is none', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putTask(dir, 'done', { id: 'V3', title: 'No record' });
+  putCritical(stateDir, ['V1', 'V3']);
+  fs.writeFileSync(path.join(dir, 'queue', 'branch-verdicts.json'), JSON.stringify({ 'agent/V1': { abc123: { verdict: 'needs-work', reasons: ['it never looks in the registered projects'] } } }));
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', source: 'chat' });
+  verdict(dir, { taskId: 'V3', verdict: 'needs-work', source: 'worker' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const body = (title) => openQuestions(dir).find((q) => q.title.endsWith(title)).body;
+  assert.ok(body('Verdict task').includes('Reason: it never looks in the registered projects'));
+  assert.ok(body('No record').includes('Reason: needs-work verdict from worker'));
 }));
 
 test('the same needs-work verdict event delivered twice files one question', () => sandbox((dir, stateDir) => {
