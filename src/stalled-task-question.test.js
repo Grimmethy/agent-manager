@@ -631,3 +631,86 @@ test('a critical task that stops to ask files one question and stays in needs-cl
     assert.ok(!drafted.includes('C1.json'), 'no lane holds C1 while the question waits');
   }
 }));
+
+// Top-feature rule: one stall of a task in blocked, with an injected setting, rank and critical verdict. Returns what was filed, logged and dismissed.
+function runTopFeature(dir, { setting, rank, critical = false }) {
+  const filed = [];
+  const logs = [];
+  putTask(dir, 'blocked', { id: 'T1', title: 'Feature task', blockedReason: 'r1' });
+  stall(dir, 'T1', 'blocked', 'r1');
+  const fakeCritical = { readCriticalList: () => [], isCritical: () => critical };
+  const fakeQuestions = {
+    listOpen: () => [],
+    fileQuestion: (q) => { filed.push(q); return { id: `Q${filed.length}` }; },
+    restall: () => ({ ok: true }),
+  };
+  const handle = start({
+    projects: [{ pipelineDir: dir }],
+    homeDir: dir,
+    watch: () => ({ close() {}, on() {} }),
+    critical: fakeCritical,
+    questions: fakeQuestions,
+    log: (m) => logs.push(m),
+    topFeatures: setting,
+    rankForTask: () => { if (rank instanceof Error) throw rank; return rank; },
+  });
+  handle.stop();
+  return { filed, logs, dismissed: dismissedCodes(dir) };
+}
+
+function dismissedCodes(dir) {
+  const file = path.join(dir, 'stalled-task-question.log.jsonl');
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).code);
+}
+
+test('top-feature: rank 3 with the setting at 10 files one question with topFeature and rank, and no critical flag', () => sandbox((dir) => {
+  const { filed } = runTopFeature(dir, { setting: '10', rank: 3 });
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.topFeature, true);
+  assert.equal(filed[0].stalledTask.rank, 3);
+  assert.equal(filed[0].stalledTask.critical, undefined);
+  assert.match(filed[0].title, /^Stalled top-feature task: /);
+}));
+
+test('top-feature: rank 40 with the setting at 10 files no question and dismisses as not-critical', () => sandbox((dir) => {
+  const { filed, dismissed } = runTopFeature(dir, { setting: '10', rank: 40 });
+  assert.equal(filed.length, 0);
+  assert.ok(dismissed.includes('not-critical'));
+}));
+
+test('top-feature: with the setting unset a rank-3 task files no question', () => sandbox((dir) => {
+  const { filed, dismissed } = runTopFeature(dir, { setting: '', rank: 3 });
+  assert.equal(filed.length, 0);
+  assert.ok(dismissed.includes('not-critical'));
+}));
+
+test('top-feature: an invalid setting files no question and is logged once', () => sandbox((dir) => {
+  const { filed, logs } = runTopFeature(dir, { setting: 'abc', rank: 3 });
+  assert.equal(filed.length, 0);
+  assert.equal(logs.filter((m) => m.includes('AGENT_MANAGER_DEV_MANAGER_TOP_FEATURES')).length, 1);
+}));
+
+test('top-feature: a null rank files no question, opens no no-next-step case, and dismisses as unreadable', () => sandbox((dir) => {
+  const failureCase = require('./failure-case.js');
+  const { filed, dismissed } = runTopFeature(dir, { setting: '10', rank: null });
+  assert.equal(filed.length, 0);
+  assert.equal(failureCase.listFailureCases(dir).length, 0);
+  assert.ok(dismissed.includes('top-feature-rank-unreadable'));
+}));
+
+test('top-feature: a thrown rank files no question, opens no no-next-step case, and dismisses as threw', () => sandbox((dir) => {
+  const failureCase = require('./failure-case.js');
+  const { filed, dismissed } = runTopFeature(dir, { setting: '10', rank: new Error('boom') });
+  assert.equal(filed.length, 0);
+  assert.equal(failureCase.listFailureCases(dir).length, 0);
+  assert.ok(dismissed.includes('top-feature-rank-threw'));
+}));
+
+test('top-feature: a critical task still files its critical question even when the rank throws', () => sandbox((dir) => {
+  const { filed } = runTopFeature(dir, { setting: '10', rank: new Error('boom'), critical: true });
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.critical, true);
+  assert.equal(filed[0].stalledTask.topFeature, undefined);
+  assert.match(filed[0].title, /^Stalled critical task: /);
+}));

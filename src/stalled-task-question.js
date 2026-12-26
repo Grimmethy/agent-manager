@@ -21,6 +21,7 @@ const { readBaseSha } = require('./base-ref-sha.js');
 const { taskIdOfBranch } = require('./branch-defect-readmit-sweep.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { execFileSync, spawnSync } = require('child_process');
+const { rankForTask } = require('./feature-rank.js');
 
 const CONSUMER = 'stalled-task-question';
 // The general developer role (src/chain.js): holds a failure case when the stalled task has no entry developer.
@@ -33,6 +34,8 @@ const WAIT_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification'];
 const ALL_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification', 'review', 'approved', 'coordinating', 'done'];
 // Verdict sources that are a person's (src/queue-events.js and python/dashboard/branch_verdicts.py HUMAN_SOURCES); any other source is the system.
 const HUMAN_SOURCES = ['chat', 'manual'];
+// The dev manager's top-feature limit N: a non-critical stall of a task whose feature rank is <= N is asked about. Unset, empty, non-numeric or <= 0 means off.
+const TOP_FEATURES_ENV = 'AGENT_MANAGER_DEV_MANAGER_TOP_FEATURES';
 
 function readTask(fs, file) {
   let raw;
@@ -233,6 +236,31 @@ function start(opts = {}) {
   const homeDir = opts.homeDir || process.env.AGENT_MANAGER_PIPELINE_DIR || path.join(__dirname, '..');
   const folders = [];
   const seenPipelines = new Set();
+  // The rank reader: feature-rank.js rankForTask unless a test injects one (opts.rankForTask).
+  const rankOf = opts.rankForTask || rankForTask;
+  let topFeatureSettingLogged = false;
+  // The top-feature limit N, read once per pass (criticalScope runs once per pass). opts.topFeatures wins over the environment. 0 = off.
+  function topFeatureLimit() {
+    const raw = opts.topFeatures !== undefined ? opts.topFeatures : process.env[TOP_FEATURES_ENV];
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return 0;
+    const n = Number(s);
+    if (Number.isFinite(n) && n > 0) return n;
+    if (!topFeatureSettingLogged) {
+      topFeatureSettingLogged = true;
+      log(`stalled-task-question: ${TOP_FEATURES_ENV} is not a positive number (${s}); top-feature questions are off`);
+    }
+    return 0;
+  }
+  // The rank of the task's feature, read the way next-claimable-task.js calls rankForTask: { state: 'read', rank } | { state: 'unknown' } | { state: 'threw', error }.
+  function topFeatureRank(pipelineDir, record) {
+    try {
+      const rank = rankOf(record, undefined, { pipelineDir, cache: new Map() });
+      return typeof rank === 'number' ? { state: 'read', rank } : { state: 'unknown' };
+    } catch (e) {
+      return { state: 'threw', error: (e && e.message) || String(e) };
+    }
+  }
 
   // The record of one task in the first of these folders that holds it: { rec } | { missing: true } | { error }.
   function findTask(pipelineDir, id, names) {
@@ -344,7 +372,7 @@ function start(opts = {}) {
         if (typeof dep === 'string' && dep && !ids.has(dep)) { ids.add(dep); queue.push(dep); }
       }
     }
-    return { list, ids, slugs: new Set(list.filter((item) => item.type === 'feature').map((item) => item.id)) };
+    return { list, ids, slugs: new Set(list.filter((item) => item.type === 'feature').map((item) => item.id)), topN: topFeatureLimit() };
   }
 
   // Every skipped stall is written to the pipeline's dismissal log: the code, the reason's length, a hash of the full reason and, for a not-critical stall, the rules checked.
@@ -418,12 +446,23 @@ function start(opts = {}) {
       namedByBlocks: namedBlocks(record).some((n) => scope.ids.has(n) || scope.slugs.has(n)),
       namedByParent: parent.named,
     };
-    if (!Object.values(rules).some(Boolean)) {
+    // The sixth rule, only when no critical rule fired and the setting is on: the feature's rank is within N. The rank is read only here.
+    let top = null;
+    if (!Object.values(rules).some(Boolean) && scope.topN > 0) {
+      const read = topFeatureRank(pipelineDir, record);
+      if (read.state === 'read' && read.rank <= scope.topN) top = { rank: read.rank };
+      else if (read.state !== 'read') {
+        dismiss(pipelineDir, ev, read.state === 'threw' ? 'top-feature-rank-threw' : 'top-feature-rank-unreadable', reason, read.error ? { ...rules, error: read.error } : rules);
+        return true;
+      }
+    }
+    if (!top && !Object.values(rules).some(Boolean)) {
       openNoNextStepCase(pipelineDir, taskId, stage, reason, record);
       dismiss(pipelineDir, ev, 'not-critical', reason, parent.notRead ? { ...rules, parentNotRead: parent.notRead } : rules);
       return true;
     }
-    const key = stallKey(taskId, stage, reason);
+    // A top-only question has its own dedupe key, so it never blocks, or is blocked by, a critical question for the same stall.
+    const key = top ? `${stallKey(taskId, stage, reason)} | top-feature` : stallKey(taskId, stage, reason);
     if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(key))) {
       dismiss(pipelineDir, ev, 'already-asked', reason);
       return true;
@@ -431,7 +470,8 @@ function start(opts = {}) {
     const body = bodyOf(pipelineDir, taskId, stage, reason, record, key);
     // The task as it stands when asked: its folder and the time of its last dated history entry (null when it has none). The claim compares them.
     const snapshot = { folder: found.folder, lastHistoryAt: lastHistoryAt(record) };
-    const stalledTask = { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, critical: true, ...snapshot };
+    const flag = top ? { topFeature: true, rank: top.rank } : { critical: true };
+    const stalledTask = { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, ...flag, ...snapshot };
     const waiting = findWaitingForTask(taskId);
     // A question no lane has started yet takes the new stall in place. One a lane holds gets a new question, as before.
     if (waiting && ['adhoc', 'pending', 'questions'].includes(waiting.folder)) {
@@ -444,7 +484,7 @@ function start(opts = {}) {
     }
     questions.fileQuestion({
       fromRole: 'overseer',
-      title: `Stalled critical task: ${record.title || taskId}`,
+      title: `${top ? 'Stalled top-feature task' : 'Stalled critical task'}: ${record.title || taskId}`,
       body,
       stalledTask,
     }, { pipelineDir: homeDir });
