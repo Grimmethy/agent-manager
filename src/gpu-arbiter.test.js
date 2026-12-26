@@ -474,7 +474,9 @@ test('unloadLane: unloads exactly the lane model on the lane endpoint with keep_
     assert.equal(ok, true);
     assert.equal(r.calls.length, 1);
     assert.equal(r.calls[0].url, 'http://100.96.112.78:11434/api/generate');
-    assert.deepEqual(r.calls[0].body, { model: 'qwen3-vl:8b-instruct', keep_alive: 0 });
+    assert.deepEqual(Object.keys(r.calls[0].body), ['model', 'keep_alive']);
+  assert.equal(r.calls[0].body.model, 'qwen3-vl:8b-instruct');
+  assert.equal(r.calls[0].body.keep_alive, 0);
   }
 });
 
@@ -509,13 +511,27 @@ test('unloadLane: the real HTTP call is refused inside a test run, so no test or
   assert.match(lines[0], /refused inside a test run/);
 });
 
-test('only the arbiter (and the existing reasoning bench) sends a model unload: no other module posts keep_alive 0', () => {
-  const dir = __dirname;
-  const senders = fs.readdirSync(dir)
+// Code-level senders of a model unload: non-test .js files in `dir` with a zero keep_alive value on a line that is code.
+// Comment-only lines (// , /*, *) are skipped, so documentation that quotes the call is not read as a sender.
+function unloadSenders(dir) {
+  const pat = /keep_alive['"]?\s*:\s*0\b/;
+  return fs.readdirSync(dir)
     .filter((f) => f.endsWith('.js') && !f.endsWith('.test.js'))
-    .filter((f) => /keep_alive['"]?\s*:\s*0\b/.test(fs.readFileSync(path.join(dir, f), 'utf8')))
+    .filter((f) => fs.readFileSync(path.join(dir, f), 'utf8').split('\n')
+      .some((line) => { const t = line.trim(); return !/^(\/\/|\/\*|\*)/.test(t) && pat.test(line); }))
     .sort();
-  assert.deepEqual(senders, ['gpu-arbiter.js', 'reasoning-bench.js']);
+}
+
+test('only the arbiter sends a model unload: no other module posts keep_alive 0 in code', () => {
+  assert.deepEqual(unloadSenders(__dirname), ['gpu-arbiter.js']);
+});
+
+test('unloadSenders: a comment-only mention is not a sender; a code-level unload outside the list is', () => {
+  const dir = tmpInst();
+  const unload = 'keep_' + 'alive: 0';
+  fs.writeFileSync(path.join(dir, 'doc-only.js'), `// posts {model, ${unload}} to Ollama\n/* ${unload} */\n * ${unload}\n`);
+  fs.writeFileSync(path.join(dir, 'rogue.js'), `const body = { model: 'm', ${unload} };\n`);
+  assert.deepEqual(unloadSenders(dir), ['rogue.js']);
 });
 
 test('acquire() passes its class rank to the flock queue, so the lock honours the same class order', () => {
