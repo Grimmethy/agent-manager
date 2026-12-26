@@ -140,6 +140,24 @@ test('stalledReviews: a record is listed at exactly the age threshold, a non-pos
   assert.deepEqual(names({ claimDir }), ['exact.json']);
 });
 
+test('a project found empty stays skipped while its queue signature is unchanged, is revisited at the reconcile window, and comes back once a task lands', () => {
+  const { markEmpty } = require('./pool-projects.js');
+  const fx = fixture([{ name: 'active' }, { name: 'a', pool: true }]);
+  const active = { repoRoot: fx.list[0].repoRoot, pipelineDir: fx.list[0].pipelineDir };
+  const pipe = fx.list[1].pipelineDir;
+  const pendingDir = path.join(pipe, 'queue', 'pending');
+  fs.mkdirSync(pendingDir, { recursive: true });
+  const past = new Date('2026-09-01T00:00:00Z');
+  fs.utimesSync(pendingDir, past, past);   // a fixed old mtime, so the later write is a real, distinct change to the signature
+  const t0 = new Date('2026-09-20T10:00:00Z');
+  markEmpty(pipe, { now: t0, file: fx.stateFile, ttlMs: 0 });   // flat timer off: only the queue signature can hold it
+  const list = (now) => poolProjects({ projectsPath: fx.projectsPath, stateFile: fx.stateFile, active, now }).map((p) => p.label);
+  assert.deepEqual(list(new Date(t0.getTime() + 1000)), [], 'unchanged queue: still backed off');
+  assert.deepEqual(list(new Date(t0.getTime() + 31 * 60 * 1000)), ['a'], 'past the 30 min reconcile window: visited again');
+  fs.writeFileSync(path.join(pipe, 'queue', 'pending', 'new-task.json'), '{}');
+  assert.deepEqual(list(new Date(t0.getTime() + 2000)), ['a'], 'a task landed in the queue: visited again');
+});
+
 // The CLI tests run pool-projects.js from a temp copy of the package. Every module it loads must be in the copy, including the ones under src/lib:
 // copy the whole folder instead of a hand list that goes stale each time a module gains a require.
 function copyLib(pkgDir) {
