@@ -52,7 +52,7 @@ test('a plan with no steps (named-change skip: criteria, or principles and crite
   for (const head of [[], ['## Principles', 'P-4: every failure has a response', '']]) {
     const task = { planResponse: [...head, 'CRITERIA:', '- `zzApplyNavOrder` is called in src/a.js'].join(NL) };
     const r = resolveAcceptanceCriteria(task, { isInRepo: () => false });
-    assert.deepEqual(r, { criteria: ['`zzApplyNavOrder` is called in src/a.js'], source: 'plan-derived' });
+    assert.deepEqual(r, { criteria: ['`zzApplyNavOrder` is called in src/a.js'], source: 'plan-derived', afterMergeChecks: [] });
   }
 });
 
@@ -140,7 +140,7 @@ test('the draft step says in the history when the lookup could not run', () => {
 test('no repoRoot and no lookup: criteria are exactly as without the guard', () => {
   const task = { promptContext: { rawText: 'fix realFn' }, planResponse: PLAN };
   const r = resolveAcceptanceCriteria(task);
-  assert.deepEqual(r, { criteria: ['`realFn` returns 1', '`madeUpThing` exists'], source: 'plan-derived' });
+  assert.deepEqual(r, { criteria: ['`realFn` returns 1', '`madeUpThing` exists'], source: 'plan-derived', afterMergeChecks: [] });
 });
 
 test('a throwing lookup leaves criteria unchanged and reports the skip', () => {
@@ -154,7 +154,7 @@ test('a throwing lookup leaves criteria unchanged and reports the skip', () => {
 test('promptContext criteria are never tagged or dropped, even with an unknown name', () => {
   const task = { promptContext: { rawText: 'fix realFn', acceptanceCriteria: ['`madeUpThing` exists'] } };
   const r = resolveAcceptanceCriteria(task, { isInRepo: () => false });
-  assert.deepEqual(r, { criteria: ['`madeUpThing` exists'], source: 'promptContext' });
+  assert.deepEqual(r, { criteria: ['`madeUpThing` exists'], source: 'promptContext', afterMergeChecks: [] });
 });
 
 test('a name the plan steps introduce stays unmarked, a name only in the criteria is tagged', () => {
