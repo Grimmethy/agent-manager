@@ -89,6 +89,20 @@ test('text outside the markers is unchanged', () => {
   });
 });
 
+test('a session link that names no brain note creates no note and reports rebuilt', () => {
+  withBrain((root) => {
+    fs.writeFileSync(sessionA(root), 'Worked on [[No Such Entry]].\n');
+    fs.writeFileSync(path.join(root, MACHINE_SUBDIR, 'session-b.md'), 'No links here.\n');
+    const before = snapshot(root);
+    const r = rebuildDiscussedIn(sessionA(root));
+    assert.equal(r.status, 'rebuilt');
+    assert.deepEqual(r.updated, []);
+    assert.equal(fs.existsSync(path.join(root, 'No Such Entry.md')), false);
+    const after = snapshot(root);
+    assert.deepEqual([...after.keys()].sort(), [...before.keys()].sort());
+  });
+});
+
 test('a null root makes no writes', () => {
   withBrain((root) => {
     const before = snapshot(root);

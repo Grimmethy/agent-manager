@@ -109,6 +109,18 @@ test('a :7466 API call naming a feature slug is detected as a Feature Forge touc
   assert.deepEqual(ex.slugs, ['gamma']);
 });
 
+test('sweep writes a [[slug]] wiki link for each feature slug it extracts', async () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [
+    userMsg('hello'),
+    toolMsg('Bash', { command: 'curl localhost:7466/api/features/gamma' }),
+  ]);
+  const res = await mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+  assert.equal(res.status, 'swept');
+  const body = fs.readFileSync(res.notePath, 'utf8');
+  assert.ok(body.includes('- [[gamma]]'));
+});
+
 test('tasksFiled extracts queue file names', () => {
   const lines = [
     { line: 1, entry: toolMsg('Bash', { command: 'echo done >> queue/abc.json' }) },
