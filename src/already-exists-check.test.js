@@ -49,6 +49,36 @@ test('baseReader asks git for origin/master or origin/main and lists a path exac
   assert.equal(baseReader('/repo', (_r, a) => (a[0] === 'ls-tree' ? 'src/a.js-extra\n' : 'sha\n')).exists('src/a.js'), false, 'a longer name is not a match');
 });
 
+test('a git spawn failure is recorded as skipped-git-error and never falls through to origin/main', () => {
+  const w = world(FILER);
+  const calls = [];
+  const gitFn = (_r, args) => {
+    calls.push(args.join(' '));
+    if (args.includes('origin/master')) { const e = new Error('git spawn ENOENT'); e.gitError = true; throw e; }
+    return 'sha\n';
+  };
+  const r = checkTask(w.task, { repoRoot: '/repo', env: w.env, gitFn, now: () => new Date('2026-12-01T10:00:00Z') });
+  assert.equal(r, null);
+  assert.equal(calls.some((c) => c.includes('origin/main')), false, 'the main ref is never asked for');
+  assert.deepEqual(w.rows().map((x) => [x.action, x.taskId, x.reason]), [['skipped-git-error', 't1', 'git spawn ENOENT']]);
+});
+
+test('a git failure while reading a path is never a close, and is recorded', () => {
+  const w = world(FILER);
+  const gitFn = (_r, args) => {
+    if (args[0] === 'rev-parse') return 'sha\n';
+    const e = new Error('git ls-tree timed out'); e.gitError = true; throw e;
+  };
+  assert.equal(checkTask(w.task, { repoRoot: '/repo', env: w.env, gitFn }), null);
+  assert.deepEqual(w.rows().map((x) => x.action), ['skipped-git-error']);
+});
+
+test('an absent ref (non-zero exit, git returns null) is not a failure: null and no skip row', () => {
+  const w = world(FILER);
+  assert.equal(checkTask(w.task, { repoRoot: '/repo', env: w.env, gitFn: () => null }), null);
+  assert.deepEqual(w.rows(), []);
+});
+
 function world(taskText, exists = ['src/size-refactor-filer.js', 'src/size-refactor-filer.test.js']) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'already-exists-'));
   const gitFn = (_r, args) => (args[0] === 'rev-parse' ? 'sha\n' : exists.includes(args[args.length - 1]) ? `${args[args.length - 1]}\n` : '');
