@@ -6,7 +6,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## candidate
 
 - `src/sdk/candidate-fulfillment.js`
-- `src/sdk/candidate-fulfillment.test.js` -- Unit tests for the confidence-tier behavior of 'windowFetchedFileContent' (strong, weak, or none anchoring, including fuzzy Snippet matching and the AC-111 regression).
+- `src/sdk/candidate-fulfillment.test.js`
 
 ## path
 
