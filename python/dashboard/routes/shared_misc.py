@@ -267,6 +267,40 @@ def api_queue_state(state):
             project_slugs = list(dict.fromkeys(e.get("label") for e in _registry() if e.get("label")))
         else:
             project_slugs = [project_param]
+        if state == "needs-clarification" and project_param == "all":
+            # Cross-project Needs Clarification: one dedup pass over every project's rows, with
+            # per-project read failures named in projectErrors instead of blanking the list.
+            from needs_clarification_dedup import gather_needs_clarification
+            nc_index = dependency_index()
+
+            def _read_nc_rows(slug):
+                nc_rows = []
+                for tid, proj, path in list_state_ids([slug], state):
+                    data = read_json_safe(path)
+                    if not isinstance(data, dict):
+                        raise ValueError("unreadable task record")
+                    nc = data.get("needsClarification") or {}
+                    task_id = data.get("id", tid)
+                    deps = data.get("dependsOn") or []
+                    piece = {"id": task_id, "title": data.get("title"), "state": state, "project": proj,
+                             "dependsOn": list(deps) if isinstance(deps, (list, tuple)) else []}
+                    row = {
+                        "id": task_id,
+                        "title": data.get("title"),
+                        "state": state,
+                        "project": proj,
+                        "dependsOn": resolve_page_depends_on(piece, nc_index),
+                        "needsClarification": nc,
+                        "task_id": tid,
+                        "openQuestions": nc.get("openQuestions") if isinstance(nc, dict) else None,
+                    }
+                    if data.get("status"):
+                        row["status"] = data.get("status")
+                    nc_rows.append(row)
+                return nc_rows
+
+            result = gather_needs_clarification(project_slugs, _read_nc_rows)
+            return jsonify({"items": result["items"], "projectErrors": result["projectErrors"]})
         proj_limit = request.args.get("limit", type=int)
         proj_offset = request.args.get("offset", default=0, type=int)
         proj_offset = max(proj_offset or 0, 0)
