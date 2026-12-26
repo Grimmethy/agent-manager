@@ -352,6 +352,13 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   }
   lines.push('--- Deterministic fact-check pre-filter (necessary, NOT sufficient) ---');
   lines.push(JSON.stringify(factCheck));
+  const createTargets = [...require('./fact-checker.js').extractCreateModeTargets(task.implementResponse || '')];
+  if (createTargets.length) {
+    lines.push('');
+    lines.push('--- Create targets (not yet applied) ---');
+    for (const p of createTargets) lines.push(`- ${p}`);
+    lines.push('Each path above is a file this draft CREATES. It is not in the repo yet, so a missing-file or "exists": false result for a listed path is the expected pre-apply state of a create, not evidence of fabrication. The fabrication rule below still applies to every other path.');
+  }
   lines.push('');
   const executedSection = formatExecutedVerificationSection(task.executedVerification);
   if (executedSection) {
