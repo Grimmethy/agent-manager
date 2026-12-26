@@ -41,8 +41,10 @@ const poWorkerInfo = {
   featuremanager: { label: '🧭 feature manager', does: 'built on src/worker-kit.js: decides the next step for each feature and records it in the ledger' },
   yield: { label: '🎯 first-pass report', does: 'reports how many builds pass on the first try, why the others fail, and which stopped records would pass now (no model call)' },
   deadend: { label: '🪦 dead-end register', does: 'lists every open stopped task and needs-work branch with its cause, age and responder (no model call)' },
+  shepherd: { label: '🐑 feature shepherd', does: 'does the mechanical feature-manager jobs (clear a dirty checkout, set premium, pin a piece to a lane, retire a superseded hub, recommend a project switch) with no model call' },
+  hubsplit: { label: '✂️ hub split', does: 'built on the pipeline-ops hub-split worker (src/hubsplit-worker.js, docs/failure-investigation.md): records its decisions in its ledger' },
 };
-const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'atomizer', 'featuremanager', 'yield', 'deadend'];
+const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'hubsplit', 'atomizer', 'featuremanager', 'shepherd', 'yield', 'deadend'];
 
 function poWorkerLabel(name) {
   return poWorkerInfo[name] ? poWorkerInfo[name].label : name;

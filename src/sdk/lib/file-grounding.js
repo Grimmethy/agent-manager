@@ -51,6 +51,24 @@ function longQuotedSpans(prose) {
   return spans;
 }
 
+// Bare identifiers named in a section's prose (no backticks needed): snake_case, camelCase, dotted and call-form tokens, deduplicated and longest first. Tokens shorter than
+// MIN_ANCHOR_SYMBOL_CHARS, pure-digit tokens and the stopwords below are dropped. Pure: no I/O. The Snippet: block is stripped first, so its code is never read as prose.
+const BARE_IDENTIFIER_STOPWORDS = new Set(['function', 'value', 'the', 'return', 'class', 'const', 'type', 'data']);
+function bareIdentifiersFromSection(sectionText) {
+  const prose = String(sectionText || '').replace(SNIPPET_FIELD_RE, '');
+  const found = new Set();
+  for (const m of prose.matchAll(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g)) {
+    const tok = m[0];
+    const callForm = prose[m.index + tok.length] === '(';
+    const shaped = tok.includes('_') || /[a-z][A-Z]/.test(tok) || tok.includes('.') || callForm;
+    if (!shaped) continue;
+    if (tok.length < MIN_ANCHOR_SYMBOL_CHARS || /^\d+$/.test(tok)) continue;
+    if (BARE_IDENTIFIER_STOPWORDS.has(tok)) continue;
+    found.add(tok);
+  }
+  return [...found].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
+}
+
 function collectAnchorHits(content, section) {
   const hits = [];
   const seen = new Map();
@@ -128,6 +146,24 @@ function collectAnchorHits(content, section) {
     if (lineNum >= 1 && lineNum <= lines.length) {
       const idx = lines.slice(0, lineNum - 1).join('\n').length + (lineNum > 1 ? 1 : 0);
       push(idx, 0, 2);
+    }
+  }
+
+  // Bare-identifier fallback (rank 1 / rank 3): only when ranks 0-2 found nothing, so a Snippet (rank 0) or quoted symbol / cited line always wins. Each identifier is counted
+  // in the file: 1..MAX_ANCHOR_OCCURRENCES occurrences -> rank 1 (strong), more -> rank 3 (weak single-window fallback), none -> ignored.
+  if (!hits.some((h) => h.rank < 3)) {
+    for (const id of bareIdentifiersFromSection(prose)) {
+      const occ = [];
+      let from = 0;
+      for (;;) {
+        const i = content.indexOf(id, from);
+        if (i === -1 || occ.length > MAX_ANCHOR_OCCURRENCES) break;
+        occ.push(i);
+        from = i + id.length;
+      }
+      if (occ.length === 0) continue;
+      if (occ.length > MAX_ANCHOR_OCCURRENCES) push(occ[0], id.length, 3);
+      else for (const i of occ) push(i, id.length, 1);
     }
   }
 

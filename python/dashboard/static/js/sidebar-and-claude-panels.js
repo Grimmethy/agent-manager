@@ -366,6 +366,13 @@ async function openNewTaskModal() {
   `;
   backdrop.classList.add('open');
   document.getElementById('nt-title').focus();
+  // Show a validation or server error inside the dialog (never a native alert, which blocks the tab).
+  const showNewTaskError = (msg) => {
+    const resultEl = document.getElementById('nt-result');
+    resultEl.hidden = false;
+    resultEl.textContent = msg;
+    resultEl.style.color = 'var(--err, #c0392b)';
+  };
   const submit = async () => {
     const title = document.getElementById('nt-title').value.trim();
     const repo = document.getElementById('nt-repo').value;
@@ -373,7 +380,7 @@ async function openNewTaskModal() {
     const premium = document.getElementById('nt-premium').checked;
     const raisedFrom = document.getElementById('nt-raised-from').value.trim() || undefined;
     if (!title || !repo) {
-      alert('Title and repo are required.');
+      showNewTaskError('Title and repo are required.');
       return;
     }
     const btn = document.getElementById('nt-submit-btn');
@@ -381,7 +388,7 @@ async function openNewTaskModal() {
     btn.textContent = 'Filing...';
     try {
       const body = { title, repo, description, premium };
-      if (raisedFrom) body.raised_from = raisedFrom;
+      if (raisedFrom) body.raisedFrom = raisedFrom;
       const r = await fetch('/api/new-task', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -414,7 +421,7 @@ async function openNewTaskModal() {
       }
       closeDetail();
     } catch (e) {
-      alert('Could not file task: ' + e.message);
+      showNewTaskError('Could not file task: ' + e.message);
       btn.disabled = false;
       btn.textContent = 'File task';
     }

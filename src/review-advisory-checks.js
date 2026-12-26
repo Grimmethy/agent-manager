@@ -12,6 +12,8 @@ const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { analyzeMockSeams } = require('./review-mock-seam.js');
 const { isHubChildTask } = require('./review-executed-verification.js');
+const { inertAdditionBlock } = require('./review-inert-addition.js');
+const { parseDiffFiles } = require('./review-inert.js');
 
 // --- inert additions, as the voters see them (brain dump #1665) -------------------------------------------------------------------------------------
 // review-inert.js lists NEW functions/classes/files in the diff that nothing else references (not another added line, not code already on the base; a use only in
@@ -62,7 +64,10 @@ function undefinedRemovalWhere(u) {
 
 function undefinedRemovalBlockReason(summary) {
   const items = (summary && summary.uses) || [];
-  return `Deterministic gate: undefined identifier after removal -- the change deletes the declaration of ${items.length} name(s) that the file still uses, so the code would throw a ReferenceError when that line runs: ${items.map(undefinedRemovalWhere).join('; ')}. Either keep the declaration, or replace every remaining use with the new form.`;
+  // The retained list is capped (summariseUndefinedRemoval keeps 8); the count must come from the true total.
+  const total = Math.max(Number(summary && summary.total) || 0, items.length);
+  const more = total > items.length ? ` (and ${total - items.length} more not listed here)` : '';
+  return `Deterministic gate: undefined identifier after removal -- the change deletes the declaration of ${total} name(s) that the file still uses, so the code would throw a ReferenceError when that line runs: ${items.map(undefinedRemovalWhere).join('; ')}${more}. Either keep the declaration, or replace every remaining use with the new form.`;
 }
 
 function summariseInertAdditions(r, hubChild) {
@@ -94,11 +99,39 @@ function summariseSkipPaths(r) {
   };
 }
 
-function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutcome, findInertFn }) {
+// The one exemption both inert checks share: a phrase in the task's own text (promptContext.rawText), never the draft's own response. Returns the matched phrase or null.
+const INERT_EXEMPTION_RE = /foundation only|inert until|no caller yet/i;
+function inertExemptionPhrase(task) {
+  const text = task && task.promptContext && task.promptContext.rawText;
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const m = text.match(INERT_EXEMPTION_RE);
+  return m ? m[0] : null;
+}
+
+function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutcome, findInertFn, findCallers = (file) => require('./review-callers.js').findImporters(file, repoRoot) }) {
   // Inert additions (see formatInertAdditionsSection): a cheap diff + git-grep check, independent of the executed-verification switch.
   // AGENT_MANAGER_REVIEW_INERT_BLOCK: 'off' = advisory only (no history event change), 'shadow' (default) = append a 'would block (shadow):' line,
   // anything else (default on) = block the task before any vote is spent. Exempt when isHubChildTask (a later sibling may wire it), when the task
   // text says 'foundation only' / 'inert until' / 'no caller yet', or when the task is stacked (already covered by isHubChildTask).
+  // Caller-less gate (review-inert-addition.js): a non-hub adhoc build that adds a module with no importer is blocked. This runs before the
+  // AGENT_MANAGER_REVIEW_INERT_BLOCK mode is read, so the 'shadow' default does not downgrade it. AGENT_MANAGER_INERT_ADDITION_BLOCK=false turns it off.
+  if (process.env.AGENT_MANAGER_REVIEW_INERT_CHECK !== 'false'
+      && resolveSourceName(task) === 'adhoc'
+      && task.adhocResolution === 'implemented'
+      && typeof task.rawDiff === 'string' && task.rawDiff.trim()) {
+    const addedFiles = parseDiffFiles(task.rawDiff).filter((f) => f.isNew).map((f) => f.file);
+    const reason = inertAdditionBlock(task, { addedFiles, hubChild: isHubChildTask(task), findCallers, env: process.env });
+    const exemptPhrase = reason ? inertExemptionPhrase(task) : null;
+    if (reason && exemptPhrase) {
+      appendHistoryEvent(task, 'advisory', `inert-addition check: exempt by task text ("${exemptPhrase}"); no caller for ${addedFiles.join(', ')}`);
+    } else if (reason) {
+      task.reviewProvider = 'deterministic-inert-addition';
+      task.blockedReason = reason;
+      recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+      appendHistoryEvent(task, 'blocked', `inert addition blocked: ${reason}`);
+      return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+    }
+  }
   const inertBlockMode = process.env.AGENT_MANAGER_REVIEW_INERT_BLOCK || 'shadow';
   if (process.env.AGENT_MANAGER_REVIEW_INERT_CHECK !== 'false'
       && resolveSourceName(task) === 'adhoc'
@@ -115,7 +148,7 @@ function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutc
           if (r.inert.length) {
             const names = r.inert.slice(0, 4).map((i) => i.name).join(', ') + (r.inert.length > 4 ? ', ...' : '');
             const exempt = isHubChildTask(task)
-              || (typeof task.promptContext?.rawText === 'string' && /foundation only|inert until|no caller yet/i.test(task.promptContext.rawText));
+              || !!inertExemptionPhrase(task);
             if (inertBlockMode === 'off' || exempt) {
               // Exempt cases and off mode: behave exactly as today (advisory only).
               appendHistoryEvent(task, 'advisory', `inert-addition check: ${r.inert.length} unreferenced addition(s) (${names})${task.inertAdditions.hubChild ? ' -- hub slice, a sibling may wire it' : ''}`);
@@ -312,4 +345,4 @@ function runAdvisoryChecks(ctx) {
   return null;
 }
 
-module.exports = { INERT_MAX_ITEMS, SKIP_PATH_MAX_ITEMS, resolveInertBaseRef, editsOfImplementResponse, summariseUndefinedRemoval, undefinedRemovalWhere, undefinedRemovalBlockReason, summariseInertAdditions, summariseSkipPaths, inertAdditionsCheck, mockSeamCheck, contentOverlapCheck, undefinedRemovalCheck, skipPathCheck, policyChangeCheck, runAdvisoryChecks };
+module.exports = { INERT_MAX_ITEMS, SKIP_PATH_MAX_ITEMS, inertExemptionPhrase, resolveInertBaseRef, editsOfImplementResponse, summariseUndefinedRemoval, undefinedRemovalWhere, undefinedRemovalBlockReason, summariseInertAdditions, summariseSkipPaths, inertAdditionsCheck, mockSeamCheck, contentOverlapCheck, undefinedRemovalCheck, skipPathCheck, policyChangeCheck, runAdvisoryChecks };

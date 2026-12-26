@@ -101,8 +101,33 @@ function recordHit(budget, env = process.env, now = Date.now()) {
   fs.mkdirSync(dir, { recursive: true });
   const resetsAt = new Date(now + budget.resetsInSec * 1000).toISOString();
   fs.appendFileSync(path.join(dir, 'hits.jsonl'), `${JSON.stringify({ at: new Date(now).toISOString(), perHour: budget.perHour, used: budget.used, resetsInSec: budget.resetsInSec })}\n`);
-  writeJsonAtomicSync(episodeFile, { startedAt: new Date(now).toISOString(), perHour: budget.perHour, used: budget.used, resetsAt });
+  writeJsonAtomicSync(episodeFile, { startedAt: new Date(now).toISOString(), perHour: budget.perHour, used: budget.used, resetsAt, notified: false });
   return true;
+}
+
+// Episode bookkeeping for the notice. notified: false means the notice is still owed (a transient send failure left it so); true means it was sent, or failed
+// permanently and must not repeat on every tick.
+function readEpisode(env = process.env) {
+  try { return JSON.parse(fs.readFileSync(path.join(stateDir(env), 'episode.json'), 'utf8')); } catch (e) { return null; }
+}
+
+function markEpisode(env, patch) {
+  const episode = readEpisode(env);
+  if (!episode) return;
+  writeJsonAtomicSync(path.join(stateDir(env), 'episode.json'), { ...episode, ...patch });
+}
+
+// Sorts a send failure into 'transient' (a network condition that may clear by the next probe) or 'permanent' (anything else, e.g. a misconfigured notifier).
+// Only the class and the error code are kept: the message can carry URLs or secrets, so it is never written.
+const TRANSIENT_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'EPIPE']);
+function classifyNotifyError(err) {
+  const code = err && typeof err.code === 'string' ? err.code : null;
+  return { class: code && TRANSIENT_CODES.has(code) ? 'transient' : 'permanent', code };
+}
+
+function recordNotifyFailure(env, nowMs, failure) {
+  fs.mkdirSync(stateDir(env), { recursive: true });
+  fs.appendFileSync(path.join(stateDir(env), 'hits.jsonl'), `${JSON.stringify({ at: new Date(nowMs).toISOString(), event: 'notify-failed', class: failure.class, code: failure.code })}\n`);
 }
 
 function describe(budget) {
@@ -115,12 +140,22 @@ async function checkEndpoint(url, { env = process.env, now = () => Date.now(), g
   const budget = budgetFromMeter(await get(url));
   if (!budget || !budget.exceeded) return EXIT_OK;
   out(describe(budget));
-  let fresh = false;
-  try { fresh = recordHit(budget, env, now()); } catch (e) { /* recording is best effort */ }
-  if (fresh) {
+  try { recordHit(budget, env, now()); } catch (e) { /* recording is best effort */ }
+  // The notice is owed while this episode's notice has not gone out: a fresh episode, or one whose last send failed transiently.
+  let owed = false;
+  try {
+    const episode = readEpisode(env);
+    owed = episode?.notified === false && Number.isFinite(Date.parse(episode.resetsAt)) && now() < Date.parse(episode.resetsAt);
+  } catch (e) { /* none */ }
+  if (owed) {
     try {
       await send({ level: 'summary', key: 'cloud-budget-reached', title: 'Cloud lane: hourly token budget reached', text: `${describe(budget)}. The lane claims nothing until then.` }, { env, now });
-    } catch (e) { /* the notice is best effort */ }
+      try { markEpisode(env, { notified: true }); } catch (e) { /* best effort */ }
+    } catch (e) {
+      const failure = classifyNotifyError(e);
+      try { recordNotifyFailure(env, now(), failure); } catch (e2) { /* best effort */ }
+      if (failure.class === 'permanent') { try { markEpisode(env, { notified: true }); } catch (e3) { /* best effort */ } }
+    }
   }
   return EXIT_BUDGET;
 }

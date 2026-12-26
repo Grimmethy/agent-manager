@@ -198,7 +198,7 @@ function checkFabricatedSymbols(task, implementResponse, { grep = grepImpl, repo
   CLASS_SHAPED_SYMBOL_RE.lastIndex = 0;
   while ((m = CLASS_SHAPED_SYMBOL_RE.exec(implementResponse))) {
     const symbol = m[1];
-    if (!combined.includes(symbol)) {
+    if (!containsToken(combined, symbol)) {
       flag('class', symbol, `the draft cites \`${symbol}\`, but that name does not appear anywhere in the real fetched content of any file in this community`);
     }
   }
@@ -254,7 +254,7 @@ function checkFabricatedSymbols(task, implementResponse, { grep = grepImpl, repo
     let item;
     while ((item = ALL_LIST_ITEM_RE.exec(allMatch[1]))) {
       const symbol = item[1];
-      if (!combined.includes(symbol)) {
+      if (!containsToken(combined, symbol)) {
         flag('all', symbol, `the draft's __all__ list claims to export \`${symbol}\`, but that name does not appear anywhere in the real fetched content of any file in this community`);
       }
     }
