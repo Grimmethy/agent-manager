@@ -11,7 +11,9 @@
 //         "stampedOnly": false,
 //         "dispatch": "http://localhost:3000",
 //         "pipelineDirs": ["/path/to/pipeline"],
-//         "tokenFile": "/path/to/token-file"
+//         "tokenFile": "/path/to/token-file",
+//         "heartbeatTimeoutSec": 90,
+//         "heartbeatIntervalSec": 5
 //       }
 //     }
 //   }
@@ -21,7 +23,7 @@
 
 const fs = require('fs');
 
-const REQUIRED_FIELDS = ['stampedOnly', 'dispatch', 'pipelineDirs', 'tokenFile'];
+const REQUIRED_FIELDS = ['stampedOnly', 'dispatch', 'pipelineDirs', 'tokenFile', 'heartbeatTimeoutSec', 'heartbeatIntervalSec'];
 
 function readConfig(env = process.env) {
   const configPath = String(env.AGENT_MANAGER_NODES_CONFIG || '').trim();
