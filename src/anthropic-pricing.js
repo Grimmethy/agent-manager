@@ -10,23 +10,55 @@
 // the local model instead, computed from the real prompt_eval_count/eval_count token
 // counts Ollama already reports for every call.
 //
-// Rates, $ per MILLION tokens, input/output:
-//   Opus 5.5:   $4 / $20          -- Anthropic pricing page, read 2026-12-24.
-//   Haiku 5.5:  $0.10 / $0.50 for prompts up to 100,000 tokens;
-//               $0.50 / $2.50 above 100,000 tokens (same page, read 2026-12-24).
-//   Sonnet:     $2 / $10          -- UNVERIFIED after 2026-08-31. This was the introductory
-//                                    rate; the standard rate from 2026-09-01 has not been
-//                                    re-read. A human should confirm on the pricing page.
-//   Fable 5:    $10 / $50         -- not re-read on 2026-12-24.
+// Rates, $ per MILLION tokens, input/output. Source for every row: the Anthropic pricing
+// page, https://platform.claude.com/docs/en/about-claude/pricing, read 2026-12-26.
+//   Opus 5.0:        $5 / $25
+//   Opus 5.5, 5.6:   $4 / $20
+//   Sonnet 5.5, 5.6 and other Sonnet names: $2 / $10 (standard rate; the planned rise on
+//                    2026-09-01 was cancelled).
+//   Fable 5, 5.1:    $10 / $50
+//   Fable 5.2:       $8 / $40
+//   Haiku 5.5:       $0.10 / $0.50 for prompts up to 100,000 tokens;
+//                    $0.50 / $2.50 above 100,000 tokens.
 //
-// Cache multipliers (cache read = 0.1x input, cache write = 1.25x input) are the standard
-// Anthropic multipliers ASSUMED, not re-read from the pricing page. Verify before relying
-// on cache-aware estimates.
+// Cache reads (rate multiplier on the input rate): 0.05x for Opus 5.5/5.6 and Sonnet 5.5/5.6;
+// 0.025x for Fable 5.1/5.2; 0.1x for every other model, Haiku 5.5 included. Cache writes are
+// 1.25x input (5-minute). Same page, read 2026-12-26.
+//
+// A name with no version (e.g. "claude-opus-5" or "claude-fable") uses the newest version of
+// its family. A name with a version this table does not list uses the family's rate and the
+// 0.1x cache multiplier.
 //
 // Treat this table as a maintained approximation, not a contractual rate.
-const CACHE_READ_MULTIPLIER = 0.1;
 const CACHE_WRITE_MULTIPLIER = 1.25;
+const DEFAULT_CACHE_READ_MULTIPLIER = 0.1;
 
+// Versioned rate rows per family, oldest first: the LAST key of each family is its newest version.
+const VERSIONED_RATES = {
+  opus: {
+    '5.0': { input: 5, output: 25 },
+    '5.5': { input: 4, output: 20 },
+    '5.6': { input: 4, output: 20 },
+  },
+  sonnet: {
+    '5.5': { input: 2, output: 10 },
+    '5.6': { input: 2, output: 10 },
+  },
+  fable: {
+    '5.0': { input: 10, output: 50 },
+    '5.1': { input: 10, output: 50 },
+    '5.2': { input: 8, output: 40 },
+  },
+};
+
+// Cache-read multipliers per family and version. Versions not listed use DEFAULT_CACHE_READ_MULTIPLIER.
+const CACHE_READ_MULTIPLIERS = {
+  opus: { '5.5': 0.05, '5.6': 0.05 },
+  sonnet: { '5.5': 0.05, '5.6': 0.05 },
+  fable: { '5.1': 0.025, '5.2': 0.025 },
+};
+
+// Family rows: the fallback rate, equal to the newest version's rate. Haiku uses tiers only.
 const PRICING_PER_MILLION_TOKENS = {
   sonnet: { input: 2, output: 10 },
   opus: { input: 4, output: 20 },
@@ -37,7 +69,7 @@ const PRICING_PER_MILLION_TOKENS = {
       { upToPromptTokens: Infinity, input: 0.5, output: 2.5 },
     ],
   },
-  fable: { input: 10, output: 50 },
+  fable: { input: 8, output: 40 },
 };
 
 // Same resolution claude-client.js/model-provider.js/adhoc-agentic-draft.js already use
@@ -47,27 +79,55 @@ function defaultClaudeModel() {
   return process.env.CLAUDE_MODEL || 'sonnet';
 }
 
+// Pulls "5.6" out of "claude-opus-5-6" for family "opus". A name with no minor number
+// ("claude-opus-5") returns null, meaning no version was given.
+function parseVersion(bare, family) {
+  const m = bare.match(new RegExp(`${family}-(\\d+)(?:[-.](\\d+))?`));
+  return m && m[2] !== undefined ? `${m[1]}.${m[2]}` : null;
+}
+
 // Resolves a model name to a table key. An unrecognized NAMED model falls back to the
 // default model's rate and is flagged guessed=true. A missing model is not a guess: it
 // is the pipeline default by definition.
 function resolveModel(model) {
   const bare = (model || '').replace(/^claude:/, '').toLowerCase();
   for (const key of Object.keys(PRICING_PER_MILLION_TOKENS)) {
-    if (bare.includes(key)) return { key, guessed: false };
+    if (bare.includes(key)) return { key, guessed: false, version: parseVersion(bare, key) };
   }
-  return { key: defaultClaudeModel(), guessed: bare !== '' };
+  return { key: defaultClaudeModel(), guessed: bare !== '', version: null };
 }
 
 function normalizeModelName(model) {
   return resolveModel(model).key;
 }
 
-// Picks the rate row for a model at a given total prompt size. Models without tiers
-// always use their single row.
-function ratesFor(key, totalPromptTokens) {
+function newestVersion(rows) {
+  const keys = Object.keys(rows);
+  return keys[keys.length - 1];
+}
+
+// Rate row for a family at a version. A missing or unlisted version uses the newest row.
+function versionedRates(key, version) {
+  const rows = VERSIONED_RATES[key];
+  if (!rows) return null;
+  return rows[version] || rows[newestVersion(rows)];
+}
+
+// Cache-read multiplier for a family at a version. No version: the newest listed multiplier.
+// A named version that is not listed: the default 0.1x.
+function cacheReadMultiplierFor(key, version) {
+  const rows = CACHE_READ_MULTIPLIERS[key];
+  if (!rows) return DEFAULT_CACHE_READ_MULTIPLIER;
+  if (version === null) return rows[newestVersion(rows)];
+  return rows[version] !== undefined ? rows[version] : DEFAULT_CACHE_READ_MULTIPLIER;
+}
+
+// Picks the rate row for a model at a given total prompt size. Tiered models use their
+// tier; others use the versioned row (or the family row as fallback).
+function ratesFor(key, totalPromptTokens, version) {
   const entry = PRICING_PER_MILLION_TOKENS[key];
-  if (!entry.tiers) return entry;
-  return entry.tiers.find((t) => totalPromptTokens <= t.upToPromptTokens);
+  if (entry.tiers) return entry.tiers.find((t) => totalPromptTokens <= t.upToPromptTokens);
+  return versionedRates(key, version) || entry;
 }
 
 /**
@@ -88,15 +148,16 @@ function estimateApiCostDetail({
   cacheWriteTokens = 0,
   model,
 } = {}) {
-  const { key, guessed } = resolveModel(model);
+  const { key, guessed, version } = resolveModel(model);
   const prompt = promptTokens || 0;
   const cacheRead = cacheReadTokens || 0;
   const cacheWrite = cacheWriteTokens || 0;
-  const rates = ratesFor(key, prompt + cacheRead + cacheWrite);
+  const rates = ratesFor(key, prompt + cacheRead + cacheWrite, version);
   const cost = (tokens, rate) => (tokens / 1_000_000) * rate;
+  const cacheReadRate = rates.input * cacheReadMultiplierFor(key, version);
   const usd =
     cost(prompt, rates.input) +
-    cost(cacheRead, rates.input * CACHE_READ_MULTIPLIER) +
+    cost(cacheRead, cacheReadRate) +
     cost(cacheWrite, rates.input * CACHE_WRITE_MULTIPLIER) +
     cost(completionTokens || 0, rates.output);
   return { usd, guessed, model: key };

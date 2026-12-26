@@ -76,3 +76,26 @@ test('a recognized model name is not marked guessed', () => {
   const detail = estimateApiCostDetail({ promptTokens: 1_000_000, model: 'claude-haiku-5-5' });
   assert.equal(detail.guessed, false);
 });
+
+test('cache reads on Opus 5.6 and Sonnet 5.6 are priced at 0.05x the input rate', () => {
+  near(estimateApiCostUsd({ cacheReadTokens: 1_000_000, model: 'claude-opus-5-6' }), 0.2);
+  near(estimateApiCostUsd({ cacheReadTokens: 1_000_000, model: 'claude-sonnet-5-6' }), 0.1);
+});
+
+test('cache reads on Fable 5.2 are priced at 0.025x the input rate', () => {
+  near(estimateApiCostUsd({ cacheReadTokens: 1_000_000, model: 'claude-fable-5-2' }), 0.2);
+});
+
+test('Fable 5.2 is priced at 8 input and 40 output per million', () => {
+  near(estimateApiCostUsd({ promptTokens: 1_000_000, model: 'claude-fable-5-2' }), 8);
+  near(estimateApiCostUsd({ completionTokens: 1_000_000, model: 'claude-fable-5-2' }), 40);
+});
+
+test('Haiku 4.5 cache reads use the haiku table at 0.1x (4.5 itself is not verified)', () => {
+  near(estimateApiCostUsd({ cacheReadTokens: 1_000_000, model: 'claude-haiku-4-5' }), 0.05);
+});
+
+test('Opus 5.0 is priced at 5 input and 25 output per million', () => {
+  near(estimateApiCostUsd({ promptTokens: 1_000_000, model: 'claude-opus-5-0' }), 5);
+  near(estimateApiCostUsd({ completionTokens: 1_000_000, model: 'claude-opus-5-0' }), 25);
+});
