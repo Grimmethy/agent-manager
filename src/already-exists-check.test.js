@@ -79,6 +79,23 @@ test('an absent ref (non-zero exit, git returns null) is not a failure: null and
   assert.deepEqual(w.rows(), []);
 });
 
+test('a real git spawn failure (git not found) reports the error code in the skip row', () => {
+  const w = world(FILER);
+  const saved = process.env.PATH;
+  process.env.PATH = '/nonexistent-dir-for-already-exists-test';
+  try {
+    assert.equal(checkTask(w.task, { repoRoot: '/repo', env: w.env }), null);
+  } finally { process.env.PATH = saved; }
+  assert.deepEqual(w.rows().map((x) => [x.action, x.reason]), [['skipped-git-error', 'git rev-parse --verify --quiet origin/master failed: ENOENT']]);
+});
+
+test('a plain error (not a git failure) thrown during the check is swallowed and writes no skip row', () => {
+  const w = world(FILER);
+  const gitFn = () => { throw new Error('boom'); };
+  assert.equal(checkTask(w.task, { repoRoot: '/repo', env: w.env, gitFn }), null);
+  assert.deepEqual(w.rows(), []);
+});
+
 function world(taskText, exists = ['src/size-refactor-filer.js', 'src/size-refactor-filer.test.js']) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'already-exists-'));
   const gitFn = (_r, args) => (args[0] === 'rev-parse' ? 'sha\n' : exists.includes(args[args.length - 1]) ? `${args[args.length - 1]}\n` : '');
