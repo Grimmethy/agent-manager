@@ -74,7 +74,7 @@ test('a split request is filed as ordinary tasks in order with its own record as
   assert.equal(task.id, 'adhoc-the-request-1');
   assert.match(task.promptContext.rawText, /Remove it\./);
   assert.match(task.promptContext.rawText, /Step 3 of 3/);
-  assert.match(task.promptContext.rawText, /Build the whole thing\./);
+  assert.doesNotMatch(task.promptContext.rawText, /Build the whole thing\./, 'the whole request is not copied into the step');
   assert.equal(task.promptContext.raisedFrom, 'feature-forge:x/FF-1');
   for (const gone of ['planResponse', 'implementResponse', 'localVotes', 'localRejectCount', 'adhocResolution', 'subTaskProposals', 'status']) {
     assert.equal(task[gone], undefined, gone);
@@ -143,6 +143,29 @@ test('a brain-dump disposition step is left as filed and the step before it is t
   assert.doesNotMatch(task.promptContext.rawText.split('The whole request')[0], /brain-dump entry/);
 });
 
+test('the last step keeps only its own criteria, the whole-feature criteria move aside, and its text names the siblings out of scope', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({
+    acceptanceCriteria: ['whole feature works end to end'],
+    promptContext: { rawText: 'Build the whole thing.', raisedFrom: 'feature-forge:x/FF-1' },
+    planResponse: 'CRITERIA:\n- whole feature works end to end\n- step one line\n',
+    subTaskProposals: [
+      { title: 'Add the new thing', rawText: 'Add it.', covers: [] },
+      { title: 'Remove the old thing', rawText: 'Remove it.', covers: [2] },
+    ],
+  });
+  applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  const siblings = queued(pipelineDir).map((r) => r.id);
+  assert.equal(siblings.length, 1, 'only the first step is still a separate task');
+  assert.deepEqual(task.promptContext.acceptanceCriteria, ['step one line']);
+  assert.deepEqual(task.acceptanceCriteria, []);
+  assert.deepEqual(task.acceptanceCriteriaReplaced, ['whole feature works end to end']);
+  const rawText = task.promptContext.rawText;
+  for (const id of siblings) assert.ok(rawText.includes(id), `sibling ${id} is named`);
+  assert.equal(rawText.includes('Build the whole thing.'), false, 'the whole request is not in the step');
+  assert.equal(rawText.includes('whole feature works end to end'), false, 'the whole-feature criteria are not in the step text');
+});
+
 test('each step gets the parent acceptance lines its Covers line names as its own stated acceptance, the last step (the request itself) too', (t) => {
   const { repoDir, pipelineDir } = dirs(t);
   const task = request({
@@ -165,5 +188,5 @@ test('a split without Covers lines files its steps with no stated acceptance, as
   const task = request({ planResponse: 'CRITERIA:\n- a line\n' });
   applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
   for (const s of queued(pipelineDir)) assert.equal(s.promptContext.acceptanceCriteria, undefined);
-  assert.equal(task.promptContext.acceptanceCriteria, undefined);
+  assert.deepEqual(task.promptContext.acceptanceCriteria, [], 'the last step gets an empty list, never the parent list');
 });
