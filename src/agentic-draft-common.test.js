@@ -408,6 +408,26 @@ test('resolveAgenticDraft(implemented): a lockfile rewritten by a sandbox npm in
   });
 });
 
+test('resolveAgenticDraft(implemented): a saved TAP run beside a real change is left out of the diff and named in history', () => {
+  withRealRepo((wt) => {
+    const g = (args) => execFileSync('git', args, { cwd: wt, encoding: 'utf8' });
+    fs.mkdirSync(path.join(wt, 'src'));
+    fs.writeFileSync(path.join(wt, 'src', 'app.js'), 'let a = 1;\n');
+    g(['add', '-A']); g(['commit', '-qm', 'files']);
+    fs.writeFileSync(path.join(wt, 'src', 'app.js'), 'let a = 2;\n');
+    fs.writeFileSync(path.join(wt, 'qh-test.out'), 'TAP version 13\n# tests 1\n# pass 1\n# fail 0\n');
+    const task = { id: 'ttapout', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.' } };
+    resolveAgenticDraft(task, {
+      result: { response: 'Changed a from 1 to 2 in src/app.js.\n\nRESOLUTION: implemented\n\ndone' }, worktreeDir: wt,
+    });
+    assert.match(task.rawDiff, /diff --git a\/src\/app\.js/);
+    assert.doesNotMatch(task.rawDiff, /qh-test\.out/, 'the saved test run must not be in the diff');
+    assert.ok(task.history.some((e) => e.stage === 'advisory' && /^left out of the diff: qh-test\.out \(saved test run\)$/.test(e.detail || '')), 'named in history');
+    assert.ok(!task.history.some((e) => /excluded side-effect file\(s\).*qh-test\.out/.test(e.detail || '')), 'not recorded as a side-effect exclusion');
+    assert.ok(fs.existsSync(path.join(wt, 'qh-test.out')), 'the file is left on disk, not deleted');
+  });
+});
+
 // 2026-10-07 (leftover-references.js): a draft that removes a name but leaves a use behind is blocked at draft time with the file
 // and line named; the SAME names blocked twice in a row downgrade to an advisory so a false positive can never strand the task.
 function leftoverDraft(wt) {

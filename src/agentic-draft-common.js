@@ -1464,8 +1464,9 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   try {
     // stageDraftChanges: stages everything, then unstages side-effect files (lockfiles, node_modules...) a
     // sandbox `npm install` may have rewritten -- see src/lib/draft-side-effects.js.
-    const { excluded } = stageDraftChanges({ worktreeDir, runGit, task });
+    const { excluded, savedTestRuns = [] } = stageDraftChanges({ worktreeDir, runGit, task });
     if (excluded.length) appendHistoryEvent(task, 'advisory', `excluded side-effect file(s) from the captured diff: ${excluded.join(', ')}`);
+    for (const name of savedTestRuns) appendHistoryEvent(task, 'advisory', `left out of the diff: ${name} (saved test run)`);
     // --full-index --binary: see group-b-worktree-diff.js's own note (2026-09-14).
     rawDiff = runGit(['diff', '--cached', '--full-index', '--binary'], worktreeDir);
   } catch (e) {
