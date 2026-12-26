@@ -11,6 +11,7 @@ const { getConfig } = require('../config.js');
 const { extractDeclaredTargets, pathsRefEqual } = require('../adhoc-diff-sanity.js');
 const { hasInvalidPremise } = require('../blocked-task-classifiers.js');
 const { getRegisteredSource, resolveSourceName } = require('../task-source-registry.js');
+const { getDecomposePieces } = require('./decompose-context.js');
 
 // 2026-09-16: a source registered with deterministicReview (brain_dump_sort today) that was
 // blocked at review time by that MECHANICAL validator -- not a model judgment call, a pure
@@ -153,10 +154,9 @@ function stalePremiseGateNoLongerFires(task, { repoRoot, detectFn } = {}) {
     const detect = detectFn || require('../decompose-premise-check.js').detectStaleDecomposePremise;
     // Pass the same context as local-agentic-write-draft.js so the re-evaluation uses
     // the same logic: files this sub-task or its siblings create are not "truly missing".
-    const decomposeCtx = task?.promptContext?.decomposedFrom;
     const context = {
       createdFiles: extractScopeFilesFromTask(task),
-      siblingCreatedFiles: extractSiblingScopeFilesFromDecompose(decomposeCtx),
+      siblingCreatedFiles: extractSiblingScopeFilesFromDecompose(task),
     };
     const r = detect(task, { repoRoot, context });
     // "No longer fires" == no blocking finding: null OR the { stale: false, suppressions }
@@ -171,7 +171,8 @@ function stalePremiseGateNoLongerFires(task, { repoRoot, detectFn } = {}) {
 // gate to determine which files a sub-task (or its siblings) are meant to create, so the
 // staleness check can distinguish "expected to be created" from "truly missing".
 function extractScopeFilesFromTask(task) {
-  const scopeLines = task?.promptContext?.decomposedFrom?.pieces?.[0]?.scopeLines || [];
+  const pieces = getDecomposePieces(task);
+  const scopeLines = Array.isArray(pieces) ? (pieces[0]?.scopeLines || []) : [];
   const files = new Set();
   for (const line of scopeLines) {
     if (typeof line === 'string' && line.startsWith('Files:')) {
@@ -182,8 +183,9 @@ function extractScopeFilesFromTask(task) {
   return files;
 }
 
-function extractSiblingScopeFilesFromDecompose(decomposeCtx) {
-  const siblings = decomposeCtx?.pieces || [];
+function extractSiblingScopeFilesFromDecompose(task) {
+  const pieces = getDecomposePieces(task);
+  const siblings = Array.isArray(pieces) ? pieces : [];
   const files = new Set();
   for (const sib of siblings) {
     const scopeLines = sib?.scopeLines || [];
