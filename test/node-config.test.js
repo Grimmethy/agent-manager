@@ -148,6 +148,20 @@ for (const key of ['heartbeatTimeoutSec', 'heartbeatIntervalSec']) {
   });
 }
 
+for (const key of ['heartbeatTimeoutSec', 'heartbeatIntervalSec']) {
+  test(`entry with ${key} set to null throws naming the field and the node id`, (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-config-'));
+    const entry = nodeWithoutKey(key);
+    entry[key] = null;
+    const configPath = writeNodesConfig(root, { nodes: { 'node-h': entry } });
+    const env = { ...process.env, AGENT_MANAGER_NODES_CONFIG: configPath };
+    assert.throws(
+      () => getNodeSettings('node-h', env),
+      (err) => err instanceof Error && err.message.includes(`"${key}"`) && err.message.includes('node-h'),
+    );
+  });
+}
+
 test('missing config path throws with the path in the message', (t) => {
   const never = '/tmp/agent-manager-does-not-exist-' + Date.now() + '/nodes-config.json';
   const env = { ...process.env, AGENT_MANAGER_NODES_CONFIG: never };
