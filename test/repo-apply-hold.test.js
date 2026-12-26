@@ -152,3 +152,13 @@ test('setRepoApplyHold without hold writes the other fields and hold: null', () 
   const stored = JSON.parse(require('fs').readFileSync(require('path').join(repo, '.git', 'agent-manager-repo-apply-hold.json'), 'utf8'));
   assert.deepEqual(Object.keys(stored).sort(), ['at', 'files', 'hold', 'lastWriter', 'reason']);
 });
+
+test('holdRepoForDirtyClone on a no-origin result stores the no origin remote hold text', () => {
+  const { holdRepoForDirtyClone } = require('../src/apply-task.js');
+  const { getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  holdRepoForDirtyClone({ noOrigin: true }, repo);
+  const record = getRepoApplyHold(repo);
+  assert.equal(record.reason, 'no-origin-remote');
+  assert.ok(typeof record.hold === 'string' && record.hold.includes('no origin remote'), record.hold);
+});
