@@ -84,6 +84,57 @@ test('isTestFile: test_ names count only for code files; data files are not test
   for (const f of ['src/test_state.json', 'data/test_queue.jsonl', 'src/test_runner.js']) assert.equal(isTestFile(f), false, f);
 });
 
+test('front matter: a P-n line there is not a principle, and a duplicate id keeps only the first', () => {
+  const text = '---\nname: x\nP-9 Fake -- Not a principle\nPlan question: fake?\n---\n# Principles\n\n## P-1 First\nPlan question: First question?\n\n## P-1 Second\nPlan question: Second question?\n';
+  const parsed = parsePrinciplesFile(text);
+  assert.equal(parsed.principles.some((p) => p.id === 'P-9'), false);
+  assert.deepEqual(parsed.principles, [{ id: 'P-1', title: 'First', planQuestion: 'First question?' }]);
+});
+
+test('a principle with no plan question stays out when a later heading holds one; draftNote is capped at 400', () => {
+  const text = '## P-3 Empty\nSome notes only.\n\n## Other\nPlan question: leaked?\n';
+  assert.deepEqual(parsePrinciplesFile(text).principles, []);
+  const long = `DRAFT: ${'x'.repeat(500)}\n\nUnrelated paragraph here.\n`;
+  const note = parsePrinciplesFile(long).draftNote;
+  assert.ok(note.length <= 400, String(note.length));
+  assert.match(note, /^DRAFT:/);
+  assert.doesNotMatch(note, /Unrelated/);
+});
+
+test('loader: the .claude skill beats docs/agents under the repo root, and the env path beats both', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-root-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-home-'));
+  try {
+    const claude = path.join(root, '.claude', 'skills', 'principles');
+    const docs = path.join(root, 'docs', 'agents', 'skills', 'principles');
+    fs.mkdirSync(claude, { recursive: true });
+    fs.mkdirSync(docs, { recursive: true });
+    fs.writeFileSync(path.join(claude, 'SKILL.md'), '## P-1 From claude\nPlan question: A?\n');
+    fs.writeFileSync(path.join(docs, 'SKILL.md'), '## P-1 From docs\nPlan question: B?\n');
+    const r = readPrinciples({ repoRoot: root, env: {}, homeDir: home });
+    assert.equal(r.path, path.join(claude, 'SKILL.md'));
+    assert.equal(r.principles[0].title, 'From claude');
+    const pinned = path.join(root, 'pinned.md');
+    fs.writeFileSync(pinned, '## P-1 Pinned\nPlan question: C?\n');
+    assert.equal(readPrinciples({ repoRoot: root, env: { AGENT_MANAGER_PRINCIPLES_PATH: pinned }, homeDir: home }).path, pinned);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('prompt block: the P-5 visibility line appears only when P-5 is a loaded principle', () => {
+  const withP5 = buildPrinciplesPromptBlock(parsePrinciplesFile('## P-5 Visible\nPlan question: What shows?\n'));
+  const without = buildPrinciplesPromptBlock(parsePrinciplesFile(SKILL));
+  assert.match(withP5, /P-5: shows in </);
+  assert.doesNotMatch(without, /P-5: shows in </);
+});
+
+test('isTestFile: a real *.test.js counts; testing.py, contest_x.py and latest.js do not', () => {
+  assert.equal(isTestFile('src/x.test.js'), true);
+  for (const f of ['testing.py', 'contest_x.py', 'src/latest.js']) assert.equal(isTestFile(f), false, f);
+});
+
 test('strip: removes the section and keeps the rest', () => {
   const out = stripPrinciplesSection(GOOD);
   assert.doesNotMatch(out, /P-1:/);
