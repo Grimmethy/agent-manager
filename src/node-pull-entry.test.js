@@ -272,6 +272,10 @@ function runDaemon(t, { paused }) {
     const tokenFile = path.join(root, 'token');
     fs.writeFileSync(tokenFile, 'tok\n');
     if (paused) fs.writeFileSync(path.join(stateDir, PAUSE_MARKER), '');
+    // A git that fails at once: no network, and no clone that outlives the killed daemon and writes into the temp folder while it is removed (ENOTEMPTY).
+    const bin = path.join(root, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const seen = [];
     const server = http.createServer((req, res) => {
       let body = '';
@@ -285,7 +289,7 @@ function runDaemon(t, { paused }) {
     server.listen(0, '127.0.0.1', () => {
       const claimUrl = 'http://127.0.0.1:' + server.address().port + '/claim';
       const child = spawn(process.execPath, [PULL, '--daemon'], {
-        env: { PATH: process.env.PATH, HOME: root, AGENT_MANAGER_CLAIM_URL: claimUrl, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile, AGENT_MANAGER_NODE_ID: NODE,
+        env: { PATH: bin + path.delimiter + process.env.PATH, HOME: root, AGENT_MANAGER_CLAIM_URL: claimUrl, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile, AGENT_MANAGER_NODE_ID: NODE,
           AGENT_MANAGER_PIPELINE_DIR: pipelineDir, AGENT_MANAGER_STATE_DIR: stateDir, AGENT_MANAGER_NODE_REPOS_DIR: path.join(root, 'repos'), GIT_TERMINAL_PROMPT: '0' },
         stdio: 'ignore',
       });
