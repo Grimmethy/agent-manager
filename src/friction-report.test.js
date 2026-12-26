@@ -90,6 +90,81 @@ test('an empty role is refused', () => {
   }
 });
 
+test('the chain top role is filed with a handler line, not as a missing one', () => {
+  const { dir, storeFile } = tempStore();
+  try {
+    const top = readChain().top;
+    const result = fileFriction({ role: top, text: 'x' }, { storeFile });
+    assert.strictEqual(result.missingLine, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the role is trimmed before it is checked and stored', () => {
+  const { dir, storeFile } = tempStore();
+  try {
+    const result = fileFriction({ role: ' reviewer ', text: 'x' }, { storeFile });
+    assert.strictEqual(result.missingLine, false);
+    assert.strictEqual(readStore(storeFile).reports[0].role, 'reviewer');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a missing line is recorded once no matter how many reports name it', () => {
+  const { dir, storeFile } = tempStore();
+  try {
+    fileFriction({ role: 'marketing', text: 'one' }, { storeFile });
+    fileFriction({ role: 'marketing', text: 'two' }, { storeFile });
+    fileFriction({ role: 'reviewer', text: 'three' }, { storeFile });
+    const missing = readStore(storeFile).missingLines;
+    assert.strictEqual(missing.length, 1);
+    assert.strictEqual(missing[0].role, 'marketing');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a report with no entry stores entry as null', () => {
+  const { dir, storeFile } = tempStore();
+  try {
+    fileFriction({ role: 'reviewer', text: 'x' }, { storeFile });
+    assert.strictEqual(readStore(storeFile).reports[0].entry, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a report with no text stores text as an empty string', () => {
+  const { dir, storeFile } = tempStore();
+  try {
+    fileFriction({ role: 'reviewer' }, { storeFile });
+    assert.strictEqual(readStore(storeFile).reports[0].text, '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readStore on a missing file returns an empty store', () => {
+  const { dir } = tempStore();
+  try {
+    assert.deepStrictEqual(readStore(path.join(dir, 'absent.json')), { reports: [], missingLines: [] });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the holder is the role handler applied to the entry, in that order', () => {
+  const { dir, storeFile } = tempStore();
+  try {
+    const result = fileFriction({ role: 'reviewer', entry: 'some-entry', text: 'x' }, { storeFile });
+    assert.strictEqual(result.holder, 'developer:some-entry');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('the added modules contain no timer or sleep loop', () => {
   for (const f of ['friction-report.js']) {
     const src = fs.readFileSync(path.join(__dirname, f), 'utf8');
