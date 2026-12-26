@@ -31,7 +31,7 @@ function git(args, cwd, extraEnv = {}) {
 
 function isDaemonNotRunning(error) {
   const text = `${error.stdout ?? ''}\n${error.stderr ?? ''}\n${error.message ?? ''}`;
-  return /not running/i.test(text);
+  return /not running|not supported on this platform/i.test(text);
 }
 
 /**
