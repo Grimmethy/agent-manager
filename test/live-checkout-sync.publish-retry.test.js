@@ -86,6 +86,30 @@ test('a fetch failure sets a pending marker from the local origin/master and wri
     const line = readAudit(dir).find((e) => e.action === 'publish-error');
     assert.ok(line, 'a publish-error line is written');
     assert.strictEqual(line.sha, SHA);
+    assert.strictEqual(line.error, 'fetch boom');
+    const fetchLine = readAudit(dir).find((e) => e.action === 'fetch-error');
+    assert.ok(fetchLine, 'a fetch-error line is written');
+    assert.strictEqual(fetchLine.error, 'fetch boom');
+  });
+});
+
+test('a fetch failure with no git error text is audited with the default message', async () => {
+  await withSandbox(async (dir) => {
+    const noErrorText = (repoDir, args) => {
+      if (args[0] === 'fetch') return { code: 1, out: '' };
+      if (args[0] === 'rev-parse') return { code: 0, out: `${SHA}\n` };
+      return { code: 0, out: '' };
+    };
+    await run(dir, {
+      git: noErrorText,
+      publishCode: () => { throw new Error('publishCode must not run after a fetch failure'); },
+    });
+    const fetchLine = readAudit(dir).find((e) => e.action === 'fetch-error');
+    assert.ok(fetchLine, 'a fetch-error line is written');
+    assert.strictEqual(fetchLine.error, 'git fetch origin failed');
+    const line = readAudit(dir).find((e) => e.action === 'publish-error');
+    assert.ok(line, 'a publish-error line is written');
+    assert.strictEqual(line.error, 'git fetch origin failed');
   });
 });
 
