@@ -9,7 +9,7 @@ const path = require('path');
 
 const {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection,
+  parsePrinciplesSection, stripPrinciplesSection, isTestFile,
 } = require('./plan-principles.js');
 const { NOT_A_PLAN_NOTE, ONE_REPLY_RULE } = require('./plan-reply.js');
 
@@ -77,6 +77,11 @@ test('parser: section missing, empty, or P-n lines outside it', () => {
 
 test('parser: only not-applicable is found with an empty list', () => {
   assert.deepEqual(parsePrinciplesSection('## Principles\nnot applicable: P-1, P-2', ['P-1', 'P-2']), { found: true, principles: [] });
+});
+
+test('isTestFile: test_ names count only for code files; data files are not tests by name', () => {
+  for (const f of ['test_x.py', 'test_x.sh', 'test_x.gd', 'x_test.go', 'tests/data.json']) assert.equal(isTestFile(f), true, f);
+  for (const f of ['src/test_state.json', 'data/test_queue.jsonl', 'src/test_runner.js']) assert.equal(isTestFile(f), false, f);
 });
 
 test('strip: removes the section and keeps the rest', () => {
