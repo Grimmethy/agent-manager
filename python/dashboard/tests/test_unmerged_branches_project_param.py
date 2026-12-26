@@ -105,6 +105,22 @@ class UnmergedBranchesProjectParamTests(unittest.TestCase):
         labels = [b["project"]["label"] for b in data["branches"]]
         self.assertEqual(labels, ["active"])
 
+    def test_active_project_id_returns_all_active_rows(self):
+        # The active repo's id must return the full active list, tagged with that project, not just the first row
+        # and not the other-projects cache (which has no entry for the active repo).
+        two_active = lambda force=False, stale_ok=False: [
+            {"branch": "feat-A", "project": {"label": "active", "repoRoot": "/active", "active": True}, "headSha": "aaa"},
+            {"branch": "feat-C", "project": {"label": "active", "repoRoot": "/active", "active": True}, "headSha": "ccc"},
+        ]
+        with patch.object(_fake_app, "list_unmerged_branches", two_active):
+            resp = self.client.get("/api/git/unmerged-branches?project=active")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual([b["branch"] for b in data["branches"]], ["feat-A", "feat-C"])
+        for b in data["branches"]:
+            self.assertEqual(b["project"]["label"], "active")
+            self.assertTrue(b["project"]["active"])
+
     def test_notices_key_present_even_when_empty(self):
         resp = self.client.get("/api/git/unmerged-branches")
         self.assertEqual(resp.status_code, 200)

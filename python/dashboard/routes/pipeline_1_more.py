@@ -474,23 +474,20 @@ def api_git_unmerged_branches():
                 break
         if not matched:
             return jsonify({"error": f"unknown project: '{project_arg}'", "project": project_arg}), 404
-        active = next((b for b in branches if b.get("project", {}).get("repoRoot") == os.path.realpath(active_root)), None)
-        if active:
-            active_tag = active.get("project", {})
-            active_rows = [active]
+        if os.path.realpath(matched["repoRoot"]) == os.path.realpath(active_root):
+            # The active project: its rows are the full active list (`branches`), never the other-projects cache, which has no entry for the active repo.
+            tag = {"label": matched["label"], "repoRoot": matched["repoRoot"], "active": True}
+            branches = [{**b, "project": tag} for b in branches if not (b.get("project") or {}).get("repoRoot") or os.path.realpath(b["project"]["repoRoot"]) == os.path.realpath(active_root)]
         else:
-            active_tag = {"label": os.path.basename(active_root), "repoRoot": active_root, "active": True}
-            active_rows = []
-        other_branches = []
-        entry = branch_projects.find_cached_other_project_branch(matched, None)
-        with branch_projects._lock:
-            cache_entry = branch_projects._state["cache"].get(os.path.realpath(matched["repoRoot"]))
-        if cache_entry and cache_entry.get("branches"):
-            other_branches = cache_entry["branches"]
-        else:
-            # Trigger a refresh for this single project
-            branch_projects.request_refresh(matched["repoRoot"])
-        branches = active_rows + [{**b, "project": {"label": matched["label"], "repoRoot": matched["repoRoot"], "active": False}} for b in other_branches]
+            other_branches = []
+            with branch_projects._lock:
+                cache_entry = branch_projects._state["cache"].get(os.path.realpath(matched["repoRoot"]))
+            if cache_entry and cache_entry.get("branches"):
+                other_branches = cache_entry["branches"]
+            else:
+                # Trigger a refresh for this single project
+                branch_projects.request_refresh(matched["repoRoot"])
+            branches = [{**b, "project": {"label": matched["label"], "repoRoot": matched["repoRoot"], "active": False}} for b in other_branches]
     resp = jsonify({"branches": branches, "scan": scan, "notices": notices} if scan is not None else {"branches": branches, "notices": notices})
     resp.headers["X-Branch-Cache-Age"] = str(max(0, int(time.time() - filled))) if filled else "0"
     resp.headers["X-Branch-Projects-Pending"] = ",".join(pending)
