@@ -105,6 +105,29 @@ test('successful sweep saves cursor with no inflight field and lastLine at last 
   assert.strictEqual(cursors['sess-1'].lastLine, 2);
 }));
 
+const NEW_DECISION = { type: 'user', message: { role: 'user', content: 'we will go with the postgres approach' }, timestamp: '2026-01-01T10:02:00Z' };
+
+test('dry-run after a completed sweep counts only the newly appended line', withSweepEnabled(async (ctx) => {
+  const first = await sweepMod.sweep({ ...ctx.opts });
+  assert.strictEqual(first.status, 'swept');
+  writeTranscript(ctx.transcriptPath, [...LINES, NEW_DECISION]);
+  const dry = await sweepMod.sweep({ ...ctx.opts, dryRun: true });
+  assert.strictEqual(dry.status, 'dry-run');
+  assert.strictEqual(dry.fromLine, 3);
+  assert.strictEqual(dry.toLine, 3);
+  assert.strictEqual(dry.decisions, 1);
+}));
+
+test('dry-run retry of a journaled run counts only decisions up to the journaled end line', withSweepEnabled(async (ctx) => {
+  fs.mkdirSync(ctx.pendingFile, { recursive: true });
+  await assert.rejects(sweepMod.sweep({ ...ctx.opts }));
+  writeTranscript(ctx.transcriptPath, [...LINES, NEW_DECISION]);
+  const dry = await sweepMod.sweep({ ...ctx.opts, dryRun: true });
+  assert.strictEqual(dry.status, 'dry-run');
+  assert.strictEqual(dry.toLine, 2);
+  assert.strictEqual(dry.decisions, 1);
+}));
+
 test('in-flight journal write throws: no chunk is appended to the note', withSweepEnabled(async (ctx) => {
   // A directory at the cursor path makes the journal write (before the append) throw.
   fs.mkdirSync(ctx.cursorFile);
