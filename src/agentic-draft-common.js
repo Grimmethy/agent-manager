@@ -28,6 +28,7 @@ const { validProposalFiles } = require('./proposal-files.js');
 const { listProjects } = require('./chat-projects.js');
 const { assertOwnsPlan } = require('./adhoc-root-check.js');
 const { priorFeedbackBlock } = require('./lib/prior-feedback-block.js');
+const { hasDecomposeContext } = require('./lib/decompose-context.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -1585,7 +1586,7 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
       // re-issue as a decompose directive (mirroring the negation of isLeafTask in
       // local-agentic-write-draft.js) UNLESS this is already a confirmed-atomic leaf
       // (decomposed from a parent or rescoped from a decompose), which must implement.
-      if (!(task.promptContext && (task.promptContext.decomposedFrom || task.rescopedFromDecompose))) {
+      if (!hasDecomposeContext(task)) {
         task.decomposeDirective = true;
       }
       return {

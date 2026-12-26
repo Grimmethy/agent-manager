@@ -357,6 +357,39 @@ test('resolveAgenticDraft(no-changes-needed + empty change + no Already covered 
   });
 });
 
+// Branch-level check for hasDecomposeContext in the no-changes-needed refusal: a confirmed-atomic leaf
+// (decomposed from a parent, or rescoped from a decompose) must not get decomposeDirective re-issued.
+function noChangesDecomposeCase(id, promptContext, extra) {
+  let task;
+  withRealRepo((wt) => {
+    task = { id, source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.', ...promptContext }, ...extra };
+    const out = resolveAgenticDraft(task, {
+      result: { response: "I'm not making code changes here.\n\nRESOLUTION: no-changes-needed\n\ndone" }, worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /^Agentic implement pass resolved no-changes-needed but /);
+  });
+  return task;
+}
+
+test('resolveAgenticDraft(no-changes-needed + promptContext.decomposedFrom): refused, but decomposeDirective is NOT set', () => {
+  const task = noChangesDecomposeCase('tdecomposed', { decomposedFrom: { pieces: [{ scopeLines: ['Files: src/app.js'] }] } });
+  assert.ok(task.retryableDraftBlock);
+  assert.equal(task.decomposeDirective, undefined);
+});
+
+test('resolveAgenticDraft(no-changes-needed + rescopedFromDecompose): refused, but decomposeDirective is NOT set', () => {
+  const task = noChangesDecomposeCase('trescoped', {}, { rescopedFromDecompose: true });
+  assert.ok(task.retryableDraftBlock);
+  assert.equal(task.decomposeDirective, undefined);
+});
+
+test('resolveAgenticDraft(no-changes-needed + no decompose marker): refused and decomposeDirective IS set', () => {
+  const task = noChangesDecomposeCase('tplain', {});
+  assert.ok(task.retryableDraftBlock);
+  assert.equal(task.decomposeDirective, true);
+});
+
 test('resolveAgenticDraft(implemented + empty change): sent back at once with the reason, never on to review', () => {
   withRealRepo((wt) => {
     const task = { id: 'timplempty', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.' } };
