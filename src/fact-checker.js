@@ -670,7 +670,69 @@ const NEW_DECLARATION_RE = /^\+\s*(?:(?:if|elif|while|until)\s+(?:!\s*)?|!\s*)?(
 function extractNewlyDeclaredIdentifiers(text) {
   const out = new Set([...text.matchAll(NEW_DECLARATION_RE)].map((m) => m[1]));
   for (const name of extractDestructuredBindings(text)) out.add(name);
+  for (const line of String(text || '').split('\n')) {
+    for (const name of extractLaterListNames(line)) out.add(name);
+  }
   return out;
+}
+
+// 2026-12-24 (SAW: `+let openSeq=0,CHECKLIST_SYNC_CUTOFF_MS=10000;` was blocked, because NEW_DECLARATION_RE only reads the first name after the keyword):
+// an ALL_CAPS name that an added const/let/var line declares AFTER a top-level comma, followed by a single `=`. Brackets, quotes and comments are
+// skipped, so a name inside a call's arguments, an object or array literal, a string or a comment stays flagged. An unreadable line (unbalanced
+// quotes or brackets, unterminated block comment) adds nothing here, and its names stay flagged.
+const LATER_LIST_HEAD_RE = /^\+\s*(?:export\s+)?(?:const|let|var)\s+/;
+const LATER_LIST_NAME_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)\s*=(?![=>~])/;
+function extractLaterListNames(line) {
+  const out = new Set();
+  const head = LATER_LIST_HEAD_RE.exec(line);
+  if (!head) return out;
+  const segments = splitTopLevelCommas(line.slice(head[0].length));
+  if (!segments) return out;
+  for (const seg of segments.slice(1)) {
+    const m = LATER_LIST_NAME_RE.exec(seg.trim());
+    if (m) out.add(m[1]);
+  }
+  return out;
+}
+
+// Splits the code after the keyword at commas outside (), [], {}. Quoted spans and comments are blanked. A top-level `;` ends the statement.
+// Returns null when the line cannot be read this way (unterminated string or comment, unbalanced brackets).
+function splitTopLevelCommas(code) {
+  const segs = [];
+  let cur = '';
+  let depth = 0;
+  let lastSig = '';
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (ch === '/' && next === '/') break;
+    if (ch === '/' && next === '*') {
+      const end = code.indexOf('*/', i + 2);
+      if (end < 0) return null;
+      cur += ' ';
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      let j = i + 1;
+      while (j < code.length && code[j] !== ch) { if (ch === '`' && code[j] === '$' && code[j + 1] === '{') return null; if (code[j] === '\\') j++; j++; }
+      if (j >= code.length) return null;
+      cur += ' ';
+      lastSig = ch;
+      i = j;
+      continue;
+    }
+    if (ch === '/' && (!lastSig || '(,=:[!&|?{};'.includes(lastSig))) return null;
+    if (ch.trim()) lastSig = ch;
+    if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) { depth--; if (depth < 0) return null; }
+    else if (ch === ';' && depth === 0) { segs.push(cur); return segs; }
+    if (ch === ',' && depth === 0) { segs.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  if (depth !== 0) return null;
+  segs.push(cur);
+  return segs;
 }
 
 // ALL_CAPS names that an added declaration line binds under a NEW name: `const { KEY: A_B } = x`, `import { x as A_B } from`, `import * as A_B from`.
