@@ -448,3 +448,31 @@ test('suggestions live outside the heartbeat json files; a file in the old place
   assert.deepEqual(fs.readdirSync(fresh).filter((f) => f.endsWith('.json')), [], 'a new suggestion adds no *.json beside the heartbeats');
   assert.deepEqual(cs.readSuggestions(fresh).map((s) => s.id), ['adhoc-z-9']);
 }));
+
+// No pipeline dir and no AGENT_MANAGER_CRITICAL_STATE_DIR: set and clear refuse, and nothing is written into the working directory. The guard in
+// critical-slot-guard.js throws under node --test before the refusal runs, so this runs in a child process that drops the test-runner markers.
+test('no pipeline dir and no env: set and clear refuse and write nothing into the working directory', () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-state-cwd-'));
+  try {
+    const script = `
+      const cs = require(${JSON.stringify(path.resolve(__dirname, 'critical-state.js'))});
+      const set = cs.setCritical({ type: 'task', id: 'adhoc-cwd-1', setBy: 'operator-ui' });
+      const cleared = cs.clearCritical(undefined, 'adhoc-cwd-1');
+      process.stdout.write(JSON.stringify({ set, cleared }));
+    `;
+    const env = { ...process.env, AGENT_MANAGER_PROJECTS_PATH: path.join(cwd, 'no-projects.json') };
+    delete env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+    delete env.AGENT_MANAGER_INSTANCES_DIR;
+    delete env.NODE_TEST_CONTEXT;
+    const r = spawnSync(process.execPath, ['-e', script], { cwd, env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.equal(out.set.ok, false);
+    assert.equal(out.set.refused, true);
+    assert.match(out.set.error, /working directory/);
+    assert.equal(out.cleared.ok, false);
+    assert.deepEqual(fs.readdirSync(cwd), [], 'nothing written under the working directory');
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});

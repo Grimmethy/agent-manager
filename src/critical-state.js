@@ -202,6 +202,10 @@ function readSuggestions(pipelineDir) {
 // that is not the owner's is recorded as a suggestion (suggested: true); an owner's request on a full list is refused and names what is listed.
 function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()) {
   assertExplicitSlotDir(pipelineDir);
+  // A write with no explicit slot dir would land in process.cwd()'s instances folder. Refuse it instead.
+  if (!pipelineDir && !String(process.env.AGENT_MANAGER_CRITICAL_STATE_DIR || '').trim()) {
+    return { ok: false, refused: true, error: 'refused: no pipeline dir was given and AGENT_MANAGER_CRITICAL_STATE_DIR is unset, so the write would land in the working directory' };
+  }
   if (!TYPES.includes(type)) return { ok: false, refused: false, error: `critical: type must be task or feature` };
   const clean = String(id || '').trim();
   if (!ID_RE.test(clean)) return { ok: false, refused: false, error: `critical: ${type === 'task' ? 'a task id' : 'a feature slug'} is needed (letters, digits, dots, dashes, underscores)` };
@@ -246,6 +250,10 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
 // Remove the item with this id, or every item when no id is given. -> { ok: true, cleared: the first item removed, or null }.
 function clearCritical(pipelineDir, id, by) {
   assertExplicitSlotDir(pipelineDir);
+  // Same refusal as setCritical: never write the slot file into process.cwd().
+  if (!pipelineDir && !String(process.env.AGENT_MANAGER_CRITICAL_STATE_DIR || '').trim()) {
+    return { ok: false, refused: true, cleared: null, error: 'refused: no pipeline dir was given and AGENT_MANAGER_CRITICAL_STATE_DIR is unset, so the write would land in the working directory' };
+  }
   const list = readCriticalList(pipelineDir);
   const keep = id ? list.filter((item) => item.id !== id) : [];
   const cleared = list.find((item) => !keep.includes(item)) || null;
