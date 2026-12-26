@@ -33,7 +33,23 @@ function extractFilePaths(draft) {
  * @returns {boolean} True if the path is among the search results.
  */
 function isPathFound(path, searchResults) {
-  return searchResults.includes(path);
+  return searchResults.some((found) => samePath(path, found));
+}
+
+/**
+ * Two paths name the same file when they are equal, or when one is a
+ * repo-relative path and the other is a trailing segment of it on a `/`
+ * boundary (e.g. `foo.js` vs `src/foo.js`). `other/foo.js` does not match
+ * `src/bar/foo.js`: the shorter path is not a whole-segment tail of the longer.
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function samePath(a, b) {
+  if (a === b) return true;
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  return longer.endsWith('/' + shorter);
 }
 
 /**

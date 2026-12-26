@@ -169,7 +169,7 @@ function renderConceptCard(concept, deps = conceptsAdhocDefaultDeps()) {
   // plus the count of failure classes that currently have NO deterministic recovery
   // (Part B's ghost-debt register). Lazily hydrated in renderConceptsTab.
   const ghostPanel = cardConfig.ghostTelemetry
-    ? `<div class="ghost-telemetry meta" data-ghost-telemetry-for="${deps.escapeAttr(concept.id)}" style="margin-top:6px">Loading requeue telemetry…</div>`
+    ? `<div class="ghost-telemetry meta" data-ghost-telemetry-for="${deps.escapeAttr(concept.id)}">Loading requeue telemetry…</div>`
     : '';
   // Adhoc Task Lifecycle (2026-09-27, brain-dump bd-1790466365924): same hardcoded-id
   // special-case shape as ghostPanel above, for a real, static flow chart -- plain

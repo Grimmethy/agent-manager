@@ -38,14 +38,17 @@ def aggregate_hub_verdict(per_branch_verdicts):
     """
     passing = VERDICTS[0]  # "merge"
     has_pending = False
+    has_fail = False
     for v in per_branch_verdicts:
         if v is None:
             has_pending = True
         elif v != passing:
-            if has_pending:
-                return "pending"
-            return "fail"
-    return "pending" if has_pending else "pass"
+            has_fail = True
+    if has_pending:
+        return "pending"
+    if has_fail:
+        return "fail"
+    return "pass"
 
 
 def piece_ready_to_merge(branch_dict, own_verdict_passes):

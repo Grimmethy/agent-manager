@@ -83,6 +83,24 @@ test('every failure shape answers unknown and never throws', async (t) => {
   for (const [name, run] of Object.entries(cases)) assert.equal(await run(), 'unknown', name);
 });
 
+test('a token file that does not exist answers unknown and sends no request', async (t) => {
+  const { root, env, readRegistry } = setup(t);
+  const fp = fakePost(ok({ t1: 'merged' }));
+  const missing = { ...env, AGENT_MANAGER_LENDER_TOKEN_FILE: path.join(root, 'no-such-token') };
+  assert.equal(await makeAskNode({ env: missing, post: fp.post, readRegistry })('grimm', 't1'), 'unknown');
+  assert.equal(fp.calls.length, 0);
+});
+
+test('a token file that is empty answers unknown and sends no request', async (t) => {
+  const { root, env, readRegistry } = setup(t);
+  const fp = fakePost(ok({ t1: 'merged' }));
+  const emptyFile = path.join(root, 'empty-token');
+  fs.writeFileSync(emptyFile, '\n');
+  const empty = { ...env, AGENT_MANAGER_LENDER_TOKEN_FILE: emptyFile };
+  assert.equal(await makeAskNode({ env: empty, post: fp.post, readRegistry })('grimm', 't1'), 'unknown');
+  assert.equal(fp.calls.length, 0);
+});
+
 test('no request is sent when the node, address or token is missing', async (t) => {
   const { env, readRegistry } = setup(t);
   const fp = fakePost(ok({ t1: 'merged' }));

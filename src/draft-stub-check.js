@@ -11,6 +11,8 @@
 // The Acceptance block format mirrors parseAcceptanceBlock in src/acceptance-criteria.js (an 'Acceptance:' header line, then bullets).
 // Never throws.
 
+const { ZERO_FAIL_RE } = require('./acceptance-criteria.js');
+
 const STUB_MARKERS = ['placeholder', 'for now', 'in a real implementation', 'TODO'];
 
 const MISSING_ACCEPTANCE_MARKER = 'missing-acceptance-block';
@@ -38,7 +40,7 @@ function findStubMarkers(addedLines) {
   return hits;
 }
 
-const RESULT_FAIL_RE = /\bFAIL\b/i;
+const RESULT_FAIL_RE = /\bFAIL(?:ED|S)?\b/i;
 const RESULT_OTHER_RE = /\b(?:PARTIAL|NOT MET|UNMET)\b/i;
 const NOT_DONE_RE = /\bnot (?:written|added|done)\b/i;
 const EXPECTED_FAIL_RE = /\b(?:before|after|as intended|as expected|mutant)\b/i;
@@ -46,7 +48,8 @@ const EXPECTED_FAIL_RE = /\b(?:before|after|as intended|as expected|mutant)\b/i;
 // Per-bullet rule: report a bullet with a PARTIAL/NOT MET/UNMET token or a not-written/added/done phrase. A FAIL alone is reported unless it is the expected half of a fails-before or mutant check.
 function isAcceptanceFailureBullet(text) {
   if (NOT_DONE_RE.test(text) || RESULT_OTHER_RE.test(text)) return true;
-  return RESULT_FAIL_RE.test(text) && !EXPECTED_FAIL_RE.test(text);
+  const forFail = text.replace(ZERO_FAIL_RE, '');
+  return RESULT_FAIL_RE.test(forFail) && !EXPECTED_FAIL_RE.test(text);
 }
 
 function findAcceptanceFailures(draftText) {

@@ -31,6 +31,10 @@ const { classifyVote } = require('./auto-confirm-review.js');
 const { normalizeTaskTokens, dupSimilarityThreshold, sharedFileTargets } = require('./staleness-audit-dedup.js');
 const { jaccardSimilarity } = require('./text-similarity.js');
 const { siblingsShareFeatureOrChain } = require('./staleness-feature-preamble.js');
+const { performance } = require('perf_hooks');
+const { createRealGitRunner } = require('./git-runner.js');
+const { gitTimeoutMs } = require('./lib/git-timeout.js');
+const { tickCacheKey } = require('./stacked-grounding.js');
 
 const SCAN_DIRS = ['blocked', 'needs-clarification', 'coordinating'];
 const CORPUS_DIRS = ['pending', 'drafting', 'blocked', 'needs-clarification', 'coordinating', 'adhoc', 'approved', 'review'];
@@ -449,8 +453,12 @@ function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary }) {
   return out.filter((c) => c.duplicateOf || (c.reasons || []).some((r) => r !== 'duplicate-of'));
 }
 
-async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now = Date.now(), knownRepoRoots }) {
-  const summary = { scanned: 0, flagged: 0, highConfidence: 0, voted: 0, confirmed: 0, dropped: 0, skipped: 0, errors: 0, sameHubSuppressed: 0, siblingFeatureGuard: 0, wouldFlag: [] };
+// Time budget for one sweep (budgetMs, from the caller; omitted = no budget). clock is injectable for tests and defaults to a monotonic
+// source (performance.now). gitRunner is injectable for tests; the default is the real adapter for repoRoot.
+async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now = Date.now(), knownRepoRoots, budgetMs, clock = () => performance.now(), gitRunner }) {
+  const summary = { scanned: 0, flagged: 0, highConfidence: 0, voted: 0, confirmed: 0, dropped: 0, skipped: 0, errors: 0, sameHubSuppressed: 0, siblingFeatureGuard: 0, deferred: 0, wouldFlag: [] };
+  const startMs = clock();
+  const budgetExceeded = () => Number.isFinite(budgetMs) && clock() - startMs >= budgetMs;
   if (process.env.AGENT_MANAGER_ADHOC_STALENESS_FLAG === 'false') return summary;
 
   // Scoped to adhoc / brain-dump / manual tasks -- the "dead adhoc task" question. Other
@@ -466,10 +474,43 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
     ...recentDoneTasks(pipelineDir, RECENT_DONE_LIMIT),
   ];
 
+  // One tick cache per sweep. Before classification, fetch each distinct stacked branch ONCE (one batched fetch for the repo) and mark it in the cache,
+  // so resolveGroundingRef does not fetch the same branch again. A repo with no stacked branches makes no call. A branch whose fetch fails (or a
+  // fetch when the budget is already spent) defers its records: they are left out of this tick and counted in summary.deferred.
+  const tickCache = { fetched: new Set() };
+  const deferredIds = new Set();
+  const stackedOf = (task) => (task && task.stacked && task.stacked.branch) || null;
+  const wanted = [...new Set(scanned.map(({ task }) => stackedOf(task)).filter(Boolean))];
+  if (wanted.length) {
+    const deferBranch = (b) => { for (const { task } of scanned) if (stackedOf(task) === b) deferredIds.add(task.id); };
+    if (budgetExceeded()) {
+      wanted.forEach(deferBranch);
+    } else {
+      const runner = gitRunner || createRealGitRunner(repoRoot);
+      const timeoutMs = Number.isFinite(budgetMs) ? budgetMs - (clock() - startMs) : gitTimeoutMs();
+      let results;
+      try {
+        results = runner.fetchBranches(repoRoot, wanted, timeoutMs);
+      } catch (e) {
+        console.error(`[adhoc-staleness-flag] prefetch failed for ${repoRoot}: ${e && e.message}`);
+        results = new Map();
+      }
+      for (const b of wanted) {
+        tickCache.fetched.add(tickCacheKey(repoRoot, b));
+        if (!results || results.get(b) !== true) {
+          console.error(`[adhoc-staleness-flag] fetch of ${b} failed or timed out; deferring its records this tick`);
+          deferBranch(b);
+        }
+      }
+    }
+  }
+  summary.deferred += deferredIds.size;
+  const live = scanned.filter(({ task }) => !deferredIds.has(task.id));
+
   const rawCandidates = findStalenessCandidates(
-    scanned.map((s) => s.task), {}, now, { repoRoot, corpusTasks: corpus, knownRepoRoots },
+    live.map((s) => s.task), {}, now, { repoRoot, corpusTasks: corpus, knownRepoRoots, tickCache },
   );
-  const candidates = applySameHubGuard({ scanned, corpus, candidates: rawCandidates, dryRun, summary });
+  const candidates = applySameHubGuard({ scanned: live, corpus, candidates: rawCandidates, dryRun, summary });
   // Attach the full matched record so classifyStaleTask can gate duplicate-of retire on shared file targets.
   for (const c of candidates) {
     if (c.duplicateOf && !c.duplicateOf.record) {
@@ -480,7 +521,10 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
   for (const c of candidates) { if (hasOtherLivePieces(c.task, corpus)) c.featureGuarded = true; }
   const byId = new Map(scanned.map((s) => [s.task.id, s]));
 
-  for (const candidate of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    // Budget check between records: once spent, stop. Remaining records get no flag and are counted in summary.deferred.
+    if (budgetExceeded()) { summary.deferred += candidates.length - i; break; }
     const entry = byId.get(candidate.task.id);
     if (!entry) continue;
     const { task, filePath } = entry;

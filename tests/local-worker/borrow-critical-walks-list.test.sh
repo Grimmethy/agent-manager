@@ -20,7 +20,14 @@ printf 'marker\n' > "$FAKE/stdin-marker"
 cat > "$FAKE/root/src/critical-state.js" <<'EOF'
 const fs = require("fs");
 function readCriticalList() { return JSON.parse(fs.readFileSync(process.env.FAKE_CRIT, "utf8")); }
-module.exports = { readCriticalList, readCritical: () => readCriticalList()[0] || null };
+// FAKE_STATES: {"<slot id>": "workable" | "not-workable" | "unreadable" | "throw"}; a slot it does not name is workable
+function criticalTaskIsWorkable(pipelineDir, slot) {
+  const states = JSON.parse(process.env.FAKE_STATES || "{}");
+  const reason = states[slot.id] || "workable";
+  if (reason === "throw") throw new Error("read failed");
+  return { workable: reason === "workable", reason };
+}
+module.exports = { readCriticalList, criticalTaskIsWorkable, readCritical: () => readCriticalList()[0] || null };
 EOF
 
 cat > "$FAKE/root/src/pool-projects.js" <<'EOF'
@@ -77,7 +84,7 @@ run_fn() {
   (
     LOG_FILE="$FAKE/worker.log"; INSTANCE_ID=w1; PIPELINE_DIR="$FAKE/home/pipeline"; INSTANCES_DIR="$FAKE/instances"
     SCRIPT_DIR="$FAKE/root/scripts"; PACKAGE_SRC_DIR="$FAKE/root/src"
-    CRITICAL_BORROW_TICKS=0; CRITICAL_BORROW_LAST_AT=0; AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS=0
+    CRITICAL_BORROW_TICKS=0
     did_work=false; TICK_HAD_INFRA_FAILURE=false
     source <(sed -n '/^borrow_critical_from_project() {/,/^}/p' "$FUNC_SRC")
     borrow_critical_from_project < "$FAKE/stdin-marker"
@@ -132,9 +139,41 @@ test_stdin_devnull() {
   expect "D: returns 0" 0 "$(ret_of "$out")"
 }
 
+# E: a project is visited only when one of its critical tasks can be started
+test_only_workable() {
+  echo "== E: blocked elsewhere -> no visit; one workable slot is enough =="
+  reset; set_crit x y; set_exit x 10; set_exit y 10; : > "$FAKE/worker.log"
+  local out; out="$(FAKE_STATES='{"T-x":"not-workable"}' run_fn)"
+  expect "E: x is not visited" 0 "$(count x)"
+  expect "E: y is visited" 1 "$(count y)"
+  expect "E: a blocked task is not logged as a fault" 0 "$(grep -c unreadable "$FAKE/worker.log" || true)"
+  reset; set_crit x; set_exit x 10
+  out="$(FAKE_STATES='{"T-x":"not-workable"}' run_fn)"
+  expect "E: returns 1 so the home tick runs" 1 "$(ret_of "$out")"
+  reset; set_exit x 10
+  printf '[{"type":"task","id":"T-x","project":"%s"},{"type":"task","id":"T-x2","project":"%s"}]\n' "$FAKE/repos/x" "$FAKE/repos/x" > "$FAKE_CRIT"
+  out="$(FAKE_STATES='{"T-x":"not-workable"}' run_fn)"
+  expect "E: the second slot of the same project is workable -> one visit" 1 "$(count x)"
+}
+
+# F: a record that cannot be read: one log line naming the project, no visit, home tick runs
+test_unreadable() {
+  echo "== F: unreadable -> one log line, no visit =="
+  local s out
+  for s in unreadable throw; do
+    reset; set_crit x x; set_exit x 10; : > "$FAKE/worker.log"
+    out="$(FAKE_STATES="{\"T-x\":\"$s\"}" run_fn)"
+    expect "F: $s: x is not visited" 0 "$(count x)"
+    expect "F: $s: returns 1" 1 "$(ret_of "$out")"
+    expect "F: $s: exactly one line names the project" 1 "$(grep -c "not visiting $FAKE/repos/x/pipeline.*T-x is unreadable" "$FAKE/worker.log" || true)"
+  done
+}
+
 test_dedupe
 test_empty_env_continues
 test_rc11_not_work
 test_stdin_devnull
+test_only_workable
+test_unreadable
 echo "PASS: $PASS  FAIL: $FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -26,6 +26,13 @@ function defaultStateFile() {
   return path.join(os.homedir(), '.local', 'state', 'agent-manager', 'wok-wake.json');
 }
 
+// Wake MAC from the AGENT_MANAGER_WAKE_MAC setting, read at call time. Trimmed; undefined when unset, empty, or whitespace-only.
+function readWakeMac() {
+  const raw = process.env.AGENT_MANAGER_WAKE_MAC;
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return trimmed === '' ? undefined : trimmed;
+}
+
 // Six bytes of 0xFF, then the 6-byte MAC repeated 16 times: 102 bytes in all.
 function buildMagicPacket(mac) {
   const hex = String(mac || '').replace(/[^0-9a-fA-F]/g, '');
@@ -167,4 +174,4 @@ function makeWokRecover(deps = {}) {
   };
 }
 
-module.exports = { makeWokRecover, buildMagicPacket, readState, defaultStateFile, WOK_MAC, MAX_PACKETS, NOTIFY_TITLE };
+module.exports = { makeWokRecover, buildMagicPacket, readState, defaultStateFile, readWakeMac, WOK_MAC, MAX_PACKETS, NOTIFY_TITLE };
