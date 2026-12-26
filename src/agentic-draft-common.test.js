@@ -2332,3 +2332,20 @@ test('resolveAgenticDraft: a non-compliant final turn with text and a partial di
     assert.equal(capped.turnBudgetExhaustedBefore, true);
   });
 });
+
+test('resolveDraftBase: a task on its own branch starts from that branch although local master is ahead of it; a master task still uses the synced local master', () => {
+  const { resolveDraftBase } = require('./agentic-draft-common.js');
+  const { execFileSync } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-base-'));
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  try {
+    git('init', '-q', '-b', 'master');
+    git('commit', '-q', '--allow-empty', '-m', 'one');
+    git('update-ref', 'refs/remotes/origin/master', 'HEAD');
+    git('update-ref', 'refs/remotes/origin/agent/x', 'HEAD');
+    assert.strictEqual(resolveDraftBase('master', dir), 'origin/master');
+    git('commit', '-q', '--allow-empty', '-m', 'two');
+    assert.strictEqual(resolveDraftBase('master', dir), 'master');
+    assert.strictEqual(resolveDraftBase('agent/x', dir), 'origin/agent/x');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
