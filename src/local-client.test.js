@@ -376,6 +376,20 @@ test('postGenerate: the throughput-derived timeoutMs is also the whole-call dead
   ]);
 });
 
+test('postGenerate: a positive timeoutMs is sent as the whole-call deadlineMs, and a non-positive one is not', async () => {
+  const { postGenerate } = require('./local-client.js');
+  const seen = [];
+  const post = async (url, body, timeoutMs, headers, opts) => { seen.push(opts); return {}; };
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 45000, headers: {}, post });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 0, headers: {}, post });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: -1, headers: {}, post });
+  assert.deepEqual(seen, [
+    { deadlineMs: 45000 },
+    undefined,
+    undefined,
+  ]);
+});
+
 test('postGenerate over real postJson: a server that accepts and stays silent is ended by the deadline, with a tagged error', async () => {
   const http = require('node:http');
   const { postGenerate } = require('./local-client.js');
