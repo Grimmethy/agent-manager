@@ -300,6 +300,16 @@ function paintCriticalLines(lines, numbers) {
   else container.textContent = lines.join('\n');
 }
 
+// Opening the tab goes through renderMain(), which passes isPoll = true like the poll does, so what loads "when the tab opens" asks here: true for an action's redraw and
+// for the first render since the tab was opened (renderMain() calls workersTabLeft() whenever another tab is drawn).
+let workersOpenLoaded = false;
+function workersOpening(isPoll) {
+  const opening = !isPoll || !workersOpenLoaded;
+  workersOpenLoaded = true;
+  return opening;
+}
+function workersTabLeft() { workersOpenLoaded = false; }
+
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
   // FF-28: critical-lines banner -- top of the Workers tab. The fetch happens here; the DOM write is deferred to criticalPaint(), which runs after the view markup is built (the container does not exist yet at this point).
@@ -342,12 +352,13 @@ async function renderWorkers(isPoll) {
   // route's own docstring) so it keeps the existing terminal-state recent-tasks view.
   const expandedIsWorker = !!(expandedWorkerId && expandedWorkerId.startsWith('worker'));
   // Owner-holds strip (owner-holds-strip.js): fetched only on a non-poll render; the 5s poll reuses the last result.
-  if (!isPoll) await refreshOwnerHoldsStrip();
+  const opening = workersOpening(isPoll);
+  if (opening) await refreshOwnerHoldsStrip();
   // Unlaunched-workers card (unlaunched-workers-panel.js): fetched once per non-poll render (the tab opening), never on the poll; not awaited.
-  if (!isPoll && typeof refreshUnlaunchedCard === 'function') refreshUnlaunchedCard();
-  if (!isPoll && typeof refreshDeveloperCasesLine === 'function') refreshDeveloperCasesLine();   // developer solve rate (lane-idle-panel.js): same rule
+  if (opening && typeof refreshUnlaunchedCard === 'function') refreshUnlaunchedCard();
+  if (opening && typeof refreshDeveloperCasesLine === 'function') refreshDeveloperCasesLine();   // developer solve rate (lane-idle-panel.js): same rule
   // Stranded sources banner (stranded-sources-banner.js): started on a non-poll render, NOT awaited (the route can take tens of seconds); it fills its slot when it answers.
-  if (!isPoll && typeof refreshStrandedSources === 'function') refreshStrandedSources();
+  if (opening && typeof refreshStrandedSources === 'function') refreshStrandedSources();
   const ownerHoldsStrip = getOwnerHoldsStripHtml();
   const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard, cloudDial, undeliverableCard] = await Promise.all([
     fetchJson('/api/instances'),
