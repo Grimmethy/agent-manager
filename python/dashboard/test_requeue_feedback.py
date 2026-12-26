@@ -343,5 +343,23 @@ class RequeueFeedbackTest(unittest.TestCase):
         self.assertNotIn("priorCorrections", pending)
 
 
+def _build_whole_requeue_test(self):
+        """A requeue of a task whose promptContext.rawText carries a build-whole directive keeps that line in the fresh record's rawText."""
+        task_id = "adhoc-requeue-build-whole-keeps-rawtext"
+        directive = "BUILD IT WHOLE, do not split the work into pieces."
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "promptContext": {"rawText": f"Add the thing.\n{directive}\nFiles: src/a.js"},
+            "history": [{"stage": "created", "at": "1"}],
+        })
+        resp = self._requeue("blocked", task_id)
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        raw = self._read_pending(task_id)["promptContext"]["rawText"]
+        self.assertIn(directive, raw.splitlines())
+
+
+RequeueFeedbackTest.test_requeue_keeps_build_whole_directive_in_raw_text = _build_whole_requeue_test
+
+
 if __name__ == "__main__":
     unittest.main()
