@@ -17,7 +17,18 @@ const CORE_PIPELINE_PATHS = ['src/pipeline', 'src/dashboard'];
 
 // Handles a merge notice event. Checks the live checkout state and takes
 // action accordingly.
+// Wraps applyMergeNotice so any throw from the checkout path (including the
+// unimplemented stubs) surfaces as action 'error' instead of a success.
 async function handleMergeNotice(event, env = process.env) {
+  try {
+    return await applyMergeNotice(event, env);
+  } catch (err) {
+    logWarning(`Live checkout unavailable: ${err.message}`);
+    return { action: 'error', reason: 'live checkout unavailable', reasonDetail: err.message };
+  }
+}
+
+async function applyMergeNotice(event, env = process.env) {
   const { repo, newHead, changedPaths, restartNeeded } = event.payload;
 
   // Check if the live checkout is clean and not diverged.
@@ -48,13 +59,12 @@ async function handleMergeNotice(event, env = process.env) {
 // diverged from the target head. Returns { clean: boolean, notDiverged: boolean,
 // reason?: string }.
 async function checkCheckoutState(checkoutDir, targetHead, env) {
-  // TODO: implement git status and git log to check cleanliness and divergence.
-  return { clean: true, notDiverged: true };
+  throw new Error('make-live: checkCheckoutState not implemented; no live checkout was checked');
 }
 
 // Fast-forwards the live checkout to the new head.
 async function fastForwardCheckout(checkoutDir, newHead, env) {
-  // TODO: implement git fetch and git reset --hard.
+  throw new Error('make-live: fastForwardCheckout not implemented; live checkout was not updated');
 }
 
 // Identifies which plugins need restarting based on the changed paths.
@@ -75,8 +85,7 @@ function identifyPluginsToRestart(changedPaths) {
 // Notifies affected plugins to restart. In a real implementation this would
 // send signals to the plugin servers.
 async function notifyPluginRestarts(plugins, env) {
-  // TODO: implement plugin restart signaling.
-  logInfo(`Notifying plugins to restart: ${plugins.join(', ')}`);
+  throw new Error('make-live: notifyPluginRestarts not implemented; no restart signal was sent');
 }
 
 // Logger helpers.
