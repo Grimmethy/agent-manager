@@ -144,7 +144,7 @@ test('prepareAdhocWorktree names the moved files when the fetch still fails', (t
   const origWarn = console.warn; console.warn = quiet; t.after(() => { console.warn = origWarn; });
   const prep = prepareAdhocWorktree(fx.clone, 'master', path.join(fx.root, 'wt'), 'throwaway/gef-test');
   assert.equal(prep.ok, false);
-  assert.match(prep.reason, /could not fetch origin\/master/);
-  assert.match(prep.reason, /bad object refs\/heads\/loc|did not send all necessary objects/, 'the git error naming the broken ref is kept');
-  assert.ok(prep.reason.includes(`moved 1 empty git file(s) aside`) && prep.reason.includes(path.join('objects', sha.slice(0, 2), sha.slice(2))), prep.reason);
+  assert.match(prep.message, /could not fetch origin\/master/);
+  assert.match(prep.message, /bad object refs\/heads\/loc|did not send all necessary objects/, 'the git error naming the broken ref is kept');
+  assert.ok(prep.message.includes(`moved 1 empty git file(s) aside`) && prep.message.includes(path.join('objects', sha.slice(0, 2), sha.slice(2))), prep.message);
 });

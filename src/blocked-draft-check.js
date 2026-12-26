@@ -49,7 +49,7 @@ function checkBlockedDraft({ repoRoot, mainBranch, draftDiff, worktreeDir, branc
   const out = { applies: false, ran: [], newFailures: [], alsoFailOnBase: [], unfinished: [] };
   try {
     const prep = prepareAdhocWorktree(repoRoot, mainBranch, worktreeDir, branchName, []);
-    if (prep && prep.ok === false) throw new Error(prep.reason || 'worktree setup failed');
+    if (prep && prep.ok === false) throw new Error(prep.message || prep.reason || 'worktree setup failed');
 
     const applied = applyPartialDiff(worktreeDir, draftDiff);
     if (!applied.applied) return out;

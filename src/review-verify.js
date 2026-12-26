@@ -752,7 +752,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
   try {
     const prep = d.prepare(repoRoot, mainBranch, worktreeDir, branchName);
     prepared = true;
-    if (!prep || !prep.ok) return inconclusive(`could not create a scratch worktree: ${(prep && prep.reason) || 'unknown'}`);
+    if (!prep || !prep.ok) return inconclusive(`could not create a scratch worktree: ${(prep && (prep.message || prep.reason)) || 'unknown'}`);
     d.relink(repoRoot, worktreeDir);
     // HUB1124 2/5: dry-run the patch before any apply or test. An empty or non-applying diff returns here with a kind verdict, and no test is run.
     const pre = require('./lib/verification-patch-precheck.js').precheckPatch({ diff: rawDiff, worktree: worktreeDir, deps: d.precheck || {} });

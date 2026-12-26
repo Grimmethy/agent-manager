@@ -599,17 +599,28 @@ function resolveDraftBase(mainBranch, repoRoot) {
 
 // `anchorPaths` (optional 5th argument) overrides the config key; undefined reads the config key.
 function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName, anchorPaths) {
-  try {
-    runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot);
-  } catch (e) {
-    // A crash can leave 0-byte refs / loose objects that make every fetch fail ("bad object", "object file ... is empty"). Move them aside once and fetch again
-    // (src/lib/git-empty-files.js); the reason names what was moved, so an inconclusive review says which files broke it.
-    const heal = healAfterGitError(resolvedRepoRoot, e);
-    let err = e;
-    if (heal.moved.length) {
-      try { runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot); err = null; } catch (e2) { err = e2; }
+  // Fetch at most twice (one retry, no sleep). A crash can leave 0-byte refs / loose objects that make every fetch fail; the heal after the first failure moves them aside
+  // (src/lib/git-empty-files.js) so the retry can succeed. The message names what was moved, so an inconclusive review says which files broke it.
+  let fetchAttempts = 0;
+  let fetchErr = null;
+  let heal = { moved: [] };
+  for (fetchAttempts = 1; fetchAttempts <= 2; fetchAttempts++) {
+    try {
+      runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot);
+      fetchErr = null;
+      break;
+    } catch (e) {
+      fetchErr = e;
+      if (fetchAttempts === 1) heal = healAfterGitError(resolvedRepoRoot, e);
     }
-    if (err) return { ok: false, reason: `could not fetch origin/${mainBranch} before starting adhoc worktree: ${err.message}${heal.moved.length ? ` (after it ${describeHeal(heal)})` : ''}` };
+  }
+  if (fetchErr) {
+    return {
+      ok: false,
+      fetchAttempts: 2,
+      reason: 'fetch_failed',
+      message: `could not fetch origin/${mainBranch} before starting adhoc worktree: ${fetchErr.message}${heal.moved.length ? ` (after it ${describeHeal(heal)})` : ''}`,
+    };
   }
 
   try { runGit(['worktree', 'remove', '--force', worktreeDir], resolvedRepoRoot); } catch (e) { console.warn('createAdhocWorktree: pre-cleanup worktree remove failed', worktreeDir, e.message); }
@@ -636,14 +647,18 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   try {
     runGit(['worktree', 'add', worktreeDir, '-b', branchName, draftBase], resolvedRepoRoot);
   } catch (e) {
-    return { ok: false, reason: `could not create adhoc scratch worktree: ${e.message}` };
+    const msg = `could not create adhoc scratch worktree: ${e.message}`;
+    return { ok: false, fetchAttempts: 1, reason: msg, message: msg };
   }
   // Anchor check: the fresh worktree must contain the plan's anchor files, or it is the wrong repo. Runs before any dependency copy. The worktree is
   // left in place for inspection. nonRetryable: the claim path blocks without counting a retry.
   const resolvedAnchors = anchorPaths !== undefined ? anchorPaths : configuredAdhocAnchorPaths();
   if (Array.isArray(resolvedAnchors) && resolvedAnchors.length) {
     const owns = assertOwnsPlan({ worktreeDir, anchorPaths: resolvedAnchors });
-    if (!owns.ok) return { ok: false, reason: `anchor check failed: worktree does not own plan paths: ${owns.missing.join(', ')}`, nonRetryable: true };
+    if (!owns.ok) {
+      const msg = `anchor check failed: worktree does not own plan paths: ${owns.missing.join(', ')}`;
+      return { ok: false, fetchAttempts: 1, reason: msg, message: msg, nonRetryable: true };
+    }
   }
   // A private copy of the repo's installed node_modules, so a JS/TS draft can really run tsc / build / tests (see lib/draft-sandbox.js). Never
   // fails the worktree: without it the draft simply has no toolchain, exactly as before.
@@ -655,7 +670,7 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   // in #420 and made every successful PF draft read as "draft call failed" (58 wasted drafts, 4 tasks sent to needs-clarification, 2026-09-20).
   if (nodeModules.copied) console.error(`[draft-sandbox] copied node_modules into ${path.basename(worktreeDir)} (${nodeModules.sizeMb ?? '?'} MB, ${nodeModules.ms} ms)`);
   else if (nodeModules.reason && !/no package\.json/.test(nodeModules.reason)) console.error(`[draft-sandbox] no node_modules in the draft sandbox: ${nodeModules.reason}`);
-  return { ok: true, nodeModules };
+  return { ok: true, fetchAttempts, reason: null, message: '', nodeModules };
 }
 
 // Applies the partial diff an earlier pass landed (task.priorPartialDiff) to the FRESH worktree as uncommitted changes, so a continuation
@@ -705,6 +720,8 @@ function applyPartialDiff(worktreeDir, diff, options = {}) {
 }
 
 function cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName) {
+  // Nothing to clean when the scratch directory is already gone: return silently instead of logging a stack trace for an expected state.
+  if (!fs.existsSync(worktreeDir)) return;
   try { runGit(['worktree', 'remove', '--force', worktreeDir], resolvedRepoRoot); } catch (e) { console.error('[draft-cleanup] git worktree remove', worktreeDir, e.message, e.stack); }
   try { runGit(['branch', '-D', branchName], resolvedRepoRoot); } catch (e) { console.error('[draft-cleanup] git branch -D', branchName, e.message, e.stack); }
 }
@@ -732,7 +749,7 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
   const { worktreeDir, branchName } = agenticWorktreePaths(task.id, projectLabel);
 
   const prep = prepareAdhocWorktree(resolvedRepoRoot, groundingBranch, worktreeDir, branchName);
-  if (!prep.ok) return { succeeded: false, reason: prep.reason };
+  if (!prep.ok) return { succeeded: false, reason: prep.message || prep.reason };
 
   try {
     // The commit the draft starts from, for task.firstBuild (first-build.js).
