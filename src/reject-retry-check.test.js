@@ -1983,3 +1983,80 @@ test('selectFeedbackBranch/buildFeedbackString: a retryable block with premature
   assert.equal(selectFeedbackBranch({ task: { infraErrorNote: 'x' }, retryableDraftBlock: true }), 'infra-error', 'without the note the infra-error branch is unchanged');
   assert.equal(selectFeedbackBranch({ task: { prematureStopNote: note }, retryableDraftBlock: false }), 'default', 'only for retryable draft blocks');
 });
+
+// Step 1 of 3 (fulfillment exhaustion escalates exactly once).
+test('a legacy exhausted-stamped fulfillment task at the attempt limit escalates, not skipped', () => {
+  clearRegistry();
+  registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
+  const d = setupAdhocDirs();
+  const task = { id: 'obs-legacy', source: 'fixture_observability_fix', blockedStage: 'review',
+    blockedReason: "The draft's find string does not match the actual source code.",
+    localRejectCount: 2, history: [{ stage: 'exhausted', at: 'x' }] };
+  fs.writeFileSync(path.join(d.blockedDir, 'obs-legacy.json'), JSON.stringify(task));
+  const summary = rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+  assert.equal(summary.exhausted, 1);
+  assert.ok(fs.existsSync(path.join(d.needsClarificationDir, 'obs-legacy.json')), 'escalated, not skipped');
+  clearRegistry();
+});
+
+test('a fulfillment task escalates once, and a second pass leaves it in needs-clarification with no further move', () => {
+  clearRegistry();
+  registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
+  const d = setupAdhocDirs();
+  const task = { id: 'obs-once', source: 'fixture_observability_fix', blockedStage: 'review',
+    blockedReason: 'The draft is a refusal, no diff.', localRejectCount: 2, history: [] };
+  fs.writeFileSync(path.join(d.blockedDir, 'obs-once.json'), JSON.stringify(task));
+  rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+  const p = path.join(d.needsClarificationDir, 'obs-once.json');
+  assert.ok(fs.existsSync(p));
+  const second = rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+  assert.equal(second.exhausted, 0, 'not re-processed from needs-clarification');
+  assert.ok(fs.existsSync(p));
+  assert.ok(!fs.existsSync(path.join(d.blockedDir, 'obs-once.json')));
+  clearRegistry();
+});
+
+test('a fulfillment task with retry budget remaining stays in retry, not escalated', () => {
+  clearRegistry();
+  registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
+  const d = setupAdhocDirs();
+  const task = { id: 'obs-budget', source: 'fixture_observability_fix', blockedStage: 'review',
+    blockedReason: 'r', localRejectCount: 1, history: [] };
+  fs.writeFileSync(path.join(d.blockedDir, 'obs-budget.json'), JSON.stringify(task));
+  const summary = rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+  assert.equal(summary.exhausted, 0);
+  assert.ok(!fs.existsSync(path.join(d.needsClarificationDir, 'obs-budget.json')));
+  clearRegistry();
+});
+
+test('the fulfillment escalation decision does not depend on promptContext.fetchedFiles', () => {
+  for (const fetched of [undefined, [{ path: 'src/a.js', content: 'x' }]]) {
+    clearRegistry();
+    registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
+    const d = setupAdhocDirs();
+    const task = { id: 'obs-ff', source: 'fixture_observability_fix', blockedStage: 'review',
+      blockedReason: 'r', localRejectCount: 2, history: [],
+      promptContext: fetched === undefined ? {} : { fetchedFiles: fetched } };
+    fs.writeFileSync(path.join(d.blockedDir, 'obs-ff.json'), JSON.stringify(task));
+    rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+    assert.ok(fs.existsSync(path.join(d.needsClarificationDir, 'obs-ff.json')), 'escalated with fetchedFiles=' + (fetched ? 'present' : 'absent'));
+    clearRegistry();
+  }
+});
+
+test('a skipped fulfillment escalation (already escalated) appends a history entry naming the task id and reason', () => {
+  clearRegistry();
+  registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
+  const d = setupAdhocDirs();
+  const task = { id: 'obs-skip-hist', source: 'fixture_observability_fix', blockedStage: 'review', blockedReason: 'r',
+    localRejectCount: 2, history: [{ stage: 'needs-clarification', at: 'x' }] };
+  fs.writeFileSync(path.join(d.blockedDir, 'obs-skip-hist.json'), JSON.stringify(task));
+  rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+  rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+  const out = JSON.parse(fs.readFileSync(path.join(d.blockedDir, 'obs-skip-hist.json'), 'utf8'));
+  const skips = out.history.filter((h) => h.stage === 'skipped');
+  assert.equal(skips.length, 1, 'one entry, deduped across ticks');
+  assert.match(JSON.stringify(skips[0]), /obs-skip-hist/);
+  assert.match(JSON.stringify(skips[0]), /already escalated/);
+  clearRegistry();
+});
