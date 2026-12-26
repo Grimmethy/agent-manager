@@ -103,6 +103,12 @@ test('a section right after the criteria, with no blank line, and a plan with CR
   }
 });
 
+test('a name found as a whole word later in the request is known, and bare numeric literals are never names', () => {
+  const r = tagInventedIdentifiers(['`realFn` returns 1', 'returns `3.5` or `-3` or `-0.25`'], { requestText: 'realFnX then realFn', isInRepo: () => false });
+  assert.equal(r.invented.length, 0, JSON.stringify(r.invented));
+  assert.equal(r.criteria[0], '`realFn` returns 1');
+});
+
 // Runs the real draft step on a repo with a package.json and no node_modules, where criteria that need a JS toolchain are dropped.
 function draftStep(planLines, { git = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'invented-draft-'));
