@@ -79,25 +79,34 @@ release_current_claim() {
   [[ -n "$CURRENT_CLAIM" ]] && rm -rf "${CLAIM_DIR}/${CURRENT_CLAIM}.d"
   CURRENT_CLAIM=""
 }
+# install_review_claim <claim dir> -> 0 when this daemon now holds it. The claim is built aside with its owner file and renamed into place: rename fails on a claim that
+# exists, so one daemon wins, and a claim is never seen without its owner (same layout and rule as src/record-claim.js).
+install_review_claim() {
+  local d="$1" stage
+  stage="${CLAIM_DIR}/.${d##*/}.stage-${BASHPID}-${RANDOM}"
+  mkdir "$stage" 2>/dev/null || return 1
+  printf '%s %s\n' "$$" "$INSTANCE_ID" > "${stage}/owner"
+  mv -T "$stage" "$d" 2>/dev/null && return 0
+  rm -rf "$stage"
+  return 1
+}
 claim_review_item() {
-  local name="$1" d="${CLAIM_DIR}/${1}.d" owner_pid age
+  local name="$1" d="${CLAIM_DIR}/${1}.d" owner owner_pid age tomb
   mkdir -p "$CLAIM_DIR" 2>/dev/null
-  if mkdir "$d" 2>/dev/null; then
-    printf '%s %s\n' "$$" "$INSTANCE_ID" > "${d}/owner"
-    CURRENT_CLAIM="$name"
-    return 0
+  if install_review_claim "$d"; then CURRENT_CLAIM="$name"; return 0; fi
+  owner="$(cat "${d}/owner" 2>/dev/null)"; owner_pid="${owner%% *}"
+  age=$(( $(date +%s) - $(stat -c %Y "$d" 2>/dev/null || date +%s) ))
+  if (( age < 10800 )); then
+    [[ -n "$owner_pid" ]] || return 1                 # just released, or being taken over: another daemon is acting on it
+    kill -0 "$owner_pid" 2>/dev/null && return 1      # another live daemon is reviewing it
   fi
-  owner_pid="$(awk '{print $1}' "${d}/owner" 2>/dev/null)"
-  age=$(( $(date +%s) - $(stat -c %Y "$d" 2>/dev/null || echo 0) ))
-  if [[ -n "$owner_pid" ]] && kill -0 "$owner_pid" 2>/dev/null && (( age < 10800 )); then
-    return 1   # another live daemon is reviewing it
-  fi
-  rm -rf "$d"
-  if mkdir "$d" 2>/dev/null; then
-    printf '%s %s\n' "$$" "$INSTANCE_ID" > "${d}/owner"
-    CURRENT_CLAIM="$name"
-    return 0
-  fi
+  # Stale. One daemon at a time takes it over: the marker is created exclusively, then the owner is read again, so a claim somebody else has just made is left alone.
+  mkdir "${d}/.takeover" 2>/dev/null || (( age >= 10800 )) || return 1
+  if [[ "$(cat "${d}/owner" 2>/dev/null)" != "$owner" ]]; then rmdir "${d}/.takeover" 2>/dev/null; return 1; fi
+  tomb="${CLAIM_DIR}/.${name}.d.tomb-${BASHPID}-${RANDOM}"
+  mv -T "$d" "$tomb" 2>/dev/null || return 1
+  rm -rf "$tomb"
+  if install_review_claim "$d"; then CURRENT_CLAIM="$name"; return 0; fi
   return 1
 }
 trap release_current_claim EXIT
