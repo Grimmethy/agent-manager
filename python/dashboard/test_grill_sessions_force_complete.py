@@ -1,9 +1,12 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import grill_sessions
+sys.path.insert(0, str(Path(__file__).parent))
+
+import grill_sessions  # noqa: E402
 
 CONTINUE_REPLY = {"response": "STATUS: CONTINUE\nQUESTION: QSENTINEL what is the failure mode?"}
 
