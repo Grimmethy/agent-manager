@@ -157,6 +157,11 @@ class EndToEndTest(unittest.TestCase):
         res = self.client.post("/api/critical/clear")
         self.assertEqual(res.status_code, 400)
 
+        self.client.post("/api/critical", json={"type": "feature", "id": "feature-a", "by": "operator-ui"})
+        res = self.client.post("/api/critical/clear", json={})
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.client.get("/api/critical").get_json()["critical"]["id"], "feature-a")
+
 
 if __name__ == "__main__":
     unittest.main()
