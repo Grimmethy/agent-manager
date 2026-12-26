@@ -54,3 +54,46 @@ test('lenient reader still returns [] for malformed JSON', () => {
     assert.deepEqual(readProjectRegistry(), []);
   });
 });
+
+test('lenient reader returns the parsed array for a valid registry', () => {
+  withRegistry('[{"label":"a","repoRoot":"/x"}]', () => {
+    assert.deepEqual(readProjectRegistry(), [{ label: 'a', repoRoot: '/x' }]);
+  });
+});
+
+test('lenient reader returns [] for valid non-array JSON', () => {
+  withRegistry('{"label":"a"}', () => {
+    assert.deepEqual(readProjectRegistry(), []);
+  });
+});
+
+test('strict reader returns every element of a multi-entry registry', () => {
+  withRegistry('[{"label":"a","repoRoot":"/x"},{"label":"b","repoRoot":"/y"}]', () => {
+    assert.deepEqual(readProjectRegistryStrict(), [
+      { label: 'a', repoRoot: '/x' },
+      { label: 'b', repoRoot: '/y' },
+    ]);
+  });
+});
+
+test('strict reader throws "unreadable" with the path when the registry path is a directory', () => {
+  withRegistry(undefined, (file) => {
+    fs.mkdirSync(file);
+    assert.throws(
+      () => readProjectRegistryStrict(),
+      (err) => err.message.includes('unreadable') && err.message.includes(file)
+    );
+  });
+});
+
+test('strict reader error for malformed JSON names the malformed JSON cause', () => {
+  withRegistry('{not json', () => {
+    assert.throws(() => readProjectRegistryStrict(), (err) => err.message.includes('malformed JSON'));
+  });
+});
+
+test('strict reader error for non-array JSON says it must be a JSON array', () => {
+  withRegistry('{"label":"a"}', () => {
+    assert.throws(() => readProjectRegistryStrict(), (err) => err.message.includes('must be a JSON array'));
+  });
+});
