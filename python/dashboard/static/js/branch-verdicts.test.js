@@ -219,3 +219,22 @@ test('a plain merge card still shows the one-line first reason and the age line 
   assert.doesNotMatch(html, /r2/);
   assert.match(html, /verdict 2 h old/);
 });
+
+test('re-verify: a branch with no verdict but reverify reasons is re-verify and its card shows the reason', () => {
+  const b = B(null, { reverify: { reasons: ['behind master past the limit; needs a fresh check on today\'s master'] } });
+  assert.equal(branchVerdictKey(b), 'reverify');
+  assert.match(branchVerdictBadgeHtml(b), /data-verdict="reverify"/);
+  assert.match(branchVerdictBadgeHtml(b), /behind master past the limit/);
+});
+
+test('re-verify: no verdict and no reasons stays unverified; a stale one with reasons stays unverified', () => {
+  assert.equal(branchVerdictKey(B(null)), 'unverified');
+  assert.equal(branchVerdictKey(B(null, { reverify: { reasons: [] } })), 'unverified');
+  assert.equal(branchVerdictKey(B(null, { stale: true, reverify: { reasons: ['x'] } })), 'unverified');
+});
+
+test('re-verify: needs-work, hold and discard keep their own bucket even with reverify reasons', () => {
+  for (const v of ['needs-work', 'hold', 'discard']) {
+    assert.equal(branchVerdictKey(B(v, { reverify: { reasons: ['x'] } })), v, v);
+  }
+});

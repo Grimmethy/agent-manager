@@ -25,9 +25,12 @@ try { heldHubsOpen = localStorage.getItem(HELD_HUBS_OPEN_KEY) === '1'; } catch (
 
 // The bucket a branch falls in. A stale verdict is "unverified" -- it vouches for an older commit.
 function branchVerdictKey(b) {
-  if (!b || b.stale || !b.verdict) return 'unverified';
-  // A 'merge' verdict the server (branch_reverify.py) says cannot be trusted now (conflicts, far behind, unfinished hub piece) is not "Ready to merge".
-  if (b.verdict === 'merge' && b.reverify && Array.isArray(b.reverify.reasons) && b.reverify.reasons.length) return 'reverify';
+  if (!b || b.stale) return 'unverified';
+  // The server (branch_reverify.py) lists reasons a branch needs a fresh check (conflicts, far behind master, unfinished hub piece). A branch with no verdict yet
+  // and such reasons is 're-verify' (its card says why); a 'merge' verdict with reasons is not "Ready to merge". needs-work/hold/discard keep their own bucket.
+  const hasReverify = !!(b.reverify && Array.isArray(b.reverify.reasons) && b.reverify.reasons.length);
+  if (!b.verdict) return hasReverify ? 'reverify' : 'unverified';
+  if (b.verdict === 'merge' && hasReverify) return 'reverify';
   return ['merge', 'needs-work', 'hold', 'discard'].includes(b.verdict) ? b.verdict : 'unverified';
 }
 
