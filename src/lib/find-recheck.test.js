@@ -257,3 +257,44 @@ test('recheckFinalEdits: a sound set is stamped with its coverage (checked and s
     assert.deepEqual(task.editSetSyntax.skipped, [{ file: 'n.md', reason: 'no syntax checker for this file type' }]);
   });
 });
+
+// --- mutant-killing tests for recheckFinalEdits ---
+
+test('recheckFinalEdits: a set whose later edit depends on an earlier one passes, replayed in apply order, and is stamped', async () => {
+  await withRepo({ 'a.py': FILE }, async () => {
+    const calls = [];
+    const set = JSON.stringify([
+      { mode: 'edit', file: 'a.py', find: 'return x + 1', replace: 'return helper(x)' },
+      { mode: 'edit', file: 'a.py', find: 'return helper(x)', replace: 'return helper(x, 2)' },
+    ]);
+    const task = mkTask('ord-1', { implementResponse: set });
+    assert.equal(await recheckFinalEdits(task, ctx([], calls)), false);
+    assert.equal(calls.length, 0);
+    assert.equal(task.implementResponse, set, 'a sound set is never rewritten');
+    assert.equal(task.findRecheckBlocked, undefined);
+    assert.deepEqual(task.editSetSyntax.checked, ['a.py']);
+  });
+});
+
+test('recheckFinalEdits: a failing LAST item is still reported, and the block names its file', async () => {
+  await withRepo({ 'a.py': FILE }, async () => {
+    const set = JSON.stringify([
+      { mode: 'edit', file: 'a.py', find: 'return x + 1', replace: 'return x + 2' },
+      { mode: 'edit', file: 'a.py', find: 'from django.conf import settings', replace: 'x' },
+    ]);
+    const task = mkTask('ord-2', { implementResponse: set });
+    assert.equal(await recheckFinalEdits(task, ctx([BAD])), true);
+    assert.equal(task.critiqueOutcome, 'find-recheck-failed');
+    assert.match(task.blockedReason, /find string not found in a\.py/);
+  });
+});
+
+test('recheckFinalEdits: the block reason is built from the real file lines (the excerpt), not a fixed string', async () => {
+  await withRepo({ 'a.py': FILE }, async () => {
+    const near = JSON.stringify([{ mode: 'edit', file: 'a.py', find: 'def run(x, y):\n    return x + 1', replace: 'x' }]);
+    const task = mkTask('fb-1', { implementResponse: near });
+    assert.equal(await recheckFinalEdits(task, ctx([near])), true);
+    assert.match(task.blockedReason, /3\| def run\(x\):/, 'the reason carries the real line to copy');
+    assert.equal(task.priorRejectionFeedback[task.priorRejectionFeedback.length - 1], task.blockedReason);
+  });
+});
