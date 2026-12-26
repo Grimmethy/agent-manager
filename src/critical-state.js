@@ -198,6 +198,16 @@ function readSuggestions(pipelineDir) {
   return [...current, ...readSuggestionList(legacySuggestionsPath(pipelineDir)).filter((o) => !current.some((s) => sameItem(s, o)))];
 }
 
+// The label of the registered project whose repo root is `root`, for the audit line, so no full path is written there. Falls back to the root's
+// basename when the project has no usable label.
+function holderLabel(root) {
+  if (!root) return null;
+  let projects = [];
+  try { projects = require('./pool-projects.js').registeredProjects(); } catch { projects = []; }
+  const hit = projects.find((p) => p.repoRoot === root);
+  return hit && typeof hit.label === 'string' && hit.label.trim() ? hit.label.trim() : path.basename(root);
+}
+
 // Add one item. -> { ok: true, state } or { ok: false, refused: true|false, error }. Setting a listed item again is ok and changes nothing. A request
 // that is not the owner's is recorded as a suggestion (suggested: true); an owner's request on a full list is refused and names what is listed.
 function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()) {
@@ -225,7 +235,9 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
       if (found) state.project = found;
       if (named) {
         lookup = { scanned: true, project: found || null };
-        recordNamedMiss(pipelineDir, named, found, clean, state.setBy);
+        // The audit records the project LABEL (contract: found=<project>), not the repo root that lookupProject returns.
+        const foundLabel = holderLabel(found);
+        recordNamedMiss(pipelineDir, named, foundLabel, clean, state.setBy);
       }
     }
   }

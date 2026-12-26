@@ -184,3 +184,22 @@ test('clearIfTaskFinished: returns false when the checked item is open, even if 
   assert.equal(tick(dir, q.pipe), false, 'the head item is still open');
   assert.deepEqual(listedIds(dir), ['adhoc-h-1']);
 }));
+
+test('setCritical audit line names the project label, not the repo root', () => withInstances((dir) => {
+  const alphaPipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-chain-alpha-'));
+  fs.mkdirSync(path.join(alphaPipe, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(alphaPipe, 'queue', 'pending', 'adhoc-n-1.json'), JSON.stringify({ id: 'adhoc-n-1' }));
+  const alphaRoot = path.join(os.tmpdir(), 'alpha-repo-root-audit-test');
+  const pp = require('./pool-projects.js');
+  const prev = pp.registeredProjects;
+  pp.registeredProjects = () => [{ label: 'alpha', pipelineDir: alphaPipe, repoRoot: alphaRoot }];
+  try {
+    const res = cs.setCritical({ type: 'task', id: 'adhoc-n-1', setBy: 'operator-ui', project: 'beta' }, dir, NOW);
+    assert.equal(res.ok, true);
+    const log = fs.readFileSync(path.join(dir, 'critical-claim-audit.log'), 'utf8');
+    assert.match(log, /requested=beta found=alpha id=adhoc-n-1/);
+    assert.equal(log.includes(alphaRoot), false, 'the audit line must not carry the repo root');
+  } finally {
+    pp.registeredProjects = prev;
+  }
+}));
