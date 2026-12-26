@@ -250,7 +250,9 @@ function usableDo(reply) {
 // A refused or failed action moves the question up one step, with the action and the refusal, and the action wanted as the recommendation.
 function refusedUp(task, by, wanted, why) {
   const holder = task.question.holder;
-  questions.decide(task, { action: 'up', reason: `${wanted.action} refused: ${why}`, recommendation: `action: ${wanted.action}; text: ${text(wanted.text)}; reason: ${text(wanted.reason)}${wanted.fix ? `; draft: ${JSON.stringify(wanted.fix)}` : ''}` }, { by });
+  // why is one reason, or every reason the action was refused for (a retried rewrite).
+  const reasons = Array.isArray(why) ? why.join(' | then refused: ') : why;
+  questions.decide(task, { action: 'up', reason: `${wanted.action} refused: ${reasons}`, recommendation: `action: ${wanted.action}; text: ${text(wanted.text)}; reason: ${text(wanted.reason)}${wanted.fix ? `; draft: ${JSON.stringify(wanted.fix)}` : ''}` }, { by });
   return outcomeOf(task, holder, 'passed-up');
 }
 
@@ -268,7 +270,7 @@ async function recordNow(stalled, ctx, project) {
 }
 
 // FF-44: carries out the dev manager's action through takeAction, once, and answers the question with the action, its text, reason and evidence.
-async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
+async function actOnStalled(task, stalled, reply, wanted, ctx, project, by, retry = null, earlier = []) {
   const takeIt = ctx.takeAction || takeAction;
   let result;
   let routes;
@@ -305,12 +307,37 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
     questions.decide(task, { action: 'answer', answer }, { by });
     return outcomeOf(task, task.question.holder, 'overtaken');
   }
-  if (!result || result.ok !== true) return refusedUp(task, by, wanted, (result && result.reason) || 'refused');
+  if (!result || result.ok !== true) {
+    const why = (result && result.reason) || 'refused';
+    // A form refusal of a rewrite gets one more call of the same model; any other refusal goes up at once.
+    if (retry && retryableRefusal(wanted, result)) return retryOnce(task, stalled, reply, wanted, why, ctx, project, by, retry);
+    return refusedUp(task, by, wanted, [...earlier, why]);
+  }
   // questions.decide takes a string answer, so the action, text, reason and evidence go in one JSON string.
   const answer = JSON.stringify({ action: wanted.action, text: text(wanted.text), reason: text(wanted.reason), evidence: found(reply.evidence) });
   questions.decide(task, { action: 'answer', answer }, { by });
   appendHistoryEvent(task, 'question-basis', `evidence: ${reply.evidence} | ${reply.basis}`.slice(0, 200));
   return outcomeOf(task, task.question.holder, 'acted');
+}
+
+// FF-48: a rewrite refused for its form (no list, a dropped line, an unlisted drop, a drop that names no file) is one a second answer can fix. An owner line, an owner-only kind or an unreadable record is not.
+const FORM_REFUSALS = ['input', 'text-drop', 'unlisted-drop', 'drops-check'];
+function retryableRefusal(wanted, result) {
+  return wanted.action === 'rewrite' && Boolean(result) && result.ok !== true && FORM_REFUSALS.includes(result.refusedBy);
+}
+
+// FF-48: one more call of the same model, holding its own answer and the exact refusal. Its corrected answer is carried out once. A failed call or a reply with no usable "do" goes up with the first refusal only; a second refusal goes up with both.
+async function retryOnce(task, stalled, reply, wanted, why, ctx, project, by, retry) {
+  let next;
+  let nextWanted;
+  try {
+    next = await retry(why);
+    nextWanted = usableDo(next);
+  } catch (e) {
+    return refusedUp(task, by, wanted, why);
+  }
+  if (!nextWanted) return refusedUp(task, by, wanted, why);
+  return actOnStalled(task, stalled, next, nextWanted, ctx, project, by, null, [why]);
 }
 
 // FF-45: a 'leave' is an attempt too: the dev manager judged the task fine and it stalled again, so it counts toward the two-attempt limit.
@@ -468,6 +495,12 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir, tried, findings });
   let response;
   let usage;
+  // FF-48: the one retry for a refused rewrite: the same model, with its first answer and the exact refusal.
+  const retry = async (refusal) => {
+    const claude = ctx.claude || require('./claude-client.js');
+    const again = await claude.callOnce({ prompt: `${prompt}\n\n=== YOUR FIRST ANSWER (refused) ===\n${response}\n\n=== THE REFUSAL ===\n${refusal}\n\nReply with the corrected ONE JSON object, the same shape. A rewrite gives the whole new "text" and the whole new "acceptanceCriteria" list, and keeps or drops each line as the refusal asks.`, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER, subscriptionLogin: true });
+    return parseReply(again && again.response, asksCheck(q), true);
+  };
   try {
     const claude = ctx.claude || require('./claude-client.js');
     const result = await claude.callOnce({ prompt, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER, subscriptionLogin: true });
@@ -495,7 +528,7 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   // FF-44: a dev manager's answer with a usable "do" is carried out at once; owner-only kinds, "up" and a missing or unknown "do" keep the path below.
   if (q.holder === 'dev-manager' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
     const wanted = usableDo(reply);
-    if (wanted) return actOnStalled(task, stalled, reply, wanted, ctx, project, by);
+    if (wanted) return actOnStalled(task, stalled, reply, wanted, ctx, project, by, retry);
   }
   // FF-47: the CEO's answer on a critical stalled task is carried out through the same path. 'none' closes it with its reason; a missing or unusable "do" goes up; owner-only kinds keep the path below (to the owner, never carried out).
   if (q.holder === 'ceo' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
@@ -509,7 +542,7 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
     }
     const ceoWanted = usableDo(reply);
     if (!ceoWanted) return stalledUp(task, by, 'no usable "do" from the ceo', response);
-    return actOnStalled(task, stalled, reply, ceoWanted, ctx, project, by);
+    return actOnStalled(task, stalled, reply, ceoWanted, ctx, project, by, retry);
   }
   if (reply.action === 'answer') reply.basis = `evidence: ${reply.evidence} | ${reply.basis}`;
   else reply.reason = `${reply.reason} (evidence: ${reply.evidence})`;
