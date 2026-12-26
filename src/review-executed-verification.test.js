@@ -131,7 +131,7 @@ test('a failed status blocks on a real small repo with an origin and leaves no b
   try {
     const task = Fx.task({ rawDiff: 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-a\n+b\n' });
     const result = stage.runExecutedVerificationStage({ task, repoRoot: fx.repo, pipelineDir: pdir,
-      verifyDiffFn: () => ({ status: 'failed', reasons: ['covering tests failed'], tests: { ran: ['src/a.test.js'], passed: false, failures: [{ file: 'src/a.test.js', name: 'boom' }], raw: 'not ok 1 - boom' }, commands: [] }),
+      verifyDiffFn: () => ({ status: 'failed', reasons: ['covering tests failed'], tests: { ran: ['src/a.test.js'], passed: false, failures: ['boom'], raw: 'not ok 1 - boom' }, commands: [] }),
       recordModelOutcome: () => {}, factCheckVerdict: 'pass' });
     assert.equal(result.verdict, 'blocked');
     assert.deepEqual(fs.readdirSync(pdir).filter((n) => n.startsWith('base-scratch-')), []);
@@ -139,6 +139,21 @@ test('a failed status blocks on a real small repo with an origin and leaves no b
     fx.cleanup();
     fs.rmSync(pdir, { recursive: true, force: true });
   }
+});
+
+test('a not ok line in the raw output stays in the block reason, which stays under 1600 characters', () => {
+  const raw = 'not ok 3 - the thing\n' + 'x'.repeat(5000);
+  const { result } = Fx.run(Fx.task(), { status: 'failed', reasons: ['tests failed'], tests: { ran: ['a.test.js'], passed: false, failures: [], raw }, commands: [] });
+  assert.equal(result.verdict, 'blocked');
+  assert.ok(result.blockedReason.includes('not ok 3 - the thing'), 'the failure line is kept');
+  assert.ok(result.blockedReason.length < 1600, `reason is ${result.blockedReason.length} chars`);
+});
+
+test('raw output with no failure line keeps its last 1200 characters in the block reason', () => {
+  const raw = 'x'.repeat(3000) + 'END';
+  const { result } = Fx.run(Fx.task(), { status: 'failed', reasons: ['tests failed'], tests: { ran: ['a.test.js'], passed: false, failures: [], raw }, commands: [] });
+  assert.equal(result.verdict, 'blocked');
+  assert.ok(result.blockedReason.includes(raw.slice(-1200)), 'the last 1200 characters are kept');
 });
 
 test('a failed status with no parsed failure names still blocks', () => {
