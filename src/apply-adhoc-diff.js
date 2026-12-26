@@ -32,6 +32,7 @@ const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dep
 const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
 const { accountProposals } = require('./lib/proposal-accounting.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { extractAnchors } = require('./decompose-anchor.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
@@ -536,6 +537,10 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
         record.promptContext.rawText += `\n\nPrerequisites:\n${prereqLines.join('\n')}`;
       }
     }
+    // Decompose citations survive file edits as a text anchor (decompose-anchor.js), never as a bare line number: the anchor is read from the
+    // final rawText, after the Files:/Prerequisites: appends, and a piece with no extractable span gets no anchor at all.
+    const pieceAnchors = extractAnchors(String(record.promptContext.rawText || ''));
+    if (pieceAnchors.length) record.promptContext.anchor = pieceAnchors[0];
     if (chained && linkPiece(record, { nested, branch: chainBranch, seq: seqOf.get(i), total: chainTotal, step: survivingIndices.indexOf(i) + 1, steps: survivingIndices.length, prevId: prevOf.has(i) ? ids[prevOf.get(i)] : null })) markSeparate(parentTask);
     if (independent) {
       // Every prerequisite, plus a tests-child's sibling; none when the piece is independent.
@@ -645,7 +650,9 @@ function buildDecomposedPlan(task, pipelineDir) {
   // every child reaches done/. See recordApplyOutcome + apply-task.sh for the routing.
   return {
     coordinating: true,
-    reason: `Decomposed into ${queued.length} sub-task(s), now coordinating: ${queued.map((t) => t.title).join('; ')}`,
+    reason: queued.length === 1
+      ? `Folded down to one task (no hub): ${queued[0].title}`
+      : `Decomposed into ${queued.length} sub-task(s), now coordinating: ${queued.map((t) => t.title).join('; ')}`,
     subTasks: queued.map((t) => ({ id: t.id, title: t.title, status: 'pending' })),
     hubSerial: queued.hubSerial,
     hubLabel: queued.hubLabel,
@@ -666,7 +673,7 @@ function cutRequestIntoChain(task, subTasks, pipelineDir) {
   if (!last) return { skipped: true, reason: 'no proposed step is code work -- nothing left for this task to do' };
   const piece = JSON.parse(fs.readFileSync(fileOf(last.id), 'utf8'));
   fs.rmSync(fileOf(last.id));
-  becomeLastStep(task, piece);
+  becomeLastStep(task, piece, queued.map((t) => t.id).filter((id) => id !== last.id));
   // Steps that wait on the owner are listed on this record, where a hub would have listed them; its own is under its own id.
   const ownerGates = (queued.ownerGates || []).map((g) => (g.id === last.id ? { ...g, id: task.id } : g));
   if (ownerGates.length) task.ownerGates = ownerGates;

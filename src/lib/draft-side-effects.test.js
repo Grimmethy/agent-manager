@@ -53,6 +53,56 @@ test('stageDraftChanges keeps the lockfile when the task is genuinely about depe
   assert.deepEqual(runGit(['diff', '--cached', '--name-only'], dir).trim().split('\n'), ['package-lock.json']);
 });
 
+// Fake git for stageDraftChanges: files maps path -> { content (index content), added (new file?) }.
+function fakeGitObj(files) {
+  const calls = [];
+  const runGit = (args) => {
+    calls.push(args.join(' '));
+    if (args[0] === 'add' || args[0] === 'reset') return '';
+    if (args[0] === 'show') return files[args[1].slice(1)].content;
+    if (args[0] === 'diff' && args.includes('--diff-filter=A')) return Object.keys(files).filter((p) => files[p].added).map((p) => p + '\0').join('');
+    if (args[0] === 'diff' && args.includes('--cached')) return Object.keys(files).map((p) => p + '\0').join('');
+    throw new Error('unexpected git call: ' + args.join(' '));
+  };
+  return { runGit, calls };
+}
+const TAP_RUN = 'TAP version 13\n1..3\nok 1 - a\nok 2 - b\nok 3 - c\n# tests 3\n# pass 3\n# fail 0\n';
+
+test('isSavedTestRun matches TAP output by its header or its three summary lines, not by name or prose', () => {
+  const { isSavedTestRun } = require('./draft-side-effects.js');
+  assert.equal(isSavedTestRun(TAP_RUN), true);
+  assert.equal(isSavedTestRun('  TAP version 14\n'), true);
+  assert.equal(isSavedTestRun('# tests 3\n# pass 3\n'), false, 'the # fail line is missing');
+  assert.equal(isSavedTestRun('the tests passed, see # pass and # fail in the log'), false);
+  assert.equal(isSavedTestRun('const a = 1;\n'), false);
+});
+
+test('stageDraftChanges unstages an unnamed new TAP output file and keeps the real change', () => {
+  const { runGit, calls } = fakeGitObj({ 'qh-test.out': { content: TAP_RUN, added: true }, 'src/App.tsx': { content: 'const a = 2;\n', added: false } });
+  const task = { title: 'Fix a timer leak', promptContext: { rawText: 'clear the timeout in App.tsx' } };
+  const { excluded, savedTestRuns } = stageDraftChanges({ worktreeDir: '/fake', runGit, task });
+  assert.deepEqual(savedTestRuns, ['qh-test.out']);
+  assert.deepEqual(excluded, []);
+  assert.deepEqual(calls.filter((c) => c.startsWith('reset')), ['reset -q HEAD -- qh-test.out']);
+});
+
+test('stageDraftChanges keeps a new src/ fixture that the task text names, even with TAP content', () => {
+  const { runGit, calls } = fakeGitObj({ 'src/lib/fixtures/tap-run.txt': { content: TAP_RUN, added: true } });
+  const task = { title: 'Add parser test', promptContext: { rawText: 'add the fixture src/lib/fixtures/tap-run.txt for the parser test' } };
+  const { savedTestRuns } = stageDraftChanges({ worktreeDir: '/fake', runGit, task });
+  assert.deepEqual(savedTestRuns, []);
+  assert.deepEqual(calls.filter((c) => c.startsWith('reset')), []);
+});
+
+test('stageDraftChanges keeps a new src/x.js that contains TAP text (source files are never saved runs)', () => {
+  const { runGit, calls } = fakeGitObj({ 'src/x.js': { content: TAP_RUN, added: true } });
+  const task = { title: 'Add a parser', promptContext: { rawText: 'parse the output' } };
+  const { excluded, savedTestRuns } = stageDraftChanges({ worktreeDir: '/fake', runGit, task });
+  assert.deepEqual(savedTestRuns, []);
+  assert.deepEqual(excluded, []);
+  assert.deepEqual(calls.filter((c) => c.startsWith('reset')), []);
+});
+
 test('taskWantsDependencyChange looks at the task text, not the model-written plan', () => {
   assert.equal(taskWantsDependencyChange({ title: 'Fix timer', promptContext: { rawText: 'clear it' } }), false);
   assert.equal(taskWantsDependencyChange({ title: 'x', promptContext: { rawText: 'run npm install and commit the lockfile' } }), true);
@@ -96,6 +146,60 @@ test('deletedFilesOfDiff finds a deletion git writes with no ---/+++ lines (an e
   const diff = git('diff', 'HEAD');
   assert.doesNotMatch(diff, /\+\+\+ \/dev\/null/, 'this diff shape has no +++ line');
   assert.deepEqual(deletedFilesOfDiff(diff).sort(), ['blob.bin', 'empty.txt']);
+});
+
+// savedTestRuns (step 1 of 2): a new, unnamed, non-source file holding a saved TAP run is unstaged and reported.
+const TAP = 'TAP version 13\n# tests 3\n# pass 3\n# fail 0\n';
+function fakeGit({ staged, added, files }, log) {
+  return (args) => {
+    log.push(args.join(' '));
+    if (args[0] === 'add' || args[0] === 'reset') return '';
+    if (args[0] === 'diff' && args.includes('--diff-filter=A')) return added.join('\0') + '\0';
+    if (args[0] === 'diff') return staged.join('\0') + '\0';
+    if (args[0] === 'show') {
+      const p = args[1].slice(1);
+      if (!(p in files)) throw new Error('no such path');
+      return files[p];
+    }
+    throw new Error('unexpected: ' + args.join(' '));
+  };
+}
+
+test('isSavedTestRun recognises TAP output and rejects ordinary text', () => {
+  const { isSavedTestRun } = require('./draft-side-effects.js');
+  assert.equal(isSavedTestRun(TAP), true);
+  assert.equal(isSavedTestRun('# tests 3\n# pass 3\n# fail 0'), true);
+  assert.equal(isSavedTestRun('const a = 1;\n'), false);
+  assert.equal(isSavedTestRun('# tests 3\n# pass 3\n'), false);
+});
+
+test('stageDraftChanges unstages an unnamed new saved TAP run and keeps the real change', () => {
+  const { stageDraftChanges: stage } = require('./draft-side-effects.js');
+  const log = [];
+  const git = fakeGit({ staged: ['src/App.tsx', 'qh-test.out'], added: ['qh-test.out'], files: { 'qh-test.out': TAP, 'src/App.tsx': 'const a = 2;\n' } }, log);
+  const out = stage({ worktreeDir: '/fake', runGit: git, task: { title: 'Fix a timer leak', promptContext: { rawText: 'clear the timeout' } } });
+  assert.deepEqual(out.excluded, []);
+  assert.deepEqual(out.savedTestRuns, ['qh-test.out']);
+  assert.ok(log.includes('reset -q HEAD -- qh-test.out'));
+  assert.ok(!log.some((c) => c.startsWith('reset') && c.includes('src/App.tsx')));
+});
+
+test('stageDraftChanges keeps a new file the task text names, even with TAP content', () => {
+  const { stageDraftChanges: stage } = require('./draft-side-effects.js');
+  const log = [];
+  const git = fakeGit({ staged: ['src/fixtures/run.out'], added: ['src/fixtures/run.out'], files: { 'src/fixtures/run.out': TAP } }, log);
+  const out = stage({ worktreeDir: '/fake', runGit: git, task: { title: 'Add fixture', promptContext: { rawText: 'add src/fixtures/run.out with the TAP output' } } });
+  assert.deepEqual(out, { excluded: [], savedTestRuns: [] });
+  assert.ok(!log.some((c) => c.startsWith('reset')));
+});
+
+test('stageDraftChanges keeps a new src/x.js even when it contains TAP version', () => {
+  const { stageDraftChanges: stage } = require('./draft-side-effects.js');
+  const log = [];
+  const git = fakeGit({ staged: ['src/x.js'], added: ['src/x.js'], files: { 'src/x.js': TAP } }, log);
+  const out = stage({ worktreeDir: '/fake', runGit: git, task: { title: 'x', promptContext: { rawText: 'y' } } });
+  assert.deepEqual(out, { excluded: [], savedTestRuns: [] });
+  assert.ok(!log.some((c) => c.startsWith('reset')));
 });
 
 test('unnamedDeletedFiles counts only the task title and raw text as naming a deletion', () => {

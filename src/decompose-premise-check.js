@@ -34,6 +34,7 @@ const fs = require('fs');
 const path = require('path');
 const { citedFileOnHub } = require('./cited-file-on-hub.js');
 const { findInNamedProject } = require('./premise-cross-repo.js');
+const { extractAnchors, relocateTarget } = require('./decompose-anchor.js');
 
 // A file path mentioned in prose, optionally backtick-quoted, optionally followed by a
 // line reference (":N", "line N", "~line N"). No backtick requirement -- adhoc task text
@@ -102,6 +103,40 @@ function realLineCount(repoRoot, relPath) {
   } catch {
     return null; // file does not exist
   }
+}
+
+// Full text of a real file (anchor re-grounding needs content, not just its length).
+// Null when unreadable. Injectable via detectStaleDecomposePremise's textFn option.
+function readRealFileText(repoRoot, relPath) {
+  try {
+    return fs.readFileSync(path.join(repoRoot, relPath), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+// Anchors used to re-locate a cited line, in order: the citation's own anchor (if a
+// non-empty string), then quoted/backticked text from the task body, then from its title.
+function anchorsFor(citationAnchor, rawText, title) {
+  const out = [];
+  if (typeof citationAnchor === 'string' && citationAnchor.trim()) out.push(citationAnchor.trim());
+  for (const a of extractAnchors(String(rawText || ''))) if (!out.includes(a)) out.push(a);
+  for (const a of extractAnchors(String(title || ''))) if (!out.includes(a)) out.push(a);
+  return out;
+}
+
+// Line-overshoot verdict after anchor re-grounding. Returns null when the cited target is
+// still in the file (valid citation, no finding); otherwise the finding detail. When the
+// file text is unreadable there is nothing to re-ground against, so the existing
+// line-count detail stands.
+function overshootDetail({ text, anchors, relPath, resolvedPath, citedLine, lines }) {
+  if (typeof text === 'string') {
+    if (relocateTarget(text, anchors) !== null) return null;
+    const named = anchors.length ? anchors.map((a) => `\`${a}\``).join(', ') : 'none';
+    const where = resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : '';
+    return `cites the anchors ${named} in \`${relPath}\`${where}: target not found`;
+  }
+  return `cites line ${citedLine} of \`${relPath}\`${resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : ''}, but that file is only ${lines} lines long now -- it has likely been restructured (a decompose, a split) since this citation was written`;
 }
 
 // Given a raw path string that may or may not include an allowed root prefix (src/, python/,
@@ -224,11 +259,36 @@ function sentenceAround(text, index) {
   return text.slice(a, b);
 }
 
-function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
+// Requeue feedback (promptContext.priorRejectionFeedback) can name the file a corrected
+// citation really points at. Read-only here: this gate never writes the field.
+function feedbackFilePaths(entries) {
+  const out = [];
+  const re = new RegExp(PATH_RE.source, 'g');
+  for (const e of entries) {
+    const text = typeof e === 'string' ? e : (e && typeof e === 'object' ? String(e.text || e.reason || '') : '');
+    let m;
+    while ((m = re.exec(text))) if (!out.includes(m[1])) out.push(m[1]);
+  }
+  return out;
+}
+
+// True when a file the feedback names still contains the cited target: the citation was
+// corrected by the requeue feedback, so it is not a stale premise.
+function relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors }) {
+  for (const fp of feedbackPaths) {
+    const text = textFn(repoRoot, fp);
+    if (typeof text === 'string' && relocateTarget(text, anchors) !== null) return true;
+  }
+  return false;
+}
+
+function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, textFn = readRealFileText, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
   if (!isEnabled()) return null;
   const pc = (task && task.promptContext) || {};
   if (!pc.decomposedFrom) return null; // only ever a decompose product -- see header
   const rawText = String(pc.rawText || '');
+  const overshootAnchors = anchorsFor(undefined, rawText, task && task.title);
+  const feedbackPaths = feedbackFilePaths(Array.isArray(pc.priorRejectionFeedback) ? pc.priorRejectionFeedback : []);
   if (!rawText || !repoRoot) return null;
 
   // Context from the decomposition: which files this sub-task creates, and which files
@@ -423,10 +483,12 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
         continue;
       }
       if (ref.line > lines + LINE_OVERSHOOT_SLACK) {
-        findings.push({
-          kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lines,
-          detail: `cites line ${ref.line} of \`${relPath}\`${resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : ''}, but that file is only ${lines} lines long now -- it has likely been restructured (a decompose, a split) since this citation was written`,
-        });
+        const detail = relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors: overshootAnchors }) ? null : overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines });
+        if (detail !== null) {
+          findings.push({
+            kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lines, detail,
+          });
+        }
       }
       continue;
     }
@@ -529,10 +591,12 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
       continue;
     }
     if (ref.line > lineCount + LINE_OVERSHOOT_SLACK) {
-      findings.push({
-        kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lineCount,
-        detail: `cites line ${ref.line} of \`${relPath}\`${resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : ''}, but that file is only ${lineCount} lines long now -- it has likely been restructured (a decompose, a split) since this citation was written`,
-      });
+      const detail = relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors: overshootAnchors }) ? null : overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines: lineCount });
+      if (detail !== null) {
+        findings.push({
+          kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lineCount, detail,
+        });
+      }
     }
   }
   // A file cited more than once (missing-file / same overshoot) is reported once, not per line ref.

@@ -42,19 +42,26 @@ const { claimNext } = require('./node-claim.js');
 const { leaseFor, returnLease, settleExpired, findOrphanedLeasedTo, listLeases } = require('./lease-ledger.js');
 const { armSettle, disarmSettle } = require('./lease-settle-timer.js');
 const { makeAskNode } = require('./node-status-client.js');
-const { findRecordFile, releaseStaleLeasedTo, reclaimExpired, applyNodeBlock } = require('./lend-task.js');
+const { findRecordFile, releaseStaleLeasedToAsync, reclaimExpired, applyNodeBlock } = require('./lend-task.js');
 const { withoutLiveDispatchClaims, hasLiveDispatchClaim } = require('./dispatch-hold.js');
 const { dispatchRelease, releaseUnheldNodeClaims } = require('./dispatch-claim.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
+const { REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
 
 // A claim request carries the node's held task ids (src/node-pull-entry.js heldTaskIds, up to MAX_HELD_IDS of them), which is far over a heartbeat's size.
 const MAX_BODY_BYTES = 128 * 1024;
-const MAX_HELD_IDS = 1000;
 const MAX_HELD_ID_LENGTH = 300;
+// The claim body is sized for REGISTRY_MAX_HELD_IDS ids of at most MAX_HELD_ID_LENGTH characters each, plus 16 KiB of JSON around them. Only the claim route uses it.
+const CLAIM_MAX_BODY_BYTES = REGISTRY_MAX_HELD_IDS * (MAX_HELD_ID_LENGTH + 3) + 16 * 1024;
 const MAX_INFLIGHT_IDS = 200;   // the ids a node has in flight and the ids it ended as blocked (src/node-pull-entry.js inFlightTaskIds, blockedTaskIds)
 const MAX_BLOCKED_IDS = 200;
 const RETRY_AFTER_SEC = 60;
+// A claim that finds the dispatch queue lock busy is tried again inside the same request: CLAIM_LOCK_ATTEMPTS tries in all, CLAIM_LOCK_WAIT_MS apart.
+// Worst case: 3 waits of 300 ms, 900 ms in all, well under the node's 30 s limit. Still busy: the idle answer with CLAIM_LOCK_RETRY_AFTER_SEC.
+const CLAIM_LOCK_ATTEMPTS = 4;
+const CLAIM_LOCK_WAIT_MS = 300;
+const CLAIM_LOCK_RETRY_AFTER_SEC = 5;
 const EVENTS = ['drafted', 'reviewed', 'applied', 'merged', 'blocked', 'failed'];
 // Node events: about a machine, not a lease, so they carry no taskId and never reach the lease ledger.
 const NODE_EVENTS = ['shutting-down'];
@@ -74,7 +81,10 @@ function send(res, status, body, extraHeaders = {}) {
   res.end(text);
 }
 
-function readBody(req) {
+// Every /claim and heartbeat reply names the registry's held-id cap, so a node knows how many ids it may send.
+const withMaxHeldIds = (body) => ({ ...body, maxHeldIds: REGISTRY_MAX_HELD_IDS });
+
+function readBody(req, limit = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -82,7 +92,7 @@ function readBody(req) {
     req.on('data', (c) => {
       if (tooLarge) return;
       size += c.length;
-      if (size > MAX_BODY_BYTES) { tooLarge = true; reject(Object.assign(new Error('body too large'), { status: 400 })); return; }
+      if (size > limit) { tooLarge = true; reject(Object.assign(new Error('body too large'), { status: 400 })); return; }
       chunks.push(c);
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
@@ -164,11 +174,28 @@ function idleSkipLine(skipped) {
   return `dispatch idle: looked at ${skipped.length} entries; skipped: ${skippedPart}; sample: ${samplePart}`;
 }
 
+// A claim that finds the dispatch queue lock held throws 'dispatch queue lock busy' (src/dispatch-claim.js acquireLock).
+function isBusyLock(err) {
+  return Boolean(err) && typeof err.message === 'string' && err.message.startsWith('dispatch queue lock busy');
+}
+
+// One line for a request the catch-all answers 500 to: route, node id, error message, first stack frame. No token, header or body. A failed write is swallowed.
+function logRequestFailure(req, nodeId, err) {
+  try {
+    const route = String(req.url || '').split('?')[0];
+    const message = err && err.message ? err.message : String(err);
+    const frame = err && typeof err.stack === 'string' ? (err.stack.split('\n')[1] || '').trim() : '';
+    console.error(`node-registry: ${req.method} ${route} node=${nodeId || '-'} failed: ${message}${frame ? ` at ${frame}` : ''}`);
+  } catch (_) { /* the 500 is sent either way */ }
+}
+
 function createServer({
   env = process.env,
   now = () => Date.now(),
   sweep = sweepStale,
   claimNext: claim = claimNext,
+  // claimNamed (src/node-claim.js) lends one named task or null; read at call time so a build without it answers named pulls "not lendable".
+  claimNamed: claimNamedOpt,
   recordEvent,
   recordNodeEvent,
   returnLease: release = returnLease,
@@ -254,13 +281,16 @@ function createServer({
           if (!blocked.includes(taskId)) clearLeasedTo(taskId, payload.id, pipelineDirs);
         }
         for (const taskId of blocked) {
-          blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason: 'blocked on the node' });
+          const detailEntry = Array.isArray(payload.blockedDetails) ? payload.blockedDetails.find((d) => d && d.id === taskId) : undefined;
+          const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
+          const detail = detailEntry ? { priorPartialDiff: detailEntry.priorPartialDiff, agenticContinuationNote: detailEntry.agenticContinuationNote, agenticContinuationCount: detailEntry.agenticContinuationCount, isAgenticContinuation: detailEntry.isAgenticContinuation } : undefined;
+          blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason, ...(detail ? { detail } : {}) });
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
     }
     const pause = readPause('global', env, now());
     // concurrencyCap: the node's cap from its record, so its lane feed holds carries to one lane each, up to it (escalation lanes, owner 2026-12-09).
-    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env), ...shutdownField() });
+    return send(res, 200, withMaxHeldIds({ ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env), ...shutdownField() }));
   };
 
   const handleSkillsSha = async (res, payload) => {
@@ -276,7 +306,7 @@ function createServer({
   // A pass that is still reading the task files blocks the next orphan read (orphanReading), so the reads never stack.
   let orphanReading = false;
   // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.
-  const onDue = () => { runSettlePass('timer'); };
+  const onDue = () => { requestSettlePass('timer'); };
   const runSettlePass = async (via) => {
     refreshPipelineDirs();
     const counts = { settled: 0, reclaimed: 0, renewed: 0, failed: 0 };
@@ -297,7 +327,11 @@ function createServer({
       console.error('settle: settleExpired failed', e);
     }
     try {
-      releaseStaleLeasedTo({ pipelineDirs, env });
+      const stale = await releaseStaleLeasedToAsync({ pipelineDirs, env });
+      for (const f of stale.failed || []) {
+        counts.failed += 1;
+        console.error(`settle: stale leasedTo release failed file=${f.file}: ${f.reason}`);
+      }
     } catch (e) {
       counts.failed += 1;
       console.error('settle: releaseStaleLeasedTo failed', e);
@@ -330,6 +364,25 @@ function createServer({
     console.log(`settle: settled=${counts.settled} reclaimed=${counts.reclaimed} renewed=${counts.renewed} failed=${counts.failed} via=${via}`);
     return counts;
   };
+  // Single-flight guard: a trigger during a running pass sets rerunRequested instead of starting another pass; the loop runs one more pass per flagged round and inFlight is released in finally.
+  let inFlight = null;
+  let rerunRequested = false;
+  const requestSettlePass = (via) => {
+    if (inFlight) { rerunRequested = true; return inFlight; }
+    inFlight = (async () => {
+      try {
+        do {
+          rerunRequested = false;
+          await runSettlePass(via);
+        } while (rerunRequested);
+      } catch (e) {
+        console.error('settle: pass failed', e);
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
   // Arms a settle timer for every lease already 'lent' in the ledger. Called once at startup.
   const armExistingLeases = () => {
     for (const lease of listLeases(env)) {
@@ -341,9 +394,26 @@ function createServer({
   const dispatchNodes = () => String(env.AGENT_MANAGER_NODE_DISPATCH || '').split(',').map((id) => id.trim()).filter(Boolean);
 
   const handleClaim = async (res, payload, registered) => {
+    try {
+      return await answerClaim(res, payload, registered);
+    } finally {
+      // after the answer, never awaited; a node whose pause idles its claim starts no pass
+      if (dispatchNodes().includes(payload.id) && !(registered && pauseHoldsNodeWork(registered))) {
+        requestSettlePass('claim').catch((e) => console.error('settle: claim pass failed', e));
+      }
+    }
+  };
+
+  const answerClaim = async (res, payload, registered) => {
+    // payload.task names the one task the node wants. Malformed: 400 before any claim function runs.
+    const named = payload.task !== undefined && payload.task !== null;
+    if (named && (typeof payload.task !== 'string' || payload.task.length === 0 || payload.task.length > MAX_HELD_ID_LENGTH)) {
+      return send(res, 400, { ok: false, error: `task must be a non-empty string of at most ${MAX_HELD_ID_LENGTH} characters` });
+    }
     refreshPipelineDirs();
     nodeShutdowns.delete(payload.id);
-    const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() });
+    const notLendable = () => send(res, 200, withMaxHeldIds({ ok: true, task: null, reason: 'named-task-not-lendable', retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
+    const idle = () => send(res, 200, withMaxHeldIds({ ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
     // The unusable queue entries this claim looked at (src/node-claim.js skipped). A claim that ends idle with some writes one line for them; a logger failure is logged and the idle answer still goes out.
     const skipped = [];
     const logIdleSkips = (list) => {
@@ -351,7 +421,9 @@ function createServer({
     };
     // a node paused by site-traffic only keeps its cloud lanes working, so it is still lent work (src/node-registry.js pauseHoldsNodeWork); any other pause idles it
     if (registered && pauseHoldsNodeWork(registered)) return idle();
-    await runSettlePass('claim');
+    // A lease-mode claim waits for the pass: claimNext expires an overdue lease itself, so the node must have been asked first. A node on the dispatch queue has no lease
+    // rows (src/node-claim.js claimFromDispatchQueue): its claim is answered from the current state and the pass runs after the answer (handleClaim).
+    if (!dispatchNodes().includes(payload.id)) await requestSettlePass('claim');
     // A node on the dispatch queue says what it has in flight and what it ended as blocked: its claims for any other task are given back (a blocked one also leaves a 'node-blocked <node>' entry on wok's record).
     if (dispatchNodes().includes(payload.id) && Array.isArray(payload.inflight)) {
       const cleanIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
@@ -359,25 +431,48 @@ function createServer({
       const blocked = cleanIds(payload.blocked, MAX_BLOCKED_IDS);
       try {
         for (const taskId of releaseUnheld(payload.id, inflight, { env, now: now() })) {
-          if (blocked.includes(taskId)) blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason: 'blocked on the node' });
-          else clearLeasedTo(taskId, payload.id, pipelineDirs);
+          if (blocked.includes(taskId)) {
+            const detailEntry = Array.isArray(payload.blockedDetails) ? payload.blockedDetails.find((d) => d && d.id === taskId) : undefined;
+            const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
+            const detail = detailEntry ? { priorPartialDiff: detailEntry.priorPartialDiff, agenticContinuationNote: detailEntry.agenticContinuationNote, agenticContinuationCount: detailEntry.agenticContinuationCount, isAgenticContinuation: detailEntry.isAgenticContinuation } : undefined;
+            blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason, ...(detail ? { detail } : {}) });
+          } else clearLeasedTo(taskId, payload.id, pipelineDirs);
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
     }
-    // The node's connection can close while the settle pass above runs (grimm gives a claim up after 30 s, 2026-12-10: three tasks were lent to a node that never got them
+    // The node's connection can close while a lease-mode claim waits for the settle pass above (grimm gives a claim up after 30 s, 2026-12-10: three tasks were lent to a node that never got them
     // and sat on a one-hour lease). Nothing is lent to a client that is no longer there; the next claim asks again.
     if (res.destroyed || !res.socket || res.socket.destroyed) {
       console.error(`node-registry: ${payload.id} closed its claim connection before the answer; nothing was lent`);
       return;
     }
-    const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, MAX_HELD_IDS) : [];
-    const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+    const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, REGISTRY_MAX_HELD_IDS) : [];
+    // A busy dispatch queue lock is retried inside this request (CLAIM_LOCK_ATTEMPTS tries, CLAIM_LOCK_WAIT_MS apart); still busy, the node gets the idle answer with retryAfterSec 5.
+    // Any other error reaches the catch-all (500, one log line).
+    let result = null;
+    const claimNamedFn = claimNamedOpt !== undefined ? claimNamedOpt : require('./node-claim.js').claimNamed;
+    if (named && typeof claimNamedFn !== 'function') {
+      console.error(`node-registry: ${payload.id} pulled task ${payload.task} but claimNamed is not available; nothing was lent`);
+      return notLendable();
+    }
+    for (let attempt = 1; ; attempt += 1) {
+      skipped.length = 0;
+      try {
+        result = (named ? claimNamedFn : claim)({ ...(named ? { taskId: payload.task } : {}), nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+        break;
+      } catch (e) {
+        if (!isBusyLock(e)) throw e;
+        if (attempt >= CLAIM_LOCK_ATTEMPTS) return send(res, 200, withMaxHeldIds({ ok: true, task: null, retryAfterSec: CLAIM_LOCK_RETRY_AFTER_SEC, ...shutdownField() }));
+        await new Promise((resolve) => setTimeout(resolve, CLAIM_LOCK_WAIT_MS));
+      }
+    }
     if (!result || !result.task) {
+      if (named) return notLendable();
       if (skipped.length > 0) logIdleSkips(skipped);
       return idle();
     }
     if (result.lease && result.lease.state === 'lent') armSettle(result.lease.taskId, Date.parse(result.lease.expiresAt), onDue);
-    return send(res, 200, { ok: true, task: result.task, lease: result.lease, repo: result.repo, ...shutdownField() });
+    return send(res, 200, withMaxHeldIds({ ok: true, task: result.task, lease: result.lease, repo: result.repo, ...shutdownField() }));
   };
 
   const handleEvent = async (res, payload) => {
@@ -424,6 +519,7 @@ function createServer({
   };
 
   const server = http.createServer(async (req, res) => {
+    let nodeId = '';
     try {
       const url = String(req.url || '').split('?')[0];
       const route = Object.prototype.hasOwnProperty.call(routes, url) ? routes[url] : null;
@@ -432,7 +528,7 @@ function createServer({
 
       let payload;
       try {
-        payload = JSON.parse(await readBody(req));
+        payload = JSON.parse(await readBody(req, url === '/claim' ? CLAIM_MAX_BODY_BYTES : MAX_BODY_BYTES));
       } catch (e) {
         // Answer first, then drop the connection, so an oversized upload gets its 400 and is not read to the end.
         if (e.status) res.once('finish', () => req.destroy());
@@ -441,6 +537,7 @@ function createServer({
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return send(res, 400, { ok: false, error: 'body must be a JSON object' });
 
       if (!verifyToken(payload.id, bearer(req.headers.authorization), env)) return send(res, 401, { ok: false, error: 'bad or missing token' });
+      nodeId = payload.id;
       const registered = loadNodes(env)[payload.id];
       if (registered && registered.address && normalizeIp(req.socket.remoteAddress) !== registered.address) {
         return send(res, 403, { ok: false, error: 'request does not come from the registered address' });
@@ -448,10 +545,13 @@ function createServer({
 
       return await route(res, payload, registered);
     } catch (e) {
+      logRequestFailure(req, nodeId, e);
       return send(res, 500, { ok: false, error: 'internal error' });
     }
   });
   server.armExistingLeases = armExistingLeases;
+  // Test seam: resolves when no settle pass is running.
+  server.settleIdle = () => inFlight || Promise.resolve();
   return server;
 }
 

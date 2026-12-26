@@ -670,7 +670,69 @@ const NEW_DECLARATION_RE = /^\+\s*(?:(?:if|elif|while|until)\s+(?:!\s*)?|!\s*)?(
 function extractNewlyDeclaredIdentifiers(text) {
   const out = new Set([...text.matchAll(NEW_DECLARATION_RE)].map((m) => m[1]));
   for (const name of extractDestructuredBindings(text)) out.add(name);
+  for (const line of String(text || '').split('\n')) {
+    for (const name of extractLaterListNames(line)) out.add(name);
+  }
   return out;
+}
+
+// 2026-12-24 (SAW: `+let openSeq=0,CHECKLIST_SYNC_CUTOFF_MS=10000;` was blocked, because NEW_DECLARATION_RE only reads the first name after the keyword):
+// an ALL_CAPS name that an added const/let/var line declares AFTER a top-level comma, followed by a single `=`. Brackets, quotes and comments are
+// skipped, so a name inside a call's arguments, an object or array literal, a string or a comment stays flagged. An unreadable line (unbalanced
+// quotes or brackets, unterminated block comment) adds nothing here, and its names stay flagged.
+const LATER_LIST_HEAD_RE = /^\+\s*(?:export\s+)?(?:const|let|var)\s+/;
+const LATER_LIST_NAME_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)\s*=(?![=>~])/;
+function extractLaterListNames(line) {
+  const out = new Set();
+  const head = LATER_LIST_HEAD_RE.exec(line);
+  if (!head) return out;
+  const segments = splitTopLevelCommas(line.slice(head[0].length));
+  if (!segments) return out;
+  for (const seg of segments.slice(1)) {
+    const m = LATER_LIST_NAME_RE.exec(seg.trim());
+    if (m) out.add(m[1]);
+  }
+  return out;
+}
+
+// Splits the code after the keyword at commas outside (), [], {}. Quoted spans and comments are blanked. A top-level `;` ends the statement.
+// Returns null when the line cannot be read this way (unterminated string or comment, unbalanced brackets).
+function splitTopLevelCommas(code) {
+  const segs = [];
+  let cur = '';
+  let depth = 0;
+  let lastSig = '';
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (ch === '/' && next === '/') break;
+    if (ch === '/' && next === '*') {
+      const end = code.indexOf('*/', i + 2);
+      if (end < 0) return null;
+      cur += ' ';
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      let j = i + 1;
+      while (j < code.length && code[j] !== ch) { if (ch === '`' && code[j] === '$' && code[j + 1] === '{') return null; if (code[j] === '\\') j++; j++; }
+      if (j >= code.length) return null;
+      cur += ' ';
+      lastSig = ch;
+      i = j;
+      continue;
+    }
+    if (ch === '/' && (!lastSig || '(,=:[!&|?{};'.includes(lastSig))) return null;
+    if (ch.trim()) lastSig = ch;
+    if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) { depth--; if (depth < 0) return null; }
+    else if (ch === ';' && depth === 0) { segs.push(cur); return segs; }
+    if (ch === ',' && depth === 0) { segs.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  if (depth !== 0) return null;
+  segs.push(cur);
+  return segs;
 }
 
 // ALL_CAPS names that an added declaration line binds under a NEW name: `const { KEY: A_B } = x`, `import { x as A_B } from`, `import * as A_B from`.
@@ -765,6 +827,55 @@ const ECHO_MARKER_RE = /\becho\s+"?([A-Z][A-Z0-9]*_[A-Z0-9_]+)"?/g;
 
 function extractEchoMarkers(text) {
   return new Set([...text.matchAll(ECHO_MARKER_RE)].map((m) => m[1]));
+}
+
+// 2026-12-24: markers a run_bash command prints (echo or printf), read per part of the command.
+// Parts split on && || ; | and newline. A part holding a backtick or $( gives nothing; other parts still count.
+// In an echo/printf part a word NAME, NAME:$? or NAME=$? gives NAME. A cut preview's last part is unfinished and ignored.
+const RECORDED_PART_SPLIT_RE = /&&|\|\||;|\||\n/;
+const RECORDED_PRINT_PART_RE = /^(echo|printf)\b([\s\S]*)$/;
+const RECORDED_MARKER_TOKEN_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:[:=]\$\?)?$/;
+
+function extractRecordedPrintMarkers(command, { cut = false } = {}) {
+  const out = new Set();
+  if (typeof command !== 'string' || !command) return out;
+  const parts = command.split(RECORDED_PART_SPLIT_RE);
+  if (cut) parts.pop();
+  for (const part of parts) {
+    if (/`|\$\(/.test(part)) continue;
+    const m = RECORDED_PRINT_PART_RE.exec(part.trim());
+    if (!m) continue;
+    for (const raw of m[2].trim().split(/\s+/)) {
+      const token = raw.replace(/^["']+|["']+$/g, '');
+      const t = RECORDED_MARKER_TOKEN_RE.exec(token);
+      if (t) out.add(t[1]);
+    }
+  }
+  return out;
+}
+
+// The gate reads only the LAST draft attempt's own run_bash calls (task.draftAttempts[last].tiers[].toolCalls.calls[]).
+// A call's saved `prints` list is used when present; otherwise its `preview` is read (cut when it ends in an ellipsis).
+// Markers in read_file / grep calls, prose, or earlier attempts are never returned here.
+function recordedPrintMarkersForGate(task) {
+  const out = new Set();
+  const attempts = task && Array.isArray(task.draftAttempts) ? task.draftAttempts : [];
+  const last = attempts[attempts.length - 1];
+  if (!last || !Array.isArray(last.tiers)) return out;
+  for (const tier of last.tiers) {
+    const calls = tier && tier.toolCalls && Array.isArray(tier.toolCalls.calls) ? tier.toolCalls.calls : [];
+    for (const call of calls) {
+      if (!call || call.tool !== 'run_bash') continue;
+      if (Array.isArray(call.prints)) {
+        for (const p of call.prints) if (typeof p === 'string') out.add(p);
+        continue;
+      }
+      if (typeof call.preview !== 'string') continue;
+      const cut = call.preview.endsWith('\u2026');
+      for (const name of extractRecordedPrintMarkers(call.preview, { cut })) out.add(name);
+    }
+  }
+  return out;
 }
 
 // 2026-12-22 (printed-and-read marker): a capital-letter marker that the draft's own ADDED lines
@@ -995,9 +1106,110 @@ function stripVendoredDiffSections(text) {
   }).join('\n');
 }
 
-const { isCodeAddressUrl, extractStdlibConstants } = require('./fact-check-exemptions.js');
+const { isCodeAddressUrl, extractStdlibConstants, namesOnUnchangedOrRemovedLines, errorCodeNames, fsConstantsAliasNames, NODE_ERROR_CODES } = require('./fact-check-exemptions.js');
 
-function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared) {
+// 2026-12-24: a name is exempt only where the draft DEFINES it (array destructuring, a Python tuple at statement level, the new name of a { key: NEW } rename,
+// the first argument of a throw, an err.code assignment) or it is a real fs.constants key. A bare name inside { } reads a key and declares nothing. Only hunk lines count.
+const NEW_DECL_KIND_RE = /^\s*(?:const|let|var)\s+(\[|\{)([^\]}]*)[\]}]\s*=\s*(.*)$/;
+const NEW_DECL_PY_TUPLE_RE = /^\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+)\s*=(?!=)/;
+const NEW_DECL_PY_FROM_IMPORT_RE = /^\s*from\s+[\w.]+\s+import\b/;
+const NEW_DECL_REQUIRE_RE = /^\s*(?:await\s+)?(?:require|import)\s*\(/;
+// atStatementLevel: false inside an open bracket (a call's argument list on its own line is not a tuple assignment).
+function declaredNewNames(addedLine, atStatementLevel = true) {
+  const out = new Set();
+  if (typeof addedLine !== 'string') return out;
+  const line = addedLine.startsWith('+') && !addedLine.startsWith('+++') ? addedLine.slice(1) : addedLine;
+  if (NEW_DECL_PY_FROM_IMPORT_RE.test(line)) return out;
+  const d = NEW_DECL_KIND_RE.exec(line);
+  if (d) {
+    if (NEW_DECL_REQUIRE_RE.test(d[3])) return out;
+    const isArray = d[1] === '[';
+    for (const part of d[2].split(',')) {
+      const bare = part.trim().replace(/^\.\.\./, '');
+      let name = null;
+      if (isArray) name = bare.split('=')[0].trim();
+      else if (bare.includes(':')) name = bare.split(':')[1].split('=')[0].trim();
+      if (name && /^[A-Za-z_$][\w$]*$/.test(name)) out.add(name);
+    }
+    return out;
+  }
+  const p = atStatementLevel ? NEW_DECL_PY_TUPLE_RE.exec(line) : null;
+  if (p) for (const part of p[1].split(',')) out.add(part.trim());
+  return out;
+}
+// Net open brackets an added line leaves open (opens minus closes), so a Python tuple inside a call's argument list is not counted as a statement.
+function bracketDelta(addedLine) {
+  const body = String(addedLine).replace(/^\+/, '');
+  return (body.match(/[(\[{]/g) || []).length - (body.match(/[)\]}]/g) || []).length;
+}
+// The hunk lines of a diff section: a line counts only inside a hunk (after an @@ header, until the next diff --git header).
+function hunkLinesOfDiff(diffText) {
+  const out = [];
+  let inHunk = false;
+  for (const line of String(diffText || '').split('\n')) {
+    if (line.startsWith('diff --git ')) { inHunk = false; continue; }
+    if (line.startsWith('@@')) { inHunk = true; continue; }
+    if (inHunk) out.push(line);
+  }
+  return out.join('\n');
+}
+// A thrown or raised call whose FIRST argument is the name. Not throw new Error(f('NAME')): there the name is not the first argument.
+const THROWN_FIRST_ARG_RE = /\b(?:throw|raise)\s+(?:new\s+)?[A-Za-z_$][\w$.]*\(\s*['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/;
+const COMMENT_LINE_RE = /^\+\s*(?:\/\/|#|\/\*|\*)/;
+// err.code = 'NAME' (an error object's code). A comparison (err.code === 'NAME') has a second '=' and does not match.
+const ERR_CODE_ASSIGN_RE = /\berr(?:or)?\.code\s*=\s*['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/;
+const DRAFT_TEST_PATH_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/|(?:^|\/)tests?\/|(?:^|\/)test_[^/]*\.py$|_test\.py$/;
+// Error-code names on the added lines: only a throw/raise line's code argument and an err.code assignment count. Comments and other { code: X } properties do not.
+function errorCodeCandidates(lines, file) {
+  const out = new Set();
+  const throwLines = lines.filter((l) => !COMMENT_LINE_RE.test(l) && /\b(?:throw|raise)\b/.test(l));
+  for (const n of errorCodeNames(throwLines, file)) out.add(n);
+  if (!DRAFT_TEST_PATH_RE.test(file)) {
+    for (const l of lines) { if (COMMENT_LINE_RE.test(l)) continue; const m = ERR_CODE_ASSIGN_RE.exec(l); if (m) out.add(m[1]); }
+  }
+  return out;
+}
+// Names read as a member or key on an added line (row.NAME, arr[NAME], row['NAME']). A definition elsewhere in the diff does not free such a name.
+const MEMBER_READ_RE = /(?:\.\s*|(?<=[A-Za-z0-9_$)\]])\[\s*['"]?)([A-Z][A-Z0-9]*_[A-Z0-9_]+)\b/g;
+function namesReadAsMembers(lines) {
+  const out = new Set();
+  for (const l of lines) for (const m of l.matchAll(MEMBER_READ_RE)) out.add(m[1]);
+  return out;
+}
+
+// The draft's own diff: the text after the LAST line that is exactly the DIFF marker, so a marker quoted inside a line does not move the start.
+function diffSectionOf(draftText) {
+  const lines = String(draftText || '').split('\n');
+  let at = -1;
+  for (let k = 0; k < lines.length; k++) if (lines[k].trim() === '=== DIFF ===') at = k;
+  return at === -1 ? '' : lines.slice(at + 1).join('\n');
+}
+
+function addedLinesByFile(diffText) {
+  const out = [];
+  let cur = null;
+  for (const line of String(diffText || '').split('\n')) {
+    if (line.startsWith('+++ ')) { cur = { file: line.slice(4).replace(/^b\//, ''), lines: [] }; out.push(cur); continue; }
+    if (cur && line.startsWith('+') && !line.startsWith('+++')) cur.lines.push(line);
+  }
+  return out;
+}
+
+// An evidence label: a PASS/FAIL line made only of NAME=value pairs (LOAD_EXIT=0, ISLENDABLE_CALLS=3). Any line with prose around the pairs is not one.
+function isEvidenceLabelOnly(name, draftText) {
+  const occ = new RegExp('(?<![A-Za-z0-9_])' + name + '(?![A-Za-z0-9_])', 'g');
+  const evidenceLine = /^ *(?:PASS|FAIL)(?![A-Za-z])[ :]*(?:[A-Z0-9_]+=[^ ]+ *)+$/;
+  if ((diffSectionOf(draftText).match(occ) || []).length) return false;
+  let seen = false;
+  for (const line of String(draftText).split('\n')) {
+    if (!(line.match(occ) || []).length) continue;
+    seen = true;
+    if (!evidenceLine.test(line)) return false;
+  }
+  return seen;
+}
+
+function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared, recordedMarkers) {
   if (!sourceText) return [];
   const flags = [];
   const scannableText = stripUnchangedDiffLines(stripVendoredDiffSections(draftText));
@@ -1007,10 +1219,38 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
   }
   const envReads = extractEnvReadIdentifiers(draftText);
   const testFixtureFields = fieldsOnlyInAddedTestFiles(draftText);
-  const echoMarkers = extractEchoMarkers(draftText);
+  const echoMarkers = new Set([...extractEchoMarkers(draftText), ...(recordedMarkers || [])]);
   const printedAndRead = extractPrintedAndReadMarkers(draftText);
   const templatePlaceholders = extractTemplatePlaceholders(draftText);
   const stdlibConstants = extractStdlibConstants(draftText);   // os.SEEK_END, stat.S_IXUSR ...: see src/fact-check-exemptions.js
+
+  // 2026-12-24: names the draft's own diff or the language defines (helpers above); isEvidenceLabelOnly is the evidence-label rule.
+  const diffPart = diffSectionOf(draftText);
+  const addedFiles = addedLinesByFile(diffPart);
+  const allAddedLines = addedFiles.flatMap((f) => f.lines);
+  const addedIdents = new Set(allAddedLines.join('\n').match(/[A-Za-z_$][A-Za-z0-9_$]*/g) || []);
+  const codeDefined = new Set([...namesOnUnchangedOrRemovedLines(hunkLinesOfDiff(diffPart))].filter((n) => !addedIdents.has(n)));
+  for (const f of addedFiles) {
+    for (const n of errorCodeCandidates(f.lines, f.file)) codeDefined.add(n);
+    let depth = 0;
+    for (const l of f.lines) {
+      for (const n of declaredNewNames(l, depth === 0)) codeDefined.add(n);
+      depth = Math.max(0, depth + bracketDelta(l));
+    }
+    if (!DRAFT_TEST_PATH_RE.test(f.file)) {
+      for (const l of f.lines) { if (COMMENT_LINE_RE.test(l)) continue; const t = THROWN_FIRST_ARG_RE.exec(l); if (t) codeDefined.add(t[1]); }
+    }
+  }
+  for (const n of namesReadAsMembers(allAddedLines)) codeDefined.delete(n);
+  const quotedInProductionCode = new Set();
+  for (const f of addedFiles) {
+    if (DRAFT_TEST_PATH_RE.test(f.file)) continue;
+    for (const l of f.lines) for (const m of l.matchAll(/['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/g)) quotedInProductionCode.add(m[1]);
+  }
+  const fsAliases = [...fsConstantsAliasNames(allAddedLines, '')];
+  const fsReadCode = allAddedLines.join('\n');
+  const fsConstantKeys = new Set(Object.keys(require('fs').constants));
+  const readsFsConstant = (field) => fsConstantKeys.has(field) && fsAliases.some((a) => new RegExp('(?<![A-Za-z0-9_$.])' + a + '[.]' + field + '(?![A-Za-z0-9_])').test(fsReadCode));
 
   const urls = [...new Set(scannableText.match(URL_RE) || [])];
   for (const raw of urls) {
@@ -1035,6 +1275,10 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
     if (templatePlaceholders.has(field)) continue;
     if (isPlatformConstant(field)) continue;
     if (stdlibConstants.has(field)) continue;
+    if (codeDefined.has(field)) continue;
+    if (NODE_ERROR_CODES.has(field) && quotedInProductionCode.has(field)) continue;
+    if (readsFsConstant(field)) continue;
+    if (isEvidenceLabelOnly(field, draftText)) continue;
     if (sourceText.toLowerCase().includes(field.toLowerCase())) continue;
     if (existsLiterallyInRepo(field, repoRoot, ref)) continue;
     flags.push({ type: 'ungrounded-field', detail: field, citedValue: field, groundingSource: sourceText, groundingExcerpt: sourceText.slice(0, 200) });
@@ -1269,6 +1513,11 @@ function checkCitationsAgainstHarnessFiles(draftText, harnessFiles) {
   return { valid: failures.length === 0, failures };
 }
 
+// A fileCheck is a create target when its path is a create-mode target, or when it is missing and a split piece says it creates it.
+function isCreateTarget(f, createModeTargets, splitCreateTargets) {
+  return createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)));
+}
+
 // Returns a flat list of flags Claude's review pass should look at first. An empty
 // list means "nothing suspicious found by this cheap pass" -- it does NOT mean the
 // draft is correct. `sourceText` (optional) is the material the local model was actually given for
@@ -1278,7 +1527,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task)
   const relationshipChecks = checkRelationships(draftText, repoRoot, extraRoots);
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
   const newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
-  const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared);
+  const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared, recordedPrintMarkersForGate(task));
   const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots, ref);
   let cleanedText = draftText;
   let strippedFileLineCitations = [];
@@ -1304,7 +1553,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task)
   // unaware that suppression already happened one layer up. The field name doubles as the
   // reviewer-prompt's own explanation for why this particular exists:false isn't suspicious.
   const fileChecks = rawFileChecks.map((f) => (
-    (createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)))) ? { ...f, isCreateTarget: true } : f
+    isCreateTarget(f, createModeTargets, splitCreateTargets) ? { ...f, isCreateTarget: true } : f
   ));
 
   const flags = [];
@@ -1313,7 +1562,11 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task)
     // fabrication -- see extractCreateModeTargets' own header for the live incident this
     // fixes. Still recorded in fileChecks (now flagged isCreateTarget) for transparency;
     // only the flag derived from it is suppressed.
-    if (!f.exists && !f.isCreateTarget) {
+    // Step 2 of 4: an absolute path outside the repo that is on disk is not missing; the
+    // resolver only looks inside repoRoot, so it would otherwise be flagged falsely.
+    const { isAbsoluteOutsideRepo, isPresentOnDisk } = require('./outside-repo-path.js');
+    const existsOutsideRepo = isAbsoluteOutsideRepo(f.claimedPath, repoRoot) && isPresentOnDisk(f.claimedPath);
+    if (!f.exists && !f.isCreateTarget && !existsOutsideRepo) {
       flags.push({ type: 'missing-file', detail: f.claimedPath });
     } else if (f.exists && f.resolvedVia && f.resolvedVia !== 'exact') {
       // The file IS real -- it was just cited with a missing/wrong directory prefix
@@ -1486,6 +1739,8 @@ function checkCompletionClaimsInNote(noteText, repoRoot) {
 }
 
 module.exports = {
+  extractCreateModeTargets,
+  isCreateTarget,
   stripVendoredDiffSections,
   urlsOnlyInAddedTestFiles,
   extractEnvReadIdentifiers,
@@ -1496,6 +1751,8 @@ module.exports = {
   checkRelationships,
   checkBlastRadiusBias,
   checkGroundedValues,
+  extractRecordedPrintMarkers,
+  recordedPrintMarkersForGate,
   checkFileLineCitations,
   preValidateCitedPaths,
   checkCitationsAgainstHarnessFiles,

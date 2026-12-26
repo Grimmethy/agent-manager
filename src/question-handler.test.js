@@ -17,6 +17,7 @@ modelProvider.providerFor = () => ({
 
 const questions = require('./question.js');
 const { handleQuestion, parseReply, rolePageOf, referencePages } = require('./question-handler.js');
+const { isValidConsumer } = require('./usage-headers.js');
 const { getScriptHandler } = require('./script-handler-registry.js');
 const { resolveSourceName, getRegisteredSource } = require('./task-source-registry.js');
 
@@ -284,6 +285,57 @@ test('the reference pages come from the page folder setting', () => {
   assert.deepStrictEqual(referencePages(ceoTask.question, env).map((r) => r.title.split(' (')[0]), ['THE PRINCIPLES']);
 });
 
+// A stalled critical question held by the dev manager, read through the handler. The record reader, the claude stand-in and the routes are injected; the gate is the real takeAction.
+const PREMIUM_REPLY = { kind: 'other', action: 'answer', answer: 'Mark it premium.', basis: 'the stall needs it', evidence: 'src/x.js:1', do: { action: 'premium', text: '', reason: 'the task waits' } };
+
+async function runPremiumStall(reply, record, { failSecondRead = false } = {}) {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-stalled-'));
+  assert.ok(pipelineDir.startsWith(os.tmpdir() + path.sep), 'the scratch pipeline must be a temp folder');
+  const task = claimed({ fromRole: 'developer' });
+  task.question.stalledTask = { id: 'T-STALL', critical: true, project: pipelineDir, stage: 'implement', reason: 'blocked' };
+  let reads = 0;
+  const find = async () => {
+    reads += 1;
+    if (failSecondRead && reads > 1) throw new Error('record store offline');
+    return { data: { ...record, history: [] } };
+  };
+  const premium = [];
+  const routes = {
+    premium: async (t) => { premium.push(t.id); return { ok: true }; },
+    appendHistory: async () => true,
+  };
+  const claude = { callOnce: async () => ({ response: JSON.stringify(reply) }) };
+  const res = await handleQuestion(task, {
+    env: pages(),
+    projects: [{ pipelineDir, repoRoot: pipelineDir }],
+    find,
+    claude,
+    actionRoutes: () => routes,
+  });
+  return { res, task, premium };
+}
+
+test('a stalled premium on a task already premium is refused through the handler: the premium route is not called', async () => {
+  const { res, task, premium } = await runPremiumStall(PREMIUM_REPLY, { premiumPriority: true });
+  assert.deepStrictEqual(premium, []);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /premium is already set/);
+});
+
+test('a stalled premium on a task not yet premium calls the premium route once', async () => {
+  const { res, premium } = await runPremiumStall(PREMIUM_REPLY, { premiumPriority: false });
+  assert.deepStrictEqual(premium, ['T-STALL']);
+  assert.strictEqual(res.outcome, 'acted');
+});
+
+test('a stalled premium whose record cannot be read at the action is refused: the premium route is not called', async () => {
+  const { res, task, premium } = await runPremiumStall(PREMIUM_REPLY, { premiumPriority: true }, { failSecondRead: true });
+  assert.deepStrictEqual(premium, []);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.match(task.question.passes[0].reason, /record unreadable: record store offline/);
+});
+
 test('a real model call from the question prompt path is refused', async () => {
   const provider = modelProvider.providerFor();
   await assert.rejects(provider.call({ prompt: 'x' }, 1), /real model call was attempted/);
@@ -396,6 +448,7 @@ function runActing(task, reply, takeAction, routeSeen = []) {
     projects: OPS,
     takeAction,
     actionRoutes: (opts) => { routeSeen.push(opts); return { routes: true }; },
+    find: NO_HISTORY,
   });
 }
 
@@ -456,6 +509,92 @@ test('a refusal goes up with the action and the refusal, and the wanted action a
   assert.match(task.question.passes[0].recommendation, /action: pin; text: fix it; reason: why/);
 }));
 
+test('a route that finds the task moved on closes the question as overtaken, never to the CEO', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  const writes = [];
+  const routes = { appendHistory: (...args) => { writes.push(args); return true; } };
+  const provider = { call: async () => { throw new Error('provider.call used for a stalled critical question'); } };
+  const res = await handleQuestion(task, {
+    env: pages(),
+    provider,
+    claude: fakeClaude(doReply()),
+    projects: OPS,
+    takeAction: async () => ({ ok: false, movedOn: true, folder: 'pending', reason: 'the task is now in pending', text: 'fix it' }),
+    actionRoutes: () => routes,
+    find: NO_HISTORY,
+  });
+  assert.strictEqual(res.outcome, 'overtaken');
+  assert.strictEqual(task.question.state, 'answered');
+  assert.strictEqual(task.question.passes.length, 0);
+  assert.strictEqual(JSON.parse(task.question.answer.text).overtaken, true);
+  assert.strictEqual(writes.length, 1);
+  assert.strictEqual(writes[0][0], STALL.id);
+  assert.strictEqual(writes[0][1], 'manager-action-overtaken');
+  assert.match(writes[0][2].refusal, /pending/);
+  assert.match(writes[0][2].refusal, /fix it/);
+}));
+
+// FF-54: a rewrite goes through the real takeAction with the old text and list of the record; only the routes are fakes.
+const OLD_PC = { rawText: 'Do A.\nNever skip the guard.', acceptanceCriteria: ['A returns 1', 'B is wrong'] };
+const REWRITE = { action: 'rewrite', text: 'Do A well.\nNever skip the guard.', reason: 'line B was refused twice', acceptanceCriteria: ['A returns 1'], dropped: [{ line: 'B is wrong', shownBy: 'src/b.js:7' }] };
+
+async function runRewrite(wanted, pc = OLD_PC, answer = { ok: true }) {
+  const task = stalledClaim();
+  const sent = [];
+  const record = { history: [], promptContext: JSON.parse(JSON.stringify(pc)) };
+  const res = await handleQuestion(task, {
+    env: pages(),
+    provider: { call: async () => { throw new Error('provider.call used for a stalled critical question'); } },
+    claude: fakeClaude(doReply({ do: wanted })),
+    projects: OPS,
+    actionRoutes: () => ({ readChain: () => ({ ownerOnlyKinds: [] }), appendHistory: () => true, rewrite: async (t, args) => { sent.push([t.id, args]); return answer; } }),
+    find: async () => ({ data: record, state: 'blocked', path: '' }),
+  });
+  assert.deepStrictEqual(record.promptContext, pc);
+  return { task, res, sent };
+}
+
+test('a rewrite sends the new text and list once, and never the dropped list', () => withModel(undefined, async () => {
+  const { task, res, sent } = await runRewrite(REWRITE);
+  assert.strictEqual(res.outcome, 'acted');
+  assert.strictEqual(task.question.state, 'answered');
+  assert.deepStrictEqual(sent, [[STALL.id, { reason: REWRITE.reason, rawText: REWRITE.text, acceptanceCriteria: ['A returns 1'] }]]);
+}));
+
+test('a rewrite that loses a line of the old text or list is refused before the route and goes to the CEO', () => withModel(undefined, async () => {
+  for (const [change, why] of [[{ dropped: [] }, /rewrite refused: unlisted-drop/], [{ text: 'Do A well.' }, /rewrite refused: text-drop/], [{ acceptanceCriteria: undefined }, /rewrite refused: text and a non-empty/]]) {
+    const { task, res, sent } = await runRewrite({ ...REWRITE, ...change });
+    assert.strictEqual(res.outcome, 'passed-up');
+    assert.strictEqual(task.question.holder, 'ceo');
+    assert.match(task.question.passes[0].reason, why);
+    assert.strictEqual(sent.length, 0);
+  }
+}));
+
+test('a rewrite of a task without a readable old text is refused: nothing could be compared', () => withModel(undefined, async () => {
+  for (const pc of [{}, { rawText: '  ', acceptanceCriteria: ['A returns 1'] }]) {
+    const { task, sent } = await runRewrite(REWRITE, pc);
+    assert.match(task.question.passes[0].reason, /no text to compare/);
+    assert.strictEqual(sent.length, 0);
+  }
+}));
+
+test('when the amend route refuses a rewrite the task is unchanged and the question goes to the CEO with the refusal', () => withModel(undefined, async () => {
+  const { task, res, sent } = await runRewrite(REWRITE, OLD_PC, { ok: false, reason: 'HTTP 409' });
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /rewrite refused: HTTP 409/);
+}));
+
+test('a refusal that is not a move still goes up to the CEO with its reason', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  const res = await runActing(task, doReply(), async () => ({ ok: false, reason: 'HTTP 409' }));
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /pin refused: HTTP 409/);
+}));
+
 test('a throw goes up with the reason and does not throw out of handleQuestion', () => withModel(undefined, async () => {
   const task = stalledClaim();
   const res = await runActing(task, doReply(), async () => { throw new Error('boom'); });
@@ -463,13 +602,51 @@ test('a throw goes up with the reason and does not throw out of handleQuestion',
   assert.match(task.question.passes[0].reason, /pin refused: threw: boom/);
 }));
 
-test('a critical question held by the ceo and a non-critical question never call takeAction', () => withModel(undefined, async () => withTrust({}, async () => {
+test('a critical question held by the ceo with a correction calls takeAction once, for the stalled task', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  task.question.holder = 'ceo';
+  const takes = [];
+  const res = await runActing(task, doReply({ do: { action: 'correction', text: 'fix it', reason: 'why' } }), async (a) => { takes.push(a); return { ok: true }; });
+  assert.strictEqual(takes.length, 1);
+  assert.strictEqual(takes[0].task.id, STALL.id);
+  assert.match(takes[0].by, /^ceo \(/);
+  assert.strictEqual(res.outcome, 'acted');
+  assert.strictEqual(task.question.state, 'answered');
+}));
+
+test('a CEO none closes the question with its reason and never calls takeAction', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  task.question.holder = 'ceo';
+  const takes = [];
+  const res = await runActing(task, doReply({ do: { action: 'none', reason: 'no change needed' } }), async (a) => { takes.push(a); return { ok: true }; });
+  assert.strictEqual(takes.length, 0);
+  assert.strictEqual(res.outcome, 'answered');
+  assert.strictEqual(task.question.state, 'answered');
+  assert.strictEqual(JSON.parse(task.question.answer.text).reason, 'no change needed');
+}));
+
+test('a CEO refusal goes to the owner with the reason', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  task.question.holder = 'ceo';
+  const res = await runActing(task, doReply({ do: { action: 'pin', text: 'fix it', reason: 'why' } }), async () => ({ ok: false, reason: 'lane is busy' }));
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'owner');
+  assert.match(task.question.passes[0].reason, /pin refused: lane is busy/);
+}));
+
+test('a CEO owner-only kind never calls takeAction and goes to the owner', () => withModel(undefined, async () => withTrust({}, async () => {
+  const task = stalledClaim();
+  task.question.holder = 'ceo';
+  const takes = [];
+  const res = await runActing(task, doReply({ kind: 'money' }), async (a) => { takes.push(a); return { ok: true }; });
+  assert.strictEqual(takes.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'owner');
+})));
+
+test('a CEO question without stalledTask never calls takeAction', () => withModel(undefined, async () => withTrust({}, async () => {
   const takes = [];
   const spy = async (a) => { takes.push(a); return { ok: true }; };
-  const ceoTask = claimed({ ...FILE_Q, fromRole: 'dev-manager' });
-  ceoTask.question.stalledTask = { ...STALL };
-  const ceoRes = await runActing(ceoTask, { kind: 'other', action: 'answer', answer: 'Do it.', basis: 'the record', evidence: 'src/q.js:12', do: { action: 'pin', text: 'x', reason: 'y' } }, spy);
-  assert.strictEqual(ceoRes.outcome, 'answered');
   const plain = claimed(FILE_Q);
   const provider = { call: async () => ({ response: JSON.stringify(doReply()) }) };
   await handleQuestion(plain, { env: pages(), provider, label: 'local-model', takeAction: spy });
@@ -479,6 +656,10 @@ test('a critical question held by the ceo and a non-critical question never call
 // FF-43: a critical stalled task is read by the claude client with read-only tools, not judged from the question text.
 const STALL = { id: 'HUB0042', project: '/home/x/ops-pipeline', stage: 'pending', reason: 'refused', critical: true };
 const OPS = [{ label: 'ops', repoRoot: '/home/x/ops-repo', pipelineDir: '/home/x/ops-pipeline' }];
+// FF-45: the stalled task's record, read for its history. NO_HISTORY is a readable record with no attempts; historyOf(...entries) one with these entries.
+const NO_HISTORY = async () => ({ data: { history: [] }, state: 'pending', path: '' });
+function historyOf(...entries) { return async () => ({ data: { history: entries }, state: 'pending', path: '' }); }
+const MANAGER_ACTION = (detail) => ({ stage: 'manager-action', at: '', detail });
 const GOOD = { kind: 'other', action: 'up', reason: 'the stall is a bad path', recommendation: 'Fix the path.', evidence: 'src/q.js:12' };
 
 function stalledClaim(extra = {}) {
@@ -497,9 +678,9 @@ function fakeClaude(reply, calls = [], fail = null) {
   };
 }
 
-async function runStalled(task, claude, projects = OPS) {
+async function runStalled(task, claude, projects = OPS, find = NO_HISTORY) {
   const provider = { call: async () => { throw new Error('provider.call used for a stalled critical question'); } };
-  return handleQuestion(task, { env: pages(), provider, claude, projects });
+  return handleQuestion(task, { env: pages(), provider, claude, projects, find });
 }
 
 async function withModel(value, fn) {
@@ -536,8 +717,126 @@ test('the read run gets read-only tools, the repo as cwd, the queue folder and n
   assert.strictEqual(o.model, 'sonnet');
   assert.strictEqual(o.maxTurns, Infinity);
   assert.strictEqual(o.subscriptionLogin, true);
-  assert.strictEqual(o.consumer, 'question-handler:stalled-critical');
+  assert.ok(isValidConsumer(o.consumer), `consumer ${o.consumer} is refused by usage-headers`);
   assert.strictEqual(o.subscriptionLogin, true);
+}));
+
+test('a stalled critical question passes through the real claude client to the claude program', () => withModel(undefined, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qh-real-client-'));
+  const bin = path.join(dir, 'claude');
+  const status = JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max' });
+  const answer = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(GOOD) });
+  fs.writeFileSync(bin, `#!/bin/sh\nif [ "$1" = auth ]; then echo '${status}'; exit 0; fi\ncat > /dev/null\necho '${answer}'\n`, { mode: 0o755 });
+  const names = ['CLAUDE_CLI_BIN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+  const before = Object.fromEntries(names.map((k) => [k, process.env[k]]));
+  const file = require.resolve('./claude-client.js');
+  const cached = require.cache[file];
+  try {
+    for (const k of names) delete process.env[k];
+    process.env.CLAUDE_CLI_BIN = bin;
+    delete require.cache[file];
+    const task = stalledClaim();
+    const res = await runStalled(task, require('./claude-client.js'), [{ label: 'ops', repoRoot: dir, pipelineDir: OPS[0].pipelineDir }]);
+    assert.strictEqual(res.outcome, 'passed-up');
+    assert.ok(JSON.stringify(task).includes(GOOD.reason), 'the program\'s own reason is on the record');
+    assert.ok(!JSON.stringify(task).includes('claude call failed'));
+  } finally {
+    for (const k of names) { if (before[k] === undefined) delete process.env[k]; else process.env[k] = before[k]; }
+    if (cached) require.cache[file] = cached; else delete require.cache[file];
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}));
+
+// FF-45: the attempts already made on a stalled task choose the model; a third stall goes to the CEO.
+test('a first stall with no earlier attempt is read on sonnet', () => withModel(undefined, async () => {
+  const calls = [];
+  await runStalled(stalledClaim(), fakeClaude(GOOD, calls), OPS, NO_HISTORY);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].model, 'sonnet');
+}));
+
+test('a second stall is read on opus, and the prompt holds the first attempt and how it ended', () => withModel(undefined, async () => {
+  const calls = [];
+  const task = stalledClaim({ stage: 'blocked', reason: 'refused again' });
+  await runStalled(task, fakeClaude(GOOD, calls), OPS, historyOf(MANAGER_ACTION('dev-manager (sonnet): pin: lane was busy')));
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].model, 'opus');
+  assert.match(calls[0].prompt, /dev-manager \(sonnet\): pin: lane was busy/);
+  assert.match(calls[0].prompt, /stage blocked, reason: refused again/);
+}));
+
+test('a third stall makes no model call and the CEO holds it with both attempts', () => withModel(undefined, async () => {
+  const calls = [];
+  const task = stalledClaim({ stage: 'blocked', reason: 'refused a third time' });
+  const res = await runStalled(task, fakeClaude(GOOD, calls), OPS, historyOf(
+    MANAGER_ACTION('dev-manager (sonnet): pin: lane was busy'),
+    MANAGER_ACTION('dev-manager (opus): correction: wrong path'),
+  ));
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  const { recommendation } = task.question.passes[0];
+  assert.match(recommendation, /dev-manager \(sonnet\): pin: lane was busy/);
+  assert.match(recommendation, /dev-manager \(opus\): correction: wrong path/);
+}));
+
+test('stalled again after two manager actions: two leave entries go to the CEO and the tried text lists both reasons', () => withModel(undefined, async () => {
+  const calls = [];
+  const task = stalledClaim({ stage: 'blocked', reason: 'stalled once more' });
+  const res = await runStalled(task, fakeClaude(GOOD, calls), OPS, historyOf(
+    { stage: 'manager-action-left-alone', at: '', detail: 'dev-manager (sonnet): leave: judged fine' },
+    { stage: 'manager-action-left-alone', at: '', detail: 'dev-manager (opus): leave: judged fine again' },
+  ));
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /stalled again after two manager actions/);
+  assert.match(task.question.passes[0].recommendation, /dev-manager \(sonnet\): leave: judged fine/);
+  assert.match(task.question.passes[0].recommendation, /dev-manager \(opus\): leave: judged fine again/);
+}));
+
+test('stalled again after two manager actions: one leave entry and one manager-action go to the CEO', () => withModel(undefined, async () => {
+  const calls = [];
+  const task = stalledClaim({ stage: 'blocked', reason: 'stalled once more' });
+  const res = await runStalled(task, fakeClaude(GOOD, calls), OPS, historyOf(
+    { stage: 'manager-action-left-alone', at: '', detail: 'dev-manager (sonnet): leave: judged fine' },
+    MANAGER_ACTION('dev-manager (opus): pin: lane was busy'),
+  ));
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /stalled again after two manager actions/);
+  assert.match(task.question.passes[0].recommendation, /judged fine/);
+  assert.match(task.question.passes[0].recommendation, /lane was busy/);
+}));
+
+test('after a merge the count starts again: two attempts, then merged, then a stall is read on sonnet', () => withModel(undefined, async () => {
+  const calls = [];
+  const history = historyOf(
+    MANAGER_ACTION('dev-manager (sonnet): pin: lane was busy'),
+    MANAGER_ACTION('dev-manager (opus): correction: wrong path'),
+    { stage: 'merged', at: '', detail: 'merged' },
+  );
+  await runStalled(stalledClaim(), fakeClaude(GOOD, calls), OPS, history);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].model, 'sonnet');
+}));
+
+test('a history that cannot be read sends the question to the CEO with that reason, and no model call', () => withModel(undefined, async () => {
+  const unreadable = [
+    async () => { throw new Error('disk gone'); },
+    async () => null,
+    async () => ({ data: { history: 'not a list' } }),
+  ];
+  for (const find of unreadable) {
+    const calls = [];
+    const task = stalledClaim();
+    const res = await runStalled(task, fakeClaude(GOOD, calls), OPS, find);
+    assert.strictEqual(calls.length, 0);
+    assert.strictEqual(res.outcome, 'passed-up');
+    assert.strictEqual(task.question.holder, 'ceo');
+    assert.match(task.question.passes[0].reason, /^history unreadable: /);
+  }
 }));
 
 test('STALLED_CRITICAL_MODEL sets the model, and the record names it', () => withModel('opus-test', async () => {
@@ -622,6 +921,9 @@ function homeFixture(registered) {
   const otherPipe = path.join(root, 'other-pipeline');
   for (const d of [repoRoot, otherRepo]) fs.mkdirSync(d);
   for (const d of [pipelineDir, otherPipe]) fs.mkdirSync(path.join(d, 'queue'), { recursive: true });
+  // FF-45: the stalled task's record is readable, with no history yet, so the history read finds it.
+  fs.mkdirSync(path.join(pipelineDir, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(pipelineDir, 'queue', 'pending', 'HUB0042.json'), JSON.stringify({ id: 'HUB0042', history: [] }));
   const entries = registered
     ? [{ label: 'agent-manager', repoRoot, pipelineDir }]
     : [{ label: 'other', repoRoot: otherRepo, pipelineDir: otherPipe }];
@@ -668,4 +970,68 @@ test('a stalled project not in projects.json goes up as project not registered, 
   assert.strictEqual(got.calls.length, 0);
   assert.match(got.passes[0].reason, /project not registered/);
 });
+
+// FF-3: the plain rules settle a stalled dev-manager question before any model is called.
+const RULE_ASKED = '2026-01-01T00:00:00.000Z';
+function ruleRecord(record, state = 'pending', history = []) {
+  return async () => ({ data: { history, ...record }, state, path: '' });
+}
+function runRuled(task, extra = {}) {
+  const provider = { call: async () => { throw new Error('provider.call used for a stalled critical question'); } };
+  return handleQuestion(task, { env: pages(), provider, projects: OPS, actionRoutes: () => ({}), ...extra });
+}
+
+test('an unclaimed stall of a task that is not premium is settled by its rule, with no model call', () => withModel(undefined, async () => {
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  const calls = [];
+  const takes = [];
+  const takeAction = async (args) => { takes.push(args); return { ok: true }; };
+  const res = await runRuled(task, { claude: fakeClaude(GOOD, calls), takeAction, find: ruleRecord({ premiumPriority: false }) });
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(takes.length, 1);
+  assert.strictEqual(takes[0].action, 'premium');
+  assert.strictEqual(takes[0].by, 'dev-manager (rule: premium-unclaimed)');
+  assert.strictEqual(res.outcome, 'acted');
+}));
+
+test('a stall whose record is in the blocked folder still makes the model call', () => withModel(undefined, async () => {
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  const calls = [];
+  const takes = [];
+  const takeAction = async (args) => { takes.push(args); return { ok: true }; };
+  await runRuled(task, { claude: fakeClaude(GOOD, calls), takeAction, find: ruleRecord({ premiumPriority: false }, 'blocked') });
+  assert.strictEqual(takes.length, 0);
+  assert.strictEqual(calls.length, 1);
+}));
+
+test('two rule entries do not send the case to the CEO, two model entries do, and a model entry naming a rule later still counts', () => withModel(undefined, async () => {
+  const rule = { stage: 'manager-action', at: '', detail: 'dev-manager (rule: premium-unclaimed): premium: unclaimed and not premium' };
+  const calls = [];
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  await runRuled(task, { claude: fakeClaude(GOOD, calls), find: ruleRecord({ premiumPriority: true }, 'pending', [rule, rule]) });
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].model, 'sonnet');
+  const modelTask = stalledClaim({ stage: 'unclaimed' });
+  modelTask.createdAt = RULE_ASKED;
+  const modelCalls = [];
+  const res = await runRuled(modelTask, { claude: fakeClaude(GOOD, modelCalls), find: ruleRecord({ premiumPriority: true }, 'pending', [
+    MANAGER_ACTION('dev-manager (sonnet): pin: lane was busy (rule: premium-unclaimed)'),
+    MANAGER_ACTION('dev-manager (opus): correction: wrong path'),
+  ]) });
+  assert.strictEqual(modelCalls.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(modelTask.question.holder, 'ceo');
+}));
+
+test('a ruleFacts that throws still makes the model call, and the reason is on the question history', () => withModel(undefined, async () => {
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  const calls = [];
+  await runRuled(task, { claude: fakeClaude(GOOD, calls), ruleFacts: () => { throw new Error('facts broke'); }, find: ruleRecord({ premiumPriority: false }) });
+  assert.strictEqual(calls.length, 1);
+  assert.ok(task.history.some((h) => h.stage === 'question-rule-failed' && h.detail.includes('facts broke')));
+}));
 

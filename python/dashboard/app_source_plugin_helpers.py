@@ -20,6 +20,8 @@ from app_settings_helpers import QUEUE_STATES, logger
 # ~30s -- without this, a merge click racing that loop mid-apply would corrupt the
 # other's half-finished branch/index state, exactly the failure mode that lockfile
 # already exists to prevent between apply-task.sh's own two callers.
+# _wait_for_apply_lock below is the blocking counterpart: it waits on the same apply-task.lock
+# file in the same directory that apply-task.sh flocks, so the waiter must match apply-task.sh.
 def _acquire_apply_lock(timeout_seconds=5):
     # AGENT_MANAGER_LOCK_DIR overrides the directory (tests use it to stay hermetic).
     # Read at call time; an empty value counts as unset. The default matches apply-task.sh.
@@ -48,6 +50,19 @@ def _acquire_apply_lock(timeout_seconds=5):
                     "(or another dashboard operation) is likely still holding it"
                 )
             time.sleep(0.5)
+
+
+def _wait_for_apply_lock(lock_dir):
+    # Blocking counterpart of _acquire_apply_lock: opens <lock_dir>/apply-task.lock the same way
+    # and waits on an exclusive flock with no non-blocking flag and no timeout. The kernel wakes this call when
+    # the holder's fd closes, so there is no polling loop. Returns the locked fd; release it
+    # with _release_apply_lock.
+    lock_dir = Path(lock_dir)
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / "apply-task.lock"
+    lock_fd = open(lock_path, "w")
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    return lock_fd
 
 
 def _release_apply_lock(lock_fd):

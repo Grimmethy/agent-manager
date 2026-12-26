@@ -7,7 +7,87 @@ const os = require('node:os');
 const path = require('node:path');
 const queueEvents = require('./queue-events.js');
 const questionStore = require('./question.js');
-const { start } = require('./stalled-task-question.js');
+const { execFileSync } = require('child_process');
+const { start, pass } = require('./stalled-task-question.js');
+
+// A temp git repository whose only branch is master, with one commit.
+function masterRepo(root) {
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  git('init', '-q', '-b', 'master');
+  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  return { repo, sha: git('rev-parse', 'HEAD') };
+}
+
+function mergedEvent(taskId, at) { return { type: 'branch_merged', taskId, at }; }
+
+function taskStalledEvents(dir) {
+  return fs.readFileSync(queueEvents.journalPath(dir), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === 'task_stalled');
+}
+
+test('next-step: an open task whose promptContext.rawText names a file missing on the base gives one task_stalled event', () => sandbox((dir) => {
+  const { repo, sha } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { repoRoot: repo, baseBranch: 'master', readBaseSha: () => sha, log: () => {} };
+  pass(dir, deps);
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  assert.equal(pass(dir, deps), true);
+  const found = taskStalledEvents(dir).filter((e) => e.taskId === 'D1');
+  assert.equal(found.length, 1);
+  assert.match(found[0].reason, /src\/missing\.js/);
+}));
+
+test('next-step: a pipeline folder that is no git repository uses the repoRoot of its project entry', () => sandbox((dir) => {
+  const { repo } = masterRepo(dir);
+  execFileSync('git', ['-C', repo, 'update-ref', 'refs/remotes/origin/master', 'HEAD'], { stdio: 'ignore' });
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { projects: [{ pipelineDir: dir, repoRoot: repo }], log: () => {} };
+  pass(dir, deps);
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  pass(dir, deps);
+  assert.equal(taskStalledEvents(dir).filter((e) => e.taskId === 'D1').length, 1);
+}));
+
+test('next-step: the first run saves the position and appends no task_stalled event', () => sandbox((dir) => {
+  const { repo, sha } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  pass(dir, { repoRoot: repo, baseBranch: 'master', readBaseSha: () => sha, log: () => {} });
+  assert.equal(taskStalledEvents(dir).length, 0);
+  assert.ok(fs.existsSync(path.join(dir, 'queue-events', 'positions', 'next-step-check.json')));
+}));
+
+test('next-step: the same branch_merged event twice gives one event per finding', () => sandbox((dir) => {
+  const { repo, sha } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { repoRoot: repo, baseBranch: 'master', readBaseSha: () => sha, log: () => {} };
+  pass(dir, deps);
+  const ev = mergedEvent('M1', '2026-12-24T10:00:00.000Z');
+  queueEvents.append(dir, ev);
+  pass(dir, deps);
+  queueEvents.append(dir, ev);
+  pass(dir, deps);
+  assert.equal(taskStalledEvents(dir).filter((e) => e.taskId === 'D1').length, 1);
+}));
+
+test('next-step: an unreadable base gives no task_stalled event and one log line', () => sandbox((dir) => {
+  const { repo } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { repoRoot: repo, baseBranch: 'master', readBaseSha: () => null, log: () => {} };
+  pass(dir, deps);
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  pass(dir, deps);
+  assert.equal(taskStalledEvents(dir).filter((e) => e.taskId === 'D1').length, 0, 'first failure: no event');
+  pass(dir, deps);
+  const stalls = taskStalledEvents(dir).filter((e) => e.taskId === 'D1');
+  assert.equal(stalls.length, 1);
+  assert.match(stalls[0].reason, /^next step not checked: base branch cannot be read/);
+}));
 
 const STATE_ENV = 'AGENT_MANAGER_CRITICAL_STATE_DIR';
 
@@ -53,6 +133,121 @@ function startConsumer(dir, extra = {}) {
 }
 
 const openQuestions = (dir) => questionStore.listOpen({ pipelineDir: dir });
+
+// Failure cases opened by a non-critical stall with no next step (src/failure-case.js).
+const casesOf = (dir) => require('./failure-case.js').listFailureCases(dir);
+
+test('case A: a non-critical blocked task opens one case for its entry developer', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'NC1', title: 'Plain', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['T9']);
+  stall(dir, 'NC1', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const cases = casesOf(dir);
+  assert.equal(cases.length, 1);
+  assert.equal(cases[0].taskId, 'NC1');
+  assert.equal(cases[0].stage, 'blocked');
+  assert.equal(cases[0].holder, 'dev-x');
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('case B: with no entry developer the case goes to the general developer', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'NC2', title: 'No owner', blockedReason: 'stuck' });
+  putCritical(stateDir, ['T9']);
+  stall(dir, 'NC2', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const cases = casesOf(dir);
+  assert.equal(cases.length, 1);
+  assert.equal(cases[0].holder, 'developer');
+}));
+
+test('case C: a non-critical task with a retry already queued opens no case', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'NC3', title: 'Retried', developer: 'dev-x', blockedReason: 'stuck' });
+  putTask(dir, 'pending', { id: 'NC3', title: 'Retried', developer: 'dev-x' });
+  putCritical(stateDir, ['T9']);
+  stall(dir, 'NC3', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(casesOf(dir).length, 0);
+}));
+
+test('case D: a repeated event for the same task, stage and reason opens no second case', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'NC4', title: 'Repeat', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['T9']);
+  stall(dir, 'NC4', 'blocked', 'stuck');
+  stall(dir, 'NC4', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(casesOf(dir).length, 1);
+}));
+
+test('case E: a critical task opens a question and no failure case', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'C5', title: 'Critical', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['C5']);
+  stall(dir, 'C5', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 1);
+  assert.equal(casesOf(dir).length, 0);
+}));
+// A verdict_recorded line as python/dashboard/branch_verdicts.py writes it, with the reason the consumer reads when present.
+function verdict(dir, { taskId, verdict: v, source = 'deterministic', reason, sha = 'abc123' }) {
+  fs.mkdirSync(path.join(dir, 'queue-events'), { recursive: true });
+  const line = { at: new Date().toISOString(), type: 'verdict_recorded', branch: `agent/${taskId}`, taskId, sha, verdict: v, source, project: dir, reason };
+  fs.appendFileSync(path.join(dir, 'queue-events', 'journal.jsonl'), `${JSON.stringify(line)}\n`);
+}
+
+test('needs-work verdict on a critical task files exactly one question naming the task and the reason', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Verdict on critical task: Verdict task');
+  assert.ok(open[0].body.includes('Task: V1'));
+  assert.ok(open[0].body.includes('Reason: tests fail'));
+}));
+
+test('the same needs-work verdict event delivered twice files one question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 1);
+}));
+
+test('a merge verdict on a critical task files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'merge', source: 'chat' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('a needs-work verdict on a task that is not critical files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V2', title: 'Ordinary', });
+  putCritical(stateDir, ['T9']);
+  verdict(dir, { taskId: 'V2', verdict: 'needs-work', reason: 'x' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('a person hold on a critical task files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'hold', source: 'manual', reason: 'wait for sibling' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
 const positionFile = (dir) => path.join(dir, 'queue-events', 'positions', 'stalled-task-question.json');
 
 // Critical items: tasks as { type: 'task', id }, features as { type: 'feature', id }.
@@ -290,3 +485,50 @@ test('namedByParent: a parent with no record opens no question and the log line 
   const log = fs.readFileSync(path.join(dir, 'stalled-task-question.log.jsonl'), 'utf8');
   assert.ok(log.includes('"parentNotRead":"GHOST"'));
 })));
+
+test('two different stalls of one task leave one waiting question that names the second stall', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', blockedReason: 'first reason' });
+  putCritical(stateDir, ['T1']);
+  stall(dir, 'T1', 'blocked', 'first reason');
+  const first = startConsumer(dir);
+  first.handle.stop();
+  assert.equal(openQuestions(dir).length, 1);
+  putTask(dir, 'pending', { id: 'T1', title: 'Ship the thing', blockedReason: 'second reason' });
+  stall(dir, 'T1', 'pending', 'second reason');
+  const second = startConsumer(dir);
+  second.handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.ok(open[0].body.includes('second reason'), 'the body names the second stall');
+  assert.ok(open[0].body.includes('Stall key: T1 | pending | second reason'));
+  assert.equal(open[0].stalledTask.stage, 'pending');
+  assert.equal(open[0].stalledTask.reason, 'second reason');
+}));
+
+test('a stall while the first question is in drafting leaves two questions', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', blockedReason: 'first reason' });
+  putCritical(stateDir, ['T1']);
+  stall(dir, 'T1', 'blocked', 'first reason');
+  const first = startConsumer(dir);
+  first.handle.stop();
+  const [held] = openQuestions(dir);
+  const lane = path.join(dir, 'queue', 'drafting', 'worker-1');
+  fs.mkdirSync(lane, { recursive: true });
+  fs.renameSync(path.join(dir, 'queue', 'pending', `${held.id}.json`), path.join(lane, `${held.id}.json`));
+  putTask(dir, 'pending', { id: 'T1', title: 'Ship the thing', blockedReason: 'second reason' });
+  stall(dir, 'T1', 'pending', 'second reason');
+  const second = startConsumer(dir);
+  second.handle.stop();
+  assert.equal(openQuestions(dir).length, 2);
+}));
+
+test('stalls of two tasks leave two questions', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'T1', title: 'First task', blockedReason: 'r1' });
+  putTask(dir, 'blocked', { id: 'T2', title: 'Second task', blockedReason: 'r2' });
+  putCritical(stateDir, ['T1', 'T2']);
+  stall(dir, 'T1', 'blocked', 'r1');
+  stall(dir, 'T2', 'blocked', 'r2');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 2);
+}));

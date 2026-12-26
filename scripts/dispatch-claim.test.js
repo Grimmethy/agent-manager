@@ -85,3 +85,18 @@ test('AGENT_MANAGER_DISPATCH_SKIP empty or unset: nothing is passed over', () =>
   assert.deepStrictEqual(require('./dispatch-claim.js').skipList(' a, ,b '), ['a', 'b']);
   assert.deepStrictEqual(require('./dispatch-claim.js').skipList(undefined), []);
 });
+
+// A fresh dispatch-queue.lock next to the queue file makes the claim throw DISPATCH_LOCK_BUSY: exit 3, nothing on stdout.
+test('busy dispatch-queue.lock: exits 3 with empty stdout, and exits 0 with empty stdout once the lock is removed', () => {
+  const q = tempQueue();
+  fs.writeFileSync(q.file, JSON.stringify([]));
+  const lock = path.join(q.dir, 'dispatch-queue.lock');
+  fs.writeFileSync(lock, '');
+  const busy = runCli(q.file, ['worker-3090', 'ornith']);
+  assert.strictEqual(busy.status, 3, busy.stderr);
+  assert.strictEqual(busy.stdout, '');
+  fs.unlinkSync(lock);
+  const free = runCli(q.file, ['worker-3090', 'ornith']);
+  assert.strictEqual(free.status, 0, free.stderr);
+  assert.strictEqual(free.stdout, '');
+});

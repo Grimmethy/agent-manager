@@ -355,3 +355,49 @@ test('isSwitchedOff is true for the lane marker or a passed on-until time, and f
   assert.equal(sw.isSwitchedOff('worker-cloud2', env), false, 'but it is not the lane switch: running tasks finish');
   assert.equal(sw.isSwitchedOff('../etc', env), false);
 });
+
+// --- lane-scoped node pause: setPause stores an optional lanes list; nodePauseHolds holds only those lanes ---
+test('setPause stores an optional lanes list on the node pause marker', () => {
+  const env = tmpEnv();
+  const marker = setPause('node', { reason: 'test', source: 'test', lanes: ['worker-a', 'worker-b'] }, env);
+  assert.deepEqual(marker.lanes, ['worker-a', 'worker-b']);
+  assert.deepEqual(readPause('node', env).lanes, ['worker-a', 'worker-b']);
+  clearPause('node', env);
+  const plain = setPause('node', { reason: 'test', source: 'test' }, env);
+  assert.equal(plain.lanes, undefined, 'no lanes key without a list');
+});
+
+test('setPause throws for lanes that is not a list of non-empty names', () => {
+  const env = tmpEnv();
+  assert.throws(() => setPause('node', { lanes: 'worker-a' }, env), /invalid lanes/);
+  assert.throws(() => setPause('node', { lanes: [42] }, env), /invalid lanes/);
+  assert.throws(() => setPause('node', { lanes: ['  '] }, env), /invalid lanes/);
+  assert.equal(readPause('node', env), null, 'nothing is written when the list is invalid');
+});
+
+test('setPause removes duplicate lane ids', () => {
+  const env = tmpEnv();
+  const marker = setPause('node', { lanes: ['worker-a', 'worker-a', 'worker-b'] }, env);
+  assert.deepEqual(marker.lanes, ['worker-a', 'worker-b']);
+});
+
+test('a node pause with lanes [a] holds lane a and not lane b; without lanes it holds every lane as before', () => {
+  const { nodePauseHolds } = require('./worker-switch.js');
+  const env = tmpEnv();
+  setPause('node', { reason: 'test', source: 'test', lanes: ['worker-a'] }, env);
+  assert.equal(nodePauseHolds('worker-a', env), true);
+  assert.equal(nodePauseHolds('worker-b', env), false);
+  clearPause('node', env);
+  setPause('node', { reason: 'test', source: 'test' }, env);
+  assert.equal(nodePauseHolds('worker-a', env), true);
+  assert.equal(nodePauseHolds('worker-b', env), true);
+});
+
+test('a site-traffic pause without lanes still lets a cloud lane work', () => {
+  const { nodePauseHolds } = require('./worker-switch.js');
+  const env = tmpEnv();
+  setPause('node', { reason: 'site', source: 'site-traffic' }, env);
+  const deps = { laneById: (id) => (id === 'worker-cloud2' ? { cloud: true } : { cloud: false }) };
+  assert.equal(nodePauseHolds('worker-cloud2', env, Date.now(), deps), false);
+  assert.equal(nodePauseHolds('worker-3090', env, Date.now(), deps), true);
+});

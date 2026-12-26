@@ -26,6 +26,8 @@ const questions = require('./question.js');
 const { KINDS, NEVER_AUTO, classifyQuestion } = require('./grill/question-kinds.js');
 const { isTrusted, recordCheck } = require('./question-trust.js');
 const { ACTIONS, takeAction } = require('./manager-action.js');
+const { decideByRule } = require('./stall-rules.js');
+const { ruleFacts } = require('./stall-rule-facts.js');
 
 const OWNER = 'owner';
 const OTHER_KIND = 'other';
@@ -35,7 +37,7 @@ const DEVELOPER_HOLDERS = ['dev-manager', 'ceo'];
 // The kinds a manager's answer may settle once trusted (FF-8): the question kinds that never need the owner. Computed, not typed.
 const TRUSTABLE = KINDS.filter((k) => !NEVER_AUTO.has(k));
 // FF-44: the "do" field the read run gives for a stalled task. The action names come from ACTIONS, not typed again.
-const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits.';
+const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. Use "leave" when the task is fine and needs nothing: give the reason and the event that would make it stall again. For "file-fix" (a fault behind the stalled task, in another repo), also give "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix. Use "rewrite" when the same line was refused twice or two instructions cannot both be met: "text" is the whole new task text, and also give "acceptanceCriteria": the whole new list, and "dropped": [{"line": the old acceptance line word for word, "shownBy": "path:number" that shows it is wrong about the code}]. Keep every other old line word for word; a line about the owner is never dropped.';
 
 function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
@@ -83,6 +85,8 @@ function buildPrompt(task, page, references = [], checkAsked = false, stalled = 
     `Title: ${task.title}`,
     task.promptContext.rawText,
     '',
+    ...(stalled && stalled.tried ? ['=== WHAT WAS TRIED ON THE STALLED TASK ===', stalled.tried, ''] : []),
+    ...(stalled && stalled.findings ? ['=== WHAT THE SMALL STEPS FOUND ===', JSON.stringify(stalled.findings, null, 2), ''] : []),
     '=== WHAT HAS HAPPENED TO IT ===',
     trail.length ? trail.join('\n') : '(nothing yet)',
     '',
@@ -179,7 +183,7 @@ function record(task, reply, label) {
 // FF-43: a critical stalled task is read by the claude client, with read-only tools, before the holder decides. Each failure moves the question up; none throws.
 const NOTHING_READ = 'nothing was read';
 const READ_TOOLS = 'Read,Grep,Glob';
-const READ_CONSUMER = 'question-handler:stalled-critical';
+const READ_CONSUMER = 'other:question-handler-stalled-critical'; // a form src/usage-headers.js accepts; any other form makes callOnce throw before the model is asked
 const FOUND_CHARS = 1500;
 
 function stalledCritical(q) {
@@ -220,20 +224,60 @@ function usableDo(reply) {
 // A refused or failed action moves the question up one step, with the action and the refusal, and the action wanted as the recommendation.
 function refusedUp(task, by, wanted, why) {
   const holder = task.question.holder;
-  questions.decide(task, { action: 'up', reason: `${wanted.action} refused: ${why}`, recommendation: `action: ${wanted.action}; text: ${text(wanted.text)}; reason: ${text(wanted.reason)}` }, { by });
+  questions.decide(task, { action: 'up', reason: `${wanted.action} refused: ${why}`, recommendation: `action: ${wanted.action}; text: ${text(wanted.text)}; reason: ${text(wanted.reason)}${wanted.fix ? `; draft: ${JSON.stringify(wanted.fix)}` : ''}` }, { by });
   return outcomeOf(task, holder, 'passed-up');
+}
+
+// The stalled task's record as it is now: { premiumPriority, promptContext } or { error }. Read at the moment of the action, never from an earlier read.
+async function recordNow(stalled, ctx, project) {
+  const find = ctx.find || require('./queue-owner.js').find;
+  let loc;
+  try {
+    loc = await find(stalled.id, { pipelineDir: project.pipelineDir });
+  } catch (e) {
+    return { error: (e && e.message) || String(e) };
+  }
+  if (!loc || !loc.data || typeof loc.data !== 'object') return { error: 'the stalled task record was not found' };
+  return { premiumPriority: loc.data.premiumPriority === true, promptContext: loc.data.promptContext };
 }
 
 // FF-44: carries out the dev manager's action through takeAction, once, and answers the question with the action, its text, reason and evidence.
 async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
   const takeIt = ctx.takeAction || takeAction;
   let result;
+  let routes;
   try {
     const makeRoutes = ctx.actionRoutes || require('./manager-action-routes.js').actionRoutes;
-    const routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir });
-    result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind } }, action: wanted.action, reason: wanted.reason, by }, routes);
+    routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir, fix: wanted.fix });
+    // The stalled task's record, read now (the moment of the action), so the gate sees its real premium mark. Unreadable: refused, and the gate is not called.
+    const now = await recordNow(stalled, ctx, project);
+    // A rewrite is compared with the old text and list: without the old text every line would seem kept, so it is refused.
+    const rewrite = wanted.action === 'rewrite';
+    if (rewrite && !now.error && !text(now.promptContext && now.promptContext.rawText)) now.error = 'the stalled task has no text to compare the rewrite with';
+    if (now.error) {
+      try {
+        await routes.appendHistory(stalled.id, 'manager-action-refused', { action: wanted.action, by, reason: wanted.reason, result: 'refused', refusedBy: 'record', refusal: `record unreadable: ${now.error}` });
+      } catch {
+        // the question still goes up below, with the reason
+      }
+      return refusedUp(task, by, wanted, `record unreadable: ${now.error}`);
+    }
+    result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind }, premiumPriority: now.premiumPriority, ...(rewrite ? { promptContext: now.promptContext } : {}) }, action: wanted.action, reason: wanted.reason, by, ...(rewrite ? { text: wanted.text, acceptanceCriteria: wanted.acceptanceCriteria, dropped: wanted.dropped } : {}) }, routes);
   } catch (e) {
     return refusedUp(task, by, wanted, `threw: ${(e && e.message) || String(e)}`);
+  }
+  if (result && result.movedOn === true) {
+    // The task moved on while the dev manager decided: the unsent text goes on the stalled task's record, and the question closes as overtaken (never to the CEO).
+    let wrote = false;
+    try {
+      wrote = (await routes.appendHistory(stalled.id, 'manager-action-overtaken', { action: wanted.action, by, reason: wanted.reason, result: 'overtaken', refusal: `${result.reason}; unsent text: ${result.text || ''}` })) === true;
+    } catch {
+      wrote = false;
+    }
+    const note = wrote ? '' : '; the history line was not written';
+    const answer = JSON.stringify({ action: wanted.action, overtaken: true, text: text(wanted.text), reason: `${result.reason}${note}`, evidence: found(reply.evidence) });
+    questions.decide(task, { action: 'answer', answer }, { by });
+    return outcomeOf(task, task.question.holder, 'overtaken');
   }
   if (!result || result.ok !== true) return refusedUp(task, by, wanted, (result && result.reason) || 'refused');
   // questions.decide takes a string answer, so the action, text, reason and evidence go in one JSON string.
@@ -243,21 +287,119 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
   return outcomeOf(task, task.question.holder, 'acted');
 }
 
+// FF-45: a 'leave' is an attempt too: the dev manager judged the task fine and it stalled again, so it counts toward the two-attempt limit.
+const ATTEMPT_STAGES = ['manager-action', 'manager-action-left-alone'];
+// FF-3: a rule-settled stall writes a history entry whose detail starts with '<holder> (rule: '. It is not an attempt and does not count toward the limit.
+const RULE_DETAIL = /^[\w-]+ \(rule: /;
+
+// FF-45: the attempts the dev manager made on this stalled task since its last merge, read from the record's history (FF-39). Returns { attempts } or { error }.
+async function attemptsSinceMerge(stalled, ctx, project) {
+  const find = ctx.find || require('./queue-owner.js').find;
+  let loc;
+  try {
+    loc = await find(stalled.id, { pipelineDir: project.pipelineDir });
+  } catch (e) {
+    return { error: (e && e.message) || String(e) };
+  }
+  if (!loc || !loc.data) return { error: 'the stalled task record was not found' };
+  const history = loc.data.history;
+  if (!Array.isArray(history)) return { error: 'the record has no history list' };
+  let start = 0;
+  history.forEach((e, i) => { if (e && e.stage === 'merged') start = i + 1; });
+  return { attempts: history.slice(start).filter((e) => e && ATTEMPT_STAGES.includes(e.stage) && !RULE_DETAIL.test(String(e.detail || ''))) };
+}
+
+// FF-45: the earlier attempts and how the stall went on, for the prompt of a second read or the CEO's question.
+function triedText(attempts, stalled) {
+  const lines = attempts.map((a, i) => `attempt ${i + 1}: ${a.detail}`);
+  lines.push(`it stalled again: stage ${stalled.stage}, reason: ${stalled.reason}`);
+  return lines.join('\n');
+}
+
+// FF-46: one entry per model read of a stalled critical question, saved on the record. usage is left out when the CLI gave none.
+function recordUsage(task, model, usage) {
+  const entry = { at: new Date().toISOString(), by: task.question.holder, model };
+  if (usage && typeof usage === 'object') entry.usage = usage;
+  (task.question.usageLog = task.question.usageLog || []).push(entry);
+}
+
+// FF-3: the plain rules judge a stalled dev-manager question before any model is called. Returns the outcome of actOnStalled, or null when no rule fits or the facts or a rule threw (the reason goes on the question's history).
+async function settleByRule(task, stalled, ctx, project) {
+  let decision;
+  try {
+    const find = ctx.find || require('./queue-owner.js').find;
+    const loc = await find(stalled.id, { pipelineDir: project.pipelineDir });
+    const { isDependencySatisfied } = require('./task-sources.js');
+    const facts = (ctx.ruleFacts || ruleFacts)({
+      record: loc && loc.data,
+      folder: loc && loc.state,
+      stalled,
+      askedAt: task.createdAt,
+      dependencyMerged: (id) => isDependencySatisfied(project.pipelineDir, id),
+    });
+    decision = decideByRule(facts);
+  } catch (e) {
+    appendHistoryEvent(task, 'question-rule-failed', String((e && e.message) || e).slice(0, 200));
+    return null;
+  }
+  if (!decision) return null;
+  const ruleText = `rule ${decision.rule}: ${decision.reason}`;
+  const reply = { kind: OTHER_KIND, action: 'answer', answer: ruleText, basis: ruleText, evidence: ruleText };
+  const by = `${task.question.holder} (rule: ${decision.rule})`;
+  return actOnStalled(task, stalled, reply, { action: decision.action, text: '', reason: decision.reason }, ctx, project, by);
+}
+
+// FF-9: the three small steps (cause, action, text), run by the lane's own provider through src/stall-steps.js. Required here, not at the top: stall-steps.js requires this module.
+async function smallSteps(task, stalled, attempts, provider, queueDir) {
+  const { runSteps } = require('./stall-steps.js');
+  const facts = { stalled: { id: stalled.id, stage: stalled.stage, reason: stalled.reason }, question: task.promptContext.rawText, tried: attempts.length ? triedText(attempts, stalled) : null };
+  const call = (prompt) => provider.call({ prompt, think: true, temperature: 0.2, source: questions.SOURCE }, 1);
+  return runSteps(facts, { queueDir }, call);
+}
+
 async function readStalledQuestion(task, stalled, ctx, page, references) {
   const q = task.question;
-  const model = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
-  const by = `${q.holder} (${model})`;
+  const defaultModel = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
   const project = registeredFor(stalled, ctx);
-  if (!project) return stalledUp(task, by, `project not registered: ${stalled.project}`, NOTHING_READ);
+  if (!project) return stalledUp(task, `${q.holder} (${defaultModel})`, `project not registered: ${stalled.project}`, NOTHING_READ);
+  // FF-45: a dev manager's stall is read on the default model first, on Opus after one manager action, and goes to the CEO after two.
+  let attempts = [];
+  if (q.holder === 'dev-manager') {
+    const read = await attemptsSinceMerge(stalled, ctx, project);
+    if (read.error) return stalledUp(task, `${q.holder} (${defaultModel})`, `history unreadable: ${read.error}`, NOTHING_READ);
+    attempts = read.attempts;
+  }
+  if (attempts.length >= 2) return stalledUp(task, `${q.holder} (${defaultModel})`, 'stalled again after two manager actions', triedText(attempts, stalled));
+  // FF-3: the plain rules go first for a dev manager's stall; a null result (no rule fits, or a rule threw) takes the model read below.
+  if (q.holder === 'dev-manager') {
+    const ruled = await settleByRule(task, stalled, ctx, project);
+    if (ruled !== null) return ruled;
+  }
   const queueDir = path.join(project.pipelineDir, 'queue');
-  const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir });
+  // FF-9: no rule settled it; the lane's own provider runs the small steps first. An escalate goes to the present read below with the findings; a settled reply is recorded now, naming the lane's provider in the history.
+  let findings = null;
+  if (q.holder === 'dev-manager') {
+    const provider = ctx.provider || require('./model-provider.js').providerFor(task);
+    const label = ctx.label || require('./model-provider.js').labelFor(task);
+    const small = await smallSteps(task, stalled, attempts, provider, queueDir);
+    if (!small.escalate) return outcomeOf(task, q.holder, record(task, small, `steps: ${label}`));
+    findings = Object.keys(small.found || {}).length ? small.found : null;
+  }
+  // FF-9: after one small-step attempt that did not free the task, the default model; after one big-model attempt, the backup (Opus).
+  const smallAttempt = attempts.length === 1 && /\(steps: /.test(String(attempts[0].detail || ''));
+  const model = attempts.length === 1 && !smallAttempt ? (process.env.STALLED_CRITICAL_BACKUP_MODEL || 'opus') : defaultModel;
+  const by = `${q.holder} (${model})`;
+  const tried = attempts.length === 1 ? triedText(attempts, stalled) : null;
+  const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir, tried, findings });
   let response;
   try {
     const claude = ctx.claude || require('./claude-client.js');
     const result = await claude.callOnce({ prompt, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER, subscriptionLogin: true });
     response = result && result.response;
+    recordUsage(task, model, result && result.usage);
   } catch (e) {
     const msg = (e && e.message) || String(e);
+    recordUsage(task, model, undefined);
     return stalledUp(task, by, `claude call failed: ${msg}`, msg);
   }
   let reply;
@@ -272,6 +414,20 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   if (q.holder === 'dev-manager' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
     const wanted = usableDo(reply);
     if (wanted) return actOnStalled(task, stalled, reply, wanted, ctx, project, by);
+  }
+  // FF-47: the CEO's answer on a critical stalled task is carried out through the same path. 'none' closes it with its reason; a missing or unusable "do" goes up; owner-only kinds keep the path below (to the owner, never carried out).
+  if (q.holder === 'ceo' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
+    if (reply.do && reply.do.action === 'none') {
+      if (typeof reply.do.reason === 'string' && reply.do.reason.trim()) {
+        questions.decide(task, { action: 'answer', answer: JSON.stringify({ action: 'none', reason: text(reply.do.reason), evidence: found(reply.evidence) }) }, { by });
+        appendHistoryEvent(task, 'question-basis', `evidence: ${reply.evidence} | ${reply.basis}`.slice(0, 200));
+        return outcomeOf(task, task.question.holder, 'answered');
+      }
+      return stalledUp(task, by, 'none given with no reason', response);
+    }
+    const ceoWanted = usableDo(reply);
+    if (!ceoWanted) return stalledUp(task, by, 'no usable "do" from the ceo', response);
+    return actOnStalled(task, stalled, reply, ceoWanted, ctx, project, by);
   }
   if (reply.action === 'answer') reply.basis = `evidence: ${reply.evidence} | ${reply.basis}`;
   else reply.reason = `${reply.reason} (evidence: ${reply.evidence})`;

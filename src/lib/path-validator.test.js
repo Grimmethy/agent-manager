@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { validateDraftPaths, findCloseMatch, isDegenerateRevision } = require('./path-validator.js');
+const { validateDraftPaths, findCloseMatch, isDegenerateRevision, missingBacktickPaths } = require('./path-validator.js');
 
 const created = [];
 const tmp = (p) => {
@@ -95,4 +95,33 @@ test('isDegenerateRevision: null, non-object, non-string text, blank text, and u
 test('isDegenerateRevision: a changed non-blank revision is not degenerate', () => {
   assert.equal(isDegenerateRevision({ text: 'changed', original: 'same' }), false);
   assert.equal(isDegenerateRevision({ text: 'changed' }), false);
+});
+
+test('missingBacktickPaths: an existing backtick path is not flagged', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('Edit `src/lib/file-resolver.js`.', root), []);
+});
+
+test('missingBacktickPaths: a missing backtick path is flagged', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('Edit `src/lib/ghost-module.js`.', root), ['src/lib/ghost-module.js']);
+});
+
+test('missingBacktickPaths: a create target named in create-mode text is not flagged', () => {
+  const root = fixtureRepo();
+  const draft = '[{"mode":"create","file":"src/lib/new-thing.js","note":"see `src/lib/new-thing.js`"}]';
+  assert.deepEqual(missingBacktickPaths(draft, root), []);
+});
+
+test('missingBacktickPaths: a bare non-backtick path is ignored', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('Edit src/lib/ghost-module.js only.', root), []);
+});
+
+test('missingBacktickPaths: a ../ path escaping repoRoot is flagged even when a real file sits there', () => {
+  const base = tmp('pv-esc-');
+  put(base, 'outside.js', 'module.exports = {};\n');
+  const root = path.join(base, 'repo');
+  put(root, 'src/lib/file-resolver.js', 'module.exports = {};\n');
+  assert.deepEqual(missingBacktickPaths('Touch `../outside.js`.', root), ['../outside.js']);
 });

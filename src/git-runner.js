@@ -408,6 +408,33 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       }
     }
   }
+  // Runs body(), then returns the checkout to the branch it started on (an agent/* start returns to mainBranch). Plain checkout only:
+  // never --force, reset --hard, clean, stash or branch -D. A dirty tree is left exactly as it is and reported.
+  let checkoutStuckLine = null;
+  function withReturnToStartBranch(body) {
+    checkoutStuckLine = null;
+    const start = String(run(['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+    let result;
+    let bodyError = null;
+    try { result = body(); } catch (e) { bodyError = e; }
+    if (start && start !== 'HEAD') {
+      const target = start.startsWith('agent/') ? mainBranch : start;
+      let dirty = null;
+      try { dirty = String(run(['status', '--porcelain'])).trim(); } catch (e) { console.error(`[git-runner] status failed; not returning to ${target}: ${e.message}`); }
+      if (dirty === '') {
+        try { run(['checkout', target]); } catch (e) {
+          console.error(`[git-runner] could not return to ${target} from ${start}: ${e.stderr ? e.stderr.toString() : e.message}`);
+          checkoutStuckLine = `checkout stuck on ${repoRoot}: ${start}`;
+          console.error(checkoutStuckLine);
+        }
+      } else if (dirty) {
+        console.error(`[git-runner] uncommitted changes on ${start}`);
+      }
+    }
+    if (bodyError) throw bodyError;
+    return result;
+  }
+
   return {
     mainBranch,
     fetchMain: () => run(['fetch', '--prune', 'origin', mainBranch]),
@@ -751,7 +778,7 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // once the push actually lands; false if the rebase itself hits a real conflict (left
     // aborted, tree unchanged) -- the caller's existing "kept local, not rolled back"
     // fallback still covers that case.
-    retryPushAfterRebase: (name, attempts = 2) => {
+    retryPushAfterRebase: (name, attempts = 2) => withReturnToStartBranch(() => {
       for (let i = 0; i < attempts; i++) {
         try { run(['fetch', 'origin', name]); } catch { /* best-effort */ }
         try {
@@ -766,7 +793,7 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
         } catch { /* origin moved again -- retry */ }
       }
       return false;
-    },
+    }),
     // Plain re-push of a kept local branch after a failed push (no fetch or rebase, unlike retryPushAfterRebase): true once a push lands.
     retryPush: (name, attempts = 2) => {
       for (let i = 0; i < attempts; i++) {
@@ -785,6 +812,10 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // would otherwise silently destroy an un-pushed local commit on the very next apply
     // -- confirmed live 2026-08-16, see apply-task.js's own comment on this path.
     pushMain: pushMainGated,
+    // Test handle only: the private return-to-start-branch wrapper, so its missing-branch case can be exercised directly.
+    _withReturnToStartBranch: withReturnToStartBranch,
+    // The 'checkout stuck on <repo>: <branch>' line from the last withReturnToStartBranch run, or null when it returned cleanly.
+    checkoutStuck: () => checkoutStuckLine,
   };
 }
 

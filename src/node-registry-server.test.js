@@ -31,7 +31,7 @@ async function start(opts = {}) {
     req.on('error', reject);
     req.end(method === 'GET' ? undefined : data);
   });
-  return { env, token, sweeps, port, post, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
+  return { env, server, token, sweeps, port, post, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
 }
 
 test('a valid heartbeat is recorded and answered with ok, globalPause false and the server time', async () => {
@@ -39,7 +39,7 @@ test('a valid heartbeat is recorded and answered with ok, globalPause false and 
   try {
     const r = await s.post({ id: 'grimm', state: 'up', load: 0.5, freeRamGb: 11, paused: false }, s.auth);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z', concurrencyCap: null, skillsSha: null });
+    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z', concurrencyCap: null, skillsSha: null, maxHeldIds: 5000 });
     const rec = loadNodes(s.env).grimm;
     assert.equal(rec.lastSeen, '2026-11-11T12:00:00.000Z');
     assert.equal(rec.freeRamGb, 11);
@@ -132,7 +132,7 @@ test('/claim answers idle with task null and a 60 second retry when the queue is
   try {
     const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 });
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 });
   } finally { await s.close(); }
 });
 
@@ -142,7 +142,7 @@ test('/claim never calls claimNext for a paused node and answers idle', async ()
   try {
     await s.post({ id: 'grimm', state: 'up', paused: true }, s.auth);
     const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
-    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 });
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 });
     assert.equal(calls, 0);
   } finally { await s.close(); }
 });
@@ -153,12 +153,12 @@ test('/claim lends to a node paused only by site-traffic (its cloud lanes keep w
   try {
     await s.post({ id: 'grimm', state: 'up', paused: true, pauseSource: 'site-traffic' }, s.auth);
     const lent = await s.post({ id: 'grimm' }, s.auth, '/claim');
-    assert.deepEqual(lent.body, { ok: true, task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo' });
+    assert.deepEqual(lent.body, { ok: true, task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo', maxHeldIds: 5000 });
     assert.equal(calls, 1);
     for (const hb of [{ paused: true, pauseSource: 'operator' }, { paused: true, pauseSource: 'site-backstop' }, { paused: true }]) {
       await s.post({ id: 'grimm', state: 'up', ...hb }, s.auth);
       const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
-      assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 }, JSON.stringify(hb));
+      assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 }, JSON.stringify(hb));
     }
     assert.equal(calls, 1, 'nothing lent under any other pause');
   } finally { await s.close(); }
@@ -170,7 +170,7 @@ test('/claim with a claimable task answers the task, lease and repo and passes t
   try {
     const r = await s.post({ id: 'grimm', classes: ['adhoc'] }, s.auth, '/claim');
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo' });
+    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo', maxHeldIds: 5000 });
     assert.equal(seen[0].nodeId, 'grimm');
     assert.equal(seen[0].claimant, 'grimm');
     assert.deepEqual(seen[0].classes, ['adhoc']);
@@ -233,7 +233,7 @@ test('an idle claim that looked at unusable entries writes one log line with the
   } });
   try {
     const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
-    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 });
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 });
     assert.equal(lines.length, 1);
     assert.match(lines[0], /^dispatch idle: looked at 3 entries; skipped: /);
     assert.match(lines[0], /past-cloud-pass-cap=2/);
@@ -268,7 +268,7 @@ test('a dispatch claim answered with a null lease is passed to the node as it is
   try {
     const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: null, repo: { remoteUrl: 'u' } });
+    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: null, repo: { remoteUrl: 'u' }, maxHeldIds: 5000 });
   } finally { await s.close(); }
 });
 
@@ -358,19 +358,22 @@ test('a claim with 600 held ids (about 40 KB) is read and the whole list reaches
   assert.deepEqual(r.held, ids);
 });
 
-test('the held list is capped at 1000 ids, and non-strings, empty strings and ids over 300 characters are dropped', async () => {
-  const many = Array.from({ length: 1500 }, (_, i) => `t${i}`);
-  assert.equal((await heldSeen(many)).held.length, 1000);
+test('the held list is capped at 5000 ids, and non-strings, empty strings and ids over 300 characters are dropped', async () => {
+  const many = Array.from({ length: 5100 }, (_, i) => `t${i}`);
+  assert.equal((await heldSeen(many)).held.length, 5000);
   assert.deepEqual((await heldSeen([1, null, '', 'x'.repeat(301), 'ok', 'y'.repeat(300)])).held, ['ok', 'y'.repeat(300)]);
   assert.deepEqual((await heldSeen('nope')).held, []);
 });
 
-test('a claim body over 128 KB is still refused as too large', async () => {
+test('a heartbeat body over 128 KB is refused as too large, and a claim body over the claim cap is refused too', async () => {
   const s = await start();
   try {
-    const r = await s.post({ id: 'grimm', held: ['x'.repeat(1000)], pad: 'x'.repeat(140000) }, s.auth, '/claim');
-    assert.equal(r.status, 400);
-    assert.equal(r.body.error, 'body too large');
+    const hb = await s.post({ id: 'grimm', pad: 'x'.repeat(140000) }, s.auth, '/heartbeat');
+    assert.equal(hb.status, 400);
+    assert.equal(hb.body.error, 'body too large');
+    const claim = await s.post({ id: 'grimm', pad: 'x'.repeat(1600000) }, s.auth, '/claim');
+    assert.equal(claim.status, 400);
+    assert.equal(claim.body.error, 'body too large');
   } finally { await s.close(); }
 });
 
@@ -553,26 +556,184 @@ test('an unreadable record is logged with its path and the other records are sti
   } finally { console.error = err; fs.rmSync(pipe, { recursive: true, force: true }); }
 });
 
-test('a claim whose connection closed while the settle pass ran lends nothing', async () => {
-  let release;
-  const gate = new Promise((r) => { release = r; });
-  const claims = [];
-  const s = await start({ server: { settleExpired: async () => { await gate; return { merged: [], renewed: [], released: [], blocked: [], failed: [] }; }, claimNext: (args) => { claims.push(args); return null; } } });
+// A node on the dispatch queue: the settle pass is held open by the gate; passes counts how many were started.
+async function startHeldPass() {
+  const held = { release: null, passes: 0, claims: 0 };
+  const gate = new Promise((r) => { held.release = r; });
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      settleExpired: async () => { held.passes += 1; await gate; return { merged: [], renewed: [], released: [], blocked: [], failed: [] }; },
+      claimNext: () => { held.claims += 1; return null; },
+    },
+  });
+  return { s, held };
+}
+
+test('a dispatch-queue claim is answered while the settle pass is still running', async () => {
+  const { s, held } = await startHeldPass();
   try {
-    const sock = await new Promise((resolve, reject) => {
-      const req = http.request({ host: '127.0.0.1', port: s.port, path: '/claim', method: 'POST', headers: { 'Content-Type': 'application/json', ...s.auth } });
-      req.on('error', () => {});
-      req.on('socket', (sk) => sk.once('connect', () => resolve(req)));
-      req.end(JSON.stringify({ id: 'grimm' }));
-    });
-    await new Promise((r) => setTimeout(r, 100));   // the request reached the server and waits on the settle pass
-    sock.destroy();
-    await new Promise((r) => setTimeout(r, 100));   // the server saw the close
-    release();
-    await new Promise((r) => setTimeout(r, 100));
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(r.status, 200);
+    assert.equal(held.claims, 1);
+    assert.equal(held.passes, 1, 'the pass was started by the claim');
+    const state = await Promise.race([s.server.settleIdle().then(() => 'idle'), new Promise((res) => setTimeout(() => res('running'), 50))]);
+    assert.equal(state, 'running', 'the answer did not wait for the pass');
+  } finally { held.release(); await s.server.settleIdle(); await s.close(); }
+});
+
+test('two dispatch-queue claims during a running settle pass start exactly one more pass', async () => {
+  const { s, held } = await startHeldPass();
+  try {
+    for (let i = 0; i < 3; i += 1) await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(held.claims, 3, 'every claim was answered');
+    assert.equal(held.passes, 1, 'no second pass while the first runs');
+    held.release();
+    await s.server.settleIdle();
+    assert.equal(held.passes, 2, 'both later claims share one more pass');
+  } finally { held.release(); await s.server.settleIdle(); await s.close(); }
+});
+
+test('a claim whose connection is already closed lends nothing', async () => {
+  const claims = [];
+  let refreshes = 0;
+  let serverSide = null;
+  const s = await start({ server: {
+    // pipelineDirs is called at the start of every claim: on the first claim the server's side of its connection is already closed
+    pipelineDirs: () => { refreshes += 1; if (refreshes === 2 && serverSide) serverSide.destroy(); return []; },
+    claimNext: (args) => { claims.push(args); return null; },
+  } });
+  s.server.on('connection', (sk) => { serverSide = sk; });
+  try {
+    const req = http.request({ host: '127.0.0.1', port: s.port, path: '/claim', method: 'POST', headers: { 'Content-Type': 'application/json', ...s.auth } });
+    req.on('error', () => {});
+    req.end(JSON.stringify({ id: 'grimm' }));
+    await new Promise((r) => setTimeout(r, 200));   // the request reached the server and its connection is closed by then
     assert.equal(claims.length, 0, 'claim was not called for a client that is gone');
     const again = await s.post({ id: 'grimm' }, s.auth, '/claim');
     assert.equal(again.status, 200);
     assert.equal(claims.length, 1, 'a later claim from the same node is served');
-  } finally { release(); await s.close(); }
+  } finally { await s.close(); }
+});
+
+test('a dispatch-node heartbeat writes the real blockedReason and carried fields from blockedDetails', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      releaseUnheldNodeClaims: () => ['t1', 't2'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => null,
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post({
+      id: 'grimm',
+      state: 'up',
+      load: 0,
+      freeRamGb: 8,
+      paused: false,
+      inFlight: ['t3'],
+      blocked: ['t1', 't2'],
+      blockedDetails: [
+        { id: 't1', blockedReason: 'waiting on model', priorPartialDiff: 'diff-abc', agenticContinuationNote: 'note1', agenticContinuationCount: 2, isAgenticContinuation: true },
+        { id: 't99', blockedReason: 'ignored', priorPartialDiff: 'diff-x' },
+      ],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: [], taskId: 't1', nodeId: 'grimm', reason: 'waiting on model', detail: { priorPartialDiff: 'diff-abc', agenticContinuationNote: 'note1', agenticContinuationCount: 2, isAgenticContinuation: true } },
+      { pipelineDirs: [], taskId: 't2', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('a dispatch-node heartbeat falls back to the fixed reason when blockedDetails is absent', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      releaseUnheldNodeClaims: () => ['t1'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => null,
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post({
+      id: 'grimm',
+      state: 'up',
+      load: 0,
+      freeRamGb: 8,
+      paused: false,
+      inFlight: ['t3'],
+      blocked: ['t1'],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: [], taskId: 't1', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('a dispatch-node claim writes the real blockedReason and carried fields from blockedDetails', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      releaseUnheldNodeClaims: () => ['t1'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => ({ task: { id: 't2' }, lease: { taskId: 't2', nodeId: 'grimm' }, repo: { root: '/pipes/a', remoteUrl: 'git@example.test:x/y.git' } }),
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post({
+      id: 'grimm',
+      task: 't2',
+      inflight: ['t3'],
+      blocked: ['t1'],
+      blockedDetails: [
+        { id: 't1', blockedReason: 'waiting on reviewer', priorPartialDiff: 'diff-xyz', agenticContinuationNote: 'note2', agenticContinuationCount: 1, isAgenticContinuation: false },
+      ],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: [], taskId: 't1', nodeId: 'grimm', reason: 'waiting on reviewer', detail: { priorPartialDiff: 'diff-xyz', agenticContinuationNote: 'note2', agenticContinuationCount: 1, isAgenticContinuation: false } },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('a dispatch-node claim falls back to the fixed reason when blockedDetails is absent', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      releaseUnheldNodeClaims: () => ['t1'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => ({ task: { id: 't2' }, lease: { taskId: 't2', nodeId: 'grimm' }, repo: { root: '/pipes/a', remoteUrl: 'git@example.test:x/y.git' } }),
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post({
+      id: 'grimm',
+      task: 't2',
+      inflight: ['t3'],
+      blocked: ['t1'],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: [], taskId: 't1', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
 });

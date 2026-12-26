@@ -286,7 +286,7 @@ function mergeUnique(a, b) {
 }
 
 // Opts: transcriptPath, cursorFile, secondBrainDir, pipelineDir, repoRoot, dryRun, now.
-function sweep(opts = {}) {
+async function sweep(opts = {}) {
   const { transcriptPath, secondBrainDir, dryRun = false } = opts;
   if (process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP !== '1') return { status: 'disabled' };
   if (!secondBrainDir || !fs.existsSync(secondBrainDir)) {
@@ -327,7 +327,7 @@ function sweep(opts = {}) {
       const { callOnce } = require('./local-client.js');
       if (typeof callOnce === 'function') {
         const prompt = buildModelPrompt(fresh, topic);
-        const result = callOnce({ prompt });
+        const result = await callOnce({ prompt });
         if (result && typeof result === 'object' && result.text) {
           modelResult = parseModelResponse(result.text);
         }
@@ -369,11 +369,24 @@ function sweep(opts = {}) {
   const fullContent = tagsBlock + summaryBlock + chunk + tasksBlock + reposBlock + designBlock;
 
   fs.mkdirSync(path.dirname(notePath), { recursive: true });
-  appendMarkdownLineAtomic(notePath, fullContent);
+  // Idempotent retry: an earlier run may have appended this exact line range and then failed on a later write, leaving the cursor behind. Skip the append when the chunk header is already in the note.
+  const chunkHeader = `## Transcript lines ${fromLine}-${toLine}\n`;
+  const noteHasChunk = fs.existsSync(notePath) && fs.readFileSync(notePath, 'utf8').includes(chunkHeader);
+  if (!noteHasChunk) appendMarkdownLineAtomic(notePath, fullContent);
 
   const pendingFile = path.join(pipelineDir, 'transcript-index-pending', `${key}.json`);
   const prevPending = readJsonOr(pendingFile, {});
   const prevSummary = prevPending.summary || {};
+  // Decisions are keyed by line and quote so a retried run does not append the same decision twice.
+  const prevDecisions = Array.isArray(prevPending.decisions) ? prevPending.decisions : [];
+  const decisionKey = (d) => `${d && d.line}\u0000${d && d.quote}`;
+  const seenDecisions = new Set(prevDecisions.map(decisionKey));
+  const newDecisions = decisions.filter((d) => {
+    const k = decisionKey(d);
+    if (seenDecisions.has(k)) return false;
+    seenDecisions.add(k);
+    return true;
+  });
   fs.mkdirSync(path.dirname(pendingFile), { recursive: true });
   writeJsonAtomicSync(pendingFile, {
     sessionId: key,
@@ -387,7 +400,7 @@ function sweep(opts = {}) {
       repoEdits: mergeUnique(prevSummary.repoEdits, ex.repoEdits),
       text: summary,
     },
-    decisions: [...(Array.isArray(prevPending.decisions) ? prevPending.decisions : []), ...decisions],
+    decisions: [...prevDecisions, ...newDecisions],
     modelUsed,
     tags,
   });
@@ -399,9 +412,9 @@ function sweep(opts = {}) {
 
 // Trigger: called by scripts/transcript-session-end.js after the marker is written.
 // Never throws; any failure is reported as a status object.
-function onTranscriptEnd(transcriptPath, opts = {}) {
+async function onTranscriptEnd(transcriptPath, opts = {}) {
   try {
-    return sweep({
+    const result = await sweep({
       transcriptPath,
       repoRoot: opts.repoRoot,
       pipelineDir: opts.pipelineDir,
@@ -410,8 +423,25 @@ function onTranscriptEnd(transcriptPath, opts = {}) {
       now: opts.now,
       privateTopics: opts.privateTopics,
     });
+    // FF-4: rebuild the 'Discussed in' sections only after the FF-2 note is written.
+    if (!opts.dryRun && result.status === 'swept' && result.notePath) {
+      rebuildDiscussedInSafe(result.notePath);
+    }
+    return result;
   } catch (err) {
     return { status: 'error', reason: err.message };
+  }
+}
+
+// Lazily required: discussed-in-sweep.js requires this module, so a top-level require would be a cycle.
+// A failure is logged and never changes the status returned by onTranscriptEnd.
+function rebuildDiscussedInSafe(notePath) {
+  try {
+    const discussedIn = require('./discussed-in-sweep.js');
+    return discussedIn.rebuildDiscussedIn(notePath);
+  } catch (err) {
+    console.log(`discussed-in: rebuild failed: ${err.message}`);
+    return null;
   }
 }
 

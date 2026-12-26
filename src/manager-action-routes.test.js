@@ -18,11 +18,12 @@ function fakeRequest(...replies) {
   return fn;
 }
 
-function fakeQueue(records) {
+// The record reports the folder it sits in (state) to find, as the real find does.
+function fakeQueue(records, state = 'blocked') {
   const map = new Map(Object.entries(records));
   return {
     map,
-    find: (id) => (map.has(id) ? { data: map.get(id), state: 'blocked', path: `x/${id}.json` } : null),
+    find: (id) => (map.has(id) ? { data: map.get(id), state, path: `x/${id}.json` } : null),
     update: (id, patch) => {
       if (!map.has(id)) return { updated: false, reason: 'gone' };
       map.set(id, { ...map.get(id), ...patch });
@@ -37,13 +38,15 @@ function routesWith(request, text = 'hello', queue = fakeQueue({ 'T-1': { id: 'T
 
 test('each of the five actions sends the method, path and body the dashboard routes take', async () => {
   const request = fakeRequest();
-  const routes = routesWith(request);
   const task = { id: 'T-1' };
-  assert.deepStrictEqual(await routes.answer(task, { reason: 'r', by: 'dm' }), { ok: true });
-  assert.deepStrictEqual(await routes.correction(task, { reason: 'r', by: 'dm' }), { ok: true });
-  assert.deepStrictEqual(await routes.pin(task, { reason: 'r', by: 'dm' }), { ok: true });
-  assert.deepStrictEqual(await routes['give-to-idle-lane'](task, { reason: 'r', by: 'dm' }), { ok: true });
-  assert.deepStrictEqual(await routes.premium(task, { reason: 'r', by: 'dm' }), { ok: true });
+  // The answer route needs the record in needs-clarification; the correction route needs it in blocked.
+  const asked = routesWith(request, 'hello', fakeQueue({ 'T-1': { id: 'T-1', history: [] } }, 'needs-clarification'));
+  const blocked = routesWith(request);
+  assert.deepStrictEqual(await asked.answer(task, { reason: 'r', by: 'dm' }), { ok: true });
+  assert.deepStrictEqual(await blocked.correction(task, { reason: 'r', by: 'dm' }), { ok: true });
+  assert.deepStrictEqual(await blocked.pin(task, { reason: 'r', by: 'dm' }), { ok: true });
+  assert.deepStrictEqual(await blocked['give-to-idle-lane'](task, { reason: 'r', by: 'dm' }), { ok: true });
+  assert.deepStrictEqual(await blocked.premium(task, { reason: 'r', by: 'dm' }), { ok: true });
   assert.deepStrictEqual(request.calls, [
     { method: 'POST', path: '/api/task/needs-clarification/T-1/answer', body: { project: 'P', answer: 'hello' } },
     { method: 'POST', path: '/api/task/blocked/T-1/requeue', body: { project: 'P', feedback: 'hello', causeFixed: 'r' } },
@@ -55,16 +58,50 @@ test('each of the five actions sends the method, path and body the dashboard rou
 
 test('no action ever requests an assign-task path', async () => {
   const request = fakeRequest();
+  const asked = routesWith(request, 'hello', fakeQueue({ 'T-1': { id: 'T-1', history: [] } }, 'needs-clarification'));
   const routes = routesWith(request);
   const task = { id: 'T-1' };
-  for (const name of ['answer', 'correction', 'pin', 'give-to-idle-lane', 'premium']) await routes[name](task, { reason: 'r', by: 'dm' });
+  await asked.answer(task, { reason: 'r', by: 'dm' });
+  await routes.correction(task, { reason: 'r', by: 'dm' });
+  for (const name of ['pin', 'give-to-idle-lane', 'premium']) await routes[name](task, { reason: 'r', by: 'dm' });
   assert.strictEqual(request.calls.length, 5);
   assert.ok(request.calls.every((c) => !c.path.includes('assign-task')));
 });
 
-test('task ids are encoded in the path', async () => {
+test('a correction on a blocked record posts the requeue route', async () => {
   const request = fakeRequest();
   const routes = routesWith(request);
+  assert.deepStrictEqual(await routes.correction({ id: 'T-1' }, { reason: 'r', by: 'dm' }), { ok: true });
+  assert.deepStrictEqual(request.calls, [
+    { method: 'POST', path: '/api/task/blocked/T-1/requeue', body: { project: 'P', feedback: 'hello', causeFixed: 'r' } },
+  ]);
+});
+
+test('a correction on a needs-clarification record posts the answer route', async () => {
+  const request = fakeRequest();
+  const routes = routesWith(request, 'hello', fakeQueue({ 'T-1': { id: 'T-1', history: [] } }, 'needs-clarification'));
+  assert.deepStrictEqual(await routes.correction({ id: 'T-1' }, { reason: 'r', by: 'dm' }), { ok: true });
+  assert.deepStrictEqual(request.calls, [
+    { method: 'POST', path: '/api/task/needs-clarification/T-1/answer', body: { project: 'P', answer: 'hello' } },
+  ]);
+});
+
+test('a correction on a pending record posts no request and reports that the task moved on', async () => {
+  const request = fakeRequest();
+  const routes = routesWith(request, 'hello', fakeQueue({ 'T-1': { id: 'T-1', history: [] } }, 'pending'));
+  assert.deepStrictEqual(await routes.correction({ id: 'T-1' }, { reason: 'r', by: 'dm' }), {
+    ok: false,
+    movedOn: true,
+    folder: 'pending',
+    reason: 'the task is now in pending',
+    text: 'hello',
+  });
+  assert.strictEqual(request.calls.length, 0);
+});
+
+test('task ids are encoded in the path', async () => {
+  const request = fakeRequest();
+  const routes = routesWith(request, 'hello', fakeQueue({}));
   await routes.answer({ id: 'T 1' }, { reason: 'r', by: 'dm' });
   assert.strictEqual(request.calls[0].path, '/api/task/needs-clarification/T%201/answer');
 });
@@ -118,6 +155,39 @@ test('appendHistory puts the refusal in the detail', () => {
 test('appendHistory returns false for a missing record', () => {
   const routes = routesWith(fakeRequest());
   assert.strictEqual(routes.appendHistory('nope', 'manager-action', { by: 'dm', action: 'pin', reason: 'why' }), false);
+});
+
+test('rewrite posts once to the amend route with rawText and acceptanceCriteria, and never sends dropped', async () => {
+  const request = fakeRequest();
+  const routes = actionRoutes({ text: 'hello', project: 'other-repo', pipelineDir: 'pd', request, find: fakeQueue({ 'T-1': { id: 'T-1', history: [] } }).find, update: fakeQueue({}).update });
+  const out = await routes.rewrite({ id: 'T-1' }, {
+    reason: 'contradiction',
+    rawText: 'new text',
+    acceptanceCriteria: ['a', 'b'],
+    dropped: [{ line: 'old line', shownBy: 'x.md:3' }],
+  });
+  assert.deepStrictEqual(out, { ok: true });
+  assert.strictEqual(request.calls.length, 1);
+  assert.strictEqual(request.calls[0].method, 'POST');
+  assert.strictEqual(request.calls[0].path, '/api/task/blocked/T-1/amend');
+  assert.deepStrictEqual(request.calls[0].body, {
+    project: 'other-repo',
+    reason: 'contradiction',
+    rawText: 'new text',
+    acceptanceCriteria: ['a', 'b'],
+    acceptanceReason: 'contradiction',
+  });
+  assert.ok(!('dropped' in request.calls[0].body));
+});
+
+test('a non-2xx amend response is a refusal carrying the server message', async () => {
+  const request = fakeRequest({ status: 409, json: { error: 'task is being implemented' } });
+  const routes = routesWith(request);
+  assert.deepStrictEqual(
+    await routes.rewrite({ id: 'T-1' }, { reason: 'r', rawText: 'x', acceptanceCriteria: [] }),
+    { ok: false, reason: 'task is being implemented' },
+  );
+  assert.strictEqual(request.calls.length, 1);
 });
 
 test('takeAction ends ok for a 200 and refused for a 409', async () => {

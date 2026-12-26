@@ -74,6 +74,7 @@ const { parseClarificationOptions } = require('./agentic-draft-common.js');
 const { resolveGroundingRef, readFileAtRef, resolveAtRef, repairTargetGone } = require('./stacked-grounding.js');
 const { checkDraft, checkCitationsAgainstHarnessFiles } = require('./fact-checker.js');
 const { draftAdhocViaLocalAgenticWrite } = require('./local-agentic-write-draft.js');
+const { runPendingDeveloperTurn } = require('./developer-case-lane-end.js');
 const { checkConflict } = require('./conflict-check.js');
 const { draftResearchImplement } = require('./research-agentic-draft.js');
 const { resolveSourceName, getRegisteredSource } = require('./task-source-registry.js');
@@ -114,6 +115,62 @@ const { runCritiqueAndRevision, computeImplementBudget, callImplementModel } = r
 // failure is recorded on task.planPathResolutions and the stage continues with an empty
 // tracked list. Only an ambiguous resolution (two or more basename candidates) blocks.
 // Returns { blocked: true, reason } or null. The old planTargetGuard still runs after this.
+// Short-name resolution: a basename with several tracked matches is resolved, not blocked,
+// when exactly one of those matches is named in full as an edit target elsewhere in the plan
+// (and not in a negated line) or is in the task's own file list. A match the plan names only
+// in a negated line ("do not edit", "leave alone", "untouched", ...) never counts as named,
+// so the file list decides then. Returns the full path, or null (block as today).
+const NEGATION_RE = /do not edit|don't edit|do not touch|leave alone|stays as it is|needs no change|follow the pattern in|not touched|untouched/i;
+
+function mentionsPath(line, p) {
+  let from = 0;
+  for (;;) {
+    const i = line.indexOf(p, from);
+    if (i < 0) return false;
+    const before = i === 0 ? '' : line[i - 1];
+    const after = line[i + p.length] || '';
+    if (!/[\w./@-]/.test(before) && !/[\w@-]/.test(after)) return true;
+    from = i + 1;
+  }
+}
+
+function taskFileList(task) {
+  const ctx = (task && task.promptContext) || {};
+  const out = [];
+  if (Array.isArray(ctx.files)) out.push(...ctx.files);
+  else if (typeof ctx.files === 'string') out.push(...ctx.files.split(','));
+  const m = String(ctx.rawText || '').match(/^\s*Files:\s*(.+)$/im);
+  if (m) out.push(...m[1].split(','));
+  return out.map((s) => String(s).replace(/[`*]/g, '').trim()).filter(Boolean);
+}
+
+function resolveShortNameFromPlan(candidates, planText, task, editSet) {
+  const fullCands = candidates.filter((c) => c.includes('/'));
+  const positives = new Set();
+  const untouched = new Set();
+  for (const line of String(planText || '').split('\n')) {
+    const negated = NEGATION_RE.test(line);
+    for (const c of fullCands) {
+      if (!mentionsPath(line, c)) continue;
+      if (negated) untouched.add(c);
+      else if (editSet && editSet.has(c)) positives.add(c);
+    }
+  }
+  const listed = new Set(taskFileList(task));
+  const inList = candidates.filter((c) => listed.has(c));
+  if (positives.size > 1) return null;
+  if (untouched.size > 0) {
+    if (inList.length !== 1) return null;
+    const pick = inList[0];
+    return untouched.has(pick) && !positives.has(pick) ? null : pick;
+  }
+  if (positives.size === 1) {
+    const only = [...positives][0];
+    return inList.length === 0 || (inList.length === 1 && inList[0] === only) ? only : null;
+  }
+  return inList.length === 1 ? inList[0] : null;
+}
+
 function runPlanPathStage(task, planText, repoRoot) {
   const { execFileSync } = require('child_process');
   if (!Array.isArray(task.planPathResolutions)) task.planPathResolutions = [];
@@ -137,7 +194,11 @@ function runPlanPathStage(task, planText, repoRoot) {
     if (!all.includes(m[1])) all.push(m[1]);
   }
   const createMarkers = all.filter((p) => !editSet.has(p));
-  const resolutions = resolvePlanPaths({ citedPaths: all, createMarkers, trackedFiles: tracked });
+  const resolutions = resolvePlanPaths({ citedPaths: all, createMarkers, trackedFiles: tracked }).map((r) => {
+    if (r.action !== 'ambiguous') return r;
+    const picked = resolveShortNameFromPlan(r.candidates, planText, task, editSet);
+    return picked ? { path: r.path, action: 'corrected', from: r.path, to: picked } : r;
+  });
   for (const r of resolutions) task.planPathResolutions.push(r);
   task.planPathLines = formatPlanPathLines(resolutions);
   const ambiguous = resolutions.filter((r) => r.action === 'ambiguous');
@@ -983,14 +1044,27 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
 
 // The acceptance-criteria step of runPlanPass, unchanged, as its own function so the plan-reuse path below applies exactly the same rules.
 function applyPlanAcceptanceCriteria(task) {
-  const ac = resolveAcceptanceCriteria(task, { repoRoot: getConfig().repoRoot });
+  const repoRoot = getConfig().repoRoot;
   // A plan-derived criterion that needs a JS toolchain (tsc, build, tests) is dropped when the draft sandbox will have none (lib/draft-sandbox.js):
-  // the draft cannot run it, and review rejects an unverified criterion (PF HUB0005-01).
-  const sandboxFiltered = filterCriteriaForSandbox({ criteria: ac.criteria, source: ac.source, repoRoot: getConfig().repoRoot });
+  // the draft cannot run it, and review rejects an unverified criterion (PF HUB0005-01). It reads the text before a made-up name is tagged.
+  let sandboxFiltered = { dropped: [] };
+  const ac = resolveAcceptanceCriteria(task, {
+    repoRoot,
+    filterPlanCriteria: (criteria) => (sandboxFiltered = filterCriteriaForSandbox({ criteria, source: 'plan-derived', repoRoot })).criteria,
+  });
   if (sandboxFiltered.dropped.length) {
     appendHistoryEvent(task, 'advisory', `dropped ${sandboxFiltered.dropped.length} plan-derived acceptance criterion(s) that need a JS toolchain the draft sandbox does not have: ${sandboxFiltered.dropped.map((c) => c.slice(0, 90)).join(' | ')}`);
   }
-  task.acceptanceCriteria = sandboxFiltered.criteria;
+  if (Array.isArray(ac.invented) && ac.invented.length) {
+    appendHistoryEvent(task, 'advisory', `${ac.invented.length} plan-derived acceptance criterion(s) name an identifier that is not in the request, the plan steps or the repo (tagged as invented, none dropped): ${ac.invented.map((c) => c.slice(0, 90)).join(' | ')}`);
+  }
+  if (Array.isArray(ac.scopeDropped) && ac.scopeDropped.length) {
+    appendHistoryEvent(task, 'advisory', `dropped ${ac.scopeDropped.length} plan-derived acceptance criterion(s) the task text rules out (${ac.scopeDropped.map((d) => d.rule + ': ' + d.criterion.slice(0, 90)).join(' | ')})`);
+  }
+  if (ac.inventedSkipped) {
+    appendHistoryEvent(task, 'advisory', `invented-identifier check skipped (lookup failed: ${String(ac.inventedSkipped).slice(0, 120)}); plan-derived criteria kept as written`);
+  }
+  task.acceptanceCriteria = ac.criteria;
   task.acceptanceCriteriaSource = ac.source;
 }
 
@@ -1030,6 +1104,12 @@ function withCitedPrinciples(principles, text) {
 // A skipped plan that adds a new non-Rust module needs a P-2 answer, from the task text or an earlier plan of this task. Without it the skip is refused and the plan pass runs.
 // Only applies when the principles file is readable and names P-2 (P-4). Returns true when the skip is refused.
 function refuseSkipForNewModule(task, text) {
+  // A review refusal for a P-n that neither the task text nor an earlier plan answers refuses the skip too: the plan pass runs and answers it.
+  const refused = refusedPrinciples(task);
+  if (refused.length) {
+    appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the review refused the plan for not citing ${refused.join(', ')}, and neither the task text nor an earlier plan answers ${refused.join(', ')}; the plan pass runs and must answer it`);
+    return true;
+  }
   const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
   const read = readPrinciples({ repoRoot });
   if (!read || !read.principles.some((p) => p.id === 'P-2')) return false;
@@ -1038,6 +1118,37 @@ function refuseSkipForNewModule(task, text) {
   if (answersForSkippedPlan(task).some((p) => p.id === 'P-2')) return false;
   appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the plan adds a new module (${newFiles.join(', ')}) and neither the task text nor an earlier plan answers P-2; the plan pass runs`);
   return true;
+}
+
+const PLAN_NOT_CITED_RE = /the plan did not cite (P-\d+)/g;
+const REAL_PLAN_DONE_RE = /^(?:skipped plan pass|reused the prior plan|pre-dispatch gate)/;
+
+// The P-ids the review's newest refusal named as not cited. The refusal counts only while no real plan pass (a plan-done that is not a skip, a reuse or a gate verdict) ran after it, and a P-n that the task text or an earlier plan answers is left out.
+function refusedPrinciples(task) {
+  const history = Array.isArray(task.history) ? task.history : [];
+  let refusal = -1;
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const h = history[i];
+    if (h && /the plan did not cite P-\d+/.test(String(h.detail))) { refusal = i; break; }
+  }
+  if (refusal === -1) return [];
+  for (let i = refusal + 1; i < history.length; i += 1) {
+    const h = history[i];
+    if (h && h.stage === 'plan-done' && !REAL_PLAN_DONE_RE.test(String(h.detail))) return [];
+  }
+  const ids = [];
+  for (const m of String(history[refusal].detail).matchAll(PLAN_NOT_CITED_RE)) { if (!ids.includes(m[1])) ids.push(m[1]); }
+  const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
+  if (!read || !read.principles.length) return [];
+  const answered = answersForSkippedPlan(task).map((p) => p.id);
+  return ids.filter((id) => read.principles.some((p) => p.id === id) && !answered.includes(id));
+}
+
+// The plan pass a refused skip runs is told which P-n the review refused, so its '## Principles' answers them.
+function withRefusedPrinciplesLine(task, prompt) {
+  const ids = refusedPrinciples(task);
+  if (!ids.length) return prompt;
+  return `${prompt}\n\nThe review refused the plan for not citing ${ids.join(', ')}. Answer ${ids.join(', ')} under '## Principles', one 'P-n: <answer>' line each.`;
 }
 
 // Agentic-continuation plan reuse (2026-10-16): an adhoc task that already ran an agentic implement pass and was requeued as a continuation
@@ -1289,10 +1400,11 @@ async function runPlanPass(task, {
   delete task._hubStatusGrounding; // transient -- baked into planPrompt
 
   // FF-2: code-change plans (adhoc, candidate fixes) get the owner's principles; scanner and verdict "plans" do not.
-  const { loaded: principles, prompt: planPrompt } = preparePlanPrompt(task, basePlanPrompt, {
+  const { loaded: principles, prompt: principledPrompt } = preparePlanPrompt(task, basePlanPrompt, {
     applies: (substanceGated || isCandidateFulfillmentSource(task.source)) && task.domain !== 'research',
     repoRoot: getConfig().repoRoot, appendHistoryEvent,
   });
+  const planPrompt = withRefusedPrinciplesLine(task, principledPrompt);
   delete task.plan; // a fresh plan never keeps an earlier plan's answers
 
   // Extra output room for the section's lines.
@@ -2719,6 +2831,9 @@ async function main() {
   // bounded even when the apply loop (the other prune caller) is disabled.
   try { pruneWorkLogs(); } catch (_) { /* best-effort */ }
   process.stdout.write(JSON.stringify(result));
+  // Developer case (mode on only): runs after the result is saved and written. Never throws; does not write the task file or stdout.
+  // Developer-case turn (mode on only, see developer-case-lane-end.js). Runs after the result is written; the process waits for it. Never writes the task file or stdout.
+  try { await runPendingDeveloperTurn(task); } catch (_) { /* best-effort */ }
 }
 
 // ---------------------------------------------------------------------------

@@ -405,7 +405,38 @@ function extractDeclaredTargets(task, planText = '', { includeCreated = true } =
     for (const p of createTargets(rawText)) add(p);
     for (const p of createTargets(plan)) add(p);
   }
+  // 8. Acceptance criteria (2026-12-24, research task refused 9x as docs-only): with NO Files: line, the document paths the CRITERIA section names are declared
+  // targets too, so a diff that creates exactly those documents is a documentation deliverable. Only when EVERY path the criteria name is a document: one code
+  // path in the criteria means the task asks for code, and no criteria target is added (see criteriaDocTargets).
+  if (includeCreated && (extractDeclaredFiles(rawText) || []).length === 0) {
+    for (const p of criteriaDocTargets(rawText, plan)) add(p);
+  }
   return [...out];
+}
+
+// Rule 8 of extractDeclaredTargets: the text under a `CRITERIA:` heading (up to the next markdown heading), in either the task text or its plan.
+function criteriaSection(text) {
+  const s = String(text || '');
+  const m = /^\s*(?:#+\s*)?(?:\*\*)?CRITERIA:?(?:\*\*)?\s*$/im.exec(s);
+  if (!m) return '';
+  const rest = s.slice(m.index + m[0].length);
+  const next = /^\s*#/m.exec(rest);
+  return next ? rest.slice(0, next.index) : rest;
+}
+
+// File-path-shaped tokens in the criteria that end in a doc or code extension. Returns the document paths only when every such path is a document; a code path
+// anywhere in the criteria returns [] so the task keeps being judged as asking for code.
+const CRITERIA_PATH_RE = /(?:[\w@-]+\/)*[\w@-]+\.[A-Za-z]{1,8}\b/g;
+const CRITERIA_PATH_EXT_RE = /\.(?:md|mdx|markdown|rst|txt|adoc|js|jsx|ts|tsx|py|sh|go|rb|rs|java|html|css|json|ya?ml)$/i;
+function criteriaDocTargets(rawText, planText) {
+  const body = `${criteriaSection(rawText)}\n${criteriaSection(planText)}`;
+  const paths = new Set();
+  for (const m of body.matchAll(CRITERIA_PATH_RE)) {
+    if (CRITERIA_PATH_EXT_RE.test(m[0])) paths.add(m[0]);
+  }
+  if (paths.size === 0) return [];
+  if ([...paths].some((p) => !isDocPath(p))) return [];
+  return [...paths];
 }
 
 // Rule 7 of extractDeclaredTargets: "create|write|generate [the|a ... file] [at] <path>" or "deliverable is ... <path>" in a sentence that is not itself a restriction.

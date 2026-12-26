@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { spawnSync } = require('node:child_process');
-const { createServer, refusal } = require('./package-intake-server.js');
+const { createServer, refusal, replaceWithDraft } = require('./package-intake-server.js');
 const { registerNode } = require('./node-registry.js');
 const { lendLease, leaseFor } = require('./lease-ledger.js');
 const { buildPackage, buildRecordPackage } = require('./review-package.js');
@@ -179,6 +179,26 @@ test('createServer needs a pipeline dir, the program exits 2 without one, and re
   assert.match(r.stderr, /PIPELINE_DIR/);
   assert.equal(refusal(buildPackage({ record: RECORD, nodeId: 'grimm', branch: 'agent/x', sha: SHA })), '');
   assert.match(refusal({}), /version/);
+});
+
+test('a recorded result handed to replaceWithDraft closes the original in queue/done with no leasedTo and the handler detail as a history line, and creates nothing in review', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'package-intake-recorded-'));
+  const pipeline = path.join(dir, 'pipeline');
+  const original = path.join(pipeline, 'queue', 'pending', 'HUB1-05-x.json');
+  fs.mkdirSync(path.dirname(original), { recursive: true });
+  fs.writeFileSync(original, JSON.stringify({ id: 'HUB1-05-x', title: 'T', leasedTo: 'grimm' }));
+  const record = { id: 'HUB1-05-x', title: 'T', terminalDisposition: 'recorded', leasedTo: 'grimm', history: [{ stage: 'draft-done' }] };
+  const pkg = buildRecordPackage({ record, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+  pkg.handlerDetail = 'script handler finished';
+  replaceWithDraft(pipeline, original, pkg, Date.UTC(2026, 10, 11));
+  assert.equal(fs.existsSync(original), false);
+  assert.equal(fs.existsSync(path.join(pipeline, 'queue', 'review')), false);
+  const closed = JSON.parse(fs.readFileSync(path.join(pipeline, 'queue', 'done', 'HUB1-05-x.json'), 'utf8'));
+  assert.equal('leasedTo' in closed, false);
+  assert.equal(closed.fromNode, 'grimm');
+  assert.equal(closed.terminalDisposition, 'recorded');
+  assert.equal(closed.history[closed.history.length - 1].detail, 'script handler finished');
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 const DRAFT = { id: 'HUB1-05-x', title: 'T', rawDiff: 'diff --git a b', implementResponse: 'did it', status: 'drafting', leasedTo: 'grimm', localVotes: [1], history: [{ stage: 'draft-done' }] };

@@ -253,6 +253,35 @@ test('an instance path that cannot be read (not just missing) counts as stale ev
   assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({ unreadable: fresh })).id, a.id);
 });
 
+// --- onlyTaskId: a restricted claim takes exactly the named entry, or nothing ---
+
+test('onlyTaskId: a target held by another holder returns null and writes nothing (no stale takeover)', () => {
+  writeHeartbeat('only-holder', stale);
+  const held = entry(['node'], { taskId: 'only-held', claimedBy: 'only-holder', claimedAt: fresh, takenAt: fresh });
+  writeQueue([held]);
+  const past = new Date('2020-01-01T00:00:00Z');
+  fs.utimesSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE, past, past);
+  const before = fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs;
+  assert.strictEqual(dispatchClaimNext('worker-1', 'node', { ...opts(), onlyTaskId: 'only-held' }), null);
+  assert.strictEqual(readQueue()[0].claimedBy, 'only-holder');
+  assert.strictEqual(fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs, before);
+});
+
+test('onlyTaskId: a free target is claimed and returned; other entries are left alone', () => {
+  writeQueue([entry(['node'], { taskId: 'only-a' }), entry(['node'], { taskId: 'only-b' })]);
+  const got = dispatchClaimNext('worker-1', 'node', { ...opts(), onlyTaskId: 'only-b' });
+  assert.strictEqual(got.taskId, 'only-b');
+  assert.strictEqual(got.claimedBy, 'worker-1');
+  const q = readQueue();
+  assert.strictEqual(q.find((e) => e.taskId === 'only-a').claimedBy, undefined);
+});
+
+test('onlyTaskId: a missing target returns null', () => {
+  writeQueue([entry(['node'], { taskId: 'only-c' })]);
+  assert.strictEqual(dispatchClaimNext('worker-1', 'node', { ...opts(), onlyTaskId: 'no-such-task' }), null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});
+
 // --- skipTaskIds: entries a claimer must not take are passed over without being claimed ---
 
 test('skipTaskIds passes over the listed tasks without claiming them and takes the next eligible entry', () => {
@@ -587,6 +616,15 @@ test('task_stalled: an urgent entry taken while another urgent one waits announc
   assert.deepStrictEqual(sent, []);
 });
 
+test('task_stalled: a question claimed while a critical task waits announces nothing', () => {
+  resetStall();
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'question-st-q1', reason: 'question: a person or chat is waiting' }), entry(['node'], { taskId: 'st-q-crit' })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: [{ type: 'task', id: 'st-q-crit' }] }));
+  assert.strictEqual(got.taskId, 'question-st-q1');
+  assert.deepStrictEqual(sent, []);
+});
+
 test('task_stalled: premium priority alone announces nothing', () => {
   resetStall();
   const sent = [];
@@ -602,4 +640,20 @@ test('task_stalled: an unreadable critical list leaves the claim unchanged and a
   const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: () => { throw new Error('unreadable'); } }));
   assert.strictEqual(got.taskId, 'st-x-plain');
   assert.deepStrictEqual(sent, []);
+});
+
+test('urgentOnly: a pinned or critical entry is taken past an ordinary one; with none waiting nothing is claimed', () => {
+  const plain = entry(['ornith'], { taskId: 'plain' });
+  const pinned = entry(['ornith'], { taskId: 'pinned' });
+  const slot = entry(['ornith'], { taskId: 'slot', reason: 'score 1; critical slot' });
+  const o = { ...opts(), urgentOnly: true, criticalList: [], pins: [{ id: 'pinned' }], append: () => {} };
+  for (const w of ['w1', 'w2']) writeHeartbeat(w, fresh);   // live claimants: their entries are not taken over
+  writeQueue([plain, pinned, slot]);
+  assert.strictEqual(dispatchClaimNext('w1', 'ornith', o).taskId, 'pinned');
+  assert.strictEqual(dispatchClaimNext('w2', 'ornith', o).taskId, 'slot');
+  assert.strictEqual(dispatchClaimNext('w3', 'ornith', o), null);
+  assert.strictEqual(readQueue().find((e) => e.taskId === 'plain').claimedBy, undefined);
+  writeQueue([plain, pinned]);
+  assert.strictEqual(dispatchClaimNext('w4', 'ornith', { ...o, skipTaskIds: ['pinned'] }), null);
+  assert.strictEqual(dispatchClaimNext('w5', 'ornith', { ...o, urgentOnly: false }).taskId, 'plain');
 });

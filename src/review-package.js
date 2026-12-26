@@ -35,11 +35,17 @@ function isStopRecord(record) {
   return !!nc && typeof nc === 'object' && !Array.isArray(nc) && typeof nc.reason === 'string' && nc.reason !== '';
 }
 
+// A recorded result: terminalDisposition 'recorded' and no rawDiff (no diff to review, the outcome was recorded).
+function isRecordedResult(record) {
+  if (!record || typeof record !== 'object') return false;
+  return record.terminalDisposition === 'recorded' && (record.rawDiff === undefined || record.rawDiff === null || record.rawDiff === '');
+}
+
 // True when the record carries a draft: an implementResponse, a non-empty rawDiff, an adhocResolution, or it is a stop record or decompose parent.
 function hasDraft(record) {
   if (!record || typeof record !== 'object') return false;
   return !!record.implementResponse || (typeof record.rawDiff === 'string' && record.rawDiff !== '') || !!record.adhocResolution ||
-    isStopRecord(record) || isDecomposeParent(record);
+    isStopRecord(record) || isDecomposeParent(record) || isRecordedResult(record);
 }
 
 // Deep copy of value without the secret-looking keys (at every depth, inside arrays too).
@@ -65,7 +71,17 @@ function buildPackage({ record, nodeId, branch, sha, now = Date.now() }) {
 function buildRecordPackage({ record, nodeId, now = Date.now() }) {
   const copy = scrub(record && typeof record === 'object' ? record : {});
   for (const key of RECORD_PACKAGE_STRIP) delete copy[key];
-  return { version: RECORD_PACKAGE_VERSION, kind: 'record', taskId: record ? record.id : undefined, nodeId, record: copy, builtAt: new Date(now).toISOString() };
+  const pkg = { version: RECORD_PACKAGE_VERSION, kind: 'record', taskId: record ? record.id : undefined, nodeId, record: copy, builtAt: new Date(now).toISOString() };
+  const handlerDetail = lastHandlerDetail(record);
+  if (handlerDetail !== undefined) pkg.handlerDetail = handlerDetail;
+  return pkg;
+}
+
+// The handler's last history detail (a string), read before the history is stripped; undefined when there is none.
+function lastHandlerDetail(record) {
+  const history = record && Array.isArray(record.history) ? record.history : [];
+  const last = history[history.length - 1];
+  return last && typeof last === 'object' && typeof last.detail === 'string' ? scrub(last.detail) : undefined;
 }
 
 function validatePackage(pkg) {
@@ -80,7 +96,8 @@ function validatePackage(pkg) {
     const rawDiff = pkg.record.rawDiff;
     const stopOk = isStopRecord(pkg.record) && (rawDiff === undefined || rawDiff === '');
     const noChanges = pkg.record.adhocResolution === 'no-changes-needed' && (rawDiff === undefined || rawDiff === '');
-    if (!stopOk && !noChanges && (typeof rawDiff !== 'string' || (rawDiff === '' && !isDecomposeParent(pkg.record)))) return { ok: false, reason: 'record.rawDiff must be a non-empty string' };
+    const recorded = isRecordedResult(pkg.record);
+    if (!stopOk && !noChanges && !recorded && (typeof rawDiff !== 'string' || (rawDiff === '' && !isDecomposeParent(pkg.record)))) return { ok: false, reason: 'record.rawDiff must be a non-empty string' };
     return { ok: true, reason: '' };
   }
   if (typeof pkg.sha !== 'string' || !SHA_RE.test(pkg.sha)) return { ok: false, reason: 'sha must be 40 hex characters' };
@@ -120,4 +137,4 @@ async function sendPackage(pkg, { url, tokenFile, post = httpPost } = {}) {
   }
 }
 
-module.exports = { PACKAGE_VERSION, RECORD_PACKAGE_VERSION, PACKAGE_STRIP, RECORD_PACKAGE_STRIP, SECRET_KEY_RE, SEND_TIMEOUT_MS, scrub, buildPackage, buildRecordPackage, isStopRecord, hasDraft, validatePackage, sendPackage, httpPost };
+module.exports = { PACKAGE_VERSION, RECORD_PACKAGE_VERSION, PACKAGE_STRIP, RECORD_PACKAGE_STRIP, SECRET_KEY_RE, SEND_TIMEOUT_MS, scrub, buildPackage, buildRecordPackage, isStopRecord, isRecordedResult, hasDraft, validatePackage, sendPackage, httpPost };

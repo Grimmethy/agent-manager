@@ -22,6 +22,115 @@ function tempPidDir() {
 // OS temp dir after the suite completes. Most tests above don't rmSync their own temp
 // dir, so on exit sweep everything this file's helpers created (by their two mkdtemp
 // prefixes) to guarantee that.
+const { findOrphanedModelCallProcesses: findOrphans, killSurvivingDraftChild: killDraftChild, isDraftRunnerArgv, readProcArgv, killLogLine } = require('./dead-process-check.js');
+
+function argvMap(map) { return (pid) => (Object.prototype.hasOwnProperty.call(map, pid) ? map[pid] : null); }
+const noEnv = () => '';
+function recorder() {
+  const calls = [];
+  const logs = [];
+  return { calls, logs, kill: (pid, sig) => calls.push([pid, sig]), log: (line) => { logs.push(line); return true; } };
+}
+
+test('an orphaned node local-draft.js with no live worker is selected as an orphan', () => {
+  const procs = [{ pid: 500, ppid: 1, cmd: 'node /x/src/local-draft.js /tmp/d.json' }];
+  const orphans = findOrphans({ listProcesses: () => procs, instancesDir: tempInstancesDir(), readEnviron: noEnv, readArgv: argvMap({ 500: ['node', '/x/src/local-draft.js', '/tmp/d.json'] }) });
+  assert.deepEqual(orphans.map((o) => o.pid), [500]);
+});
+
+test('node options before the script still match as the draft runner', () => {
+  const procs = [{ pid: 501, ppid: 1, cmd: 'node --max-old-space-size=4096 /x/src/local-draft.js d.json' }];
+  const orphans = findOrphans({ listProcesses: () => procs, instancesDir: tempInstancesDir(), readEnviron: noEnv, readArgv: argvMap({ 501: ['node', '--max-old-space-size=4096', '/x/src/local-draft.js', 'd.json'] }) });
+  assert.deepEqual(orphans.map((o) => o.pid), [501]);
+});
+
+test('commands that only mention local-draft.js (merge reason, git diff, vim, node --test) are not orphans', () => {
+  const procs = [
+    { pid: 601, ppid: 1, cmd: 'bash merge_ready.sh --reason fix local-draft.js crash' },
+    { pid: 602, ppid: 1, cmd: 'git diff -- src/local-draft.js' },
+    { pid: 603, ppid: 1, cmd: 'vim src/local-draft.js' },
+    { pid: 604, ppid: 1, cmd: 'node --test src/local-draft.js' },
+  ];
+  const argv = {
+    601: ['bash', 'merge_ready.sh', '--reason', 'fix local-draft.js crash'],
+    602: ['git', 'diff', '--', 'src/local-draft.js'],
+    603: ['vim', 'src/local-draft.js'],
+    604: ['node', '--test', 'src/local-draft.js'],
+  };
+  const orphans = findOrphans({ listProcesses: () => procs, instancesDir: tempInstancesDir(), readEnviron: noEnv, readArgv: argvMap(argv) });
+  assert.deepEqual(orphans, []);
+  assert.equal(isDraftRunnerArgv(['node', '--test', 'src/local-draft.js']), false);
+});
+
+test('a draft runner with a live worker heartbeat or live worker ancestor is protected', () => {
+  const dir = tempInstancesDir();
+  writeHeartbeat(dir, 'worker-3090', { pid: 500 });
+  const procs = [{ pid: 500, ppid: 1, cmd: 'node /x/bin/worker' }, { pid: 501, ppid: 500, cmd: 'node /x/src/local-draft.js' }];
+  const orphans = findOrphans({ listProcesses: () => procs, instancesDir: dir, readEnviron: noEnv, readArgv: argvMap({ 501: ['node', '/x/src/local-draft.js'] }) });
+  assert.deepEqual(orphans, []);
+});
+
+test('a dry-run draft runner is never reported as an orphan', () => {
+  const procs = [{ pid: 502, ppid: 1, cmd: 'node /x/src/local-draft.js' }];
+  const orphans = findOrphans({ listProcesses: () => procs, instancesDir: tempInstancesDir(), readEnviron: () => 'PATH=x\0AGENT_MANAGER_DRY_RUN=1', readArgv: argvMap({ 502: ['node', '/x/src/local-draft.js'] }) });
+  assert.deepEqual(orphans, []);
+});
+
+test('unreadable argv is never selected as an orphan nor killed', () => {
+  const procs = [{ pid: 500, ppid: 1, cmd: 'node /x/src/local-draft.js' }];
+  assert.deepEqual(findOrphans({ listProcesses: () => procs, instancesDir: tempInstancesDir(), readEnviron: noEnv, readArgv: argvMap({}) }), []);
+  const r = recorder();
+  const killed = killDraftChild({ heartbeatPid: 600, listProcesses: () => [{ pid: 600, ppid: 1, cmd: 'bash w.sh' }, { pid: 700, ppid: 600, cmd: 'node /x/local-draft.js' }], sleepMs: 0, readArgv: argvMap({}), kill: r.kill, isAlive: () => false, log: r.log });
+  assert.deepEqual(killed, []);
+  assert.deepEqual(r.calls, []);
+});
+
+test('killSurvivingDraftChild kills only the real draft child, logs one line, and leaves merge and git processes alone', () => {
+  const r = recorder();
+  const procs = [
+    { pid: 600, ppid: 1, cmd: 'bash local-worker.sh' },
+    { pid: 700, ppid: 600, cmd: 'node /x/src/local-draft.js d.json' },
+    { pid: 800, ppid: 600, cmd: 'bash merge_ready.sh --reason local-draft.js' },
+    { pid: 801, ppid: 800, cmd: 'node --test src/local-draft.js' },
+  ];
+  const argv = {
+    700: ['node', '/x/src/local-draft.js', 'd.json'],
+    800: ['bash', 'merge_ready.sh', '--reason', 'local-draft.js'],
+    801: ['node', '--test', 'src/local-draft.js'],
+  };
+  const killed = killDraftChild({ heartbeatPid: 600, listProcesses: () => procs, sleepMs: 0, readArgv: argvMap(argv), kill: r.kill, isAlive: () => false, log: r.log });
+  assert.deepEqual(killed, [700]);
+  assert.deepEqual(r.calls, [[700, 'SIGTERM']]);
+  assert.equal(r.logs.length, 1);
+  assert.match(r.logs[0], /pid=700 /);
+});
+
+test('a draft child that survives SIGTERM is escalated to SIGKILL, with one log line per signal', () => {
+  const r = recorder();
+  killDraftChild({ heartbeatPid: 600, listProcesses: () => [{ pid: 600, ppid: 1, cmd: 'bash w.sh' }, { pid: 700, ppid: 600, cmd: 'node /x/local-draft.js' }], sleepMs: 0, readArgv: argvMap({ 700: ['node', '/x/local-draft.js'] }), kill: r.kill, isAlive: () => true, log: r.log });
+  assert.deepEqual(r.calls, [[700, 'SIGTERM'], [700, 'SIGKILL']]);
+  assert.equal(r.logs.length, 2);
+});
+
+test('no log line means no kill', () => {
+  const r = recorder();
+  const killed = killDraftChild({ heartbeatPid: 600, listProcesses: () => [{ pid: 600, ppid: 1, cmd: 'bash w.sh' }, { pid: 700, ppid: 600, cmd: 'node /x/local-draft.js' }], sleepMs: 0, readArgv: argvMap({ 700: ['node', '/x/local-draft.js'] }), kill: r.calls.push.bind(r.calls) && r.kill, isAlive: () => false, log: () => false });
+  assert.deepEqual(killed, []);
+  assert.deepEqual(r.calls, []);
+});
+
+test('killLogLine cuts argv to 160 characters and carries pid and parent', () => {
+  const line = killLogLine({ pid: 1, ppid: 2, argv: ['node', 'x'.repeat(300)], reason: 'r' });
+  assert.match(line, /pid=1 ppid=2 /);
+  assert.ok(line.split('argv=')[1].length <= 160);
+});
+
+test('readProcArgv splits cmdline at NUL and returns null when unreadable or empty', () => {
+  assert.deepEqual(readProcArgv(42, () => 'node\0/x/local-draft.js\0'), ['node', '/x/local-draft.js']);
+  assert.equal(readProcArgv(42, () => { throw new Error('ENOENT'); }), null);
+  assert.equal(readProcArgv(42, () => ''), null);
+});
+
 process.once('exit', () => {
   for (const prefix of ['dead-process-check-test-', 'dc-pids-']) {
     let entries;
@@ -81,6 +190,28 @@ test('a genuinely dead worker (pid gone, stale heartbeat) still produces a resta
   assert.equal(actions[0].instanceId, 'worker-3090');
   assert.equal(actions[0].action, 'restart');
   assert.match(actions[0].reason, /process confirmed gone/);
+});
+
+test('flag and restart actions carry the instance lastHeartbeat as a heartbeat field, or empty string when absent', async () => {
+  const dir = tempInstancesDir();
+  const staleTime = new Date(Date.now() - 400_000).toISOString();
+  const cooldownPath = path.join(dir, '.watchdog-restart-cooldown.json');
+  // restart: a dead lane worker with a stale heartbeat
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, lastHeartbeat: staleTime });
+  // flag: a dead instance no restart rule matches
+  writeHeartbeat(dir, 'mystery-node', { pid: 999999, lastHeartbeat: staleTime });
+  // flag: a dead instance with no lastHeartbeat at all
+  const noHb = { instanceId: 'nameless-node', pid: 999999, status: 'idle' };
+  fs.writeFileSync(path.join(dir, 'nameless-node.json'), JSON.stringify(noHb));
+
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now() });
+  const byId = Object.fromEntries(actions.map((a) => [a.instanceId, a]));
+  assert.equal(byId['worker-3090'].action, 'restart');
+  assert.equal(byId['worker-3090'].heartbeat, staleTime);
+  assert.equal(byId['mystery-node'].action, 'flag');
+  assert.equal(byId['mystery-node'].heartbeat, staleTime);
+  assert.equal(byId['nameless-node'].action, 'flag');
+  assert.equal(byId['nameless-node'].heartbeat, '');
 });
 
 // Regression, 2026-09-15: root-caused live from a real duplicate worker-3090 (pids 205693
@@ -297,7 +428,7 @@ test('flags a local-draft.js process whose ppid matches no currently-live worker
   const listProcesses = () => [
     { pid: 100, ppid: 1, cmd: 'node /repo/src/local-draft.js /repo/queue/drafting/worker-3090/some-task.json' },
   ];
-  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir });
+  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir, readEnviron: () => '', readArgv: () => ['node', '/repo/src/local-draft.js', '/repo/queue/drafting/worker-3090/some-task.json'] });
   assert.equal(orphans.length, 1);
   assert.equal(orphans[0].pid, 100);
 });
@@ -311,7 +442,7 @@ test('flags a local-draft.js process whose ppid is a non-1, non-worker pid (repa
   const listProcesses = () => [
     { pid: 100, ppid: 902699, cmd: 'node /repo/src/local-draft.js /repo/queue/drafting/worker-3090/some-task.json' },
   ];
-  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir });
+  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir, readEnviron: () => '', readArgv: () => ['node', '/repo/src/local-draft.js', '/repo/queue/drafting/worker-3090/some-task.json'] });
   assert.equal(orphans.length, 1);
   assert.equal(orphans[0].pid, 100);
 });
@@ -371,7 +502,7 @@ test('still flags a genuine orphan reached through a dead intermediate process (
     { pid: 902699, ppid: 1, cmd: 'session-scope-manager' }, // the now-dead reaper, still present this ps snapshot
     { pid: 100, ppid: 902699, cmd: 'node /repo/src/local-draft.js /repo/queue/drafting/worker-3090/some-task.json' },
   ];
-  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir });
+  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir, readEnviron: () => '', readArgv: () => ['node', '/repo/src/local-draft.js', '/repo/queue/drafting/worker-3090/some-task.json'] });
   assert.equal(orphans.length, 1);
   assert.equal(orphans[0].pid, 100);
 });
@@ -409,7 +540,7 @@ test('flags multiple real orphans in one pass, leaving the one real live worker 
     { pid: 200, ppid: 777, cmd: 'node /repo/src/local-draft.js /repo/queue/drafting/worker-p40/b.json' }, // legitimate -- ppid matches worker-p40's real, current pid.
     { pid: 300, ppid: 999, cmd: 'node /repo/src/local-draft.js /repo/queue/drafting/worker-3090/c.json' },
   ];
-  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir });
+  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir, readEnviron: () => '', readArgv: () => ['node', '/repo/src/local-draft.js'] });
   assert.deepEqual(orphans.map((o) => o.pid), [100, 300]);
 });
 
@@ -478,7 +609,7 @@ test('findOrphanedModelCallProcesses leaves a dry-run replay (AGENT_MANAGER_DRY_
     { pid: 902, ppid: 1, cmd: 'node /x/src/local-draft.js /queue/drafting/worker-1/t.json' },
   ];
   const readEnviron = (pid) => (pid === 901 ? 'A=1\0AGENT_MANAGER_DRY_RUN=1\0B=2' : 'A=1\0B=2');
-  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir, readEnviron });
+  const orphans = findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir, readEnviron, readArgv: (pid) => (pid === 901 ? ['node', '/x/src/local-draft.js', '/tmp/dry-run-abc/task.json'] : ['node', '/x/src/local-draft.js', '/queue/drafting/worker-1/t.json']) });
   assert.deepEqual(orphans.map((o) => o.pid), [902]);
   const { isDryRunProcess } = require('./dead-process-check.js');
   assert.equal(isDryRunProcess(1, () => { throw new Error('no /proc'); }), false, 'unreadable environ = not a dry run (fail toward the old behaviour)');

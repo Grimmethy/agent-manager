@@ -11,6 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const { checkDrift, readMaxBehind } = require('./node-code-drift.js');
+const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const DEBOUNCE_MS = 2000;
 const BACKOFF_FIRST_MS = 30000;
@@ -21,6 +22,8 @@ const DEFAULT_GIVE_UP_AFTER_FAILURES = 20;
 const RECOVERY_FAILURE_THRESHOLD = 3;
 // Ceiling on a server-supplied retryAfterSec, so one response cannot park the node for an unbounded time.
 const RETRY_AFTER_MAX_SEC = 3600;
+// The held-id cap before a registry reply says otherwise: the same value as MAX_HELD_IDS in the daemon entry module beside this file (src/node-pull with an -entry suffix). Kept as a literal so this file does not require that module.
+const HELD_IDS_DEFAULT = 1000;
 // Bound on the claim POST so a stuck server cannot hang a pull forever.
 const CLAIM_TIMEOUT_MS = 30000;
 const SAFETY_RECHECK_MS = 10 * 60 * 1000;
@@ -62,6 +65,7 @@ function resolveDeps(deps = {}) {
     inFlightIds: deps.inFlightIds,
     blockedIds: deps.blockedIds,
     isWorkerFree: deps.isWorkerFree || (() => true),
+    fullNodeSummary: deps.fullNodeSummary || (() => null),
     codeSha: deps.codeSha || null,
     masterSha: deps.masterSha || null,
     countBehind: deps.countBehind || (() => null),
@@ -71,7 +75,7 @@ function resolveDeps(deps = {}) {
 }
 
 function makeState() {
-  return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false, gaveUpSince: null, lastFailureReason: null, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [] };
+  return { backoffMs: 0, nextAllowedAt: 0, maxHeldIds: HELD_IDS_DEFAULT, consecutiveFailures: 0, gaveUp: false, gaveUpSince: null, lastFailureReason: null, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [], arrivals: new Map(), repoChains: new Map() };
 }
 
 // Give-up bound from the nodes config: the top-level "pull" key, {"pull": {"giveUpAfterFailures": N}}, in the file named by AGENT_MANAGER_NODES_CONFIG.
@@ -103,6 +107,30 @@ function okMarkerFrom(env = process.env) {
     return typeof marker === 'string' && marker.trim() ? marker.trim() : null;
   } catch (e) {
     return null;
+  }
+}
+
+// The state file named by pull.stateFile in the nodes config (same file and never-throws rules as okMarkerFrom). null when unset, empty or unreadable.
+function stateFileFrom(env = process.env) {
+  try {
+    const configPath = String((env && env.AGENT_MANAGER_NODES_CONFIG) || '').trim();
+    if (!configPath) return null;
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const pull = parsed && typeof parsed === 'object' ? parsed.pull : null;
+    const stateFile = pull && typeof pull === 'object' ? pull.stateFile : null;
+    return typeof stateFile === 'string' && stateFile.trim() ? stateFile.trim() : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Writes the pull state record atomically to stateFile. Does nothing when stateFile is null. A write error is logged and never rethrown, so the daemon keeps running.
+function writePullState(stateFile, record) {
+  if (!stateFile) return;
+  try {
+    writeJsonAtomicSync(stateFile, record);
+  } catch (e) {
+    defaultLog(`node-pull: could not write pull state to ${stateFile}: ${errorMessage(e)}`);
   }
 }
 
@@ -154,8 +182,14 @@ function recoveryAllowed(state, targetId = null, { now = Date.now(), log = defau
 }
 
 // Applies a registry reply (claim or heartbeat) to the gate: a successful reply clears the flag, then a shuttingDown it names sets it again.
+// The held-id cap a reply advertises: its maxHeldIds when that is a positive integer, else HELD_IDS_DEFAULT (an older registry sends none).
+function heldCapFrom(value) {
+  return Number.isInteger(value) && value > 0 ? value : HELD_IDS_DEFAULT;
+}
+
 function applyRegistryReply(state, body, now = Date.now(), targetId = null) {
   clearOnSuccess(state);
+  state.maxHeldIds = heldCapFrom(body && body.maxHeldIds);
   if (body && body.shuttingDown && typeof body.shuttingDown === 'object') {
     onRegistryEvent(state, { event: 'shutting-down', id: body.shuttingDown.id, at: body.shuttingDown.at }, now, targetId);
   }
@@ -170,6 +204,7 @@ function failure(d, state, error) {
   if (state.consecutiveFailures >= bound) {
     state.gaveUp = true;
     state.gaveUpSince = new Date(d.now()).toISOString();
+    writePullState(d.stateFile, { state: 'gave-up', since: state.gaveUpSince, lastFailureReason: state.lastFailureReason, failures: state.consecutiveFailures });
     d.log(`node-pull: ${reason}; giving up after ${state.consecutiveFailures} consecutive failures (restart or a manual trigger resumes)`);
     return { error: reason, nextAllowedAt: state.nextAllowedAt, gaveUp: true };
   }
@@ -241,10 +276,56 @@ async function maybeRecover(d, env, state) {
   }
 }
 
+// Arrival work for a claimed task, once its remoteUrl is known: ensure the repo and the task's target repo, record the task as leased to this node, archive old copies of a pinned task, write it to queue/adhoc and log it. Returns { task, lease, repo } or the failure result; a thrown error reaches pullOnce's catch as before.
+async function arrive(d, state, { body, id, pipelineDir, remoteUrl }) {
+  const ensured = await d.ensureRepo({ remoteUrl });
+  await ensureTaskTargetRepo(d, body.task, remoteUrl);
+  const record = { ...body.task, leasedTo: id };
+  // The node's own checkout of the task's repo, just cloned or fetched (2026-12-10: grimm drafted pipeline-ops and grillbot tasks in its agent-manager checkout with the
+  // real repo read-only, and agent-manager tasks from a week-old base). scripts/local-worker.sh drafts the task there when the path is a git checkout.
+  if (ensured && typeof ensured.path === 'string' && ensured.path.trim()) record.nodeRepoPath = ensured.path.trim();
+  else delete record.nodeRepoPath; // never a path from an earlier claim (or from wok's copy)
+  // Old copies of this task in terminal queues would mark the new lent copy a dead duplicate, so archive them first (held/stale-copies, nothing deleted). Runs for every task the registry lends, not only pinned ones.
+  try { d.archiveOldCopies(pipelineDir, body.task.id, d.log); } catch (e) { d.log(`node-pull: could not archive old copies of ${body.task.id}: ${e.message}`); }
+  if (!d.writeAdhoc(pipelineDir, record)) {
+    return failure(d, state, `task ${body.task.id} is already queued`);
+  }
+  d.log(`node-pull: took task ${body.task.id}`);
+  return { task: body.task, lease: body.lease, repo: { remoteUrl } };
+}
+
+// Background arrival (step 3 of 4): records the task in state.arrivals, runs arrive() behind the last arrival for the same repo url (state.repoChains), and returns at once.
+// When it settles, the id leaves state.arrivals and state.onArrival is called if it is a function. A rejection goes through failure() with failureReasonOf(e), as pullOnce's catch does.
+function startArrival(d, state, { body, id, pipelineDir, remoteUrl }) {
+  const taskId = body.task.id;
+  state.arrivals.set(taskId, remoteUrl);
+  const prev = state.repoChains.get(remoteUrl) || Promise.resolve();
+  const p = prev
+    .catch(() => {})
+    .then(() => arrive(d, state, { body, id, pipelineDir, remoteUrl }));
+  state.repoChains.set(remoteUrl, p);
+  const settle = () => {
+    state.arrivals.delete(taskId);
+    if (typeof state.onArrival === 'function') {
+      try {
+        state.onArrival();
+      } catch (e) {
+        d.log(`node-pull: onArrival failed: ${errorMessage(e)}`);
+      }
+    }
+  };
+  p.then(settle, (e) => {
+    failure(d, state, failureReasonOf(e));
+    settle();
+  });
+  return { task: body.task, arriving: true };
+}
+
 // resume: true lets exactly this one call run while state.gaveUp is set (used only by resumeFromGaveUp); the default is unchanged.
-async function pullOnce({ env = process.env, deps = {}, state = makeState(), resume = false } = {}) {
+async function pullOnce({ env = process.env, deps = {}, state = makeState(), resume = false, background = false } = {}) {
   const d = resolveDeps(deps);
   d.giveUpAfter = giveUpAfterFailuresFrom(env);
+  d.stateFile = stateFileFrom(env);
   if (state.gaveUp && !resume) return { error: 'gave up after consecutive failures', gaveUp: true };
   try {
     const claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
@@ -278,7 +359,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
     const classes = Array.isArray(d.classes) ? d.classes : [];
     // The task ids this node already has (held or handled before): the registry never offers them again. An empty or unreadable list is not sent.
     let held = [];
-    try { held = d.heldIds(); } catch (e) { held = []; }
+    try { held = d.heldIds(d.log, state.maxHeldIds ?? HELD_IDS_DEFAULT); } catch (e) { held = []; }
     held = Array.isArray(held) ? held.filter((x) => typeof x === 'string' && x) : [];
     // What the node has in flight and what it ended as blocked: the registry gives back its dispatch claims for any other task. An unreadable or absent in-flight list is not sent (the registry then releases nothing).
     let inflight = null;
@@ -287,6 +368,14 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
     let blocked = [];
     try { blocked = typeof d.blockedIds === 'function' ? d.blockedIds() : []; } catch (e) { blocked = []; }
     blocked = Array.isArray(blocked) ? blocked.filter((x) => typeof x === 'string' && x) : [];
+    // Tasks still being cloned (arrivals): include their ids in held/inflight so the registry does not re-offer them while a clone is pending. Each id once.
+    if (background) {
+      for (const [taskId, repoUrl] of state.arrivals) {
+        if (typeof taskId !== 'string' || !taskId) continue;
+        if (!held.includes(taskId)) held.push(taskId);
+        if (inflight !== null && !inflight.includes(taskId)) inflight.push(taskId);
+      }
+    }
     const requestBody = { id, ...(classes.length > 0 ? { classes } : {}), ...(held.length > 0 ? { held } : {}), ...(inflight ? { inflight } : {}), ...(inflight && blocked.length > 0 ? { blocked } : {}) };
     const res = await d.fetch(claimUrl, {
       method: 'POST',
@@ -295,10 +384,14 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
       signal: AbortSignal.timeout(CLAIM_TIMEOUT_MS),
     });
     if (!res || !res.ok) {
+      state.maxHeldIds = HELD_IDS_DEFAULT; // a refused claim: the next claim asks for the default cap
       return failure(d, state, `claim request failed with HTTP ${res ? res.status : 'no response'}`);
     }
     const body = await res.json();
-    if (!body || body.ok !== true) return failure(d, state, 'claim response was not ok');
+    if (!body || body.ok !== true) {
+      state.maxHeldIds = HELD_IDS_DEFAULT; // a refused claim: the next claim asks for the default cap
+      return failure(d, state, 'claim response was not ok');
+    }
     state.backoffMs = 0;
     state.consecutiveFailures = 0;
     if (d.wokRecover && typeof d.wokRecover.reset === 'function') d.wokRecover.reset();
@@ -311,23 +404,8 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
         await releaseLease(d, claimUrl, token, id, body.task.id);
         return failure(d, state, `claim response has no repo.remoteUrl (task ${body.task.id})`);
       }
-      const ensured = await d.ensureRepo({ remoteUrl });
-      await ensureTaskTargetRepo(d, body.task, remoteUrl);
-      const record = { ...body.task, leasedTo: id };
-      // The node's own checkout of the task's repo, just cloned or fetched (2026-12-10: grimm drafted pipeline-ops and grillbot tasks in its agent-manager checkout with the
-      // real repo read-only, and agent-manager tasks from a week-old base). scripts/local-worker.sh drafts the task there when the path is a git checkout.
-      if (ensured && typeof ensured.path === 'string' && ensured.path.trim()) record.nodeRepoPath = ensured.path.trim();
-      else delete record.nodeRepoPath; // never a path from an earlier claim (or from wok's copy)
-      // A task the primary stamped for this node (an escalation, src/node-stamp-task.js) may have old copies here from an earlier attempt on this node; they would mark
-      // the new copy a dead duplicate, so they are archived first (held/stale-copies, nothing deleted).
-      if (body.task.pinnedWorker === id) {
-        try { d.archiveOldCopies(pipelineDir, body.task.id, d.log); } catch (e) { d.log(`node-pull: could not archive old copies of ${body.task.id}: ${e.message}`); }
-      }
-      if (!d.writeAdhoc(pipelineDir, record)) {
-        return failure(d, state, `task ${body.task.id} is already queued`);
-      }
-      d.log(`node-pull: took task ${body.task.id}`);
-      return { task: body.task, lease: body.lease, repo: { remoteUrl } };
+      if (background) return startArrival(d, state, { body, id, pipelineDir, remoteUrl });
+      return await arrive(d, state, { body, id, pipelineDir, remoteUrl });
     }
 
     const sec = Number(body.retryAfterSec);
@@ -353,7 +431,7 @@ async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
   try {
     if (!taskId) return refused('no task id given');
     let held = [];
-    try { held = d.heldIds(); } catch (e) { held = []; }
+    try { held = d.heldIds(d.log, HELD_IDS_DEFAULT); } catch (e) { held = []; }
     if (Array.isArray(held) && held.includes(taskId)) return { taskId, result: 'held', reason: 'already held by this node' };
     claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
     if (!claimUrl) return refused('AGENT_MANAGER_CLAIM_URL is not set');
@@ -416,6 +494,8 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   let inFlight = false;
   let pending = false;
   let stopped = false;
+  // In-memory only: true after the first 'node full' line of an episode; reset when a worker slot is free.
+  let fullNodeLogged = false;
   const queueWatchers = [];
   const draftWatchers = new Map();
   let safetyTimer = null;
@@ -432,13 +512,25 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
       pending = true;
       return;
     }
-    if (d.isPaused() || !d.isWorkerFree()) return;
+    if (d.isPaused()) return;
+    if (!d.isWorkerFree(state.arrivals.size)) {
+      if (!fullNodeLogged) {
+        let summary = null;
+        try { summary = d.fullNodeSummary(); } catch (e) { summary = null; }
+        if (summary && Number.isFinite(summary.held) && Number.isFinite(summary.max)) {
+          fullNodeLogged = true;
+          d.log(`node full: holding ${summary.held} of ${summary.max} claimed tasks; not pulling until a slot frees`);
+        }
+      }
+      return;
+    }
+    fullNodeLogged = false;
     if (d.now() < state.nextAllowedAt) {
       armRetry();
       return;
     }
     inFlight = true;
-    pullOnce({ env, deps: d, state }).then(() => {
+    pullOnce({ env, deps: d, state, background: true }).then((res) => {
       inFlight = false;
       if (stopped) return;
       if (state.gaveUp) {
@@ -450,6 +542,10 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         // Error or retryAfterSec: retry only. Never a safety timer alongside it.
         safetyTimer = clear(safetyTimer);
         armRetry();
+      } else if (res && res.arriving) {
+        // A background arrival: the task is being cloned, re-check free slots now. The safety timer is armed first, so a full node with a lost watch event still wakes up.
+        armSafety();
+        trigger();
       } else {
         armSafety();
       }
@@ -459,6 +555,9 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
       }
     });
   };
+
+  // Hook for background arrivals: when a cloned task settles (or fails), re-check free slots.
+  state.onArrival = trigger;
 
   // Resume from a gave-up state on a marker-file event: one fetch through pullOnce, under the in-flight guard. No timers.
   // Success clears gaveUp and the failure count; failure leaves the daemon gave-up.
@@ -475,6 +574,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         state.gaveUpSince = null;
         state.consecutiveFailures = 0;
         state.backoffMs = 0;
+        writePullState(stateFileFrom(env), { state: 'ok', since, lastFailureReason: null, failures: 0 });
         d.log(`node-pull: resumed from gave-up on ${source || 'marker event'}`);
         // Re-enter the normal path: the same follow-up the trigger() handler does after a pull.
         if (state.nextAllowedAt > d.now()) armRetry();
@@ -598,7 +698,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   };
 }
 
-module.exports = { pullOnce, pullTaskOnce, makeState, startDaemon, onRegistryEvent, clearOnSuccess, recoveryAllowed, applyRegistryReply, recoveryTargetFrom, DEBOUNCE_MS, BACKOFF_FIRST_MS, BACKOFF_CAP_MS, SAFETY_RECHECK_MS, WATCHED_QUEUES };
+module.exports = { pullOnce, pullTaskOnce, makeState, startDaemon, onRegistryEvent, clearOnSuccess, recoveryAllowed, applyRegistryReply, recoveryTargetFrom, okMarkerFrom, stateFileFrom, writePullState, DEBOUNCE_MS, BACKOFF_FIRST_MS, BACKOFF_CAP_MS, SAFETY_RECHECK_MS, WATCHED_QUEUES };
 
 // Targeted pull (FF-10): node src/node-pull.js --task <id> claims and fetches that one task now and prints one JSON line { taskId, result, reason }.
 if (require.main === module && process.argv.includes('--task')) {

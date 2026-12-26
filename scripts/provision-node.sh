@@ -246,6 +246,37 @@ printf 'wrote   %s\n' "$PIPELINE_DIR/node.env"
 
 [[ -d "$REPO_DIR" ]] || printf 'note: %s does not exist yet (the node repo is cloned separately)\n' "$REPO_DIR"
 
+setup_mirror() {
+  local mirror="${AGENT_MANAGER_MIRROR_DIR:-$REPO_DIR.mirror.git}"
+  command -v git >/dev/null 2>&1 || { printf 'provision-node: git is not on PATH (mirror setup)\n' >&2; exit 1; }
+  # Source: the node repo's origin, else AGENT_MANAGER_NODE_MIRROR_SOURCE (bundle-imported clones have no origin).
+  local source=""
+  source="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)"
+  [[ -n "$source" ]] || source="${AGENT_MANAGER_NODE_MIRROR_SOURCE:-}"
+  if [[ -d "$mirror" ]]; then
+    git -C "$mirror" remote update --prune >/dev/null || { printf 'provision-node: could not sync the mirror %s\n' "$mirror" >&2; exit 1; }
+    printf 'synced  %s\n' "$mirror"
+  else
+    [[ -n "$source" ]] || { printf 'provision-node: no origin in %s and AGENT_MANAGER_NODE_MIRROR_SOURCE is not set; no mirror was created\n' "$REPO_DIR" >&2; exit 1; }
+    git clone --mirror -q "$source" "$mirror" || { printf 'provision-node: git clone --mirror failed from %s\n' "$source" >&2; rm -rf "$mirror"; exit 1; }
+    printf 'created %s (mirror of %s)\n' "$mirror" "$source"
+  fi
+  MIRROR_DIR="$mirror"
+  printf 'AGENT_MANAGER_NODE_MIRROR=%s\n' "$mirror" >> "$PIPELINE_DIR/node.env"
+  printf 'after each bundle import run: git -C <clone-dir> push origin master\n'
+}
+
+print_sudo_commands() {
+  local user="${AGENT_MANAGER_NODE_USER:-<node-user>}"
+  printf 'sudo commands for the restricted node user (printed only, run them yourself; take the user, groups and permissions from D16):\n'
+  printf '  sudo useradd --system --no-create-home --shell /usr/sbin/nologin %s\n' "$user"
+  printf '  sudo chown -R %s %s\n' "$user" "$MIRROR_DIR"
+  printf '  sudo chmod -R u+rwX,go-rwx %s\n' "$MIRROR_DIR"
+}
+
+setup_mirror
+print_sudo_commands
+
 # Low-trust node (FF-8): the node user must hold no secret beyond its own node token. The check walks $HOME and judges this environment; it fails loudly.
 TRUST_ARGS=(--home "$HOME" --own "$PIPELINE_DIR/node.env")
 [[ -z "${AGENT_MANAGER_NODE_TOKEN_FILE:-}" ]] || TRUST_ARGS+=(--own "$AGENT_MANAGER_NODE_TOKEN_FILE")

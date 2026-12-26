@@ -44,6 +44,18 @@ const DESTRUCTURING_CASES = [
   ['arrow parameter', ['const run = ([first, second]) => first + second;', ''], '([first, second])', '([second, first])'],
   ['catch', ['function run() {', '  try {', '    go();', '  } catch ({ message }) {', '    log(message);', '  }', '}', ''], 'go();', 'go(1);'],
 ];
+test('a name removed in one function and still a destructured parameter with a default in another is not reported', () => {
+  const base = ['function plan(input) {', '  const { overrides, now } = input;', '  return overrides ?? now;', '}', 'function switchBackCarries({ overrides, now = Date.now(), nodePass, retry } = {}) {', '  return overrides;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const { overrides, now } = input;', replace: 'const now = input.now;' }] }, { 'src/a.js': base });
+  assert.ok(!names(res).includes('overrides'));
+});
+
+test('a name removed with no remaining declaration anywhere is still reported', () => {
+  const base = ['function plan(input) {', '  const { overrides } = input;', '  return overrides;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const { overrides } = input;', replace: 'const other = input;' }] }, { 'src/a.js': base });
+  assert.deepEqual(names(res), ['overrides']);
+});
+
 for (const [label, lines, f, r] of DESTRUCTURING_CASES) {
   test(`destructuring in a ${label} head: a rewritten head that still declares the names gives no finding`, () => {
     const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: f, replace: r }] }, { 'src/a.js': lines.join('\n') });
@@ -174,6 +186,15 @@ test('boundNames adds parameters and catch bindings, and does not treat an if() 
   for (const nm of ['alpha', 'beta', 'gamma', 'delta', 'epsilon']) assert.ok(b.has(nm), nm);
   assert.equal(b.has('zeta'), false);
   assert.equal(b.has('eta'), false);
+});
+
+test('boundNames does not throw on an unbalanced parameter list and keeps the declarations around it', () => {
+  const text = 'const keptValue = 1;\nfunction runWork(a, b\n' + 'const laterValue = 2;\n';
+  let b;
+  assert.doesNotThrow(() => { b = boundNames(text); });
+  assert.ok(b.has('keptValue'));
+  assert.ok(b.has('laterValue'));
+  assert.ok(b.has('runWork'));
 });
 
 test('stripNonCode keeps line numbers and template expressions, and blanks comments and string contents', () => {

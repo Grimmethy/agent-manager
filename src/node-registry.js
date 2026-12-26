@@ -138,6 +138,18 @@ function normalizeCapabilities(next, previous) {
   return merged;
 }
 
+// The review-capability mode the primary applies to a node, read from its own registry entry: 'off' or 'shadow'. Absent and 'false' give 'off' silently;
+// 'shadow' and 'true' give 'shadow'; any other stored value gives 'off' and logs one line. Read-only: never writes to the registry.
+function reviewCapableMode(registry, nodeId) {
+  const record = registry && typeof registry === 'object' && Object.prototype.hasOwnProperty.call(registry, nodeId) ? registry[nodeId] : null;
+  const caps = record && typeof record === 'object' && record.capabilities && typeof record.capabilities === 'object' ? record.capabilities : {};
+  const value = caps.reviewCapable;
+  if (value === undefined || value === null || value === 'false' || value === false) return 'off';
+  if (value === 'true' || value === true || value === 'shadow') return 'shadow';
+  console.warn(`[node-registry] reviewCapable for node ${JSON.stringify(nodeId)} has unknown value ${JSON.stringify(value)}; treating as off`);
+  return 'off';
+}
+
 // A blank spec value (absent, null, an empty or whitespace-only string, or an empty list) means the spec does not set the field, so the stored value stays.
 const isBlank = (v) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0);
 
@@ -409,4 +421,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, reviewCapableMode, parseCapabilitiesFlag, main };

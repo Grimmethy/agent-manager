@@ -182,6 +182,32 @@ function buildTimeBudgetLine(timeoutMs = REQUEST_TIMEOUT_MS) {
 // instruction ("confirm them quickly, then GO EDIT").
 const RETRY_ORIENT_TURN_LIMIT = Number(process.env.AGENT_MANAGER_AGENTIC_RETRY_ORIENT_TURNS) || 3;
 
+// Tool-session telemetry (HUB1288): records whether any tool results were received during
+// the agentic pass. Fields:
+//   toolsEnabled           - was the tier allowed to use tools? (false on kill-switch)
+//   toolClientInitialized  - did runPlanWithTools start with a working tool client?
+//   toolCallCount          - total tool calls the model made
+//   toolResultCount        - tool calls that returned a result (non-null)
+//   toolFailureReason      - null | 'no-tool-results' (tools enabled + initialized but
+//                            zero results came back)
+// This is the data layer read by src/infra-fault-detector.js's classifySession() and
+// src/tool-loop-audit.js's worker-infra-fault BLOCKER-TYPE tag.
+function buildToolSessionTelemetry({ toolsEnabled, toolCallLog, toolClientInitialized }) {
+  const toolCalls = Array.isArray(toolCallLog) ? toolCallLog : [];
+  const toolCallCount = toolCalls.length;
+  const toolResultCount = toolCalls.filter((c) => c && c.result != null).length;
+  const toolFailureReason = (toolsEnabled && toolClientInitialized && toolCallCount > 0 && toolResultCount === 0)
+    ? 'no-tool-results'
+    : null;
+  return {
+    toolsEnabled: !!toolsEnabled,
+    toolClientInitialized: !!toolClientInitialized,
+    toolCallCount,
+    toolResultCount,
+    toolFailureReason,
+  };
+}
+
 function isEnabled() {
   return process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE !== 'false';
 }
@@ -609,7 +635,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
         ? 'This is an escalation: smaller models already failed this task, and it came to you to be implemented, so implement all of it in this pass, across as many files as it needs. Answer RESOLUTION: decompose only if parts of it truly have to land as separate merges, and then cover every deliverable.'
         : 'If the task is simply TOO LARGE to implement confidently in one pass (many files/subsystems, or you can tell you would run out of turns partway through), do NOT attempt a partial implementation and do NOT make any code changes. Instead split it into 2-6 smaller, independently-implementable pieces that together cover the original task. Each piece should touch ONE file; strongly prefer a NEW self-contained file/module over pieces that need edits scattered through a large existing file.';
   return [
-    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and have no time limit: a command is ended only when it is stuck (no output and no disk activity; processor time does not count), so let a test run to completion and do not wrap it in `timeout`. A long command must show progress as it runs: do not pipe a long test run through `| tail` (it hides all output until the end), and use a reporter or option that prints each case as it finishes. Run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
+    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and have no time limit: a command is ended only when it is stuck (no output and no disk activity; processor time does not count), do not wrap a command in `timeout`. A long command must show progress as it runs: do not pipe a long test run through `| tail` (it hides all output until the end), and use a reporter or option that prints each case as it finishes. Run the test files you changed and the test files that cover them, by name (e.g. `node --test src/x.test.js`, `npm test -- src/x.test.js`, `python3 -m unittest path/test_x.py`). Test-run rule: never the whole suite (`npm test` with no file, a bare `node --test`, `unittest discover` over a tree); run_bash refuses it and answers with the covering files to run instead. To judge whether a failure is yours, run that same file on the base copy. Never the whole suite.',
     GIT_OWNERSHIP_RULE,
     'Other registered repos on this machine (plugins and projects) are READ-ONLY and readable at their absolute paths: call list_roots to see them, then read_file / list_directory / grep_codebase (with root) or a read-only run_bash. You cannot write there, and you must never conclude a repo is absent from this machine without calling list_roots first. Do not cat .env, key, token or credential files in those repos.',
     'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out' + (uncapped ? '' : ', and your turn budget is limited') + '. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
@@ -815,7 +841,18 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     return { succeeded: true, blocked: true, blockedReason: 'local write-agentic adhoc tier is disabled (AGENT_MANAGER_LOCAL_AGENTIC_WRITE=false) and the cheaper local tiers could not complete this task -- needs a human.' };
   }
   if (writeToolsDisabled()) {
-    return { succeeded: true, blocked: true, blockedReason: 'local write-agentic adhoc tier is disabled (queue/.chat-write-tools-disabled kill switch) and the cheaper local tiers could not complete this task -- needs a human.' };
+    return {
+      succeeded: true,
+      blocked: true,
+      blockedReason: 'local write-agentic adhoc tier is disabled (queue/.chat-write-tools-disabled kill switch) and the cheaper local tiers could not complete this task -- needs a human.',
+      toolSessionTelemetry: {
+        toolsEnabled: false,
+        toolClientInitialized: false,
+        toolCallCount: 0,
+        toolResultCount: 0,
+        toolFailureReason: null,
+      },
+    };
   }
 
   // AC-13a: bail before spending a single turn on a task that's structurally impossible
@@ -933,6 +970,8 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // A retry that already has its own prior attempt's verified findings fed forward (see
   // priorAttemptAnalysisBlock) gets a much shorter orientation window -- see
   // RETRY_ORIENT_TURN_LIMIT's own header for why.
+  // The whole suite runs from run_bash only when the task's own words ask for it (taskAsksWholeSuite: a forbidding sentence wins).
+  task.allowWholeSuite = require('./scoped-test-runner.js').taskAsksWholeSuite(task);
   const orientTurnLimit = priorAttemptAnalysisBlock(task) ? RETRY_ORIENT_TURN_LIMIT : ORIENT_TURN_LIMIT;
   const uncapped = carry || isUncappedRun();
   const prompt = withStalePremise(buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped }), stalePremiseText);
@@ -951,7 +990,10 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       source: task.source,
       taskId: task.id,
       stage: 'agentic-write',
+      featureId: task.featureSlug ?? null,
       allowWrite: true,
+      // A task whose own text asks for the whole suite may run it through run_bash; every other builder gets the named-file refusal.
+      allowWholeSuite: task.allowWholeSuite === true,
       usageSink,
       primaryRoot: worktreeDir,
       // Registered plugin/project repos, READ-ONLY (2026-10-16): cross-repo verification tasks need real path:line evidence from them; writes stay in worktreeDir.
@@ -971,6 +1013,12 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
     }));
+    // Attach tool-session telemetry to the first pass result (HUB1288).
+    firstResult.toolSessionTelemetry = buildToolSessionTelemetry({
+      toolsEnabled: true,
+      toolCallLog: firstResult.toolCallLog,
+      toolClientInitialized: true,
+    });
     modelStatsSafe(recordModelCall, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started,
@@ -993,7 +1041,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         source: task.source,
         taskId: task.id,
         stage: 'agentic-write',
+        featureId: task.featureSlug ?? null,
         allowWrite: true,
+        allowWholeSuite: task.allowWholeSuite === true,
         usageSink: resumeUsageSink,
         primaryRoot: worktreeDir,
         readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
@@ -1010,12 +1060,18 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started,
         result: resumed, source: task.source,
       });
-      // Merge: total turns used across both calls, combined tool call log.
+      // Merge: total turns used across both calls, combined tool call log, combined telemetry.
       const resumedTurnsUsed = Number(resumed.turnsUsed) || 0;
+      const mergedToolCallLog = [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])];
       result = {
         ...resumed,
         turnsUsed: turnsUsed + resumedTurnsUsed,
-        toolCallLog: [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])],
+        toolCallLog: mergedToolCallLog,
+        toolSessionTelemetry: buildToolSessionTelemetry({
+          toolsEnabled: true,
+          toolCallLog: mergedToolCallLog,
+          toolClientInitialized: true,
+        }),
       };
     }
     // Ask-back (step 2 of 3): a build pass that parked on a how-to question is asked once more to choose, in this same worktree, before it goes to a human.
@@ -1040,7 +1096,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
             source: task.source,
             taskId: task.id,
             stage: 'agentic-write',
+            featureId: task.featureSlug ?? null,
             allowWrite: true,
+            allowWholeSuite: task.allowWholeSuite === true,
             usageSink: askSink,
             primaryRoot: worktreeDir,
             readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
@@ -1082,7 +1140,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
           source: task.source,
           taskId: task.id,
           stage: 'agentic-write',
+          featureId: task.featureSlug ?? null,
           allowWrite: true,
+          allowWholeSuite: task.allowWholeSuite === true,
           usageSink: followSink,
           primaryRoot: worktreeDir,
           readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
@@ -1118,12 +1178,30 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       modelLabel: localDraftModelLabel(),
     });
+    // Ensure telemetry is on the verdict (doRun attaches it, but be defensive).
+    if (!verdict.toolSessionTelemetry) {
+      verdict.toolSessionTelemetry = buildToolSessionTelemetry({
+        toolsEnabled: true,
+        toolCallLog: verdict.toolCallLog || [],
+        toolClientInitialized: true,
+      });
+    }
+    // Worker-infra-fault (HUB1288 3/3): a tool pass with no results is the worker's fault, not the task's -- tag it and keep it off the retry budget.
+    const { classifySession } = require('./infra-fault-detector.js');
+    const { tagWorkerInfraFault } = require('./tool-loop-audit.js');
+    tagWorkerInfraFault(verdict, classifySession);
     const giveUp = await runGiveUpSplit(task, verdict);
     if (giveUp) return giveUp;
     return verdict;
   } catch (e) {
     if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft (local-draft.js, local-worker.sh) -- never turn it into a failed attempt
-    return { succeeded: false, reason: `local write-agentic draft failed: ${e.message}` };
+    return { succeeded: false, reason: `local write-agentic draft failed: ${e.message}`, toolSessionTelemetry: {
+      toolsEnabled: true,
+      toolClientInitialized: false,
+      toolCallCount: 0,
+      toolResultCount: 0,
+      toolFailureReason: 'tool-client-failed',
+    } };
   }
 }
 
@@ -1171,6 +1249,9 @@ function editedAfterLastRun(toolCallLog) {
 function failsBeforeInstruction() {
   return 'For an Acceptance line that says the test must fail before the change (fails-before): copy each old file with `git show HEAD:<path>` into a new, empty temp folder (for a new module, copy the tree without that module into it), and run the test there. Use a generated folder name, never an absolute path.';
 }
+// The follow-up is a fresh run in the same worktree, so the uncommitted changes it sees were made by this task's own first pass. Say so, or the
+// summary is written as if those edits were already there and omits them.
+const WHOLE_DIFF_NOTE = 'The uncommitted changes in this worktree are this task\'s own work from the first pass; keep them. The final RESOLUTION and summary must describe the whole `git diff HEAD` plus new files, not only this pass.';
 function checkFollowUpNote(task, result) {
   if (!task || !Array.isArray(task.acceptanceCriteria) || !task.acceptanceCriteria.length) return '';
   const text = String((result && (result.response || result.text || result.summary)) || '');
@@ -1193,6 +1274,7 @@ function checkFollowUpNote(task, result) {
   if (stale) {
     parts.push('Your last edit came after your last command: run the checks again now, on the final files, and report the real result of that run.');
   }
+  parts.push(WHOLE_DIFF_NOTE);
   parts.push(failsBeforeInstruction());
   parts.push('Then finish with the same RESOLUTION line, the summary and the corrected Acceptance block.');
   return parts.filter(Boolean).join('\n');

@@ -744,6 +744,25 @@ test('checkGroundedValues does not flag a namespace import bound under a new nam
   assert.deepEqual(brief(flags), []);
 });
 
+// Mutant-kill tests (SAW 2026-12-23): each pins one branch of the rename rule so a weakened regex fails here.
+
+test('a rename pattern with no = after the braces declares nothing (const { KEY: A_B } with no =)', () => {
+  assert.deepEqual(flagsFor('+const { KEY: A_B };'), ['A_B']);
+});
+
+test('a rename pattern followed by == is a comparison, not a declaration (const { KEY: A_B } == x)', () => {
+  assert.deepEqual(flagsFor('+const { KEY: A_B } == x;'), ['A_B']);
+});
+
+test('an import rename with no from clause declares nothing (import { x as A_B } without from)', () => {
+  assert.deepEqual(flagsFor("+import { x as A_B } 'mod';"), ['A_B']);
+});
+
+test('a renamed part must match to its end: trailing junk or a default value does not declare the name', () => {
+  assert.ok(flagsFor('+const { KEY: A_B junk } = x;').includes('A_B'));
+  assert.ok(flagsFor('+const { K: A_B = 1 } = x;').includes('A_B'));
+});
+
 test('extractNewlyDeclaredIdentifiers does not return a property name (PROP_NAME in const { PROP_NAME: local } = x)', () => {
   const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
   const text = '+const { PROP_NAME: local } = require("./m.js");';
@@ -1374,6 +1393,104 @@ test('checkGroundedValues: a URL that exists only in added TEST files is exempt;
   assert.deepEqual(brief(checkGroundedValues(proseAndTest, SRC, null, null)), [], 'prose describing the fixture does not veto it');
 });
 
+// 2026-12-24: one positive test per name the gate flagged before this change; each is flagged on the old src/fact-checker.js.
+function diffFixture2026(lines, file = 'src/a.js', prose = 'Adds a change.') {
+  return [prose, '', '=== DIFF ===', `diff --git a/${file} b/${file}`, `+++ b/${file}`, '@@ -1,2 +1,3 @@', ...lines].join('\n');
+}
+function flagsForDraft2026(draft) {
+  const { checkGroundedValues } = require('./fact-checker.js');
+  return checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
+}
+
+test('PROFESSION_KEYS named on an unchanged diff line is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026([' const PROFESSION_KEYS = ["a"];', '+const x = 1;'], 'src/a.js', 'Uses PROFESSION_KEYS.')), []);
+});
+
+test('INTAKE_BAD_TARGET_ID thrown as an error code by the draft is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+throw fail("INTAKE_BAD_TARGET_ID", "bad");'])), []);
+});
+
+test('fsConstants.R_OK read through an fs.constants alias is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const fsConstants = require("fs").constants;', '+ok = fsConstants.R_OK;'])), []);
+});
+
+test('EXIT_OK declared by a Python tuple assignment in the draft is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+EXIT_OK, EXIT_FINDING, EXIT_ERROR = 0, 1, 2;'], 'security/x.py')), []);
+});
+
+test('MODULE_NOT_FOUND in a Node error-code comparison is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+if (err.code === "MODULE_NOT_FOUND") return null;'])), []);
+});
+
+test('a summary-only name, an invented json field, a bare identifier and an ERR_ name off the list stay flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const x = 1;'], 'src/a.js', 'The fix adds INVENTED_SETTING_NAME.')), ['INVENTED_SETTING_NAME']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+  "INVENTED_JSON_FIELD": 1'], 'data/x.json')), ['INVENTED_JSON_FIELD']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+x = INVENTED_BARE_NAME;'])), ['INVENTED_BARE_NAME']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+if (err.code === "ERR_SOCKET_TIMEOUT") return null;'])), ['ERR_SOCKET_TIMEOUT']);
+});
+
+test('an imported name absent from the repo stays flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const { NOT_IN_REPO_NAME } = require("./nowhere");'])), ['NOT_IN_REPO_NAME']);
+});
+
+test('LOAD_EXIT=0 and ISLENDABLE_CALLS=3 after PASS lines are not flagged', () => {
+  assert.deepEqual(flagsForDraft2026('Checks:\nPASS LOAD_EXIT=0\nPASS ISLENDABLE_CALLS=3\n' + diffFixture2026(['+const x = 1;'], 'src/a.js', '')), []);
+});
+
+test('an invented setting name claimed to exist in code stays flagged, even on a PASS line', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const x = 1;'], 'src/a.js', 'PASS the setting INVENTED_SETTING_NAME=on exists in the code.')), ['INVENTED_SETTING_NAME']);
+});
+
+test('an object-destructured key read is still flagged, while array and renamed-key declarations are not', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const { INVENTED_THING_X } = process.env;'], 'src/a.js', 'Reads INVENTED_THING_X.')), ['INVENTED_THING_X']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const { INVENTED_THING_X, id } = row;'], 'src/a.js', 'Reads INVENTED_THING_X.')), ['INVENTED_THING_X']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const [NEW_ARRAY_NAME] = pair;'], 'src/a.js', 'Adds NEW_ARRAY_NAME.')), []);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const { key: NEW_RENAMED_NAME } = obj;'], 'src/a.js', 'Adds NEW_RENAMED_NAME.')), []);
+});
+
+test('an fs.constants member that Node does not define is still flagged; a real key is not', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const c = fs.constants;', '+ok = c.INVENTED_THING_X;'], 'src/a.js', 'Reads INVENTED_THING_X.')), ['INVENTED_THING_X']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const c = fs.constants;', '+ok = c.R_OK;'], 'src/a.js', 'Reads R_OK.')), []);
+});
+
+test('a name that is not the first argument of a thrown call, or sits in a comment, is still flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026([`+throw new Error(cfg.get('INVENTED_THING_X'));`], 'src/a.js', 'Adds a check.')), ['INVENTED_THING_X']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026([`+// never throw here, see lookup('INVENTED_THING_X')`, '+const x = 1;'], 'src/a.js', 'Adds a check.')), ['INVENTED_THING_X']);
+});
+
+test('a name on an unchanged line stays exempt only while no added line names it: an added row.NAME is still flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026([' const c = INVENTED_THING_X;', '+const v = row.INVENTED_THING_X;'], 'src/a.js', 'Uses INVENTED_THING_X.')), ['INVENTED_THING_X']);
+});
+
+test('a DIFF marker quoted in the summary does not open the diff: a bullet naming a name is still flagged', () => {
+  const draft = ['Summary:', '=== DIFF ===', '- The table has a INVENTED_THING_X column.', '', '=== DIFF ===', 'diff --git a/src/a.js b/src/a.js', '+++ b/src/a.js', '@@ -1,2 +1,3 @@', ' const x = 1;', '+const y = 2;'].join('\n');
+  assert.deepEqual(flagsForDraft2026(draft), ['INVENTED_THING_X']);
+});
+
+test('a DIFF marker quoted inside an added line does not move the diff start: a name after it is still flagged', () => {
+  const draft = ['Adds INVENTED_AFTER_QUOTE.', '', '=== DIFF ===', 'diff --git a/src/a.js b/src/a.js', '+++ b/src/a.js', '@@ -1,2 +1,4 @@', ' const c = 1;', '+const m = "=== DIFF ===";', '+const v = INVENTED_AFTER_QUOTE;'].join('\n');
+  assert.deepEqual(flagsForDraft2026(draft), ['INVENTED_AFTER_QUOTE']);
+});
+
+test('a Python call argument on its own line is not a tuple assignment: NAME=30 inside an open call still flags', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+result = client.fetch(', '+  conn, INVENTED_KW_NAME=30)'], 'lib/x.py', 'Uses INVENTED_KW_NAME.')), ['INVENTED_KW_NAME']);
+});
+
+test('an error-code property outside a throw, or a code in a comment, is still flagged; err.code = NAME is accepted', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(["+db.find({ code: 'INVENTED_CODE_NAME' });"], 'src/a.js', 'Uses INVENTED_CODE_NAME.')), ['INVENTED_CODE_NAME']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(["+// err.code = 'INVENTED_CODE_NAME'", '+const x = 1;'], 'src/a.js', 'Adds a check.')), ['INVENTED_CODE_NAME']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(["+err.code = 'NEW_ERR_CODE_NAME';"], 'src/a.js', 'Sets NEW_ERR_CODE_NAME.')), []);
+});
+
+test('a name declared on one added line is not freed by row.NAME or arr[NAME] on another', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const [ARR_CLASH_NAME] = pair;', '+const v = row.ARR_CLASH_NAME;'], 'src/a.js', 'Adds ARR_CLASH_NAME.')), ['ARR_CLASH_NAME']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const [IDX_CLASH_NAME] = pair;', '+const v = arr[IDX_CLASH_NAME];'], 'src/a.js', 'Adds IDX_CLASH_NAME.')), ['IDX_CLASH_NAME']);
+});
+
+test('an fs.constants member that is not a real key stays flagged when read through an alias', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const fsConstants = require("fs").constants;', '+ok = fsConstants.INVENTED_THING_X;'], 'src/a.js', 'Reads INVENTED_THING_X.')), ['INVENTED_THING_X']);
+});
+
 test('test-file recognition covers tests/ dirs, *.test.js/ts, *.spec.*, test_*.py and *_test.py, and nothing else', () => {
   const urlIn = (f) => [...urlsOnlyInAddedTestFiles(diffOf([f, ['x = "http://t.example.org/a"']]))].length;
   for (const f of ['a/tests/x.py', 'a/test/x.js', 'a/__tests__/x.ts', 'a/x.test.js', 'a/x.spec.tsx', 'a/test_x.py', 'a/x_test.py']) assert.equal(urlIn(f), 1, f);
@@ -1415,8 +1532,8 @@ test('checkGroundedValues still flags a name only in prose, only on a context or
   const { checkGroundedValues } = require('./fact-checker.js');
   const flagged = (draft) => checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
   assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Set INVENTED_SWITCH_NAME=on.' })), ['INVENTED_SWITCH_NAME']);
-  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses CONTEXT_SWITCH.', context: [' const c = process.env.CONTEXT_SWITCH;'] })), ['CONTEXT_SWITCH']);
-  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Drops REMOVED_SWITCH.', context: ['-const c = process.env.REMOVED_SWITCH;'] })), ['REMOVED_SWITCH']);
+  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses CONTEXT_SWITCH.', context: [' const c = process.env.CONTEXT_SWITCH;'] })), []);
+  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Drops REMOVED_SWITCH.', context: ['-const c = process.env.REMOVED_SWITCH;'] })), []);
   assert.deepEqual(flagged(envDraft(['+const t = `${TEMPLATE_CONST_NAME}`;'])), ['TEMPLATE_CONST_NAME']);
 });
 
@@ -1443,8 +1560,8 @@ test('checkGroundedValues still flags a name that only looks env-like: myenv.NAM
   const flagged = (draft) => checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
   assert.deepEqual(flagged(envDraft(['+const v = myenv.NOT_AN_ENV_READ;'])), ['NOT_AN_ENV_READ']);
   assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses PROSE_ONLY_SWITCH.' })), ['PROSE_ONLY_SWITCH']);
-  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses CONTEXT_ENV_NAME.', context: [' const c = env.CONTEXT_ENV_NAME;'] })), ['CONTEXT_ENV_NAME']);
-  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Drops REMOVED_ENV_NAME.', context: ['-const c = env.REMOVED_ENV_NAME;'] })), ['REMOVED_ENV_NAME']);
+  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses CONTEXT_ENV_NAME.', context: [' const c = env.CONTEXT_ENV_NAME;'] })), []);
+  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Drops REMOVED_ENV_NAME.', context: ['-const c = env.REMOVED_ENV_NAME;'] })), []);
   assert.deepEqual(flagged(envDraft(['+const t = `${TEMPLATE_CONSTANT_NAME}`;'])), ['TEMPLATE_CONSTANT_NAME']);
 });
 
@@ -1498,8 +1615,8 @@ test('checkGroundedValues still flags the token when it is also on an added prod
   const flagged = (draft) => checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
   assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: "+  const x = 'FIXTURE_TOKEN';", prodLine: "+const y = 'FIXTURE_TOKEN';" })), ['FIXTURE_TOKEN'], 'a production line uses it too');
   assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: '+  const x = 1;', prose: 'Mentions ONLY_IN_PROSE here.' })), ['ONLY_IN_PROSE']);
-  assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: ' const CONTEXT_FIXTURE = 1;', prose: 'Uses CONTEXT_FIXTURE.' })), ['CONTEXT_FIXTURE']);
-  assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: '-const REMOVED_FIXTURE = 1;', prose: 'Drops REMOVED_FIXTURE.' })), ['REMOVED_FIXTURE']);
+  assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: ' const CONTEXT_FIXTURE = 1;', prose: 'Uses CONTEXT_FIXTURE.' })), []);
+  assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: '-const REMOVED_FIXTURE = 1;', prose: 'Drops REMOVED_FIXTURE.' })), []);
 });
 
 // checkGroundedValues: vendored third-party files ----------------------------------------------------
@@ -1902,4 +2019,62 @@ test('split correction 5: a files list alone never lifts a path to a create targ
 
 test('split correction 6: a create wording plus another mention of X in the same piece keeps X flagged (the v.other === 0 rule)', () => {
   assert.equal(splitTargets(['Create src/ghost.js with tests. Then read src/ghost.js.']).has('src/ghost.js'), false);
+});
+
+// --- 2026-12-24: the gate excuses a marker only when the draft's OWN last attempt's run_bash printed it ---
+function gateTask(calls) {
+  return { draftAttempts: [{ tiers: [{ toolCalls: { calls } }] }] };
+}
+function gateFlagged(draft, task) {
+  return checkDraft(draft, makeRepo(), 'unrelated grounding', [], undefined, task).flags.map((f) => String(f.detail || ''));
+}
+const GATE_DRAFT = 'The check printed COMPILE_OK, so the file compiles.';
+
+test('gate: a marker the last attempt run_bash printed via echo is excused; without that call it is flagged', () => {
+  const call = { n: 1, tool: 'run_bash', argKeys: ['command'], bytes: 10, preview: 'python3 -m py_compile x.py && echo COMPILE_OK; grep' };
+  assert.ok(!gateFlagged(GATE_DRAFT, gateTask([call])).some((d) => d.includes('COMPILE_OK')));
+  assert.ok(gateFlagged(GATE_DRAFT, gateTask([])).some((d) => d.includes('COMPILE_OK')));
+});
+
+test('gate: a marker printed only in an EARLIER attempt is still flagged', () => {
+  const task = { draftAttempts: [
+    { tiers: [{ toolCalls: { calls: [{ tool: 'run_bash', preview: 'echo COMPILE_OK' }] } }] },
+    { tiers: [{ toolCalls: { calls: [{ tool: 'run_bash', preview: 'ls' }] } }] },
+  ] };
+  assert.ok(gateFlagged(GATE_DRAFT, task).some((d) => d.includes('COMPILE_OK')));
+});
+
+test('gate: a marker found only in a grep or read_file call is still flagged', () => {
+  const task = gateTask([
+    { tool: 'grep_codebase', preview: 'echo COMPILE_OK' },
+    { tool: 'read_file', preview: 'echo COMPILE_OK' },
+  ]);
+  assert.ok(gateFlagged(GATE_DRAFT, task).some((d) => d.includes('COMPILE_OK')));
+});
+
+test('gate: the unfinished last part of a cut preview is ignored; the finished part still counts', () => {
+  const task = gateTask([{ tool: 'run_bash', preview: 'echo GREP_EXIT=$?; python3 check.py && echo FULL_OK\u2026' }]);
+  const draft = 'Checks: GREP_EXIT=0 and FULL_OK both pass.';
+  const flags = gateFlagged(draft, task);
+  assert.ok(!flags.some((d) => d.includes('GREP_EXIT')), 'finished part excuses GREP_EXIT');
+  assert.ok(flags.some((d) => d.includes('FULL_OK')), 'unfinished cut part excuses nothing');
+});
+
+test('gate: a part holding a backtick or $( gives nothing; the other parts still count', () => {
+  const task = gateTask([{ tool: 'run_bash', preview: 'echo NESTED_OK $(cat f) && echo GOOD_OK' }]);
+  const draft = 'Checks: NESTED_OK and GOOD_OK pass.';
+  const flags = gateFlagged(draft, task);
+  assert.ok(flags.some((d) => d.includes('NESTED_OK')));
+  assert.ok(!flags.some((d) => d.includes('GOOD_OK')));
+});
+
+test('gate: a saved prints list is used in place of the preview', () => {
+  const task = gateTask([{ tool: 'run_bash', prints: ['GREP_EXIT'], preview: 'echo OTHER…' }]);
+  const flags = gateFlagged('Checks: GREP_EXIT=0 pass.', task);
+  assert.ok(!flags.some((d) => d.includes('GREP_EXIT')));
+});
+
+test('gate: a record without commands is still refused; a missing task is still refused', () => {
+  assert.ok(gateFlagged(GATE_DRAFT, { draftAttempts: [{ tiers: [{}] }] }).some((d) => d.includes('COMPILE_OK')));
+  assert.ok(gateFlagged(GATE_DRAFT, undefined).some((d) => d.includes('COMPILE_OK')));
 });

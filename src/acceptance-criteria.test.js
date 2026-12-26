@@ -6,6 +6,43 @@ const assert = require('node:assert/strict');
 const { resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions } = require('./acceptance-criteria.js');
 const { runAcceptanceCommand } = require('./acceptance-command-gate.js');
 
+test('resolveAcceptanceCriteria: a plan criterion naming a file outside a "Change nothing else" closed list is dropped and recorded', () => {
+  const task = {
+    promptContext: { rawText: 'Change nothing else. Edit src/x.js and run `node --test src/x.test.js`.' },
+    planResponse: '1. edit\n\nCRITERIA:\n- `src/x.js` contains foo\n- `src/other.js` has bar',
+  };
+  const r = resolveAcceptanceCriteria(task);
+  assert.deepEqual(r.criteria, ['`src/x.js` contains foo']);
+  assert.deepEqual(r.scopeDropped, [{ criterion: '`src/other.js` has bar', rule: 'closed file list (task text)' }]);
+});
+
+test('resolveAcceptanceCriteria: git show | git apply -- a plan criterion naming a file absent from the ref diff is dropped, one in the diff is kept', () => {
+  const task = {
+    promptContext: { rawText: 'Apply the change with `git show abc123 | git apply`. Also src/y.js gets a note.' },
+    planResponse: '1. apply\n\nCRITERIA:\n- `src/y.js` has foo\n- `src/z.js` has bar\n- no file named here',
+  };
+  const r = resolveAcceptanceCriteria(task, { refFiles: () => ['src/y.js'] });
+  assert.deepEqual(r.criteria, ['`src/y.js` has foo', 'no file named here']);
+  assert.deepEqual(r.scopeDropped, [{ criterion: '`src/z.js` has bar', rule: 'diff of abc123' }]);
+});
+
+test('resolveAcceptanceCriteria: a list written on the task is never scope-dropped', () => {
+  const task = {
+    promptContext: { rawText: 'Change nothing else. Edit src/x.js.', acceptanceCriteria: ['`src/other.js` has foo'] },
+  };
+  assert.deepEqual(resolveAcceptanceCriteria(task), { criteria: ['`src/other.js` has foo'], source: 'promptContext' });
+});
+
+test('resolveAcceptanceCriteria: when every plan criterion is dropped, the task test command is the acceptance line', () => {
+  const task = {
+    promptContext: { rawText: 'Change nothing else. Edit src/x.js. Run `node --test src/x.test.js`.' },
+    planResponse: '1. edit\n\nCRITERIA:\n- `src/other.js` has foo',
+  };
+  const r = resolveAcceptanceCriteria(task);
+  assert.deepEqual(r.criteria, ['`node --test src/x.test.js` passes']);
+  assert.equal(r.source, 'plan-derived');
+});
+
 test('resolveAcceptanceCriteria: promptContext array', () => {
   const r = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: ['x passes', 'y is 200'] } });
   assert.deepEqual(r, { criteria: ['x passes', 'y is 200'], source: 'promptContext' });

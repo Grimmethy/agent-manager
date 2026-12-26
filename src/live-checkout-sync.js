@@ -56,6 +56,8 @@ const liveDrain = require('./live-checkout-drain');
 const AUDIT_FILE = 'live-checkout-sync.audit.jsonl';
 const STATE_FILE = 'live-checkout-sync-state.json';
 const GIT_TIMEOUT_MS = 10_000;
+// Publish-only git calls (fetch and publish) get their own, longer timeout: the 10 s default timed out in production.
+const PUBLISH_GIT_TIMEOUT_MS = 60000;
 const DEFAULT_UNITS = ['am-node-registry.service', 'am-package-intake.service'];
 const RESTART_TIMEOUT_MS = 60_000;
 const SHOWN_PATHS = 5;
@@ -67,12 +69,12 @@ function mode(env) {
   return v === 'on' || v === 'true' || v === '1' ? 'on' : v === 'dry-run' ? 'dry-run' : 'off';
 }
 
-function defaultGit(repoDir, args) {
+function defaultGit(repoDir, args, timeoutMs) {
   try {
     return { code: 0, out: execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], {
       cwd: repoDir,
       encoding: 'utf8',
-      timeout: GIT_TIMEOUT_MS,
+      timeout: timeoutMs || GIT_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'pipe'],
     }) };
   } catch (e) {
@@ -336,6 +338,17 @@ function publishBlock(outDir, published, headSha, env, now) {
   return now - last < gapMs(env) ? 'deferred' : null;
 }
 
+// A failed publish (fetch error, throw or timeout from publishCode) leaves a marker so the next sweep retries it even when origin/master
+// has not moved. The marker holds only the stuck sha and an attempt counter; the attempt is audited on the publish-error line.
+function markPublishPending(statePath, auditPath, sha, error) {
+  const prior = readStateObject(statePath).publishPending;
+  const attempt = (prior && Number(prior.attempt)) || 0;
+  const next = attempt + 1;
+  writeStateFields(statePath, { publishPending: { attempt: next }, publishStuckSha: sha });
+  appendAudit(auditPath, { action: 'publish-error', mode: 'on', sha, attempt: next, error });
+  return next;
+}
+
 // Runs after the branch_merged sync. Fetches origin, then either records a dry-run line or publishes the code bundle.
 // Never throws; a failure is audited, notified once until the next success, and the drain continues.
 async function publishAfterFetch(repoDir, pipelineDir, options) {
@@ -345,21 +358,27 @@ async function publishAfterFetch(repoDir, pipelineDir, options) {
   const auditPath = path.join(pipelineDir, AUDIT_FILE);
   const statePath = path.join(pipelineDir, STATE_FILE);
 
-  const fetched = git(repoDir, ['fetch', '--quiet', 'origin']);
+  const fetched = git(repoDir, ['fetch', '--quiet', 'origin'], PUBLISH_GIT_TIMEOUT_MS);
   if (fetched.code !== 0) {
-    appendAudit(auditPath, { action: 'fetch-error', error: fetched.err || 'git fetch origin failed' });
+    const error = fetched.err || 'git fetch origin failed';
+    appendAudit(auditPath, { action: 'fetch-error', error });
+    if (publishMode(env) === 'on') {
+      // The stuck sha is the local origin/master, the sha the next publish would bring.
+      const head = git(repoDir, ['rev-parse', 'origin/master'], PUBLISH_GIT_TIMEOUT_MS);
+      markPublishPending(statePath, auditPath, head.code === 0 ? head.out.trim() : '', error);
+    }
     return { action: 'fetch-error' };
   }
 
   if (publishMode(env) === 'dry-run') {
-    const head = git(repoDir, ['rev-parse', 'origin/master']);
+    const head = git(repoDir, ['rev-parse', 'origin/master'], PUBLISH_GIT_TIMEOUT_MS);
     const sha8 = head.code === 0 ? head.out.trim().slice(0, 8) : 'unknown';
     appendAudit(auditPath, { action: 'publish', mode: 'dry-run', message: `would publish ${sha8} of origin/master` });
     return { action: 'publish', mode: 'dry-run', sha8 };
   }
 
   const outDir = publishDir(pipelineDir, env);
-  const headRef = git(repoDir, ['rev-parse', 'origin/master']);
+  const headRef = git(repoDir, ['rev-parse', 'origin/master'], PUBLISH_GIT_TIMEOUT_MS);
   const headSha = headRef.code === 0 ? headRef.out.trim() : '';
   const published = readPublished(outDir, PUBLISHED_REPO);
   const blocked = publishBlock(outDir, published, headSha, env, options.now || Date.now());
@@ -383,7 +402,7 @@ async function publishAfterFetch(repoDir, pipelineDir, options) {
   let res = null;
   let failure = null;
   try {
-    res = publishCode({ repoDir, pipelineDir, outDir });
+    res = (options.publishCode || publishCode)({ repoDir, pipelineDir, outDir, timeoutMs: PUBLISH_GIT_TIMEOUT_MS });
   } catch (err) {
     failure = (err && err.message) || String(err);
   }
@@ -394,12 +413,20 @@ async function publishAfterFetch(repoDir, pipelineDir, options) {
   if (failure === null) {
     const sha8 = String(res.sha || '').slice(0, 8);
     const done = res.reason === 'published';
-    if (done) appendAudit(auditPath, { action: 'publish', mode: 'on', message: `published ${sha8} ${done}`, reason: res.reason });
-    if (state.codePublishFailed) writeStateFields(statePath, { codePublishFailed: false });
+    if (done) {
+      appendAudit(auditPath, { action: 'publish', mode: 'on', message: `published ${sha8} ${done}`, reason: res.reason });
+      appendAudit(auditPath, { action: 'published', mode: 'on', sha: res.sha });
+    }
+    // The pending marker clears only when the published sha is the origin/master sha seen at the start of this run.
+    const caughtUp = Boolean(headSha) && res.sha === headSha;
+    const clear = {};
+    if (state.codePublishFailed) clear.codePublishFailed = false;
+    if (caughtUp && state.publishPending) { clear.publishPending = null; clear.publishStuckSha = ''; }
+    if (Object.keys(clear).length) writeStateFields(statePath, clear);
     return { action: 'publish', mode: 'on', sha8, published: done };
   }
 
-  appendAudit(auditPath, { action: 'publish-error', mode: 'on', error: failure });
+  markPublishPending(statePath, auditPath, headSha, failure);
   if (!state.codePublishFailed) {
     try {
       await notifyFn({

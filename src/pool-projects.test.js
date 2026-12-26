@@ -17,8 +17,128 @@ const CACHE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-projects-cache-')
 process.env.AGENT_MANAGER_QUEUE_CACHE_DIR = CACHE_ROOT;
 process.on('exit', () => { try { fs.rmSync(CACHE_ROOT, { recursive: true, force: true }); } catch (_) { /* best-effort */ } });
 
-const { poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, enabled } = require('./pool-projects.js');
+const { poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, enabled, orderPoolPipes } = require('./pool-projects.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
+
+const { poolPassOrder } = require('./pool-projects.js');
+
+test('poolPassOrder keeps only visited entries and orders them with orderPoolPipes, calling readFacts once per kept entry', () => {
+  const entries = [{ pipelineDir: 'p1' }, { pipelineDir: 'p2' }, { pipelineDir: 'p3' }, { pipelineDir: 'p4' }];
+  const stub = { p1: { lastPass: 5 }, p2: { critical: true, lastPass: 9 }, p3: { premium: true }, p4: { critical: true, lastPass: 1 } };
+  const calls = [];
+  const readFacts = (e) => { calls.push(e.pipelineDir); return stub[e.pipelineDir]; };
+  const out = poolPassOrder(entries, ['p1', 'p2', 'p4'], readFacts);
+  assert.deepEqual(out.map((e) => e.pipelineDir), ['p4', 'p2', 'p1']);
+  assert.deepEqual(calls.sort(), ['p1', 'p2', 'p4']);
+});
+
+test('poolPassOrder re-run with a grown visited set moves a critical entry ahead of earlier list order', () => {
+  const entries = [{ pipelineDir: 'p1' }, { pipelineDir: 'p2' }];
+  const readFacts = (e) => (e.pipelineDir === 'p2' ? { critical: true } : {});
+  assert.deepEqual(poolPassOrder(entries, ['p1'], readFacts).map((e) => e.pipelineDir), ['p1']);
+  assert.deepEqual(poolPassOrder(entries, ['p1', 'p2'], readFacts).map((e) => e.pipelineDir), ['p2', 'p1']);
+});
+
+test('orderPoolPipes groups critical, premium, changed, rest and sorts each group by lastPass', () => {
+  const pipes = ['a', 'b', 'c', 'd', 'e'];
+  const facts = {
+    a: { lastPass: 5 },
+    b: { critical: true, lastPass: 9 },
+    c: { premium: true, lastPass: 1 },
+    d: { changed: true },
+    e: { critical: true, lastPass: 2 },
+  };
+  assert.deepEqual(orderPoolPipes(pipes, facts), ['e', 'b', 'c', 'd', 'a']);
+});
+
+test('orderPoolPipes breaks ties by original index and puts a missing facts entry in rest', () => {
+  assert.deepEqual(orderPoolPipes(['p2', 'p1'], { p2: { critical: true, lastPass: 1 }, p1: { critical: true, lastPass: 1 } }), ['p2', 'p1']);
+  assert.deepEqual(orderPoolPipes(['x', 'y', 'z'], {}), ['x', 'y', 'z']);
+  assert.deepEqual(orderPoolPipes(['n', 'c'], { c: { critical: true } }), ['c', 'n']);
+});
+
+test('orderPoolPipes keeps original index order for tied lastPass and orders untied values by value', () => {
+  const facts = { p3: { lastPass: 5 }, p1: { lastPass: 5 }, p2: { lastPass: 2 }, p0: { lastPass: 5 } };
+  assert.deepEqual(orderPoolPipes(['p3', 'p1', 'p2', 'p0'], facts), ['p2', 'p3', 'p1', 'p0']);
+});
+
+test('orderPoolPipes parses ISO strings, sorts unparseable strings last, and ignores non-string Date objects', () => {
+  const facts = {
+    a: { lastPass: '2026-01-02T00:00:00Z' },
+    b: { lastPass: 'not a date' },
+    c: { lastPass: '2026-01-01T00:00:00Z' },
+  };
+  assert.deepEqual(orderPoolPipes(['a', 'b', 'c'], facts), ['c', 'a', 'b']);
+  const dateFacts = { x: { lastPass: new Date('2026-01-01T00:00:00Z') }, y: { lastPass: '2026-02-01T00:00:00Z' }, z: {} };
+  assert.deepEqual(orderPoolPipes(['z', 'y', 'x'], dateFacts), ['y', 'z', 'x']);
+});
+
+test('premiumMayRunUnderPressure allows only tight pressure with a premium review waiting, and the kill switch forces false', () => {
+  const { premiumMayRunUnderPressure } = require('./pool-projects.js');
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: true, env: {} }), true);
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: false, env: {} }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'critical', hasPremiumReview: true, env: {} }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'ok', hasPremiumReview: true, env: {} }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: true, env: { AGENT_MANAGER_PREMIUM_REVIEW_UNDER_TIGHT: 'false' } }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: true, env: { AGENT_MANAGER_PREMIUM_REVIEW_UNDER_TIGHT: 'FALSE' } }), false);
+});
+
+test('stalledReviews reports a review record only once it is at least minAgeMs old (the boundary is inclusive)', () => {
+  const { stalledReviews } = require('./pool-projects.js');
+  const fx = fixture([{ name: 'a', pool: true }]);
+  const reviewDir = path.join(fx.list[0].pipelineDir, 'queue', 'review');
+  fs.mkdirSync(reviewDir, { recursive: true });
+  const minAgeMs = 600000;
+  const now = new Date('2026-12-01T12:00:00Z');
+  const ages = { 'young.json': minAgeMs - 1000, 'exact.json': minAgeMs, 'old.json': minAgeMs + 1000 };
+  for (const [name, ageMs] of Object.entries(ages)) {
+    const when = new Date(now.getTime() - ageMs);
+    fs.writeFileSync(path.join(reviewDir, name), '{}');
+    fs.utimesSync(path.join(reviewDir, name), when, when);
+  }
+  const got = stalledReviews({ projectsPath: fx.projectsPath, now, minAgeMs }).map((r) => r.file).sort();
+  assert.deepEqual(got, ['exact.json', 'old.json']);
+});
+
+test('orderPoolPipes does not mutate its inputs and rejects a non-array', () => {
+  const pipes = ['b', 'a'];
+  const facts = { a: { critical: true, lastPass: 3 }, b: { critical: true, lastPass: 1 } };
+  const pipesBefore = JSON.stringify(pipes);
+  const factsBefore = JSON.stringify(facts);
+  const out = orderPoolPipes(pipes, facts);
+  assert.deepEqual(out, ['b', 'a']);
+  assert.notEqual(out, pipes);
+  assert.equal(JSON.stringify(pipes), pipesBefore);
+  assert.equal(JSON.stringify(facts), factsBefore);
+  assert.throws(() => orderPoolPipes('not-an-array', {}), TypeError);
+});
+
+test('orderPoolPipes orders several tied lastPass values by index, and sorts string dates by parsed time with unparseable ones last', () => {
+  const facts = { q1: { lastPass: 5 }, q2: { lastPass: 2 }, q3: { lastPass: 5 }, q4: { lastPass: 2 } };
+  assert.deepEqual(orderPoolPipes(['q1', 'q2', 'q3', 'q4'], facts), ['q2', 'q4', 'q1', 'q3']);
+  const dated = { a: { lastPass: '2026-01-02T00:00:00Z' }, b: { lastPass: '2026-01-01T00:00:00Z' }, c: { lastPass: 'not a date' }, d: {}, e: { lastPass: 'garbage' } };
+  assert.deepEqual(orderPoolPipes(['a', 'b', 'c', 'd', 'e'], dated), ['b', 'a', 'c', 'd', 'e']);
+});
+
+test('stalledReviews: a record is listed at exactly the age threshold, a non-positive claim owner does not protect it, and a live owner does', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stall-threshold-'));
+  const home = path.join(root, 'home-pipeline');
+  const dir = path.join(home, 'queue', 'review');
+  fs.mkdirSync(dir, { recursive: true });
+  const now = new Date('2026-09-20T12:00:00Z');
+  const min = 10 * 60 * 1000;
+  const mk = (name, ageMs) => { const f = path.join(dir, name); fs.writeFileSync(f, '{}'); const t = new Date(now.getTime() - ageMs); fs.utimesSync(f, t, t); };
+  mk('below.json', min - 1000); mk('exact.json', min); mk('above.json', min + 1000);
+  const projectsPath = path.join(root, 'nope.json');
+  const names = (extra = {}) => stalledReviews({ homePipelineDir: home, projectsPath, now, ...extra }).map((x) => x.file).sort();
+  assert.deepEqual(names(), ['above.json', 'exact.json']);
+  const claimDir = path.join(root, 'claims');
+  fs.mkdirSync(path.join(claimDir, 'exact.json.d'), { recursive: true });
+  fs.writeFileSync(path.join(claimDir, 'exact.json.d', 'owner'), '0 zero-owner\n');
+  fs.mkdirSync(path.join(claimDir, 'above.json.d'), { recursive: true });
+  fs.writeFileSync(path.join(claimDir, 'above.json.d', 'owner'), `${process.pid} live\n`);
+  assert.deepEqual(names({ claimDir }), ['exact.json']);
+});
 
 // The CLI tests run pool-projects.js from a temp copy of the package. Every module it loads must be in the copy, including the ones under src/lib:
 // copy the whole folder instead of a hand list that goes stale each time a module gains a require.

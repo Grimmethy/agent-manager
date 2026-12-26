@@ -14,6 +14,7 @@ const {
   parsePrinciplesFile,
   readPrinciples,
 } = require('./review-principles.js');
+const { isTestFile } = require('./plan-principles.js');
 
 const SKILL = `---
 name: principles
@@ -159,6 +160,35 @@ test('readPrinciples: returns principles and path', () => {
   assert.equal(loaded.path, skillPath);
 });
 
+// P-2 with the shared test-file rule: a new test file is not a new module; a new source file still is.
+const newFile = (name) => `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+x = 1`;
+const p2Checked = (name) => runPrincipleReview({ task: cite(), repoRoot: dir, rawDiff: newFile(name) }).checked.includes('P-2');
+
+test('P-2: a new python test file (test_*.py or *_test.py) is not a new module', () => {
+  assert.equal(p2Checked('server/core/test_x.py'), false);
+  assert.equal(p2Checked('pkg/x_test.py'), false);
+});
+
+test('P-2: a new python source file with no reason is refused with a P-2 message', () => {
+  const r = runPrincipleReview({ task: cite(), repoRoot: dir, rawDiff: newFile('server/core/x.py') });
+  const f = r.findings.find((x) => x.principle === 'P-2');
+  assert.ok(f);
+  assert.equal(f.passed, false);
+  assert.match(f.reason, /^P-2 /);
+});
+
+test('isTestFile: testing.py and contest_x.py are not tests', () => {
+  assert.equal(isTestFile('server/core/testing.py'), false);
+  assert.equal(isTestFile('contest_x.py'), false);
+});
+
+test('shared rule: isTestFile agrees with the review P-2 result for each path', () => {
+  const paths = ['foo.test.js', 'tests/a.js', 'test_x.py', 'x_test.py', 'testing.py', 'contest_x.py', 'server/core/x.py'];
+  for (const p of paths) {
+    assert.equal(isTestFile(p), !p2Checked(p), `isTestFile and the P-2 check disagree on ${p}`);
+  }
+});
+
 // Fixture diffs for the touched-but-uncited rule. Built from parts so this file does not itself read as a poll loop.
 const POLL = 'diff --git a/src/foo.js b/src/foo.js\n+' + 'set' + 'Interval(() => tick(), 5000);';
 const CLEAN = 'diff --git a/src/foo.js b/src/foo.js\n+const x = 1;';
@@ -294,6 +324,14 @@ test('an answered P-4 does not excuse another principle on the same diff', () =>
   const both = fileDiff('src/foo.js', `${T} { a(); } ${C} {}\nset` + 'Interval(tick, 5);');
   const r = runPrincipleReview({ task: { plan: { principles: [{ id: 'P-4', answer: 'shown on the page' }] } }, repoRoot: dir, rawDiff: both });
   assert.deepEqual(r.findings.map((f) => [f.principle, f.passed]), [['P-4', true], ['P-1', false]]);
+});
+
+test('P-9: a limit name assigned a quoted string with no digit passes; a number, call, digit string or next-line value is flagged', () => {
+  const p9 = (body) => runPrincipleReview({ task: cite('P-9'), repoRoot: dir, rawDiff: fileDiff('src/foo.js', body) }).findings.find((x) => x.principle === 'P-9');
+  assert.equal(p9("const TIMEOUT_FAILURE_KIND = 'timeout';").passed, true);
+  for (const body of ['const MAX_X = 5;', 'const TIMEOUT_MS = Number(env.X);', "const LIMIT_X = '30s';", "const TIMEOUT_NEXT =\n  'kind';"]) {
+    assert.equal(p9(body).passed, false, body);
+  }
 });
 
 test('P-1: a new poll loop still fails; a removed or context poll line does not', () => {

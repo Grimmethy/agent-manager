@@ -2,16 +2,18 @@
 
 // Daemon dependencies for `node src/node-pull.js --daemon` (FF-3 wiring): the real ensureRepo adapter, a worker-free check (up to AGENT_MANAGER_NODE_MAX_TASKS claimed tasks per node, default 1),
 // a pause marker and the optional class filter. buildDaemonDeps(env, overrides) returns { ensureRepo, isWorkerFree, isPaused, classes }.
-//   ensureRepo({remoteUrl, baseBranch}): the repo name is the last path segment of remoteUrl without .git; calls src/node-repo-ensure.js
+//   ensureRepo({remoteUrl, baseBranch}): the repo name is the last path segment of remoteUrl without .git; runs ensureRepo of src/node-repo-ensure.js in a child process (runEnsureRepoChild of src/node-repo-ensure-child.js, so a slow git call does not stop the event loop)
 //     ensureRepo({name, remoteUrl, baseBranch}, {env}); a result with ok:false (or no result) throws so pullOnce reports the failure.
-//   isWorkerFree(): true only while fewer than AGENT_MANAGER_NODE_MAX_TASKS records in <AGENT_MANAGER_PIPELINE_DIR>/queue/adhoc, queue/pending or queue/drafting/<worker>/ have
+//   isWorkerFree(arrivingCount = 0): true only while the held records plus arrivingCount (tasks still arriving, e.g. being cloned) are fewer than AGENT_MANAGER_NODE_MAX_TASKS. The held records are in <AGENT_MANAGER_PIPELINE_DIR>/queue/adhoc, queue/pending or queue/drafting/<worker>/ have
 //     leasedTo equal to AGENT_MANAGER_NODE_ID (a whole number 1 to 8; unset or invalid means 1, i.e. one claimed task at a time per node). A missing directory is empty; an unreadable directory,
 //     an unset node id or an unset pipeline dir count as NOT free (safe). A record that vanishes or is not valid JSON while being read is skipped.
 //   isPaused(): true while <AGENT_MANAGER_STATE_DIR or ~/.local/state/agent-manager>/node-pull-paused exists (a marker the owner can touch).
 //   classes: AGENT_MANAGER_NODE_CLASSES (comma separated, trimmed, empty entries dropped) when it has an entry, else undefined.
-// overrides.ensure replaces the node-repo-ensure function (tests). No timers; Node built-ins only.
+// The default ensure runs the repo step (src/node-repo-ensure.js ensureRepo) in a child process (src/node-repo-ensure-child.js runEnsureRepoChild), so a slow git call does not block the daemon's event loop.
+// overrides.ensure replaces that function (tests); its result is awaited. No timers; Node built-ins only.
 
 const fs = require('node:fs');
+const { runEnsureRepoChild } = require('./node-repo-ensure-child.js');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -50,6 +52,8 @@ function claimDirs(pipelineDir) {
 
 // Sibling queues whose presence of the same file name marks an adhoc/pending record as a dead duplicate (the work already left or stopped).
 const DEAD_DUPLICATE_DIRS = ['needs-clarification', 'blocked', 'node-sent', 'node-refused', 'node-outbox'];
+// The folders countHeldTasks looks in for a copy of a held adhoc/pending name: the dead-duplicate folders plus done/ and node-undeliverable/. Kept apart from DEAD_DUPLICATE_DIRS, which also drives isDeadDuplicate and heldTaskIds; done/ holds thousands of records, so countHeldTasks checks names by existence and never lists or reads that folder.
+const COUNT_COPY_DIRS = [...DEAD_DUPLICATE_DIRS, 'done', 'node-undeliverable'];
 
 // True when queueName (adhoc or pending, relative to <pipelineDir>/queue) holds a record fileName whose exact name also exists in one of DEAD_DUPLICATE_DIRS.
 // drafting/<worker> records are never dead. A missing sibling directory counts as empty; other read errors throw.
@@ -137,36 +141,28 @@ function stampOf(record, field) {
   const t = Date.parse(record[field]);
   return Number.isFinite(t) ? t : NaN;
 }
-// The newest claimedAt and the newest createdAt among the copies of one file name in the terminal queues (needs-clarification, blocked, node-sent, node-refused, node-outbox, the
-// same DEAD_DUPLICATE_DIRS list). The map is keyed by FILE NAME, like isDeadDuplicate; a copy whose record is unreadable still marks the name as present.
-function buildTerminalStamps(pipelineDir) {
+// The newest claimedAt and the newest createdAt among the copies of one file name in COUNT_COPY_DIRS. A copy whose record is unreadable still marks the name as present, with no stamps.
+// Stamps of the copies of one file name in COUNT_COPY_DIRS: one existence check per folder, and a parse only for a copy that exists. undefined when no copy exists.
+function terminalStampsFor(pipelineDir, fileName) {
   const queue = path.join(pipelineDir, 'queue');
-  const map = new Map();
-  for (const dir of DEAD_DUPLICATE_DIRS) {
-    let entries;
+  let found = false;
+  const cur = { claimedAt: NaN, createdAt: NaN };
+  for (const dir of COUNT_COPY_DIRS) {
+    const file = path.join(queue, dir, fileName);
+    if (!fs.existsSync(file)) continue;
+    found = true;
+    let record = null;
     try {
-      entries = fs.readdirSync(path.join(queue, dir), { withFileTypes: true });
+      record = JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch (e) {
-      if (e.code === 'ENOENT') continue;
-      throw e;
+      // unreadable: the name still counts as present, with no stamps
     }
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-      let record = null;
-      try {
-        record = JSON.parse(fs.readFileSync(path.join(queue, dir, entry.name), 'utf8'));
-      } catch (e) {
-        // unreadable: the name still counts as present, with no stamps
-      }
-      const cur = map.get(entry.name) || { claimedAt: NaN, createdAt: NaN };
-      const claimed = stampOf(record, 'claimedAt');
-      const created = stampOf(record, 'createdAt');
-      if (Number.isFinite(claimed) && !(claimed <= cur.claimedAt)) cur.claimedAt = claimed;
-      if (Number.isFinite(created) && !(created <= cur.createdAt)) cur.createdAt = created;
-      map.set(entry.name, cur);
-    }
+    const claimed = stampOf(record, 'claimedAt');
+    const created = stampOf(record, 'createdAt');
+    if (Number.isFinite(claimed) && !(claimed <= cur.claimedAt)) cur.claimedAt = claimed;
+    if (Number.isFinite(created) && !(created <= cur.createdAt)) cur.createdAt = created;
   }
-  return map;
+  return found ? cur : undefined;
 }
 // True when this adhoc/pending record is a NEWER attempt than every terminal copy of its name: they have the same field (claimedAt, else createdAt) readable on both sides and
 // the record's is strictly later. Anything else (equal, older, or not comparable) means the terminal copy is the same or a later attempt, so the record is a dead duplicate.
@@ -181,7 +177,6 @@ function isNewerAttempt(record, terminal) {
 // duplicate (duplicates_ignored) unless it is a newer attempt than that copy (isNewerAttempt, a requeue after a block). drafting/<worker> records are never dead. A drafting record
 // whose deferUntil is still in the future is skipped from every count (FF-1). Returns { held_total, held_counted, duplicates_ignored }; held_total counts every leased record.
 function countHeldTasks(pipelineDir, nodeId) {
-  const terminalStamps = buildTerminalStamps(pipelineDir);
   let held_total = 0;
   let held_counted = 0;
   let duplicates_ignored = 0;
@@ -208,7 +203,7 @@ function countHeldTasks(pipelineDir, nodeId) {
       }
       if (!record || record.leasedTo !== nodeId) continue;
       held_total += 1;
-      const terminal = queueName === 'adhoc' || queueName === 'pending' ? terminalStamps.get(name) : undefined;
+      const terminal = queueName === 'adhoc' || queueName === 'pending' ? terminalStampsFor(pipelineDir, name) : undefined;
       if (terminal !== undefined && !isNewerAttempt(record, terminal)) duplicates_ignored += 1;
       else held_counted += 1;
     }
@@ -229,14 +224,16 @@ function maxTasks(env) {
 
 // The task ids this node already has a copy of, for the claim request's held list: every record in adhoc, pending and each drafting folder, then each terminal folder of DEAD_DUPLICATE_DIRS (a task
 // this node handled before). The registry never offers a task named here again, so a task that came back from this node, was refused or blocked there is not pulled a second time. Ids are file names
-// without .json, each once, in that order, at most `limit` of them (the registry reads at most MAX_HELD_IDS). Missing folders count as empty; never throws.
+// without .json, each once: working claims first, then finished ids newest file first; at most `limit` of them (the registry reads at most REGISTRY_MAX_HELD_IDS; MAX_HELD_IDS is the default limit). When the list is cut, log is called once with one line. Missing folders count as empty; never throws.
+const noop = () => {};
+// REGISTRY_MAX_HELD_IDS is the most ids the registry reads from one claim (src/node-registry-server.js); MAX_HELD_IDS is the local default limit.
+const REGISTRY_MAX_HELD_IDS = 5000;
 const MAX_HELD_IDS = 1000;
-function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS) {
+function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS, log = noop) {
   const ids = [];
   const seen = new Set();
   const queue = path.join(String(pipelineDir || ''), 'queue');
-  const dirs = [...claimDirs(pipelineDir), ...DEAD_DUPLICATE_DIRS.map((d) => path.join(queue, d))];
-  for (const dir of dirs) {
+  for (const dir of claimDirs(pipelineDir)) {
     let names;
     try { names = fs.readdirSync(dir); } catch (e) { continue; }
     for (const name of names) {
@@ -245,8 +242,29 @@ function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS) {
       if (seen.has(id)) continue;
       seen.add(id);
       ids.push(id);
-      if (ids.length >= limit) return ids;
     }
+  }
+  const finished = [];
+  for (const d of DEAD_DUPLICATE_DIRS) {
+    const dir = path.join(queue, d);
+    let names;
+    try { names = fs.readdirSync(dir); } catch (e) { names = []; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      let mtime;
+      try { mtime = fs.statSync(path.join(dir, name)).mtimeMs; } catch (e) { mtime = 0; }
+      finished.push({ id: name.slice(0, -5), mtime });
+    }
+  }
+  finished.sort((a, b) => b.mtime - a.mtime || (a.id < b.id ? -1 : 1));
+  for (const row of finished) {
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
+    ids.push(row.id);
+  }
+  if (ids.length > limit) {
+    log(`held list cut: ${ids.length} held ids, sent ${limit}`);
+    return ids.slice(0, limit);
   }
   return ids;
 }
@@ -292,7 +310,7 @@ function blockedTaskIds(pipelineDir, limit = MAX_BLOCKED_IDS) {
 }
 
 function buildDaemonDeps(env = process.env, overrides = {}) {
-  const ensure = overrides.ensure || ((spec, opts) => require('./node-repo-ensure.js').ensureRepo(spec, opts));
+  const ensure = overrides.ensure || runEnsureRepoChild;
   const countBehind = overrides.countBehind || ((codeSha, masterSha) => {
     // Default: query the registry to count commits behind. Returns null when unknown.
     // Production wiring would call the registry's /drift/count endpoint.
@@ -303,23 +321,23 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
       const remoteUrl = info && info.remoteUrl;
       const name = repoNameFromUrl(remoteUrl);
       if (!name) throw new Error('cannot derive a repo name from the remote url');
-      const result = ensure({ name, remoteUrl, baseBranch: info && info.baseBranch }, { env });
+      const result = await ensure({ name, remoteUrl, baseBranch: info && info.baseBranch }, { env });
       if (!result || result.ok !== true) throw new Error((result && result.reason) || 'ensureRepo failed');
       return result;
     },
-    isWorkerFree: () => {
+    isWorkerFree: (arrivingCount = 0) => {
       const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
       const nodeId = String(env.AGENT_MANAGER_NODE_ID || '').trim();
       if (!pipelineDir || !nodeId) return false;
       try {
         const { held_counted } = countHeldTasks(pipelineDir, nodeId);
-        return held_counted < maxTasks(env);
+        return held_counted + arrivingCount < maxTasks(env);
       } catch (e) {
         return false;
       }
     },
     isPaused: () => fs.existsSync(path.join(stateDir(env), PAUSE_MARKER)),
-    heldIds: () => heldTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
+    heldIds: (log, limit) => heldTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim(), limit, log),
     inFlightIds: () => inFlightTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
     blockedIds: () => blockedTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
     classes: parseClasses(env.AGENT_MANAGER_NODE_CLASSES),
@@ -329,4 +347,4 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
   };
 }
 
-module.exports = { heldTaskIds, MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
+module.exports = { heldTaskIds, MAX_HELD_IDS, REGISTRY_MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };

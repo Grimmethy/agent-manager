@@ -41,9 +41,16 @@ def build_cloud_meter(lanes, fetch, disabled=None):
     switched off (the Workers-tab Turn off button) and the meter cannot be read, the payload also carries switchedOff: True and the panel says the lane is switched off instead of
     calling a gateway that was stopped on purpose "not reachable" (2026-11-02). A refused connection is instant, so the gateway is still tried: if someone starts it while the lane is
     off, the real spend shows."""
-    lane = next((l for l in lanes or [] if l.get("cloud") is True), None)
-    if lane is None:
+    cloud_lanes = [l for l in lanes or [] if l.get("cloud") is True]
+    if not cloud_lanes:
         return {"cloudLane": False, "available": False}
+    # The meter comes from the first cloud lane that is not switched off. The switch is only looked up when there is a choice (more than one
+    # cloud lane), so a single cloud lane keeps its free path. If every cloud lane is off, the first one is kept and the unavailable path flags it.
+    lane = cloud_lanes[0]
+    if len(cloud_lanes) > 1 and _switched_off(lane.get("id"), disabled):
+        running = [l for l in cloud_lanes[1:] if not _switched_off(l.get("id"), disabled)]
+        if running:
+            lane = running[0]
     base = {"cloudLane": True, "laneId": lane.get("id")}
     endpoint = str((lane.get("env") or {}).get("OLLAMA_URL") or "").rstrip("/")
     if not endpoint:

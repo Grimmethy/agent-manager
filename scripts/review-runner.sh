@@ -155,6 +155,44 @@ note_stalled_reviews() {
   AGENT_MANAGER_INSTANCES_DIR="$INSTANCES_DIR" node "${PACKAGE_SRC_DIR}/pool-projects.js" --note-stalled-reviews "$PIPELINE_DIR" "$reason" >>"$LOG_FILE" 2>&1 || true
 }
 
+# Critical-first borrow (2026-12-25, HUB1117 follow-up): at tick start, BEFORE premium reach, use src/critical-review-pick.js to find the oldest
+# unclaimed critical draft in any other registered project. If one exists elsewhere AND the home review/ holds no critical draft, run ONE borrowed
+# --once review tick for that draft (same shape as borrow_premium_review_from_projects: picker → env-args → --once child) and end the tick. A home
+# critical draft still wins the tie between two criticals (the picker's oldest-first rule picks the older of home vs. borrowed; if home's critical is
+# older the picker returns home and this function returns 1 so the borrow is skipped). Reuses the picker; does not write a second rule for what is critical.
+# Failure states: failed lookup, empty lookup, home holds a critical draft, or borrowed tick reviewed nothing -- all leave the tick as it is today (no
+# borrow, continue to premium / home scan). Kill switch AGENT_MANAGER_CRITICAL_REACH=false.
+borrow_critical_review_from_projects() {
+  [[ "${AGENT_MANAGER_CRITICAL_REACH:-true}" != "false" ]] || return 1
+  local pick
+  pick="$(node "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")" || return 1
+  [[ -n "$pick" ]] || return 1
+  local project name
+  IFS=$'\t' read -r project name <<< "$pick"
+  # Picker returned a critical draft in this home project -- home critical goes first, no borrow.
+  if [[ "$project" == "$PIPELINE_DIR" ]]; then
+    return 1
+  fi
+  # Check whether home review/ holds any critical draft (reuse the picker, scoped to home only).
+  local home_pick
+  home_pick="$(node -e 'const {pickCriticalReview}=require(process.argv[1]);const r=pickCriticalReview(process.argv[2],process.argv[3],{projects:[{pipelineDir:process.argv[2]}]});process.stdout.write(r?"found":"");' "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")"
+  if [[ "$home_pick" == "found" ]]; then
+    return 1   # home holds a critical draft: it wins the tie, the home scan reviews it
+  fi
+  local env_args=()
+  mapfile -t env_args < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$project" "$INSTANCES_DIR" 2>>"$LOG_FILE")
+  (( ${#env_args[@]} > 0 )) || return 1
+  printf '[review-%s] home has no critical review -- borrowing a CRITICAL review tick from %s\n' "$INSTANCE_ID" "$project"
+  local rc=0
+  env "${env_args[@]}" bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
+  if (( rc == 10 )); then
+    did_work=true
+    return 0
+  fi
+  if (( rc != 0 )); then printf '[review-%s] critical review tick from %s exited %s (treated as empty)\n' "$INSTANCE_ID" "$project" "$rc" >&2; fi
+  return 1
+}
+
 # Premium reach (2026-10-18, Grimmethy: "premium priority tasks happen regardless of what project repo is currently selected (currently
 # selected repo still wins the tie)"). Called by the daemon BEFORE its home review scan: when the home review/ holds no premium task and
 # another registered project (pooled or not) does, run ONE premium-only --once review tick there (least-recently-premium-borrowed first) and
@@ -240,8 +278,11 @@ while :; do
 
   did_work=false                                                                 # tracks whether this tick actually reviewed anything -- drives the idle-only backoff at the bottom of the loop (see its own comment).
 
-  # Premium reach: another project's premium review goes before this reviewer's home REGULAR reviews (home premium still wins -- see the function).
+  # Critical-first borrow: another project's critical review goes before this reviewer's home reviews (home critical still wins -- see the function). Runs BEFORE premium reach so a critical item in another project is reviewed before a home premium one.
   if ! "$ONCE"; then note_stalled_reviews 'no live reviewer has claimed it yet'; fi
+  if ! "$ONCE" && borrow_critical_review_from_projects; then sleep 1; continue; fi
+
+  # Premium reach: another project's premium review goes before this reviewer's home REGULAR reviews (home premium still wins -- see the function).
   if ! "$ONCE" && borrow_premium_review_from_projects; then sleep 1; continue; fi
   items=()
   while IFS= read -r name; do
@@ -367,17 +408,29 @@ while :; do
 
     if [[ "$review_succeeded" == "true" && "$review_verdict" == "approved" ]]; then
       # 2026-12-08, FF-4/4a: migrated from review-move.js (direct mv + fs.writeFileSync) to queue-owner.move() -- single owner for all queue folder writes, atomic by hard-link+rename, quarantine on clash to queue/clash/ (never clobbers an existing dest).
-      node -e "require(process.argv[1]).move(process.argv[2], process.argv[3], {pipelineDir: process.argv[4]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "approved" "$QUEUE_DIR/.." >/dev/null
-      printf '[review-%s] approved %s -- queued for apply-task.sh\n' "$INSTANCE_ID" "$task_id"
+      move_out="$(node -e "const r=require(process.argv[1]).move(process.argv[2], process.argv[3], {pipelineDir: process.argv[4], from: 'review'});process.stdout.write(r.moved?'moved':r.reason+(r.reason==='raced'?' (the target folder already holds this id, so the copy in review/ was removed)':r.quarantine?' (set aside at '+r.quarantine+')':''))" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "approved" "$QUEUE_DIR/..")"
+      if [[ "$move_out" == "moved" ]]; then
+        printf '[review-%s] approved %s -- queued for apply-task.sh\n' "$INSTANCE_ID" "$task_id"
+      else
+        printf '[review-%s] approved %s but it was NOT moved to approved/: %s\n' "$INSTANCE_ID" "$task_id" "${move_out:-the move failed, see the error above}" >&2
+      fi
     elif [[ "$review_succeeded" == "true" && "$review_verdict" == "needs-work" ]]; then
-      # 2026-12-06 (operator option 2): review-task.js returns needs-work for an adhoc implement draft that holds no code and no diff (emptyAdhocDraftReason), before any vote. Move it to blocked/ with reasons[0] as blockedReason so the existing blocked-retry path redrafts it with that reason as feedback.
-      review_reason="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log((o.reasons&&o.reasons[0])||"the draft is empty: no code and no diff")}catch(e){console.log("the draft is empty: no code and no diff")}')"
-      node -e 'const qo=require(process.argv[1]);const id=process.argv[2];const pd=process.argv[3];const reason=process.argv[4];qo.update(id,{blockedReason:reason,blockedStage:"review",blockedAt:new Date().toISOString()},{pipelineDir:pd});qo.move(id,"blocked",{pipelineDir:pd});' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_reason" >/dev/null
-      printf '[review-%s] needs-work %s: %s -- moved to blocked/ for redraft\n' "$INSTANCE_ID" "$task_id" "$review_reason" >&2
+      # 2026-12-06 (operator option 2): review-task.js returns needs-work for an adhoc implement draft that holds no code and no diff (emptyAdhocDraftReason), before any vote. Move it to blocked/ with the review's own reason as blockedReason (reasons[0], else blockedReason, else a 'the review gave no reason' note -- never claiming an empty draft unless the review said so) so the existing blocked-retry path redrafts it with that reason as feedback.
+      review_reason="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log((o.reasons&&o.reasons[0])||o.blockedReason||"the review gave no reason")}catch(e){console.log("the review gave no reason")}')"
+      nw_out="$(node -e 'const qo=require(process.argv[1]);const id=process.argv[2];const pd=process.argv[3];const reason=process.argv[4];const u=qo.update(id,{blockedReason:reason,blockedStage:"review",blockedAt:new Date().toISOString()},{pipelineDir:pd,from:"review"});const m=qo.move(id,"blocked",{pipelineDir:pd,from:"review"});process.stdout.write(u.updated&&m.moved?"ok":"update "+(u.updated?"ok":"failed ("+u.reason+")")+", move "+(m.moved?"ok":"failed ("+m.reason+")"))' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_reason")"
+      if [[ "$nw_out" == "ok" ]]; then
+        printf '[review-%s] needs-work %s: %s -- moved to blocked/ for redraft\n' "$INSTANCE_ID" "$task_id" "$review_reason" >&2
+      else
+        printf '[review-%s] needs-work %s: %s -- NOT completed (%s); the record may be partly updated\n' "$INSTANCE_ID" "$task_id" "$review_reason" "$nw_out" >&2
+      fi
     elif [[ "$review_succeeded" == "true" && "$review_verdict" == "blocked" ]]; then
       # 2026-12-08, FF-4/4a: migrated from review-move.js (direct mv + fs.writeFileSync) to queue-owner.move() -- single owner for all queue folder writes, atomic by hard-link+rename, quarantine on clash to queue/clash/ (never clobbers an existing dest).
-      node -e "require(process.argv[1]).move(process.argv[2], process.argv[3], {pipelineDir: process.argv[4]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "blocked" "$QUEUE_DIR/.." >/dev/null
-      printf '[review-%s] blocked %s: %s\n' "$INSTANCE_ID" "$task_id" "$review_result" >&2
+      move_out="$(node -e "const r=require(process.argv[1]).move(process.argv[2], process.argv[3], {pipelineDir: process.argv[4], from: 'review'});process.stdout.write(r.moved?'moved':r.reason+(r.reason==='raced'?' (the target folder already holds this id, so the copy in review/ was removed)':r.quarantine?' (set aside at '+r.quarantine+')':''))" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "blocked" "$QUEUE_DIR/..")"
+      if [[ "$move_out" == "moved" ]]; then
+        printf '[review-%s] blocked %s: %s\n' "$INSTANCE_ID" "$task_id" "$review_result" >&2
+      else
+        printf '[review-%s] blocked %s but it was NOT moved to blocked/: %s -- review: %s\n' "$INSTANCE_ID" "$task_id" "${move_out:-the move failed, see the error above}" "$review_result" >&2
+      fi
     elif grep -qE "the Forge family holds the GPU" <<< "$review_result"; then
       # Forge GPU session (2026-10-14): local-client.js refused to START a model call because PromptForge holds the GPU (comfyui-lease)
       # -- src/gpu-guard.js ForgePauseError / FORGE_PAUSE_MESSAGE. Not a failure and not an outage but a deliberate, open-ended pause
@@ -398,14 +451,14 @@ while :; do
         const qo = require(process.argv[1]);
         const taskId = process.argv[2];
         const pipelineDir = process.argv[3];
-        const loc = qo.find(taskId, {pipelineDir});
+        const loc = qo.find(taskId, {pipelineDir, from: "review"});
         if (!loc) process.exit(0);
         const rec = loc.data;
         rec.history = rec.history || [];
         const last = rec.history[rec.history.length - 1];
         if (!last || last.stage !== "config-error") {
           rec.history.push({ stage: "config-error", at: new Date().toISOString(), detail: "review cannot run: the pipeline task-domains.json does not list this task domain -- run scripts/ensure-task-domains.sh <pipeline dir>; not counted as a failure" });
-          qo.update(taskId, { history: rec.history }, { pipelineDir });
+          qo.update(taskId, { history: rec.history }, { pipelineDir, from: "review" });
         }
       ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.."
     elif hold_note="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/review-call-failure.js" classify --url "${OLLAMA_URL:-}" 2>>"$LOG_FILE")"; [[ -n "$hold_note" ]]; then
@@ -451,11 +504,11 @@ while :; do
         const qo = require(process.argv[1]);
         const taskId = process.argv[2];
         const pipelineDir = process.argv[3];
-        const loc = qo.find(taskId, {pipelineDir});
+        const loc = qo.find(taskId, {pipelineDir, from: "review"});
         if (!loc) { console.log(1); process.exit(0); }
         const rec = loc.data;
         rec.reviewFailureCount = (rec.reviewFailureCount || 0) + 1;
-        qo.update(taskId, { reviewFailureCount: rec.reviewFailureCount }, { pipelineDir });
+        qo.update(taskId, { reviewFailureCount: rec.reviewFailureCount }, { pipelineDir, from: "review" });
         console.log(rec.reviewFailureCount);
       ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/..")"
 
@@ -473,7 +526,7 @@ while :; do
           // 404 a draft call can (e.g. a review vote falling back to a cheap model tag),
           // so the pattern gap fixed there applies here too.
           const INFRA_FAILURE_PATTERN = /review-inconclusive|timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model \x27[^\x27]*\x27 not found|\b50[0-9]\b/i;
-          const loc = qo.find(taskId, {pipelineDir});
+          const loc = qo.find(taskId, {pipelineDir, from: "review"});
           if (!loc) { console.log("block"); process.exit(0); }
           const o = loc.data;
           // 2026-08-26, Grimmethy: "we have one big problem that keeps repeating" -- same
@@ -494,7 +547,7 @@ while :; do
               at: new Date().toISOString(),
               detail: `review call failed ${failureCount} times in a row on an apparent infra outage (most recent: ${reviewResult}) -- staying in review/ for another round (survived outage round ${o.reviewInfraRequeueCount}/${infraRequeueLimit}) instead of retrying forever unbounded`,
             });
-            qo.update(taskId, { reviewInfraRequeueCount: o.reviewInfraRequeueCount, reviewFailureCount: 0, history: o.history }, { pipelineDir });
+            qo.update(taskId, { reviewInfraRequeueCount: o.reviewInfraRequeueCount, reviewFailureCount: 0, history: o.history }, { pipelineDir, from: "review" });
             console.log("continue");
           } else {
             const reason = isInfra
@@ -503,7 +556,7 @@ while :; do
             o.blockedStage = "review";
             o.blockedReason = reason;
             o.history.push({ stage: "blocked", at: new Date().toISOString(), detail: reason });
-            qo.update(taskId, { blockedStage: "review", blockedReason: reason, history: o.history }, { pipelineDir });
+            qo.update(taskId, { blockedStage: "review", blockedReason: reason, history: o.history }, { pipelineDir, from: "review" });
             console.log("block");
           }
         ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_result" "$review_failure_count" "${REVIEW_INFRA_REQUEUE_LIMIT:-3}")"
@@ -511,8 +564,12 @@ while :; do
         if [[ "$action" == "block" ]]; then
           mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
           # FF-4/4a: queue-owner.move() replaces review-move.js here as well (quarantines on clash, never clobbers).
-          node -e "require(process.argv[1]).move(process.argv[2], 'blocked', {pipelineDir: process.argv[3]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." >/dev/null
-          printf '[review-%s] giving up on %s after %s failed review attempts -- moved to blocked/\n' "$INSTANCE_ID" "$task_id" "$review_failure_count" >&2
+          move_out="$(node -e "const r=require(process.argv[1]).move(process.argv[2], 'blocked', {pipelineDir: process.argv[3], from: 'review'});process.stdout.write(r.moved?'moved':r.reason+(r.reason==='raced'?' (the target folder already holds this id, so the copy in review/ was removed)':r.quarantine?' (set aside at '+r.quarantine+')':''))" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/..")"
+          if [[ "$move_out" == "moved" ]]; then
+            printf '[review-%s] giving up on %s after %s failed review attempts -- moved to blocked/\n' "$INSTANCE_ID" "$task_id" "$review_failure_count" >&2
+          else
+            printf '[review-%s] giving up on %s after %s failed review attempts -- NOT moved to blocked, the copy stays in review/: %s\n' "$INSTANCE_ID" "$task_id" "$review_failure_count" "$move_out" >&2
+          fi
         fi
         # action == "continue": stays in review/, counter reset -- next tick's normal
         # retry-in-place already picks it up again, nothing more to do here.

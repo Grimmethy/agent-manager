@@ -34,8 +34,9 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const { verifyToken, loadNodes } = require('./node-registry.js');
-const { validatePackage, RECORD_PACKAGE_VERSION, isStopRecord } = require('./review-package.js');
+const crypto = require('crypto');
+const { verifyToken, loadNodes, reviewCapableMode } = require('./node-registry.js');
+const { validatePackage, RECORD_PACKAGE_VERSION, isStopRecord, isRecordedResult, scrub } = require('./review-package.js');
 const { findRecordFile } = require('./lend-task.js');
 const { leaseFor, returnLease, recordEvent } = require('./lease-ledger.js');
 const { hasLiveDispatchClaim } = require('./dispatch-hold.js');
@@ -44,6 +45,7 @@ const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { notify } = require('./notify.js');
 const { normalizeIp, bearer, TASK_ID_RE } = require('./node-intake-server.js');
 const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
+const { storeNodeReview, onPrimaryVerdict } = require('./node-review-ledger.js');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -152,6 +154,18 @@ function nodePipelineDirs(env) {
 // A STOP record (isStopRecord: the node stopped on an open question, no diff) is filed in queue/needs-clarification/ instead, keeps its needsClarification and
 // adhocResolution, gets no needs-review status and a node-stop-received history entry naming the node and the reason.
 function replaceWithDraft(pipelineDir, originalFile, pkg, atMs) {
+  if (isRecordedResult(pkg.record)) {
+    // A recorded result (terminalDisposition 'recorded', no diff): nothing to review, so it closes in queue/done/ with the handler's detail as its history line.
+    const closed = { ...pkg.record, fromNode: pkg.nodeId };
+    delete closed.leasedTo;
+    const detail = typeof pkg.handlerDetail === 'string' ? pkg.handlerDetail : `recorded on ${pkg.nodeId}`;
+    closed.history = [...(Array.isArray(closed.history) ? closed.history : []), { stage: 'node-result-recorded', at: new Date(atMs).toISOString(), detail }];
+    const doneDir = path.join(pipelineDir, 'queue', 'done');
+    fs.mkdirSync(doneDir, { recursive: true });
+    writeJsonAtomicSync(path.join(doneDir, path.basename(originalFile)), closed);
+    fs.unlinkSync(originalFile);
+    return;
+  }
   const stop = isStopRecord(pkg.record);
   const draft = stop ? { ...pkg.record, fromNode: pkg.nodeId } : { ...pkg.record, fromNode: pkg.nodeId, status: 'needs-review' };
   delete draft.leasedTo;
@@ -164,6 +178,92 @@ function replaceWithDraft(pipelineDir, originalFile, pkg, atMs) {
   fs.mkdirSync(dir, { recursive: true });
   writeJsonAtomicSync(path.join(dir, path.basename(originalFile)), draft);
   fs.unlinkSync(originalFile);
+}
+
+// Compute sha256 of a string or buffer, returning the hex digest.
+function sha256Hex(input) {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+// Parse `+++ b/<path>` lines from a unified diff to find touched files.
+function parseTouchedFiles(rawDiff) {
+  if (typeof rawDiff !== 'string') return [];
+  const seen = new Set();
+  const out = [];
+  for (const line of rawDiff.split('\n')) {
+    const m = /^\+\+\+ b\/([^\s]+)/.exec(line);
+    if (m && !seen.has(m[1])) { seen.add(m[1]); out.push(m[1]); }
+  }
+  return out;
+}
+
+// Validate the shape of a node review payload: taskId (string), diffSha (hex 64), claims (object), and derivedFacts (object).
+function validateNodeReview(nodeReview) {
+  if (!nodeReview || typeof nodeReview !== 'object') return 'nodeReview is not an object';
+  if (typeof nodeReview.taskId !== 'string' || nodeReview.taskId.length === 0) return 'nodeReview.taskId must be a non-empty string';
+  if (typeof nodeReview.diffSha !== 'string' || !/^[0-9a-f]{64}$/.test(nodeReview.diffSha)) return 'nodeReview.diffSha must be a 64-char hex string';
+  if (!nodeReview.claims || typeof nodeReview.claims !== 'object') return 'nodeReview.claims must be an object';
+  if (!nodeReview.derivedFacts || typeof nodeReview.derivedFacts !== 'object') return 'nodeReview.derivedFacts must be an object';
+  return '';
+}
+
+// Build the review prompt string from derived facts. The prompt is what a reviewer reads; it must contain no votes, no reasons, and no verification text (blindness).
+function buildReviewPrompt(taskId, touchedFiles, hasTests, codeSha, baseSha, diffSha) {
+  const parts = [`Task ${taskId}`];
+  if (touchedFiles && touchedFiles.length) parts.push(`touched: ${touchedFiles.join(', ')}`);
+  if (hasTests) parts.push('covering tests present');
+  else parts.push('no covering tests detected');
+  if (codeSha) parts.push(`code sha: ${codeSha}`);
+  if (baseSha) parts.push(`base sha: ${baseSha}`);
+  parts.push(`diff sha: ${diffSha}`);
+  return parts.join('; ') + '.';
+}
+
+// Check whether a git object exists via `git cat-file -e`. Returns true only on success (exit 0).
+function gitObjectExists(gitDir, sha) {
+  if (!sha || typeof sha !== 'string') return false;
+  try {
+    const { execFileSync } = require('child_process');
+    execFileSync('git', ['cat-file', '-e', sha], { cwd: gitDir, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Take a shadow node review: strip it from the package, validate, compute derived facts, and store on the ledger.
+// Returns { ok: true, prompt } on success or { ok: false, reason } on failure.
+function takeShadowReview(pipelineDir, pkg) {
+  const record = pkg && pkg.record;
+  const rawDiff = record && typeof record.rawDiff === 'string' ? record.rawDiff : '';
+  const diffSha = sha256Hex(rawDiff);
+  const nodeReview = pkg.nodeReview;
+  const shapeErr = validateNodeReview(nodeReview);
+  if (shapeErr) {
+    console.error(`package-intake: node review shape invalid: ${shapeErr}`);
+    return { ok: false, reason: shapeErr };
+  }
+  if (nodeReview.diffSha !== diffSha) {
+    console.error(`package-intake: node review diffSha mismatch (got ${nodeReview.diffSha}, expected ${diffSha})`);
+    return { ok: false, reason: 'diffSha mismatch' };
+  }
+  // Strip nodeReview from the package so it never lands in the stored record.
+  delete pkg.nodeReview;
+  // Compute derived facts.
+  const touchedFiles = parseTouchedFiles(rawDiff);
+  const codeSha = record && typeof record.codeSha === 'string' ? record.codeSha : null;
+  const baseSha = record && typeof record.baseSha === 'string' ? record.baseSha : null;
+  const hasTests = Array.isArray(touchedFiles) && touchedFiles.some((f) => /(^|\/)test[^/]*\.test\.(js|ts|py|mjs)$/.test(f));
+  const claims = nodeReview.claims || {};
+  const derivedFacts = { touchedFiles, hasTests, codeSha, baseSha };
+  const stored = storeNodeReview(pipelineDir, pkg.taskId, { claims, derivedFacts, diffSha, submittedAt: new Date().toISOString() });
+  if (!stored) return { ok: false, reason: 'storeNodeReview failed' };
+  // If a primary verdict already exists for this diffSha, append a ledger line.
+  if (record && typeof record.primaryVerdict === 'string') {
+    onPrimaryVerdict(pipelineDir, pkg.taskId, diffSha, record.primaryVerdict, record.primaryReasons);
+  }
+  const prompt = buildReviewPrompt(pkg.taskId, touchedFiles, hasTests, codeSha, baseSha, diffSha);
+  return { ok: true, prompt };
 }
 
 function createServer({ env = process.env, now = () => Date.now(), send: sendNotice = notify } = {}) {
@@ -217,6 +317,15 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
       const extraDirs = nodePipelineDirs(env);
       const original = pkg.version === RECORD_PACKAGE_VERSION ? findOriginal(pipelineDir, pkg.taskId, extraDirs) : null;
       if (pkg.version === RECORD_PACKAGE_VERSION && !original) return send(res, 409, { ok: false, error: 'no original record for this task', searched: [pipelineDir, ...extraDirs] });
+      // Step 4 of 5: split nodeReview at intake. Mode off -> byte-identical to today. Mode shadow -> strip nodeReview, validate, compute derived facts, store on ledger.
+      const registry = loadNodes(env);
+      const nodeReviewMode = reviewCapableMode(registry, nodeId);
+      if (nodeReviewMode === 'shadow' && pkg.nodeReview) {
+        const result = takeShadowReview(pipelineDir, pkg);
+        if (!result.ok) {
+          // Failure is non-fatal: the draft is still accepted through storePackage below.
+        }
+      }
       storePackage(pipelineDir, pkg);
       if (original) {
         replaceWithDraft(pipelineOfOriginal(original, pipelineDir), original, pkg, now());
@@ -252,4 +361,4 @@ if (require.main === module) {
   server.listen(port, host, () => process.stdout.write(`package intake listening on ${host}:${port}\n`));
 }
 
-module.exports = { createServer, refusal, storePackage, findOriginal, nodePipelineDirs, pipelineOfOriginal, replaceWithDraft, MAX_BODY_BYTES };
+module.exports = { createServer, refusal, storePackage, findOriginal, nodePipelineDirs, pipelineOfOriginal, replaceWithDraft, MAX_BODY_BYTES, validateNodeReview, buildReviewPrompt, takeShadowReview };

@@ -1079,7 +1079,17 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
   }
 }
 
+// The verdict the prompt shows, from the verdictOf result in src/review-claim-verdict.js: 'passed' or 'failed' as is, and 'inconclusive' with the reason appended.
+// Not yet wired into the verdict prompt; that is the next step.
+function deriveVerdict(v) {
+  if (!v || typeof v !== 'object') return 'inconclusive';
+  if (v.verdict === 'passed' && (v.basis === 'tests' || v.basis === 'command')) return 'passed';
+  if (v.verdict === 'failed') return 'failed';
+  return v.reason ? `inconclusive:${v.reason}` : 'inconclusive';
+}
+
 module.exports = {
+  deriveVerdict,
   unpinnedBlockDecision,
   extraCoveringMax,
   pythonTestArgs, checkChangedFilesSyntax, splitCoveringTiers, extractChangedSymbols, findSymbolCoveringTests, findTestsWithSymbolFallback,

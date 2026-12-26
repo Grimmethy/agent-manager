@@ -372,6 +372,9 @@ async function redoUncoveredSplit(task, ctx, split) {
   return current;
 }
 
+const { noSplitReason } = require('./no-split-correction.js');
+const { foldDraftSplit, isVerificationOnlyPiece } = require('./tests-only-fold.js');
+
 async function runPreliminaryDecomposeGate(task, ctx) {
   const preliminaryDecomposeEnabled = process.env.AGENT_MANAGER_PRELIMINARY_DECOMPOSE !== 'false';
   // Stamp the shape HERE (2026-12-03): shapeBlocksDecompose below reads task.shape, which used to be written only later inside the agentic pass
@@ -395,7 +398,8 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     && !task.atomic // a file-decompose child IS the output of a decomposition -- re-splitting it loops
     && !isLeafTask(task) // a coordinator piece (promptContext.decomposedFrom) is a confirmed-atomic leaf -- never split it again here
     && !isFeatureForgePiece(task) // a piece of a Feature Forge item is already a decomposition leaf -- never split it again here
-    && !shapeBlocksDecompose(task); // a one-file-fix (task-shape.js) is off the table for the preliminary split
+    && !shapeBlocksDecompose(task) // a one-file-fix (task-shape.js) is off the table for the preliminary split
+    && !noSplitReason(task); // a person's newest correction says to build it whole or apply a named commit
   // A task that was rejected before (and is not being redone with review reasons) skips the size check. Record that skip once, so a human can see why no split happened.
   if (!isFreshAdhoc && !neverRejected && (task.localRejectCount || (Array.isArray(task.priorRejectionFeedback) && task.priorRejectionFeedback.length))) {
     appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check was skipped because the task was rejected before (${task.id})`);
@@ -433,8 +437,14 @@ async function runPreliminaryDecomposeGate(task, ctx) {
       appendHistoryEvent(task, 'needs-clarification', 'the size check cannot cut this request without a decision');
       return { succeeded: true, blocked: false, needsClarification: true };
     }
-    if (split && split.subTasks.length >= 2) {
-      const finalSplit = await redoUncoveredSplit(task, ctx, split);
+    // Tests-only pieces fold into the code piece they test BEFORE the split is counted (tests-only-fold.js, the same rule apply uses after review;
+    // a second fold changes nothing). One code piece left: the split is dropped and the task is built whole, tests included. Two or more: the reviewer is shown the folded pieces.
+    const folded = split ? foldDraftSplit(split.subTasks, isVerificationOnlyPiece) : null;
+    const foldedToOne = !!folded && folded.dropped > 0 && folded.pieces.length < 2;
+    if (foldedToOne) appendHistoryEvent(task, 'implement-started', 'split dropped: one code piece after folding its tests');
+    const pieces = folded && folded.dropped > 0 && !foldedToOne ? folded.pieces : (split ? split.subTasks : []);
+    if (!foldedToOne && split && pieces.length >= 2) {
+      const finalSplit = await redoUncoveredSplit(task, ctx, { ...split, subTasks: pieces });
       appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check -> decompose (${finalSplit.subTasks.length} pieces${units ? ', from the plan units' : ''})`);
       task.adhocResolution = 'decompose';
       task.subTaskProposals = finalSplit.subTasks;
@@ -631,8 +641,23 @@ async function draftResearchBranch(task, { recordModelCall, draftResearchImpleme
   return { succeeded: true, blocked: false };
 }
 
+// Gate lane resolver (step 1 of 3, additive -- nothing calls this yet). Returns the model
+// and lane id for the lane drafting `task`. `model` is null when no model can be resolved,
+// which tells the gate to fall back to running the check (the old behavior).
+function resolveGateLane(task, ctx) {
+  const c = ctx || {};
+  let model = null;
+  if (typeof c.resolvedLabel === 'string' && c.resolvedLabel) model = c.resolvedLabel;
+  else if (typeof c.model === 'string' && c.model) model = c.model;
+  let laneId;
+  if (typeof c.laneId === 'string' && c.laneId) laneId = c.laneId;
+  else laneId = task && task.lane; // fallback: ctx.laneId absent, use the task's lane label
+  return { model, laneId };
+}
+
 module.exports = {
   resolveDraftContext,
+  resolveGateLane,
   PER_CALL_LOCKED_PASSES,
   runStalenessFastpath,
   runPreliminaryDecomposeGate,

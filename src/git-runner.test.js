@@ -890,8 +890,10 @@ test('retryPushAfterRebase: a non-conflicting push rejection recovers via fetch+
 
   assert.equal(runner.retryPushAfterRebase('agent/triage-queue'), true);
   assert.equal(git(['status', '--porcelain'], repoDir).trim(), '', 'rebase left a clean tree');
-  assert.ok(fs.existsSync(path.join(repoDir, 'other-entry.txt')), 'their entry is present');
-  assert.ok(fs.existsSync(path.join(repoDir, 'my-entry.txt')), 'my entry is present');
+  // The helper returns an agent/ start to main, so the entries are checked on the branch itself, not the working tree.
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir).trim(), 'main', 'returned to main after the push');
+  assert.ok(git(['show', 'agent/triage-queue:other-entry.txt'], repoDir).includes('someone else'), 'their entry is present on the branch');
+  assert.ok(git(['show', 'agent/triage-queue:my-entry.txt'], repoDir).includes('my batch'), 'my entry is present on the branch');
   const remoteTip = git(['ls-remote', bareDir, 'refs/heads/agent/triage-queue'], repoDir).trim().split(/\s+/)[0];
   assert.equal(remoteTip, git(['rev-parse', 'agent/triage-queue'], repoDir).trim(), 'the rebased commit actually landed on origin');
   assert.notEqual(remoteTip, myTip, 'the commit was rebased onto a new base, so its own SHA changed');

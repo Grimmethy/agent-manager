@@ -81,7 +81,7 @@ Nothing is written, the lane stays off, and no gateway is started. The assign-ta
 
 ## HISTORY: What went wrong on the lane, and the budget check (2026-11-11)
 
-Diagnosis from the lane's own records on 2026-11-11 (gateway at `http://127.0.0.1:7450`, tailnet address `100.80.1.14:7450`, worker log `~/.local/state/agent-manager/logs/local-worker-worker-cloud.log`, 825 KB; run log `GET /api/instances/worker-cloud/run-log`; the gateway ledger and `GET /meter`):
+Diagnosis from the lane's own records on 2026-11-11 (gateway at `http://127.0.0.1:7450`, tailnet address `192.0.2.50:7450`, worker log `~/.local/state/agent-manager/logs/local-worker-worker-cloud.log`, 825 KB; run log `GET /api/instances/worker-cloud/run-log`; the gateway ledger and `GET /meter`):
 
 - **The gateway mostly worked.** Its ledger holds 177 calls, 176 of them ok, at an average of 12,271 input tokens per call; month to date 1145 calls, 15,142,254 tokens in and 1,543,201 out.
 - **The lane ignored the gateway's 429.** The gateway enforces `tokenBudget` `perHour` 1,500,000 and answers HTTP 429 "hourly token budget reached" once it is spent. The lane's endpoint breaker (`ollama_endpoint_reachable`) counted ANY HTTP answer as alive, so it kept claiming tasks: 455 draft failures in the worker log are that 429, each one burning a task's infra requeue round.

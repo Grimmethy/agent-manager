@@ -30,14 +30,36 @@ function readRecord(fs, file) {
   } catch { return null; }
 }
 
-// blockedReason for a blocked record; the needsClarification question for a needs-clarification record.
+// blockedReason for a blocked record. For a needs-clarification record: needsClarification.reason, then ': ' and
+// needsClarification.openQuestions (either alone when only one is there); failing both, needsClarification.question or the plain
+// string needsClarification. Cut to MAX_REASON_CHARS. null when there is no usable text (announce then says so in words).
 function reasonOf(stage, rec) {
   if (stage === 'blocked') {
     return typeof rec.blockedReason === 'string' ? rec.blockedReason.slice(0, MAX_REASON_CHARS) : null;
   }
   const q = rec.needsClarification;
-  const text = typeof q === 'string' ? q : (q && typeof q.question === 'string' ? q.question : null);
+  const str = (v) => (typeof v === 'string' && v.trim() ? v : null);
+  let text = null;
+  if (typeof q === 'string') {
+    text = str(q);
+  } else if (q && typeof q === 'object') {
+    const parts = [str(q.reason), str(q.openQuestions)].filter(Boolean);
+    text = parts.length ? parts.join(': ') : str(q.question);
+  }
   return text ? text.slice(0, MAX_REASON_CHARS) : null;
+}
+
+// 'no reason recorded', plus ': ' and the last history detail when the record has one.
+function fallbackReason(rec) {
+  let detail = null;
+  if (Array.isArray(rec.history)) {
+    for (let i = rec.history.length - 1; i >= 0; i--) {
+      const h = rec.history[i];
+      const d = h && typeof h === 'object' ? h.detail : h;
+      if (typeof d === 'string' && d.trim()) { detail = d; break; }
+    }
+  }
+  return `no reason recorded${detail ? ': ' + detail : ''}`.slice(0, MAX_REASON_CHARS);
 }
 
 // Newest `at` of a task_stalled event in the journal or the rotated journal; null when there is none yet.
@@ -81,7 +103,7 @@ function start(opts = {}) {
         taskId,
         project: folder.pipelineDir,
         stage: folder.stage,
-        reason: reasonOf(folder.stage, rec),
+        reason: reasonOf(folder.stage, rec) || fallbackReason(rec),
         since: null,
       }, { fs });
       return true;

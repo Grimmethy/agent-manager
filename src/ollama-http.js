@@ -48,6 +48,7 @@
 // restart the affected lane -- do NOT bypass the arbiter.
 
 const http = require('http');
+const { logPipelineEvent } = require('./pipeline-history.js');
 
 // 2026-09-08, Second Brain [[dspy]] research applied (dspy/utils/exceptions.py's LMError
 // hierarchy -- LMTimeoutError, LMRateLimitError, ContextWindowExceededError, etc. -- each
@@ -69,6 +70,7 @@ const OLLAMA_ERROR_CODES = {
   BAD_JSON: 'OLLAMA_BAD_JSON', // 200 response, body didn't parse
   STREAM_ERROR: 'OLLAMA_STREAM_ERROR', // connection dropped mid-body (ECONNRESET/EPIPE/etc.)
   TIMEOUT: 'OLLAMA_TIMEOUT', // socket timeout -- the one with 3 confirmed different root causes this session
+  DEADLINE_MISSING: 'OLLAMA_DEADLINE_MISSING', // strictDeadline set with no deadlineMs: the call never started
   CONNECTION_ERROR: 'OLLAMA_CONNECTION_ERROR', // request-level error before/without a response (ECONNREFUSED/DNS/etc.)
 };
 
@@ -212,8 +214,21 @@ function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps
 // throttling without giving up, which is the behaviour the stalled-task worker filed
 // this task to fix. Non-429 errors keep their current behaviour (fail immediately).
 // One-shot setTimeout delays only, never setInterval -- no new poll/timer (ADR-0024).
-const MAX_429_ATTEMPTS = 5;
-const BASE_429_DELAY_MS = 1000;
+// Per-class 429 policy. Replaces the earlier 5-attempt exponential backoff (1s/2s/4s/8s, previously MAX_429_ATTEMPTS = 5 and BASE_429_DELAY_MS = 1000).
+// MAX_RATE_LIMIT_RETRIES is the number of RETRIES after the first request, so a 429 that never clears costs exactly 4 requests (1 + 3 retries), with a
+// fixed RATE_LIMIT_WAIT_MS one-shot wait before each retry. Both classes use the same bound. A 429 whose body names a plan limit is classed 'plan-limit'
+// and is not counted as a failure by this function; anything else is 'rate-limit'. Every outcome is logged with logPipelineEvent (type 'ollama-429'),
+// and the error body is never logged (it can contain account or plan details).
+const MAX_RATE_LIMIT_RETRIES = 3;
+const RATE_LIMIT_WAIT_MS = 2000;
+const PLAN_LIMIT_PATTERN = /plan limit/i;
+function classify429(err) {
+  return PLAN_LIMIT_PATTERN.test(String((err && err.message) || '')) ? 'plan-limit' : 'rate-limit';
+}
+function log429(outcome, fields) {
+  // Best-effort: logPipelineEvent never throws, and a missing pipeline dir just skips the write.
+  logPipelineEvent(process.env.AGENT_MANAGER_PIPELINE_DIR, 'ollama-429', { outcome, ...fields });
+}
 
 // The class of a call that names none: 'interactive' inside a chat turn's own node child (python/dashboard/local_tool_client.py sets
 // AGENT_MANAGER_PRIORITY_HOLDER), so a caller that raised its own class never goes ahead of the owner's chat; 'direct' otherwise.
@@ -239,11 +254,12 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, c
   const withGpu = require('./gpu-arbiter.js').withGpu;
   const baseCall = () => {
     if (instancesDir && needsGpuLease(bodyObj)) {
-      return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls));
+      return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts));
     }
-    return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls);
+    return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts);
   };
-  return retryOn429(baseCall, MAX_429_ATTEMPTS, BASE_429_DELAY_MS);
+  // MAX_RATE_LIMIT_RETRIES retries after the first request: MAX_RATE_LIMIT_RETRIES + 1 attempts in total.
+  return retryOn429(baseCall, MAX_RATE_LIMIT_RETRIES + 1, RATE_LIMIT_WAIT_MS);
 }
 
 // Retry a postJsonInner call on HTTP 429 with exponential backoff. Non-429 errors are
@@ -257,24 +273,43 @@ async function retryOn429(call, maxAttempts, baseDelayMs) {
   let lastError = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      return await call();
+      const result = await call();
+      if (attempt > 0) log429('rate-limit-recovered', { attempt: attempt + 1 });
+      return result;
     } catch (err) {
-      if (err && err.statusCode === 429 && attempt < maxAttempts - 1) {
-        lastError = err;
-        const delay = baseDelayMs * Math.pow(2, attempt);
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        // Continue to next iteration (retry).
-      } else {
-        // Non-429, or last attempt exhausted: propagate the error.
-        throw err;
+      if (err && err.statusCode === 429) {
+        err.rateLimitClass = classify429(err);
+        if (attempt < maxAttempts - 1) {
+          lastError = err;
+          log429('rate-limit-retry', { attempt: attempt + 1, class: err.rateLimitClass });
+          // Fixed one-shot wait before the retry (setTimeout only, ADR-0024).
+          await new Promise((resolve) => setTimeout(resolve, baseDelayMs));
+          continue;
+        }
+        // Bounded attempts used up. A plan-limit 429 is deferred by the caller: no existing QUEUE_STATES value fits a deferred
+        // task, so a new state is needed to park it. postJson does not own task state (P-12), so it only reports the outcome here.
+        log429(err.rateLimitClass === 'plan-limit' ? 'plan-limit-deferred' : 'rate-limit-exhausted', { attempt: attempt + 1, class: err.rateLimitClass });
       }
+      throw err;
     }
   }
   // All attempts exhausted: re-throw the last 429 error.
   throw lastError;
 }
 
-function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls) {
+// One-shot deadline for a whole call (ADR-0024: setTimeout only). Armed at call start and cleared on settle; it fires whatever the socket is doing, so a
+// trickle of bytes cannot keep a call alive past it. Built-in default = the 240_000 ms ceiling both current callers pass (see the timeoutMs note above).
+// A caller overrides it with opts.deadlineMs. With opts.strictDeadline === true and no deadlineMs the call fails at once with OLLAMA_DEADLINE_MISSING,
+// naming the deadlineMs key. That strict mode is off by default.
+const DEFAULT_DEADLINE_MS = 240000;
+function resolveDeadlineMs(opts) {
+  const v = opts && opts.deadlineMs;
+  if (Number.isFinite(v) && v > 0) return v;
+  if (opts && opts.strictDeadline === true) return null;
+  return DEFAULT_DEADLINE_MS;
+}
+
+function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
   const paused = hostPausedError(urlString);
@@ -292,8 +327,38 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cl
     headers['X-Arbiter-Ticket'] = ticketId;
     headers['X-Arbiter-Class'] = cls;
   }
-  return new Promise((resolve, reject) => {
-    const req = http.request({
+  return new Promise((resolveRaw, rejectRaw) => {
+    // Settle once: every resolve/reject (end, error, timeout, close, deadline) goes through this guard, so the first outcome wins and the deadline is cleared.
+    let settled = false;
+    let timer = null;
+    const resolve = (value) => { if (settled) return; settled = true; clearTimeout(timer); resolveRaw(value); };
+    const reject = (err) => { if (settled) return; settled = true; clearTimeout(timer); rejectRaw(err); };
+    const deadlineMs = resolveDeadlineMs(opts);
+    if (deadlineMs === null) {
+      reject(taggedError('Ollama call has no deadline: opts.deadlineMs is not set and strictDeadline is on (config key: deadlineMs)', OLLAMA_ERROR_CODES.DEADLINE_MISSING, { configKey: 'deadlineMs' }));
+      return;
+    }
+    let req = null;
+    // One-shot deadline (setTimeout, cleared on settle): fires whatever the socket is doing.
+    timer = setTimeout(() => {
+      const err = taggedError(`Ollama request exceeded its ${deadlineMs}ms deadline`, OLLAMA_ERROR_CODES.TIMEOUT, { timeoutMs: deadlineMs, deadline: true });
+      reject(err);
+      if (req) req.destroy(err);
+    }, deadlineMs);
+    // Premature close: the response closed before its 'end' (STREAM_ERROR), or the socket closed with no response at all (CONNECTION_ERROR).
+    // After a normal 'end' both are no-ops, because the settle guard above has already resolved.
+    const watchPrematureClose = (r) => {
+      let gotResponse = false;
+      r.on('response', (res) => {
+        gotResponse = true;
+        res.on('close', () => reject(taggedError('Ollama response closed before end', OLLAMA_ERROR_CODES.STREAM_ERROR)));
+      });
+      r.on('close', () => {
+        if (!gotResponse) reject(taggedError('Ollama socket closed with no response', OLLAMA_ERROR_CODES.CONNECTION_ERROR));
+      });
+    };
+    const requestWatched = (o, cb) => { const r = http.request(o, cb); watchPrematureClose(r); return r; };
+    req = requestWatched({
       hostname: url.hostname,
       port: url.port || 80,
       path: url.pathname,

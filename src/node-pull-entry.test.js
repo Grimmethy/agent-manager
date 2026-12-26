@@ -10,7 +10,66 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER } = require('./node-pull-entry.js');
-const { maxTasks, countHeldTasks } = require('./node-pull-entry.js');
+const { maxTasks, countHeldTasks, heldTaskIds, REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
+
+test('held list: finished ids come newest file first, and a limit keeps the newest', (t) => {
+  const { pipelineDir } = setup(t);
+  for (let i = 1; i <= 5; i += 1) {
+    put(pipelineDir, 'blocked', 't' + i, {});
+    fs.utimesSync(path.join(pipelineDir, 'queue', 'blocked', 't' + i + '.json'), 1000 + i, 1000 + i);
+  }
+  assert.deepEqual(heldTaskIds(pipelineDir, 3), ['t5', 't4', 't3']);
+});
+
+test('held list: working claims come before finished ids, even when the finished id is newer', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'w1', {});
+  fs.utimesSync(path.join(pipelineDir, 'queue', 'adhoc', 'w1.json'), 1000, 1000);
+  put(pipelineDir, 'blocked', 'f1', {});
+  fs.utimesSync(path.join(pipelineDir, 'queue', 'blocked', 'f1.json'), 9000, 9000);
+  assert.deepEqual(heldTaskIds(pipelineDir), ['w1', 'f1']);
+});
+
+test('held list logs one line only when the list is cut', (t) => {
+  const { pipelineDir } = setup(t);
+  for (let i = 1; i <= 4; i += 1) put(pipelineDir, 'adhoc', 'a' + i, {});
+  const lines = [];
+  const log = (line) => lines.push(line);
+  assert.equal(heldTaskIds(pipelineDir, 2, log).length, 2);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /4/);
+  assert.match(lines[0], /2/);
+  assert.equal(heldTaskIds(pipelineDir, 10, log).length, 4);
+  assert.equal(lines.length, 1);
+});
+
+test('held list: a finished entry whose stat fails stays in the list, after the readable ones', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'ok1', {});
+  put(pipelineDir, 'blocked', 'ok2', {});
+  const dir = path.join(pipelineDir, 'queue', 'blocked');
+  fs.utimesSync(path.join(dir, 'ok1.json'), 1000, 1000);
+  fs.utimesSync(path.join(dir, 'ok2.json'), 2000, 2000);
+  fs.symlinkSync(path.join(dir, 'missing-target'), path.join(dir, 'x.json'));
+  assert.deepEqual(heldTaskIds(pipelineDir), ['ok2', 'ok1', 'x']);
+});
+
+test('heldIds(log, limit) keeps the newest ids, logs the cut line once, and an undefined limit uses the default', (t) => {
+  const { env, pipelineDir } = setup(t);
+  for (let i = 1; i <= 4; i += 1) {
+    put(pipelineDir, 'blocked', 'h' + i, {});
+    fs.utimesSync(path.join(pipelineDir, 'queue', 'blocked', 'h' + i + '.json'), 1000 + i, 1000 + i);
+  }
+  const deps = buildDaemonDeps(env);
+  const lines = [];
+  assert.deepEqual(deps.heldIds((line) => lines.push(line), 2), ['h4', 'h3']);
+  assert.deepEqual(lines, ['held list cut: 4 held ids, sent 2']);
+  assert.equal(deps.heldIds(() => {}).length, 4, 'undefined limit is the default, so 4 ids are not cut');
+});
+
+test('REGISTRY_MAX_HELD_IDS is exported and equals 5000', () => {
+  assert.equal(REGISTRY_MAX_HELD_IDS, 5000);
+});
 
 const NODE = 'grimm';
 
@@ -59,6 +118,27 @@ test('ensureRepo throws with the reason on ok:false, on no result, and when no n
   await assert.rejects(() => counting.ensureRepo({ remoteUrl: '' }), /repo name/);
   await assert.rejects(() => counting.ensureRepo(undefined), /repo name/);
   assert.equal(called, 0);
+});
+
+test('isWorkerFree(n) counts n arrivals against the max; isWorkerFree() with no argument is unchanged', (t) => {
+  const { env, pipelineDir } = setup(t, { AGENT_MANAGER_NODE_MAX_TASKS: '3' });
+  put(pipelineDir, 'adhoc', 't1', { leasedTo: NODE });
+  const deps = buildDaemonDeps(env);
+  assert.equal(deps.isWorkerFree(), true, '1 held of 3, no arrivals');
+  assert.equal(deps.isWorkerFree(0), true, 'explicit 0 is the same');
+  assert.equal(deps.isWorkerFree(1), true, '1 held + 1 arriving = 2, below 3');
+  assert.equal(deps.isWorkerFree(2), false, '1 held + 2 arriving = 3, reaches 3');
+  put(pipelineDir, 'adhoc', 't2', { leasedTo: NODE });
+  assert.equal(deps.isWorkerFree(), true, '2 held of 3, no arrivals');
+  assert.equal(deps.isWorkerFree(1), false, '2 held + 1 arriving = 3, reaches 3');
+});
+
+test('a supplied overrides.ensure is used and its promised result is awaited; ok:false still throws', async (t) => {
+  const { env } = setup(t);
+  const awaited = buildDaemonDeps(env, { ensure: () => Promise.resolve({ ok: true, path: '/repos/r' }) });
+  assert.deepEqual(await awaited.ensureRepo({ remoteUrl: 'https://github.com/o/r.git' }), { ok: true, path: '/repos/r' });
+  const failing = buildDaemonDeps(env, { ensure: async () => ({ ok: false, reason: 'boom' }) });
+  await assert.rejects(() => failing.ensureRepo({ remoteUrl: 'https://github.com/o/r.git' }), /boom/);
 });
 
 test('the worker is free on empty or missing queues', (t) => {
@@ -192,6 +272,10 @@ function runDaemon(t, { paused }) {
     const tokenFile = path.join(root, 'token');
     fs.writeFileSync(tokenFile, 'tok\n');
     if (paused) fs.writeFileSync(path.join(stateDir, PAUSE_MARKER), '');
+    // A git that fails at once: no network, and no clone that outlives the killed daemon and writes into the temp folder while it is removed (ENOTEMPTY).
+    const bin = path.join(root, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const seen = [];
     const server = http.createServer((req, res) => {
       let body = '';
@@ -205,7 +289,7 @@ function runDaemon(t, { paused }) {
     server.listen(0, '127.0.0.1', () => {
       const claimUrl = 'http://127.0.0.1:' + server.address().port + '/claim';
       const child = spawn(process.execPath, [PULL, '--daemon'], {
-        env: { PATH: process.env.PATH, HOME: root, AGENT_MANAGER_CLAIM_URL: claimUrl, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile, AGENT_MANAGER_NODE_ID: NODE,
+        env: { PATH: bin + path.delimiter + process.env.PATH, HOME: root, AGENT_MANAGER_CLAIM_URL: claimUrl, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile, AGENT_MANAGER_NODE_ID: NODE,
           AGENT_MANAGER_PIPELINE_DIR: pipelineDir, AGENT_MANAGER_STATE_DIR: stateDir, AGENT_MANAGER_NODE_REPOS_DIR: path.join(root, 'repos'), GIT_TERMINAL_PROMPT: '0' },
         stdio: 'ignore',
       });
@@ -319,6 +403,41 @@ test('the pause marker keeps the started daemon from claiming at all', async (t)
 // ---- dead duplicates: a leased adhoc/pending record whose name also sits in a sibling queue does not hold a slot ----
 const { isDeadDuplicate } = require('./node-pull-entry.js');
 
+test('countHeldTasks: a leased adhoc record with no claimedAt, whose copy in done/ or node-undeliverable/ has the same createdAt and a claimedAt, is ignored', (t) => {
+  for (const dead of ['done', 'node-undeliverable']) {
+    const { pipelineDir } = setup(t);
+    put(pipelineDir, 'adhoc', 'd1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z' });
+    put(pipelineDir, dead, 'd1', { createdAt: '2026-12-01T00:00:00.000Z', claimedAt: '2026-12-02T00:00:00.000Z' });
+    assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 0, duplicates_ignored: 1 }, dead);
+  }
+});
+
+test('countHeldTasks: a leased adhoc record with a claimedAt later than its done/ copy is counted', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'r1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z', claimedAt: '2026-12-03T00:00:00.000Z' });
+  put(pipelineDir, 'done', 'r1', { createdAt: '2026-12-01T00:00:00.000Z', claimedAt: '2026-12-02T00:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+});
+
+test('countHeldTasks: a leased adhoc record with no copy in any terminal folder is counted', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'n1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+});
+
+test('countHeldTasks: a done/ folder with other names is not read, and a malformed file there does not throw', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'x1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z' });
+  const doneDir = path.join(pipelineDir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'other.json'), '{ not json');
+  const orig = fs.readFileSync;
+  const reads = [];
+  t.mock.method(fs, 'readFileSync', (...args) => { reads.push(String(args[0])); return orig(...args); });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+  assert.equal(reads.some((p) => p.endsWith(path.join('done', 'other.json'))), false);
+});
+
 for (const sib of ['needs-clarification', 'blocked', 'node-sent', 'node-refused', 'node-outbox']) {
   test(`a leased adhoc record also present in ${sib} is a dead duplicate and is not counted`, (t) => {
     const { env, pipelineDir } = setup(t);
@@ -383,13 +502,13 @@ test('grimm-shaped queue: many stale copies and a few live drafts leave the work
   assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'the eighth live record fills the limit');
 });
 
-test('the same name in done (not a dead-duplicate directory) still counts', (t) => {
+test('a same-named done copy with no timestamps on either side makes the adhoc record a duplicate (not a newer attempt)', (t) => {
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'dup', { leasedTo: NODE });
   put(pipelineDir, 'done', 'dup', {});
   const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
-  assert.equal(held_counted, 1);
-  assert.equal(duplicates_ignored, 0);
+  assert.equal(held_counted, 0);
+  assert.equal(duplicates_ignored, 1);
 });
 
 test('a leased drafting record with a same-named needs-clarification file still counts', (t) => {

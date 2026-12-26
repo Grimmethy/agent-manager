@@ -13,7 +13,7 @@ const notifyModule = require('./notify.js');
 const childProcess = require('child_process');
 const { PENDING_FILE, AUDIT_FILE } = require('./node-code-restart.js');
 const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
-const { isPidAlive } = require('./pid-check.js');
+const { checkLaneOwner } = require('./pid-check.js');
 const { readMarker, writeMarker, MARKER_FILE } = require('./node-code-rollback.js');
 
 const defaultNotify = notifyModule.notify || notifyModule;
@@ -58,9 +58,16 @@ function writeRecord(file, record) {
 
 // Default lane reader: the status of every heartbeat JSON under instances/. Files without a status field are not heartbeats
 // and are skipped. An unreadable heartbeat reports null, which counts as not idle (conservative).
-// A heartbeat whose process is gone reports 'disabled': its pid is dead AND its daemonPid (the lane wrapper, when it has one) is absent or dead.
+// A heartbeat whose owner process (daemonPid when present, else pid) is gone or was reused by another program reports 'disabled' (checkLaneOwner).
 // A live lane is never touched by this rule, however old its heartbeat is. Without it a lane that died while 'working' blocks every update forever.
-function readLaneStatuses(pipelineDir) {
+function laneIdOf(file, heartbeat) {
+  if (heartbeat && typeof heartbeat.laneId === 'string' && heartbeat.laneId) return heartbeat.laneId;
+  if (heartbeat && typeof heartbeat.instanceId === 'string' && heartbeat.instanceId) return heartbeat.instanceId;
+  return file.replace(/\.json$/, '');
+}
+
+// Lane identity and status for every heartbeat: [{ laneId, status }]. procReader is the injectable process table (see pid-check.js).
+function readLanes(pipelineDir, procReader) {
   const dir = path.join(pipelineDir, 'instances');
   let names;
   try {
@@ -68,21 +75,25 @@ function readLaneStatuses(pipelineDir) {
   } catch (e) {
     return [];
   }
-  const statuses = [];
+  const lanes = [];
   for (const name of names) {
     if (!name.endsWith('.json') || name === PENDING_FILE) continue;
     let heartbeat;
     try {
       heartbeat = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
     } catch (e) {
-      statuses.push(null);
+      lanes.push({ laneId: laneIdOf(name, null), status: null });
       continue;
     }
     if (!heartbeat || typeof heartbeat !== 'object' || typeof heartbeat.status !== 'string') continue;
-    const processGone = heartbeat.pid != null && !isPidAlive(heartbeat.pid) && (heartbeat.daemonPid == null || !isPidAlive(heartbeat.daemonPid));
-    statuses.push(processGone ? 'disabled' : heartbeat.status);
+    const owner = checkLaneOwner({ pid: heartbeat.pid, daemonPid: heartbeat.daemonPid, lastHeartbeat: heartbeat.lastHeartbeat, startedAt: heartbeat.startedAt, laneScript: heartbeat.laneScript, laneId: heartbeat.laneId }, procReader);
+    lanes.push({ laneId: laneIdOf(name, heartbeat), status: owner === 'gone' ? 'disabled' : heartbeat.status });
   }
-  return statuses;
+  return lanes;
+}
+
+function readLaneStatuses(pipelineDir, procReader) {
+  return readLanes(pipelineDir, procReader).map((lane) => lane.status);
 }
 
 // Default drafts reader: true when any folder under <pipelineDir>/queue/drafting holds a
@@ -108,7 +119,21 @@ function draftingHasTask(pipelineDir) {
 // One drain step. Returns none (no pending record), blocked (a foreign node pause holds the node; nothing written to the pause),
 // stuck (past the limit; nothing cleared, no lane touched), ready (every lane idle or disabled, no draft), or waiting.
 // Notices are fire-and-forget; the once-only guarantee comes from the record flags alerted and stuckAlerted.
-function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = workerSwitch, lanes, drafts, notify = defaultNotify } = {}) {
+// Lanes as { laneId, status }. A plain status string from an injected lanes() is accepted with no lane name.
+function normalizeLanes(list) {
+  return list.map((lane) => (lane && typeof lane === 'object' ? lane : { laneId: 'unnamed lane', status: lane }));
+}
+
+// Names every lane still blocking the drain (status not idle or disabled) and any drafting folder still holding a task.
+function blockingText(laneList, draftBusy) {
+  const parts = laneList
+    .filter((lane) => lane.status !== 'idle' && lane.status !== 'disabled')
+    .map((lane) => `${lane.laneId}: ${lane.status == null ? 'unreadable' : lane.status}`);
+  if (draftBusy) parts.push('a drafting folder holds a task');
+  return parts.length ? `Still blocking: ${parts.join('; ')}.` : 'Nothing was blocking at the last check.';
+}
+
+function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = workerSwitch, lanes, drafts, notify = defaultNotify, procReader } = {}) {
   if (!pipelineDir) return 'none';
   const file = path.join(pipelineDir, 'instances', PENDING_FILE);
   const record = readRecord(file);
@@ -126,14 +151,18 @@ function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = wo
   const sinceMs = Date.parse(record.since);
   if (nowMs - sinceMs > limitMinutes(env) * 60 * 1000) {
     if (!record.stuckAlerted) {
-      send(`code-restart-stuck:${sha8}`, 'Node code restart stuck', `The restart for ${sha8} has not drained within the limit. No lane was stopped; the code-sync pause lapses on its own.`);
+      const stuckLanes = normalizeLanes(lanes ? lanes() : readLanes(pipelineDir, procReader));
+      const stuckDraftBusy = drafts ? drafts() : draftingHasTask(pipelineDir);
+      send(`code-restart-stuck:${sha8}`, 'Node code restart stuck', `The restart for ${sha8} has not drained within the limit. ${blockingText(stuckLanes, stuckDraftBusy)} No lane was stopped; the code-sync pause lapses on its own.`);
       writeRecord(file, { ...record, stuckAlerted: true });
     }
     return 'stuck';
   }
 
   const current = pauses.readPause('node', env, nowMs);
-  if (current && current.source !== OWN_SOURCE) {
+  // A lane-scoped marker (non-empty lanes list) does not pause the whole node, so it does not block this drain.
+  const lanePaused = !!(current && Array.isArray(current.lanes) && current.lanes.length);
+  if (current && !lanePaused && current.source !== OWN_SOURCE) {
     if (!record.alerted) {
       send(`code-restart-blocked:${sha8}`, 'Node code restart blocked', `A ${current.source || 'foreign'} pause holds this node. The restart for ${sha8} waits for it to clear. Nothing was changed.`);
       writeRecord(file, { ...record, alerted: true });
@@ -143,9 +172,9 @@ function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = wo
 
   pauses.setPause('node', { source: OWN_SOURCE, reason: `code-restart pending for ${sha8}`, ttlMin: DRAIN_PAUSE_TTL_MIN }, env, nowMs);
 
-  const statuses = lanes ? lanes() : readLaneStatuses(pipelineDir);
+  const laneList = normalizeLanes(lanes ? lanes() : readLanes(pipelineDir, procReader));
   const draftBusy = drafts ? drafts() : draftingHasTask(pipelineDir);
-  const allIdle = statuses.every((status) => status === 'idle' || status === 'disabled');
+  const allIdle = laneList.every((lane) => lane.status === 'idle' || lane.status === 'disabled');
   return allIdle && !draftBusy ? 'ready' : 'waiting';
 }
 
@@ -273,4 +302,4 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
   return 'restarted';
 }
 
-module.exports = { drainStep, finishDrain, readLaneStatuses, draftingHasTask, workerUnits, DRAIN_PAUSE_TTL_MIN, DEFAULT_MAX_MIN };
+module.exports = { drainStep, finishDrain, readLanes, readLaneStatuses, draftingHasTask, workerUnits, DRAIN_PAUSE_TTL_MIN, DEFAULT_MAX_MIN };

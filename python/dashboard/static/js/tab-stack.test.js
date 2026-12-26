@@ -214,14 +214,34 @@ test('markActivated with invalid tabId does nothing', () => {
 
 test('mostRecentlyActivated returns most recent tab', () => {
   const registry = makeRegistry(3);
-  // Mark B as activated
-  tabStack.markActivated(registry, 'B');
-  // Wait a bit
-  const before = Date.now();
-  while (Date.now() === before) {}
-  // Mark C as activated
-  tabStack.markActivated(registry, 'C');
+  // Explicit timestamps: A oldest, B middle, C most recent
+  registry.tabs[0].lastActivatedAt = 500;
+  registry.tabs[1].lastActivatedAt = 1000;
+  registry.tabs[2].lastActivatedAt = 2000;
   assert.equal(tabStack.mostRecentlyActivated(registry), 'C');
+});
+
+test('mostRecentlyActivated returns open tab with highest lastActivatedAt', () => {
+  const registry = makeRegistry(3);
+  registry.tabs[0].lastActivatedAt = 100; // A, open
+  registry.tabs[1].lastActivatedAt = 300; // B, closed but most recent
+  registry.tabs[2].lastActivatedAt = 200; // C, open
+  tabStack.setOpen(registry, 'B', false);
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'C');
+});
+
+test('mostRecentlyActivated returns null when no tabs are open', () => {
+  const registry = makeRegistry(3);
+  tabStack.setOpen(registry, 'A', false);
+  tabStack.setOpen(registry, 'B', false);
+  tabStack.setOpen(registry, 'C', false);
+  assert.equal(tabStack.mostRecentlyActivated(registry), null);
+});
+
+test('mostRecentlyActivated returns first encountered on ties', () => {
+  const registry = makeRegistry(3);
+  registry.tabs.forEach(function (t) { t.lastActivatedAt = 500; });
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'A');
 });
 
 test('mostRecentlyActivated handles empty registry', () => {

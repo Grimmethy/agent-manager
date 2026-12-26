@@ -80,13 +80,14 @@ async function lendTask({ taskId, nodeId, pipelineDir, url, tokenFile, post = ht
 }
 
 // Drops `leasedTo` from the record of taskId in every pipeline dir, but only where it still names nodeId. Returns the files changed.
-function clearLeasedToInDirs(pipelineDirs, taskId, nodeId, note) {
+function clearLeasedToInDirs(pipelineDirs, taskId, nodeId, note, mutate) {
   const changed = [];
   for (const dir of pipelineDirs) {
     const file = findRecordFile(dir, taskId);
     const record = file ? readJson(file) : null;
     if (record && record.leasedTo === nodeId) {
       delete record.leasedTo;
+      if (mutate) mutate(record);
       if (note) appendHistoryEvent(record, note.stage, note.detail);
       writeJsonAtomicSync(file, record);
       changed.push(file);
@@ -107,52 +108,128 @@ function reclaimExpired({ pipelineDir, pipelineDirs, now = Date.now(), env = pro
 
 // The node reported the task blocked (its record sits in the node's queue/blocked or queue/needs-clarification): take the task back and
 // leave a trace on wok's record, history 'node-blocked <nodeId>' with the node's reason. Returns the files changed.
-function applyNodeBlock({ pipelineDirs, taskId, nodeId, reason = '' } = {}) {
-  const detail = reason ? `${nodeId}: ${reason}` : String(nodeId);
-  return clearLeasedToInDirs((pipelineDirs || []).filter(Boolean), taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail });
+function applyNodeBlock({ pipelineDirs, taskId, nodeId, reason = '', detail } = {}) {
+  const dirs = (pipelineDirs || []).filter(Boolean);
+  if (!detail || typeof detail !== 'object') {
+    const text = reason ? `${nodeId}: ${reason}` : String(nodeId);
+    return clearLeasedToInDirs(dirs, taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail: text }, (record) => { record.isAgenticContinuation = false; });
+  }
+  const text = detail.reason ? `${nodeId}: ${detail.reason}` : String(nodeId);
+  // Only a strictly true flag makes this a continuation; any other value is a real block.
+  const continued = detail.isAgenticContinuation === true;
+  // Written in the same write that clears leasedTo; only ever reached for a record leased to nodeId.
+  const mutate = (record) => {
+    // An empty priorPartialDiff never replaces a filled one.
+    if (!isEmptyValue(detail.priorPartialDiff)) record.priorPartialDiff = detail.priorPartialDiff;
+    if (detail.agenticContinuationNote !== undefined) record.agenticContinuationNote = detail.agenticContinuationNote;
+    if (detail.agenticContinuationCount !== undefined) record.agenticContinuationCount = detail.agenticContinuationCount;
+    record.isAgenticContinuation = continued;
+  };
+  return clearLeasedToInDirs(dirs, taskId, nodeId, { stage: continued ? `node-continued ${nodeId}` : `node-blocked ${nodeId}`, detail: text }, mutate);
 }
 
-// Heals a record that still names a node while the ledger row for it is no longer 'lent' (expired or returned): clears leasedTo. Runs from
-// the claim path, no timer. Walks both ledger rows and queue records so orphaned record references (where leasedTo has no corresponding ledger row)
-// are also cleared with a 'lease-healed-no-row' history event. Returns the task ids healed.
-function releaseStaleLeasedTo({ pipelineDirs = [], env = process.env } = {}) {
+function isEmptyValue(v) { return v === undefined || v === null || v === ''; }
+
+// P-4 (step 1 of 3): a record that cannot be read, parsed or written is a failure state, not a silent skip. The walk leaves that record as it is,
+// goes on with the next, and returns the failure as `failed: [{ file, reason }]`. The record keeps its lease stamp, so the next heartbeat pass
+// tries it again: that is the retry. Step 2 moves the caller over and passes a non-empty `failed` on.
+function failureReason(e) { return e && e.message ? e.message : String(e); }
+
+// The text of a record, or null when the file is gone: a lane moved the record to another folder during the pass, which is not a failure.
+async function readRecordText(file) {
+  try { return await fs.promises.readFile(file, 'utf8'); } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+// Reads one record file with fs.promises.readFile and parses it only when its text contains 'leasedTo'. When pick(record) returns a result (null
+// means leave it), leasedTo is dropped and the optional history event appended. The record is re-read right before the write, so a change made in
+// between is not overwritten. Returns null when nothing was cleared, else { nodeId }. Throws on a read, parse or write failure.
+async function clearStampFileAsync(file, pick) {
+  const text = await readRecordText(file);
+  if (text === null) return null;
+  if (!text.includes('leasedTo')) return null;
+  const record = JSON.parse(text);
+  if (!record || typeof record !== 'object' || !record.leasedTo) return null;
+  const hit = pick(record);
+  if (!hit) return null;
+  const again = await readRecordText(file);
+  if (again === null) return null;
+  const fresh = JSON.parse(again);
+  if (!fresh || typeof fresh !== 'object' || fresh.leasedTo !== record.leasedTo) return null;
+  const nodeId = fresh.leasedTo;
+  delete fresh.leasedTo;
+  if (hit.event) appendHistoryEvent(fresh, hit.event.stage, hit.event.detail);
+  writeJsonAtomicSync(file, fresh);
+  return { nodeId };
+}
+
+// Async twin of clearLeasedToInDirs (same stamp, same note). Returns { changed, failed }.
+async function clearLeasedToInDirsAsync(pipelineDirs, taskId, nodeId, note) {
+  const changed = [];
+  const failed = [];
+  for (const dir of pipelineDirs) {
+    const file = findRecordFile(dir, taskId);
+    if (!file) continue;
+    try {
+      const res = await clearStampFileAsync(file, (r) => (r.leasedTo === nodeId ? { event: note ? { stage: note.stage, detail: note.detail } : null } : null));
+      if (res) changed.push(file);
+    } catch (e) {
+      // P-4: the record keeps its lease stamp; the next heartbeat pass retries it (see failureReason above).
+      failed.push({ file, reason: failureReason(e) });
+    }
+  }
+  return { changed, failed };
+}
+
+// Async twin of releaseStaleLeasedTo (same ledger walk, same queue walk, same live dispatch claim exception, same lease-healed-no-row history
+// line). Reads one file at a time and yields between files, so a heartbeat is answered during a long pass. Returns { healed, failed }.
+async function releaseStaleLeasedToAsync({ pipelineDirs = [], env = process.env } = {}) {
   const healed = new Map();
+  const failed = [];
   const dirs = pipelineDirs.filter(Boolean);
+  const rows = listLeases(env);
 
   // Walk ledger rows: clear leasedTo where the row is no longer 'lent'.
-  for (const row of listLeases(env)) {
+  for (const row of rows) {
     if (!row || row.state === 'lent' || !row.taskId || !row.nodeId) continue;
-    const changed = clearLeasedToInDirs(dirs, row.taskId, row.nodeId);
-    if (changed.length) {
-      if (!healed.has(row.taskId)) healed.set(row.taskId, { nodeId: row.nodeId, source: 'ledger' });
-    }
+    const res = await clearLeasedToInDirsAsync(dirs, row.taskId, row.nodeId);
+    failed.push(...res.failed);
+    if (res.changed.length && !healed.has(row.taskId)) healed.set(row.taskId, { nodeId: row.nodeId, source: 'ledger' });
   }
 
   // Walk queue records: clear leasedTo where there is no ledger row at all for it.
-  const rows = listLeases(env);
   const taskIdsWithRows = new Set(rows.map((r) => r.taskId));
   for (const dir of dirs) {
     for (const q of QUEUES) {
       const queueDir = path.join(dir, 'queue', q);
       let files;
-      try { files = fs.readdirSync(queueDir).filter((f) => f.endsWith('.json')); } catch (e) { continue; }
+      try { files = (await fs.promises.readdir(queueDir)).filter((f) => f.endsWith('.json')); } catch (e) {
+        // A queue folder that does not exist holds nothing to clear. Any other failure is returned like a failed record; the next heartbeat pass reads the folder again.
+        if (!e || e.code !== 'ENOENT') failed.push({ file: queueDir, reason: failureReason(e) });
+        files = [];
+      }
       for (const file of files) {
         const taskId = file.replace(/\.json$/, '');
-        const record = readJson(path.join(queueDir, file));
-        if (!record || typeof record !== 'object' || !record.leasedTo) continue;
-        if (taskIdsWithRows.has(taskId)) continue;
-        // A task a node holds through a LIVE dispatch-queue claim has no lease row by design: its stamp stays while the claim is live (src/dispatch-hold.js).
-        if (hasLiveDispatchClaim(taskId, record.leasedTo, { env })) continue;
-        const nodeId = record.leasedTo;
-        delete record.leasedTo;
-        appendHistoryEvent(record, 'lease-healed-no-row', JSON.stringify({ type: 'lease-healed-no-row', node: nodeId, recordId: taskId }));
-        writeJsonAtomicSync(path.join(queueDir, file), record);
-        if (!healed.has(taskId)) healed.set(taskId, { nodeId, source: 'record' });
+        const full = path.join(queueDir, file);
+        try {
+          const res = await clearStampFileAsync(full, (r) => {
+            if (taskIdsWithRows.has(taskId)) return null;
+            // A task a node holds through a LIVE dispatch-queue claim has no lease row by design: its stamp stays while the claim is live (src/dispatch-hold.js).
+            if (hasLiveDispatchClaim(taskId, r.leasedTo, { env })) return null;
+            return { event: { stage: 'lease-healed-no-row', detail: JSON.stringify({ type: 'lease-healed-no-row', node: r.leasedTo, recordId: taskId }) } };
+          });
+          if (res && !healed.has(taskId)) healed.set(taskId, { nodeId: res.nodeId, source: 'record' });
+        } catch (e) {
+          // P-4: the record keeps its lease stamp; the next heartbeat pass retries it (see failureReason above).
+          failed.push({ file: full, reason: failureReason(e) });
+        }
       }
     }
   }
 
-  return Array.from(healed.keys());
+  return { healed: Array.from(healed.keys()), failed };
 }
 
 function flag(argv, name) {
@@ -181,4 +258,4 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { lendTask, reclaimExpired, applyNodeBlock, releaseStaleLeasedTo, clearLeasedToInDirs, findRecordFile, main, POST_TIMEOUT_MS };
+module.exports = { lendTask, reclaimExpired, applyNodeBlock, releaseStaleLeasedToAsync, clearLeasedToInDirs, clearLeasedToInDirsAsync, findRecordFile, main, POST_TIMEOUT_MS };

@@ -56,7 +56,9 @@ function acquireLock(lockPath) {
       if (err.code !== 'EEXIST') throw err;
     }
   }
-  throw new Error(`dispatch queue lock busy: ${lockPath}`);
+  const busy = new Error(`dispatch queue lock busy: ${lockPath}`);
+  busy.code = 'DISPATCH_LOCK_BUSY';
+  throw busy;
 }
 
 function releaseLock(fd, lockPath) {
@@ -186,6 +188,15 @@ function isUrgentEntry(entry, urgent) {
   } catch (_) { return false; }
 }
 
+// A question entry: a person or chat is waiting on it (the question writer's id prefix 'question-', or its reason). Never throws; false on any error.
+function isQuestionEntry(entry) {
+  try {
+    if (!entry || typeof entry !== 'object') return false;
+    if (typeof entry.taskId === 'string' && entry.taskId.startsWith('question-')) return true;
+    return typeof entry.reason === 'string' && entry.reason.includes('question: a person or chat is waiting');
+  } catch (_) { return false; }
+}
+
 // The same lane checks the claim applies (laneTypes and scope). The skip list is not checked here: a skipped task is reported, not hidden.
 function laneCouldRun(entry, laneType, lane, instanceId, opts) {
   if (!Array.isArray(entry.laneTypes)) return false;
@@ -253,6 +264,8 @@ function announceLeftBehind(stall, opts, stateDir, historyPath) {
 }
 
 // Returns the claimed entry, or null when no entry is eligible. Throws if the lock is busy.
+// opts.onlyTaskId (string): the candidate set is only that queue entry, and only when it is unclaimed; a missing, held or unclaimable target returns null with no write.
+// opts.urgentOnly (true): only an entry that is pinned, critical or in a critical slot (isUrgentEntry) is a candidate. A miss changes no claim.
 // A claimant lane that cannot work dispatch entries (cannotWorkDispatch) gets null at once: no lock taken, the queue untouched.
 // opts.laneLookup(id) replaces the lanes-registry lookup in tests.
 // A lane whose model host is paused (src/host-pause.js) gets null at once as well.
@@ -271,6 +284,9 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
   const instancesDir = resolveInstancesDir(opts);
   const nowMs = opts.now != null ? opts.now : Date.now();
   const nowIso = new Date(nowMs).toISOString();
+  // opts.onlyTaskId: a restricted claim takes only that one entry, and only when it is unclaimed (never a stale-heartbeat takeover). A miss writes nothing.
+  const restricted = typeof opts.onlyTaskId === 'string';
+  const urgentOnly = opts.urgentOnly === true;
 
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const fd = acquireLock(lockPath);
@@ -282,31 +298,38 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
     const reconciled = releaseOrphans(readQueue(), instancesDir, nowMs);
     const entries = reconciled.entries;
     orphans = reconciled.released;
-    if (orphans.length > 0) writeQueue(entries);                  // saved even when no entry is eligible below
+    if (orphans.length > 0 && !restricted) writeQueue(entries);                  // saved even when no entry is eligible below
     // opts.skipTaskIds: task ids this claimer must not take (a node's held list): such entries are passed over without being claimed, so they cost no try and stay for others.
     const skip = new Set(Array.isArray(opts.skipTaskIds) ? opts.skipTaskIds : []);
+    const pipelineDir = opts.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR;
+    const urgent = readUrgentInputs(opts, pipelineDir);
     const idx = entries.findIndex((entry) => {
       if (skip.has(entry.taskId)) return false;
+      if (urgentOnly && !isUrgentEntry(entry, urgent)) return false;
+      if (restricted && entry.taskId !== opts.onlyTaskId) return false;
       if (!Array.isArray(entry.laneTypes)) return false;
       if (!(entry.laneTypes.includes(laneType) || entry.laneTypes.includes('all'))) return false;
       // Lane scope (FF-1/1c): a scoped lane takes only entries its projects / raisedFromPrefix allow.
       if (!taskMatchesScope({ scopeLane: lane, task: entry, instanceId, raisedFromPrefix: opts.raisedFromPrefix, project: entry.project })) return false;
       if (entry.claimedBy === undefined) return true;
+      if (restricted) return false;
       if (heartbeatIsStale(instancesDir, entry.claimedBy, nowMs, opts)) {
         return true;
       }
       return false;
     });
     // FF-40: the urgent entries this lane could have run and this pass did not take. Read under the lock; announced after it (announceLeftBehind).
-    const pipelineDir = opts.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR;
-    const urgent = readUrgentInputs(opts, pipelineDir);
     const tookUrgent = idx !== -1 && isUrgentEntry(entries[idx], urgent);
+    // A pass that takes a question announces nothing, the same as one that takes an urgent entry (a person is already waiting on the question).
+    const tookQuestion = idx !== -1 && isQuestionEntry(entries[idx]);
+    const announceNothing = tookUrgent || tookQuestion;
     stall = {
-      leftBehind: tookUrgent ? [] : leftBehindUrgent(entries, (entry) => laneCouldRun(entry, laneType, lane, instanceId, opts), urgent, skip),
+      leftBehind: announceNothing || restricted ? [] : leftBehindUrgent(entries, (entry) => laneCouldRun(entry, laneType, lane, instanceId, opts), urgent, skip),
       record: readStallRecord(stateDir),
       unclaimed: null,
     };
     if (idx === -1) {
+      if (restricted) orphans = [];   // a restricted miss writes nothing, so no orphan was released
       stall.unclaimed = new Set(entries.filter((e) => e.claimedBy === undefined).map((e) => e.taskId));
     } else {
       const current = entries[idx];

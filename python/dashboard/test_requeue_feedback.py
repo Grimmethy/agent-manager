@@ -101,9 +101,15 @@ class RequeueFeedbackTest(unittest.TestCase):
 
         pending = self._read_pending(task_id)
 
-        # priorRejectionFeedback: list, containing exactly the feedback we posted.
-        self.assertIsInstance(pending.get("priorRejectionFeedback"), list)
-        self.assertIn("try a different approach", pending["priorRejectionFeedback"])
+        # A blocked requeue stores the person's feedback as a priorCorrections mark, NOT a rejection reason.
+        self.assertNotIn("priorRejectionFeedback", pending)
+        corrections = pending.get("priorCorrections")
+        self.assertIsInstance(corrections, list)
+        self.assertEqual(len(corrections), 1)
+        self.assertEqual(corrections[0]["text"], "try a different approach")
+        self.assertTrue(corrections[0]["by"])
+        from datetime import datetime
+        datetime.fromisoformat(corrections[0]["at"])
 
         # The 'requeued' history event carries the same string as requeueFeedback.
         requeued_event = None
@@ -131,8 +137,9 @@ class RequeueFeedbackTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_json())
 
         pending = self._read_pending(task_id)
-        prior = pending.get("priorRejectionFeedback", [])
-        self.assertEqual(prior, ["earlier rejection 1", "earlier rejection 2", "new feedback"])
+        # The clean-slate rebuild does not carry priorRejectionFeedback, and the new feedback is a mark, not a rejection reason.
+        self.assertNotIn("priorRejectionFeedback", pending)
+        self.assertEqual([c["text"] for c in pending["priorCorrections"]], ["new feedback"])
 
     def test_requeue_without_feedback_stores_nothing(self):
         """A requeue with NO feedback body key must NOT create priorRejectionFeedback
@@ -220,9 +227,9 @@ class RequeueFeedbackTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_json())
 
         pending = self._read_pending(task_id)
-        prior = pending.get("priorRejectionFeedback", [])
-        self.assertTrue(prior, "priorRejectionFeedback must be non-empty after cleaning")
-        stored = prior[-1]
+        prior = pending.get("priorCorrections", [])
+        self.assertTrue(prior, "priorCorrections must be non-empty after cleaning")
+        stored = prior[-1]["text"]
 
         # Length cap enforced.
         self.assertLessEqual(len(stored), 2000)
@@ -282,6 +289,76 @@ class RequeueFeedbackTest(unittest.TestCase):
         )
         self.assertIsNotNone(requeued_event)
         self.assertEqual(requeued_event.get("requeueFeedback"), "clarified")
+
+    def test_blocked_requeue_blank_feedback_stores_no_correction(self):
+        """Blank or whitespace feedback stores nothing: no priorCorrections, no priorRejectionFeedback."""
+        for i, blank in enumerate(("", "   ", "\t\n")):
+            task_id = f"adhoc-requeue-feedback-blank-{i}"
+            self._write_task("blocked", task_id, {
+                "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+                "history": [{"stage": "created", "at": "1"}],
+            })
+            resp = self._requeue("blocked", task_id, {"feedback": blank})
+            self.assertEqual(resp.status_code, 200, resp.get_json())
+            pending = self._read_pending(task_id)
+            self.assertNotIn("priorCorrections", pending)
+            self.assertNotIn("priorRejectionFeedback", pending)
+
+    def test_blocked_requeue_without_field_still_requeues(self):
+        """A record without priorCorrections requeues normally when no feedback is given."""
+        task_id = "adhoc-requeue-feedback-nofield"
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "history": [{"stage": "created", "at": "1"}],
+        })
+        resp = self._requeue("blocked", task_id)
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        self.assertNotIn("priorCorrections", self._read_pending(task_id))
+
+    def test_blocked_requeue_appends_to_existing_corrections(self):
+        task_id = "adhoc-requeue-feedback-append"
+        old = {"text": "older", "by": "someone", "at": "2026-01-01T00:00:00+00:00"}
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "history": [{"stage": "created", "at": "1"}],
+            "priorCorrections": [old],
+        })
+        resp = self._requeue("blocked", task_id, {"feedback": "newer"})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        corrections = self._read_pending(task_id)["priorCorrections"]
+        self.assertEqual(corrections[0], old)
+        self.assertEqual(corrections[1]["text"], "newer")
+
+    def test_non_blocked_requeue_still_writes_prior_rejection_feedback(self):
+        """needs-clarification feedback keeps going to priorRejectionFeedback, not priorCorrections."""
+        task_id = "adhoc-requeue-feedback-nonblocked"
+        self._write_task("needs-clarification", task_id, {
+            "id": task_id, "domain": "default", "source": "observability_fix", "title": "T",
+            "history": [{"stage": "created", "at": "1"}],
+        })
+        resp = self._requeue("needs-clarification", task_id, {"feedback": "clarified"})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        pending = self._read_pending(task_id)
+        self.assertEqual(pending.get("priorRejectionFeedback"), ["clarified"])
+        self.assertNotIn("priorCorrections", pending)
+
+
+def _build_whole_requeue_test(self):
+        """A requeue of a task whose promptContext.rawText carries a build-whole directive keeps that line in the fresh record's rawText."""
+        task_id = "adhoc-requeue-build-whole-keeps-rawtext"
+        directive = "BUILD IT WHOLE, do not split the work into pieces."
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "promptContext": {"rawText": f"Add the thing.\n{directive}\nFiles: src/a.js"},
+            "history": [{"stage": "created", "at": "1"}],
+        })
+        resp = self._requeue("blocked", task_id)
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        raw = self._read_pending(task_id)["promptContext"]["rawText"]
+        self.assertIn(directive, raw.splitlines())
+
+
+RequeueFeedbackTest.test_requeue_keeps_build_whole_directive_in_raw_text = _build_whole_requeue_test
 
 
 if __name__ == "__main__":

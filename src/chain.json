@@ -2,13 +2,15 @@
   "managers": {
     "developer": "dev-manager",
     "reviewer": "developer",
-    "friction-handler": "developer",
+    "friction-handler": "ceo",
     "feature-request-handler": "developer",
     "escalation-handler": "dev-manager",
     "merger": "dev-manager",
     "overseer": "dev-manager",
     "dev-manager": "ceo",
-    "ceo": "owner"
+    "ceo": "owner",
+    "cletus": "cletus-handler",
+    "cletus-handler": "ceo"
   },
   "noManager": "ceo",
   "top": "owner",

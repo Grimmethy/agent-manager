@@ -46,6 +46,8 @@ PROACTIVE_LOCK="${PID_DIR}/proactive-file-decompose.lock"
 BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
 STALENESS_TRIAGE_LOCK="${PID_DIR}/staleness-triage.lock"
 FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
+SYSTEM_REPORT_LOCK="${PID_DIR}/system-report.lock"
+DERIVED_PREMISE_LOCK="${PID_DIR}/derived-premise-sweep.lock"
 READMIT_SWEEPS_LOCK="${PID_DIR}/readmit-sweeps.lock"
 REPO_UPKEEP_LOCK="${PID_DIR}/repo-upkeep.lock"
 
@@ -164,8 +166,8 @@ while :; do
     # stale before they are worked). Deterministic, no model: retires a derived_task whose raising task was abandoned, or whose cited files are ALL
     # gone from the working tree / origin/main, before a lane drafts it; also reports the ones held behind an overlapping open task. See
     # derived-gate.js. Kill switches AGENT_MANAGER_DERIVED_PREMISE_SWEEP=false, AGENT_MANAGER_DERIVED_HOLD=false.
-    derived_premise_result="$(node "${PACKAGE_SRC_DIR}/derived-premise-sweep.js" 2>>"${HOME_LOGS}/derived-premise-sweep.log")"
-    printf '[watchdog] derived-premise-sweep: %s\n' "$derived_premise_result" >&2
+    # Detached and single-instance 2026-12-23 (measured: 42 s median, up to 118 s in its last 20 runs): start_singleton_bg, its output goes to its log; no later step reads it.
+    start_singleton_bg "$DERIVED_PREMISE_LOCK" "${HOME_LOGS}/derived-premise-sweep.log" node "${PACKAGE_SRC_DIR}/derived-premise-sweep.js"
 
     # Fabricated-path recheck (2026-09-21, PF arch-discovery-community-5): the candidate grounding gate judged paths against a working tree that had been
     # left on a stale branch and blocked a valid task NON-retryably. Requeues a task blocked for "fabricated file path(s)" when every one of those paths
@@ -488,10 +490,8 @@ while :; do
     # probabilistically inside uptime-log.js's own --sample handler, not every tick --
     # pruneOldSamples rewrites the whole file, which is wasteful to do on every ~60s tick.
     node "${PACKAGE_SRC_DIR}/uptime-log.js" --sample 2>>"${HOME_LOGS}/uptime-log.log"
-    system_report_output="$(node "${PACKAGE_SRC_DIR}/system-report.js" --check-due 2>>"${HOME_LOGS}/system-report.log")"
-    if [[ -n "$system_report_output" ]]; then
-      printf '[watchdog] %s\n' "$system_report_output" >&2
-    fi
+    # Detached and single-instance 2026-12-23 (measured: 1 s when nothing is due, 1066 s when the hourly report was): start_singleton_bg with --check-due; output goes to its log.
+    start_singleton_bg "$SYSTEM_REPORT_LOCK" "${HOME_LOGS}/system-report.log" node "${PACKAGE_SRC_DIR}/system-report.js" --check-due
 
     # Daily queue/done/ archive pass (2026-08-22 production incident: done/ grew to ~3900
     # files with no rotation -- see done-archive.js's own header). Same --check-due shape
@@ -556,32 +556,42 @@ while :; do
     # Iterate all pending .json files — null-delimited find for safety.
     now_seconds="$(date +%s)"
     processed_count=0
+    # Program starts per pass, whatever the number of pending tasks: this one mkdir, the find and sort below, and the date above. Nothing runs per task.
+    mkdir -p "$HOME_LOGS/stale" 2>/dev/null || true
 
-    while IFS= read -r -d '' file; do
-        [[ "$(wc -c < "$file" 2>/dev/null || echo 0)" -gt 0 ]] || continue
-        _created_at_raw="$(stat --format=%W "$file" 2>/dev/null \
-                          || stat -f %m "$file" 2>/dev/null \
-                          || echo "$now_seconds")"
-        age=$(( now_seconds - _created_at_raw ))
+    while IFS= read -r -d '' rec; do
+        # One record per file from find -printf: "<birth> <mtime> <size> <path>", NUL-terminated. Split with bash text operations only; the path is last, so spaces and newlines in it survive.
+        btime=${rec%% *}; rest=${rec#* }
+        mtime=${rest%% *}; rest=${rest#* }
+        size=${rest%% *}; file=${rest#* }
+        [[ "$size" -gt 0 ]] || continue
+        # Created time, as today's `stat --format=%W` gives it. A numeric birth time is used as it is, including 0: that is what that stat prints on a file system with no birth time, so those tasks stay stale, as before. A "-" or empty birth time means find cannot read it, so the modification time is used instead (the fallback the task names).
+        btime=${btime%%.*}
+        mtime=${mtime%%.*}
+        if [[ "$btime" =~ ^[0-9]+$ ]]; then created=$btime; else created=$mtime; fi
+        age=$(( now_seconds - created ))
+        name=${file##*/}
+        base=${name%.json}
 
         if [[ "$age" -gt ${ORC_STALE_SECS:-86400} ]]; then
             stale_count=$((stale_count + 1))
             # One line per task, written (and warned about) only when it is new or the record was replaced. The old code copied the whole record into a new file
             # named by its age on every tick (176149 files, 6.8 GB, 2026-12-14).
-            mkdir -p "$HOME_LOGS/stale" 2>/dev/null || true
-            _stale_report="$HOME_LOGS/stale/$(basename "$file" .json).txt"
-            _stale_line="created=${_created_at_raw} record=${file}"
-            if [[ "$(cat "$_stale_report" 2>/dev/null)" != "$_stale_line" ]]; then
+            _stale_report="$HOME_LOGS/stale/${base}.txt"
+            _stale_line="created=${created} record=${file}"
+            _old=""
+            if [[ -f "$_stale_report" ]]; then _old="$(<"$_stale_report")"; fi
+            if [[ "$_old" != "$_stale_line" ]]; then
                 printf '%s\n' "$_stale_line" >"$_stale_report"
                 printf '[watchdog] WARNING: %s is stale (%ds past threshold)\n' \
-                    "$(basename "$file")" "$age" >&2
+                    "$name" "$age" >&2
             fi
         else
+            # Healthy tasks are only counted; the tick result line carries the count, so there is no per-task "(ok)" line.
             processed_count=$((processed_count + 1))
-            printf '[watchdog] %s: %ds old (ok)\n' "$(basename "$file")" "$age" >&2
         fi
     done < <(find "${_pending_dir}" -maxdepth 1 -name '*.json' \! -empty -type f \
-                -print0 2>/dev/null | sort -z)    # -print0/sort -z: NUL-delimited throughout, matching the `read -r -d ''` loop below. Was plain `find | sort` (newline-delimited) feeding a NUL-delimited read -- with no NUL byte anywhere in the stream, `read -d ''` reads the ENTIRE piped output as one "line" on its first (and only) iteration, so $file became every filename joined by newlines, "$file" as a literal path never existed, `wc -c < "$file"` failed, and the loop body never ran for ANY real file, ever -- reproduced live 2026-08-14: this exact loop against 2 real dummy files still logged 0 iterations. Confirmed by every single watchdog tick this whole session logging "processed=0 stale=0" regardless of actual queue/pending/ contents.
+                -printf '%B@ %T@ %s %p\0' | sort -z)    # -printf/sort -z: NUL-delimited throughout, matching the `read -r -d ''` loop below. Was plain `find | sort` (newline-delimited) feeding a NUL-delimited read -- with no NUL byte anywhere in the stream, `read -d ''` reads the ENTIRE piped output as one "line" on its first (and only) iteration, so $file became every filename joined by newlines, "$file" as a literal path never existed, `wc -c < "$file"` failed, and the loop body never ran for ANY real file, ever -- reproduced live 2026-08-14: this exact loop against 2 real dummy files still logged 0 iterations. Confirmed by every single watchdog tick this whole session logging "processed=0 stale=0" regardless of actual queue/pending/ contents.
 
     printf '[watchdog] %s tick result: processed=%d stale=%d\n' \
         "${INSTANCE_ID}" "$processed_count" "$stale_count" >&2

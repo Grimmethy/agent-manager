@@ -12,7 +12,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `python/dashboard/templates/concerns.html` -- A dark-themed mobile-friendly HTML dashboard page for filing, viewing, and triaging "profession concerns" by role, with inline JavaScript that loads and updates them through a JSON API.
 - `python/dashboard/templates/failures.html` -- The file is an HTML template for a failures dashboard that groups failures by cause or by drafting model, shows a no-response findings section, and has filter forms for date ranges.
-- `python/dashboard/templates/index.html` -- The file is an HTML dashboard page titled "agent-manager dashboard" containing embedded CSS styles for its dark-themed layout, navigation, and form controls.
+- `python/dashboard/templates/index.html` -- The file is an HTML dashboard page titled "agent-manager dashboard" containing embedded CSS styles for its dark-themed layout, navigation, scrollbars, and form controls.
 - `python/dashboard/templates/questions.html` -- HTML page with a script that loads questions from /api/questions, displays them as cards, and posts owner actions.
 - `python/dashboard/templates/schedule.html` -- A single-page mobile-friendly dashboard that fetches '/api/schedule' and displays scheduled jobs, their run status and errors, and remaining polls.
 - `python/dashboard/templates/wikilink_card.html` -- A mobile-friendly dark-themed dashboard page that shows wiki link health (dangling, ambiguous, and broken links, plus codebase map status) and lets you approve or change link batches.

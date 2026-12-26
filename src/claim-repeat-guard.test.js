@@ -35,7 +35,7 @@ test('a trip moves the record to blocked with a blocked history entry and a reas
   assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'pending', `${id}.json`)), false);
   const rec = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'blocked', `${id}.json`), 'utf8'));
   assert.equal(rec.status, 'blocked');
-  assert.match(rec.blockedReason, /claimed 3 times in 15 minutes with no result/);
+  assert.match(rec.blockedReason, /^claim-repeat-guard: claim .+ had no result \(3 claims in 15 min\)$/);
   const last = rec.history[rec.history.length - 1];
   assert.equal(last.stage, 'blocked');
   assert.equal(rec.history.length, 2);
@@ -125,7 +125,7 @@ test('scripts/local-worker.sh calls the guard before the claim move and skips on
 });
 
 // Guard-counting cases: each history is shortened to its stages, one claim per group, claims stamped 3 minutes apart.
-const GUARD_ENTRY = { stage: 'blocked', detail: 'claimed 3 times in 15 minutes with no result (claim-repeat-guard)' };
+const GUARD_ENTRY = { stage: 'blocked', detail: 'claim-repeat-guard: claim fixture-claim had no result (3 claims in 15 min)' };
 function claimRun(t, id, groups) {
   const history = [];
   groups.forEach((group, c) => group.forEach((e, k) => {
@@ -198,6 +198,27 @@ test('a review-started followed by the guard blocked entry does not count as fin
 test('three rounds of draft-started, blocked, then an automatic requeue (detail only) trip at the third claim', (t) => {
   const round = ['draft-started', { stage: 'blocked', detail: 'budget-exhausted premature budget' }, { stage: 'requeued', detail: 'automatic requeue after budget-exhausted' }];
   const r = claimRun(t, 'T-16', [round, round, round]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a node question (node-stop-received) then its answer resets the count', (t) => {
+  const r = claimRun(t, 'T-40', [['draft-started', { stage: 'node-stop-received', detail: 'which branch to use?' }], ['needs-clarification-resolved'], []]);
+  assert.deepEqual([r.trip, r.count], [false, 1]);
+});
+
+test('a node question with no answer still trips at the third claim', (t) => {
+  const r = claimRun(t, 'T-41', [['draft-started', { stage: 'node-stop-received', detail: 'which branch to use?' }], [], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('the same node question answered again does not restart the count', (t) => {
+  const stop = { stage: 'node-stop-received', detail: 'which branch to use?' };
+  const r = claimRun(t, 'T-42', [[stop], ['needs-clarification-resolved'], [stop], ['needs-clarification-resolved'], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a node-blocked entry between claims does not clear the earlier claims', (t) => {
+  const r = claimRun(t, 'T-43', [['draft-started', { stage: 'node-blocked', detail: 'grimm' }], [], []]);
   assert.deepEqual([r.trip, r.count], [true, 3]);
 });
 
@@ -332,4 +353,24 @@ test('an unreadable task record counts every claim, as before', (t) => {
   noteClaim(id, { pipelineDir, env: {}, now: T0 });
   noteClaim(id, { pipelineDir, env: {}, now: T0 + MIN });
   assert.equal(noteClaim(id, { pipelineDir, env: {}, now: T0 + 2 * MIN }).trip, true);
+});
+
+const { endedInReviewedDraft } = require('./claim-repeat-guard');
+
+test('endedInReviewedDraft: a finished verdict at or after the claim counts, split draft included', () => {
+  const stamp = Date.parse('2026-12-05T08:00:00Z');
+  for (const stage of ['approved', 'needs-work', 'blocked']) {
+    const rec = { history: [{ stage: 'review-started', at: '2026-12-05T08:00:01Z' }, { stage, at: '2026-12-05T08:00:02Z' }] };
+    assert.equal(endedInReviewedDraft(rec, stamp), true);
+    assert.equal(endedInReviewedDraft({ ...rec, implementResponse: '' }, stamp), true);
+  }
+});
+
+test('endedInReviewedDraft: guard entries, earlier claims, empty history and non-verdicts do not count', () => {
+  const stamp = Date.parse('2026-12-05T08:10:00Z');
+  assert.equal(endedInReviewedDraft({ history: [{ stage: 'blocked', at: '2026-12-05T08:11:00Z', detail: 'x (claim-repeat-guard)' }] }, stamp), false);
+  assert.equal(endedInReviewedDraft({ history: [{ stage: 'approved', at: '2026-12-05T08:05:00Z' }] }, stamp), false);
+  assert.equal(endedInReviewedDraft({ history: [] }, stamp), false);
+  assert.equal(endedInReviewedDraft({}, stamp), false);
+  assert.equal(endedInReviewedDraft({ history: [{ stage: 'draft-done', at: '2026-12-05T08:11:00Z' }] }, stamp), false);
 });

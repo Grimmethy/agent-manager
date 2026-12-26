@@ -98,7 +98,7 @@ function unnamedDeletionGate(ctx) {
     task.reviewProvider = 'deterministic-unnamed-deletion';
     recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
     appendHistoryEvent(task, 'blocked', reason);
-    return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+    return { succeeded: true, verdict: 'blocked', blockedReason: reason, reasons: [reason], blockedStage: 'review', factCheckVerdict };
   } catch (e) {
     console.error(`[review] unnamed-deletion gate errored for ${task && task.id} (non-fatal, continuing): ${e && e.message}`);
     return null;
@@ -141,7 +141,7 @@ function principleReviewGate(ctx) {
     task.reviewProvider = 'principle-review';
     recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
     appendHistoryEvent(task, 'needs-work', reason);
-    return { succeeded: true, verdict: 'needs-work', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+    return { succeeded: true, verdict: 'needs-work', blockedReason: reason, reasons: [reason], blockedStage: 'review', factCheckVerdict };
   } catch (e) {
     console.error(`[review] principle review gate errored for ${task && task.id} (non-fatal, continuing): ${e && e.message}`);
     return null;
@@ -161,7 +161,7 @@ function runPreVoteChecks(base) {
     task.reviewProvider = 'deterministic-truncation-gate';
     recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: truncationGate.blockedReason });
     appendHistoryEvent(task, 'blocked', truncationGate.blockedReason);
-    return { succeeded: true, verdict: 'blocked', blockedReason: truncationGate.blockedReason, blockedStage: 'review', factCheckVerdict };
+    return { succeeded: true, verdict: 'blocked', blockedReason: truncationGate.blockedReason, reasons: [truncationGate.blockedReason], blockedStage: 'review', factCheckVerdict };
   }
   
   const deletionBlock = unnamedDeletionGate(base);

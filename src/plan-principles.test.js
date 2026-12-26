@@ -331,3 +331,48 @@ test('P-2: a section-only answer after a send-back gets the P-2 line on the appe
   assert.match(task.planResponse, /^P-2: JavaScript, because this repo is JavaScript/m);
   assert.deepEqual(task.plan.principles.map((p) => p.id).sort(), ['P-1', 'P-2']);
 });
+
+// Task-named new modules: a plan that names only the test file still gets the P-2 line when the task's Files line names a new module.
+const { ensureP2Line, taskNamedNewModules } = require('./plan-principles.js');
+const p2Repo = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-p2-'));
+fs.writeFileSync(path.join(p2Repo, 'package.json'), '{}');
+fs.mkdirSync(path.join(p2Repo, 'src'));
+after(() => fs.rmSync(p2Repo, { recursive: true, force: true }));
+const P2_IDS = ['P-1', 'P-2'];
+const TEST_ONLY_PLAN = '1. Add a focused test in src/stall-rule-facts.test.js.\n2. Run it.\n\n## Principles\nnot applicable: P-1\n\nCRITERIA:\n- the test passes\n';
+const FILES_TASK = { promptContext: { rawText: 'add the stall rule\nFiles: src/stall-rule-facts.test.js, src/widget-cache.js' } };
+
+test('task-named: a plan that names only a test file gets the P-2 line once for the task\'s new module', () => {
+  const taskFiles = taskNamedNewModules(FILES_TASK, p2Repo);
+  assert.deepEqual(taskFiles, ['src/widget-cache.js']);
+  const out = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles });
+  assert.equal(out.added, true);
+  assert.equal(out.text.match(/^P-2: /gm).length, 1);
+  assert.match(out.text, /^P-2: JavaScript, because this repo is JavaScript \(new module: src\/widget-cache\.js\)$/m);
+});
+
+test('task-named: a module that already exists in the checkout gets no P-2 line', () => {
+  fs.writeFileSync(path.join(p2Repo, 'src', 'existing-cache.js'), 'module.exports = {};\n');
+  const task = { promptContext: { rawText: 'Files: src/existing-cache.js, src/stall-rule-facts.test.js' } };
+  assert.deepEqual(taskNamedNewModules(task, p2Repo), []);
+  const out = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles: taskNamedNewModules(task, p2Repo) });
+  assert.equal(out.added, false);
+  assert.equal(out.text, TEST_ONLY_PLAN);
+});
+
+test('task-named: a plan with its own P-2 answer is unchanged even when the task names a new module', () => {
+  const planWithP2 = '1. Add a focused test in src/stall-rule-facts.test.js.\n\n## Principles\nP-2: JavaScript, because the cache is JavaScript\n\nCRITERIA:\n- the test passes\n';
+  const out = ensureP2Line(planWithP2, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles: taskNamedNewModules(FILES_TASK, p2Repo) });
+  assert.equal(out.added, false);
+  assert.equal(out.text, planWithP2);
+});
+
+test('task-named: a task with no Files line behaves exactly as before', () => {
+  const task = { promptContext: { rawText: 'tweak the cache update' } };
+  assert.deepEqual(taskNamedNewModules(task, p2Repo), []);
+  assert.deepEqual(taskNamedNewModules({}, p2Repo), []);
+  const before = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS });
+  const after2 = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles: taskNamedNewModules(task, p2Repo) });
+  assert.deepEqual(after2, before);
+  assert.equal(after2.added, false);
+});

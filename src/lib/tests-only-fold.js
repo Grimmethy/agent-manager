@@ -112,4 +112,40 @@ function filesWithFolded(sub, folded) {
   return extra.length && sub && Array.isArray(sub.files) ? [...sub.files, ...extra] : (sub && sub.files);
 }
 
-module.exports = { isTestFile, isTestsOnlyProposal, pairedSource, namedSources, planTestsOnlyFolds, foldedText, mergeTestsOnlyFolds, filesWithFolded };
+// The verification-only predicate src/apply-adhoc-diff.js uses as its skip argument. A copy, so this module stays self-contained; the caller moves over in a later step.
+const VERIFICATION_LEAD_RE = /^(run|confirm|verify|check|validate|ensure|audit|test)\b/i;
+const CODE_CHANGE_VERB_RE = /\b(add|modify|change|fix|implement|create|write|remove|refactor|update|replace|wire|extract|rename|delete|insert|adjust|tighten|expand|introduce|migrate|split|merge|patch|restructure|drop|disable|enable)\b/i;
+function isVerificationOnlyPiece(sub) {
+  const title = String((sub && sub.title) || '').trim();
+  if (!title) return false;
+  return VERIFICATION_LEAD_RE.test(title) && !CODE_CHANGE_VERB_RE.test(title);
+}
+
+// Folds the tests-only pieces of a split into the code pieces they test. Never mutates its input: unchanged input comes back as the same array; otherwise returns fresh piece objects.
+// `after` links are remapped past the dropped pieces; a link that pointed at a dropped tests piece follows it to the piece that absorbed it.
+function foldDraftSplit(subs, skip = () => false) {
+  const list = Array.isArray(subs) ? subs : [];
+  const { testsFolds, into } = mergeTestsOnlyFolds(list, new Map(), skip);
+  if (testsFolds.size === 0) return { pieces: subs, dropped: 0 };
+  const newIndex = new Map();
+  let count = 0;
+  list.forEach((_, i) => { if (!testsFolds.has(i)) newIndex.set(i, count++); });
+  const pieces = [];
+  list.forEach((sub, i) => {
+    if (testsFolds.has(i)) return;
+    const piece = { ...sub };
+    const folded = into.get(i) || [];
+    if (folded.length) {
+      piece.rawText = foldedText(sub.rawText, folded);
+      if (Array.isArray(sub.files)) piece.files = filesWithFolded(sub, folded);
+    }
+    if (Number.isInteger(sub.after) && sub.after >= 0 && sub.after < list.length) {
+      const remapped = testsFolds.has(sub.after) ? testsFolds.get(sub.after) : sub.after;
+      if (remapped === i) delete piece.after; else piece.after = newIndex.get(remapped);
+    }
+    pieces.push(piece);
+  });
+  return { pieces, dropped: testsFolds.size };
+}
+
+module.exports = { isTestFile, isTestsOnlyProposal, pairedSource, namedSources, planTestsOnlyFolds, foldedText, mergeTestsOnlyFolds, filesWithFolded, foldDraftSplit, isVerificationOnlyPiece };

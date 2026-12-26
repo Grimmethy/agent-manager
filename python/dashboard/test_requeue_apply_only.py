@@ -103,5 +103,65 @@ class RequeueApplyOnlyTest(unittest.TestCase):
         self.assertTrue(requeued_event.get("at"), "history event must carry a time")
 
 
+    def _requeue_with(self, task_id, verdict, votes):
+        data = {
+            "id": task_id,
+            "domain": "adhoc",
+            "source": "manual",
+            "title": "Apply-stage fixture",
+            "status": "blocked",
+            "blockedStage": "apply",
+            "blockedReason": "apply failed: outside reason",
+            "localVerdict": verdict,
+            "localVotes": votes,
+            "rawDiff": "diff --git a/x b/x\n",
+            "history": [{"stage": "created", "at": "2026-12-01T00:00:00+00:00"}],
+        }
+        blocked_path = self.pipeline_dir / "queue" / "blocked" / f"{task_id}.json"
+        blocked_path.write_text(json.dumps(data), encoding="utf-8")
+        resp = self.client.post(
+            f"/api/task/blocked/{task_id}/requeue",
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        return resp
+
+    def test_real_confident_approve_text_with_two_approve_votes_goes_to_approved(self):
+        task_id = "adhoc-requeue-real-approve-text-1"
+        resp = self._requeue_with(
+            task_id,
+            "Confident majority APPROVE (votes: 2/3 real)\n\nlooks good",
+            [{"verdict": "APPROVE"}, {"verdict": "APPROVE"}],
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        approved_path = self.pipeline_dir / "queue" / "approved" / f"{task_id}.json"
+        self.assertTrue(approved_path.exists(), "record must be moved to approved/")
+        moved = json.loads(approved_path.read_text(encoding="utf-8"))
+        self.assertEqual(moved.get("rawDiff"), "diff --git a/x b/x\n")
+        self.assertTrue(resp.get_json().get("diffCarried"))
+
+    def test_reject_text_goes_to_fresh_draft_not_approved(self):
+        task_id = "adhoc-requeue-reject-text-1"
+        resp = self._requeue_with(
+            task_id,
+            "Confident majority REJECT (votes: 2/3 real)\n\nnope",
+            [{"verdict": "REJECT"}, {"verdict": "REJECT"}],
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertFalse((self.pipeline_dir / "queue" / "approved" / f"{task_id}.json").exists())
+        self.assertNotIn("diffCarried", resp.get_json())
+
+    def test_single_approve_vote_goes_to_fresh_draft_not_approved(self):
+        task_id = "adhoc-requeue-one-vote-1"
+        resp = self._requeue_with(
+            task_id,
+            "Confident majority APPROVE (votes: 1/1 real)\n\nok",
+            [{"verdict": "APPROVE"}, {"verdict": "REJECT"}],
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertFalse((self.pipeline_dir / "queue" / "approved" / f"{task_id}.json").exists())
+        self.assertNotIn("diffCarried", resp.get_json())
+
+
 if __name__ == "__main__":
     unittest.main()
