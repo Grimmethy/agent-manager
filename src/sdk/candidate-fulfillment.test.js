@@ -380,3 +380,43 @@ test('refreshCandidateFetchedFiles respects the cap of three context files in to
     assert.deepEqual(task.promptContext.fetchedFiles.filter((f) => f.context).map((f) => f.path), ['app/a.js', 'app/b.js', 'app/c.js']);
   });
 });
+
+// Boundary tests for the bare-identifier fallback constants (MIN_ANCHOR_SYMBOL_CHARS, MAX_ANCHOR_OCCURRENCES, BARE_IDENTIFIER_STOPWORDS) and LONG_SPAN_MIN_CHARS.
+test('windowFetchedFileContent: a 3-character bare identifier is too short to anchor, a 4-character one anchors (MIN_ANCHOR_SYMBOL_CHARS boundary)', () => {
+  const pad10 = 'x'.repeat(10000);
+  const section3 = 'Problem:\nThe a_b helper drops errors.\n\nSolution:\nFix it.';
+  const content3 = `${pad10}\na_b();\n${pad10}\na_b();\n${pad10}`;
+  assert.equal(windowFetchedFileContent(content3, section3).confidence, 'none');
+  const section4 = 'Problem:\nThe ab_c helper drops errors.\n\nSolution:\nFix it.';
+  const content4 = `${pad10}\nab_c();\n${pad10}\nab_c();\n${pad10}`;
+  assert.equal(windowFetchedFileContent(content4, section4).confidence, 'strong');
+});
+
+test('windowFetchedFileContent: a bare identifier occurring exactly MAX_ANCHOR_OCCURRENCES (5) times anchors strongly, 6 times is demoted to weak (MAX_ANCHOR_OCCURRENCES boundary)', () => {
+  const occurrences = (k) => `${Array.from({ length: k }, () => `${'x'.repeat(3000)}\nsome_rare_fn();\n`).join('')}${'x'.repeat(3000)}`;
+  const section = 'Problem:\nThe some_rare_fn helper drops errors.\n\nSolution:\nFix it.';
+  const five = windowFetchedFileContent(occurrences(5), section, 2000);
+  assert.equal(five.confidence, 'strong');
+  assert.equal(five.anchorCount, 5);
+  const six = windowFetchedFileContent(occurrences(6), section, 2000);
+  assert.equal(six.confidence, 'weak');
+});
+
+test('windowFetchedFileContent: data() is a stopword, so it is not an anchor even when it occurs twice in a call form (BARE_IDENTIFIER_STOPWORDS)', () => {
+  const pad3 = 'x'.repeat(3000);
+  const content = `${pad3}\ndata();\n${pad3}\ndata();\n${pad3}`;
+  const result = windowFetchedFileContent(content, 'Problem:\nThe data() helper is wrong.\n\nSolution:\nFix it.', 2000);
+  assert.equal(result.confidence, 'none');
+});
+
+test('windowFetchedFileContent: a backtick span of exactly 81 chars is a long-span anchor, 80 chars is not (LONG_SPAN_MIN_CHARS boundary)', () => {
+  const pad9 = 'x'.repeat(9000);
+  const longSpan = (n) => `target = ${'z'.repeat(n - 13)}, w;`;
+  const flatCall = (n) => `target = ${'z'.repeat(n - 13)},\n    w;\n`;
+  const at81 = windowFetchedFileContent(`${pad9}\n${flatCall(81)}${pad9}`, `Problem:\nThe file calls \`${longSpan(81)}\` unconditionally.`, 2000);
+  assert.equal(at81.confidence, 'strong');
+  assert.match(at81.text, /target = z/);
+  const at80 = windowFetchedFileContent(`${pad9}\n${flatCall(80)}${pad9}`, `Problem:\nThe file calls \`${longSpan(80)}\` unconditionally.`, 2000);
+  assert.equal(at80.confidence, 'none');
+  assert.doesNotMatch(at80.text, /target = z/);
+});
