@@ -707,3 +707,43 @@ test('a rollback marker that cannot be written (best effort) never stops the res
     assert.strictEqual(f.calls.run.length, 2);
   });
 });
+
+// Lane-free rule for a held lane (laneDraftBusy): a missing drafting folder is empty, so the lane is free and its unit restarts.
+// A folder that holds a task keeps the lane busy: it is not restarted and the drain waits.
+function heldLaneDrain(dir, runs) {
+  return drainStep({
+    pipelineDir: dir,
+    env: {},
+    now: NOW,
+    laneIds: () => [],
+    lanes: () => [{ laneId: 'worker-alpha', status: 'idle' }],
+    pauses: { readPause: () => null, setPause: () => null, clearPause: () => true },
+    notify: () => ({ sent: true }),
+    run: (cmd, args) => {
+      runs.push([cmd, ...args]);
+      return '';
+    },
+  });
+}
+
+test('a held lane with no drafting folder is free and its unit is restarted', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false, pipeline: false, lanesLeft: ['worker-alpha'] });
+    const runs = [];
+    assert.strictEqual(heldLaneDrain(dir, runs), 'ready');
+    assert.deepStrictEqual(runs, [['systemctl', '--user', 'restart', 'am-node-worker-alpha.service']]);
+    assert.strictEqual(readRecordFile(dir).restartAttempted, true);
+  });
+});
+
+test('a held lane whose drafting folder holds a task waits and is not restarted', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false, pipeline: false, lanesLeft: ['worker-alpha'] });
+    fs.mkdirSync(path.join(dir, 'queue', 'drafting', 'worker-alpha'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'queue', 'drafting', 'worker-alpha', 'task.md'), 'draft');
+    const runs = [];
+    assert.strictEqual(heldLaneDrain(dir, runs), 'waiting');
+    assert.deepStrictEqual(runs, []);
+    assert.deepStrictEqual(readRecordFile(dir).lanesLeft, ['worker-alpha']);
+  });
+});
