@@ -2078,3 +2078,18 @@ test('gate: a record without commands is still refused; a missing task is still 
   assert.ok(gateFlagged(GATE_DRAFT, { draftAttempts: [{ tiers: [{}] }] }).some((d) => d.includes('COMPILE_OK')));
   assert.ok(gateFlagged(GATE_DRAFT, undefined).some((d) => d.includes('COMPILE_OK')));
 });
+
+test('gate: a two-line command that echoes one word and greps MADE_UP leaves MADE_UP refused (newline is not read as an echo argument)', () => {
+  const { summariseToolCalls } = require('./draft-attempt-record.js');
+  const log = [{ tool: 'run_bash', args: { command: 'echo start\ngrep -rn MADE_UP src' }, result: {} }];
+  const task = gateTask(summariseToolCalls(log).calls);
+  const draft = 'The grep shows MADE_UP is present in src.';
+  assert.ok(gateFlagged(draft, task).some((d) => d.includes('MADE_UP')));
+});
+
+test('gate: a two-line command that echoes COMPILE_OK excuses COMPILE_OK', () => {
+  const { summariseToolCalls } = require('./draft-attempt-record.js');
+  const log = [{ tool: 'run_bash', args: { command: 'echo start\necho COMPILE_OK' }, result: {} }];
+  const task = gateTask(summariseToolCalls(log).calls);
+  assert.ok(!gateFlagged(GATE_DRAFT, task).some((d) => d.includes('COMPILE_OK')));
+});
