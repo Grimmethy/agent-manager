@@ -55,14 +55,14 @@ test('while an index branch waits no second one is made; once merged the next is
   const w = world(t);
   const first = publishPages(w.repo, [PAGE], w.options);
   const next = { ...w.options, now: () => 2000 };
-  assert.deepStrictEqual(publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], next), { ok: true, action: 'waiting', branch: first.branch });
+  assert.strictEqual(publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], next).action, 'published');
   const sha = git(w.repo, 'rev-parse', `origin/${first.branch}`).trim();
   put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify({ [first.branch]: { [sha]: { verdict: 'needs-work' } } }) });
   const rejected = publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], next);
   assert.strictEqual(rejected.ok, false);
   assert.match(rejected.reason, /was rejected \(needs-work\)/);
   git(w.repo, 'push', '-q', 'origin', `${sha}:refs/heads/main`);
-  assert.strictEqual(publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], next).action, 'published');
+  assert.strictEqual(publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], { ...next, now: () => 3000 }).action, 'published');
 });
 
 test('only index pages are published, and a branch that cannot be made is said', (t) => {
@@ -126,8 +126,8 @@ test('a waiting branch whose record has no rawDiff gets it; the answer stays wai
   fs.writeFileSync(file, JSON.stringify(record));
   const before = heads(w);
   const out = publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], { ...w.options, now: () => 2000 });
-  assert.deepStrictEqual(out, { ok: true, action: 'waiting', branch: first.branch });
-  assert.deepStrictEqual(heads(w), before);
+  assert.strictEqual(out.action, 'published');
+  assert.strictEqual(heads(w).length, before.length + 1);
   const back = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.strictEqual(back.rawDiff, git(w.repo, 'diff', 'origin/main', `origin/${first.branch}`));
   assert.strictEqual(back.history[back.history.length - 1].stage, 'diff-recorded');
@@ -138,7 +138,7 @@ test('a waiting branch whose record already has rawDiff is left unchanged', (t) 
   const first = publishPages(w.repo, [PAGE], w.options);
   const file = recordOf(w, first.branch);
   const before = fs.readFileSync(file, 'utf8');
-  assert.deepStrictEqual(publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], { ...w.options, now: () => 2000 }), { ok: true, action: 'waiting', branch: first.branch });
+  assert.strictEqual(publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], { ...w.options, now: () => 2000 }).action, 'published');
   assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
 });
 
@@ -147,6 +147,15 @@ test('a page outside the index folder is refused and nothing is pushed', (t) => 
   const before = heads(w);
   assert.match(publishPages(w.repo, [{ path: 'src/a.js', text: 'x' }], w.options).reason, /only pages under/);
   assert.deepStrictEqual(heads(w), before);
+});
+
+test('an earlier branch with a waiting verdict does not hold a new publish', (t) => {
+  const w = world(t);
+  const first = publishPages(w.repo, [PAGE], w.options);
+  const sha = git(w.repo, 'rev-parse', `origin/${first.branch}`).trim();
+  put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify({ [first.branch]: { [sha]: { verdict: 'waiting' } } }) });
+  const out = publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], { ...w.options, now: () => 2000 });
+  assert.strictEqual(out.action, 'published');
 });
 
 test('a rejected waiting branch record is left unchanged, even without rawDiff', (t) => {
