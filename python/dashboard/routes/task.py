@@ -1382,6 +1382,21 @@ def replace_files_line(raw_text, answer):
     return text[:earlier.start()] + f"Files: {new}" + text[earlier.end():], {"old": old, "new": new}
 
 
+DELIVERABLE_MOVED_STAGE = "deliverable-moved"
+_MOVED_DELIVERABLE_RE = re.compile(r"queue\s+(?P<what>.+?)\s+separately\s+in\s+(?P<repo>[\w.\-/]+)", re.IGNORECASE)
+
+
+def find_moved_deliverables(answer, registry):
+    """List of {"what", "repo", "resolved"} for each 'queue <what> separately in <repo>' phrase in the answer.
+    resolved is True only when the repo matches a registered project (_registered_project_entry); unknown repos are kept with resolved False."""
+    moved = []
+    for line in (answer or "").splitlines():
+        for m in _MOVED_DELIVERABLE_RE.finditer(line):
+            repo = m.group("repo")
+            moved.append({"what": m.group("what").strip(), "repo": repo, "resolved": _registered_project_entry(repo, registry) is not None})
+    return moved
+
+
 @task_bp.route("/api/task/needs-clarification/<task_id>/answer", methods=["POST"])
 def api_task_answer_clarification(task_id):
     """Multiple-choice / free-text answer for a 'design-decision' held task -- Grimmethy,
