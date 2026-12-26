@@ -4,7 +4,9 @@
 // selection that wires claude-client.js into local-draft.js/review-task.js. See
 // AGENT_MANAGER_CLAUDE_SOURCES in that module's own header for the env var contract.
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('./model-profile-registry.js').clearModelProfileRegistry());
 const assert = require('node:assert/strict');
 
 function freshModelProvider() {

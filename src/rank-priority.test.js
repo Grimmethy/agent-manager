@@ -3,7 +3,9 @@
 // The rank-priority leaf (roadmap P4): the logic moved out of workflow-priority.js unchanged; the wrapper still loads the registry first, the leaf does not,
 // and task-sources.js no longer requires next-claimable-task.js.
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('./model-profile-registry.js').clearModelProfileRegistry());
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const leaf = require('./rank-priority.js');

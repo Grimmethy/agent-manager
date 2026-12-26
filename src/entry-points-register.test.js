@@ -9,7 +9,9 @@ require('./test-tmp-cleanup');   // removes the temp folders this file makes (sr
 // source=arch_review" (draft) or had its advisoryProse verdict wrongly auto-rejected
 // (review). This pins that each loop entry point calls ensureRegistered() at module load.
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('./model-profile-registry.js').clearModelProfileRegistry());
 const assert = require('node:assert/strict');
 const os = require('os');
 const path = require('path');

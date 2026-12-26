@@ -7,7 +7,9 @@ require('./test-tmp-cleanup');   // removes the temp folders this file makes (sr
 // quietly removing one. This test fails HERE, in this repo's CI, instead of silently at the
 // plugin's load time. If the surface must change, update it AND docs/PLUGIN_API.md together.
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('./model-profile-registry.js').clearModelProfileRegistry());
 const assert = require('node:assert/strict');
 
 // module path -> { functions: [...], other: [name -> typeof] }. `other` covers the two

@@ -4,7 +4,9 @@ require('../test-tmp-cleanup');   // removes the temp folders this file makes (s
 // task-selection.js no longer requires task-sources.js (roadmap P3): the adhoc and derived generators are registered with setPreemptLoaders. This test
 // loads ONLY task-selection.js, so the generators are fakes and the registration contract is what is under test.
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('../model-profile-registry.js').clearModelProfileRegistry());
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');

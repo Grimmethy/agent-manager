@@ -11,7 +11,9 @@ require('./test-tmp-cleanup');   // removes the temp folders this file makes (sr
 // state (see the "not due yet" integration test at the bottom for that end-to-end
 // wiring, matching task-sources.test.js's own convention for this function).
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('./model-profile-registry.js').clearModelProfileRegistry());
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');

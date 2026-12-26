@@ -6,7 +6,9 @@ require('../test-tmp-cleanup');   // removes the temp folders this file makes (s
 // and generation read the doc from whichever branch was checked out, so two unmerged branches both used
 // AC-2/AC-3 and a task was built from a candidate that only existed on an unmerged branch.
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('../model-profile-registry.js').clearModelProfileRegistry());
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');

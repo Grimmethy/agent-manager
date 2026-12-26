@@ -6,9 +6,12 @@
 //
 // Run: node --test src/model-profile-registry.test.js  (or `npm test`)
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { registerModelProfile, getModelProfile, clearModelProfileRegistry } = require('./model-profile-registry.js');
+
+// Isolation hygiene: every test in this file starts and ends with an empty registry.
+afterEach(() => clearModelProfileRegistry());
 
 test('registerModelProfile stores a profile retrievable by name', () => {
   clearModelProfileRegistry();
@@ -49,4 +52,12 @@ test('registerModelProfile stores arbitrary override fields unchanged (numPredic
   assert.equal(profile.numPredict, 2000);
   assert.equal(profile.temperature, 0.1);
   assert.equal(profile.timeoutMs, 90000);
+});
+
+test('guard: a profile registered in one test does not survive into the next', () => {
+  registerModelProfile('guard-name', { backend: 'local', model: 'x' });
+});
+
+test('guard: the same name can be registered again in a later test without throwing', () => {
+  assert.doesNotThrow(() => registerModelProfile('guard-name', { backend: 'local', model: 'y' }));
 });

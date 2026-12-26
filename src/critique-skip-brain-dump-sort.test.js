@@ -7,7 +7,9 @@ require('./test-tmp-cleanup');   // removes the temp folders this file makes (sr
 // directly, BEFORE local-draft.js is required, so the internal reference in that
 // module resolves to the spy. No real model is reached.
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('./model-profile-registry.js').clearModelProfileRegistry());
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');

@@ -14,7 +14,9 @@ require('./model-stats-client.js').recordCall = () => 'stub-call-id';
 // deadlock (see local-worker.sh's own comment on why bash no longer locks around this
 // call at all -- if it did, a real double-lock would deadlock the child node process).
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('./model-profile-registry.js').clearModelProfileRegistry());
 process.env.AGENT_MANAGER_PRINCIPLES = 'false'; // a principles skill installed on this machine must not gate the stub plans
 const assert = require('node:assert/strict');
 const fs = require('fs');

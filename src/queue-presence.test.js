@@ -4,7 +4,9 @@ require('./test-tmp-cleanup');   // removes the temp folders this file makes (sr
 // Queue presence (roadmap P2): the cluster moved out of task-sources.js, behaviour unchanged. Each state a task id can sit in is covered, plus the two
 // re-export paths and the absence of a require edge from the leaf back to task-sources.js.
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
+
+afterEach(() => require('./model-profile-registry.js').clearModelProfileRegistry());
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
