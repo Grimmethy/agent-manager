@@ -52,3 +52,28 @@ test('the verdict is never needs-work', () => {
     assert.notStrictEqual(partialCheckStatus(c), 'needs-work');
   }
 });
+
+test('an omitted failures field is treated as an empty list', () => {
+  assert.strictEqual(
+    partialCheckStatus({ ranSteps: [], requiredSteps: [] }),
+    'pass'
+  );
+  assert.strictEqual(
+    partialCheckStatus({ ranSteps: ['unit'], requiredSteps: ['unit'] }),
+    partialCheckStatus({ ranSteps: ['unit'], requiredSteps: ['unit'], failures: [] })
+  );
+});
+
+test('a non-array failures value still throws a TypeError', () => {
+  assert.throws(
+    () => partialCheckStatus({ ranSteps: [], requiredSteps: [], failures: 'x' }),
+    (err) => err instanceof TypeError && /failures must be an array/.test(err.message)
+  );
+});
+
+test('an omitted ranSteps still throws a TypeError', () => {
+  assert.throws(
+    () => partialCheckStatus({ requiredSteps: [], failures: [] }),
+    TypeError
+  );
+});
