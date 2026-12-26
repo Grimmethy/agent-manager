@@ -86,3 +86,43 @@ test('env unset: picker reads the pipeline instances slot', () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Runs the two real assignment lines from review-runner.sh (slot resolver and picker call)
+// under bash, against a temp pipeline. A mutated `||` becomes `&&`, which clears a good
+// slot path or a good picker output, so the assertions below catch it.
+test('review-runner.sh slot + picker lines keep their output when both commands succeed', () => {
+  const runner = fs.readFileSync(path.join(SRC, '..', 'scripts', 'review-runner.sh'), 'utf8').split('\n');
+  const slotLine = runner.find((l) => l.trim().startsWith('critical_state_file="$(node'));
+  const pickLine = runner.find((l) => l.trim().startsWith('picker_out="$(node'));
+  assert.ok(slotLine, 'slot-resolver line not found in review-runner.sh');
+  assert.ok(pickLine, 'picker line not found in review-runner.sh');
+
+  const { root, pipe, review } = makePipeline();
+  try {
+    const instances = path.join(pipe, 'instances');
+    fs.mkdirSync(instances, { recursive: true });
+    const slotFile = path.join(instances, 'critical-state.json');
+    fs.writeFileSync(slotFile, JSON.stringify({ ...criticalItem('zzz-critical'), items: [criticalItem('zzz-critical')] }));
+
+    const script = [
+      slotLine.trim(),
+      pickLine.trim(),
+      'printf "SLOT=%s\\n" "$critical_state_file"',
+      'printf "%s" "$picker_out"',
+    ].join('\n');
+    const out = execFileSync('bash', ['-c', script], {
+      env: { ...baseEnv(), PACKAGE_SRC_DIR: SRC, PIPELINE_DIR: pipe, LOG_FILE: path.join(root, 'runner.log'), review_dir: review },
+      encoding: 'utf8',
+    });
+
+    const [slotOut, ...rest] = out.split('\n');
+    assert.equal(slotOut, `SLOT=${slotFile}`);
+    const body = rest.join('\n').trim();
+    assert.ok(body.length > 0, 'picker output must be kept after a successful run');
+    const first = body.split('\n')[0].split('\t');
+    assert.equal(first[1], 'zzz-critical.json');
+    assert.equal(first[3], 'critical');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
