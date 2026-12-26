@@ -12,6 +12,7 @@ const os = require('os');
 const path = require('path');
 const { isSilentNoop, newestReviewVerdict } = require('./silent-noop.js');
 const { hubHasUnmergedEarlierSibling } = require('./hub-priority.js');
+const { dependencyReleased } = require('./dependency-release.js');
 
 const EMPTY = { terminalDisposition: 'noop', branch: null, mergedAt: null, rawDiff: '' };
 // Real deep_dive and no-changes-needed noops carry this apply row too (queue/done survey 2026-12-06: 335 deep_dive noops).
@@ -90,4 +91,37 @@ test('noop-done-report lists silent noops and the open tasks waiting on them, an
   assert.deepEqual(rows.map((r) => r.id), ['a']);
   assert.deepEqual(rows[0].waitingDependents, [{ id: 'c', state: 'pending' }]);
   assert.deepEqual(fs.readdirSync(path.join(dir, 'queue', 'done')).sort(), before);
+});
+
+// A silent noop stamped by the built-elsewhere route names the commit that built it, so it is resolved.
+const STAMPED = { ...EMPTY, domain: 'adhoc', adhocResolution: 'needs-human-decision', builtElsewhere: { commit: 'abc123', by: 'dashboard', at: '2026-12-26T00:00:00Z', reason: 'built on main' } };
+
+function releasePipeline(depRecord) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'silent-noop-release-'));
+  fs.mkdirSync(path.join(dir, 'queue', 'done'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'queue', 'done', 'dep.json'), JSON.stringify({ id: 'dep', ...depRecord }));
+  return dir;
+}
+
+test('stamped silent noop: builtElsewhere.commit makes it not silent', () => {
+  assert.equal(isSilentNoop(STAMPED), false);
+});
+
+test('stamped silent noop: its dependent is released by the dependency-release check', () => {
+  const dir = releasePipeline(STAMPED);
+  assert.equal(dependencyReleased(dir, 'dep', { repoRoot: null }), true);
+});
+
+test('unstamped silent noop still blocks its dependent', () => {
+  const dir = releasePipeline({ ...STAMPED, builtElsewhere: undefined });
+  assert.equal(isSilentNoop({ ...STAMPED, builtElsewhere: undefined }), true);
+  assert.equal(dependencyReleased(dir, 'dep', { repoRoot: null }), false);
+});
+
+test('malformed builtElsewhere.commit fails closed: still silent and still blocks', () => {
+  for (const commit of ['', '   ', 42, null]) {
+    const rec = { ...STAMPED, builtElsewhere: { commit } };
+    assert.equal(isSilentNoop(rec), true, `commit=${JSON.stringify(commit)}`);
+    assert.equal(dependencyReleased(releasePipeline(rec), 'dep', { repoRoot: null }), false, `commit=${JSON.stringify(commit)}`);
+  }
 });
