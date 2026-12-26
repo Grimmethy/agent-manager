@@ -61,14 +61,14 @@ const CANNED_NO_LICENSE = {
 
 // ---- tests ----
 
-test('canned JSON maps to contract rows with stars=0 and license', async () => {
+test('canned JSON maps to contract rows with stars=null and license', async () => {
   const fetch = stubFetch(makeResponse(CANNED_OK));
   const rows = await search('framework', { fetch });
   assert.equal(rows.length, 2);
   assert.equal(rows[0].name, 'express');
   assert.equal(rows[0].url, 'https://www.npmjs.com/package/express');
   assert.equal(rows[0].license, 'MIT');
-  assert.equal(rows[0].stars, 0);
+  assert.equal(rows[0].stars, null);
   assert.equal(rows[1].name, 'fastify');
   assert.equal(rows[1].license, 'MIT');
 });
@@ -111,7 +111,7 @@ test('parseNpmSearchOutput handles missing package fields gracefully', () => {
   assert.equal(rows[0].name, null);
   assert.equal(rows[0].url, null);
   assert.equal(rows[0].license, null);
-  assert.equal(rows[0].stars, 0);
+  assert.equal(rows[0].stars, null);
 });
 
 test('isRetryable recognises 429', () => {
