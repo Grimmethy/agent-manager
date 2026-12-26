@@ -124,6 +124,7 @@ async function sweep({ pipelineDir, repoRoot, secondBrainDir, dryRun = false, no
   const nowIso = new Date(now).toISOString();
   const topics = privateTopics || loadPrivateTopics(process.env.AGENT_MANAGER_PRIVATE_TOPICS);
   const written = [];
+  const consumed = [];
 
   for (const { record, filePath } of items) {
     try {
@@ -143,6 +144,7 @@ async function sweep({ pipelineDir, repoRoot, secondBrainDir, dryRun = false, no
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         appendMarkdownLineAtomic(dest, line);
         written.push(dest);
+        consumed.push(filePath);
       }
       summary.appended += 1;
     } catch (e) {
@@ -151,7 +153,8 @@ async function sweep({ pipelineDir, repoRoot, secondBrainDir, dryRun = false, no
     }
   }
 
-  for (const { filePath } of items) {
+  // Only entries whose note write succeeded are removed; failed ones stay in the inbox for the next run.
+  for (const filePath of consumed) {
     if (!dryRun) { try { fs.unlinkSync(filePath); } catch { /* already gone -- fine */ } }
   }
 

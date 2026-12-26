@@ -2,67 +2,77 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { estimateApiCostUsd, normalizeModelName, defaultClaudeModel } = require('./anthropic-pricing.js');
+const { estimateApiCostUsd, estimateApiCostDetail } = require('./anthropic-pricing.js');
 
-test('estimateApiCostUsd computes real input+output cost at Sonnet rates ($2/$10 per million)', () => {
-  const cost = estimateApiCostUsd({ promptTokens: 1_000_000, completionTokens: 1_000_000, model: 'sonnet' });
-  assert.ok(Math.abs(cost - 12) < 1e-9); // $2 input + $10 output
+function near(actual, expected) {
+  assert.ok(Math.abs(actual - expected) < 1e-9, `expected ${expected}, got ${actual}`);
+}
+
+function withDefaultModel(value, fn) {
+  const saved = process.env.CLAUDE_MODEL;
+  if (value === undefined) delete process.env.CLAUDE_MODEL;
+  else process.env.CLAUDE_MODEL = value;
+  try {
+    return fn();
+  } finally {
+    if (saved === undefined) delete process.env.CLAUDE_MODEL;
+    else process.env.CLAUDE_MODEL = saved;
+  }
+}
+
+test('Haiku 5.5 prompt of 90,000 tokens is priced at 0.10 per million input', () => {
+  near(estimateApiCostUsd({ promptTokens: 90000, model: 'claude-haiku-5-5' }), 0.009);
+  near(estimateApiCostUsd({ promptTokens: 90000, completionTokens: 1_000_000, model: 'claude-haiku-5-5' }), 0.509);
 });
 
-test('estimateApiCostUsd computes Opus rates ($5/$25 per million)', () => {
-  const cost = estimateApiCostUsd({ promptTokens: 1_000_000, completionTokens: 1_000_000, model: 'opus' });
-  assert.ok(Math.abs(cost - 30) < 1e-9);
+test('Haiku 5.5 prompt of exactly 100,000 tokens stays on the small-prompt rate', () => {
+  near(estimateApiCostUsd({ promptTokens: 100000, model: 'claude-haiku-5-5' }), 0.01);
 });
 
-test('estimateApiCostUsd computes Haiku rates ($1/$5 per million)', () => {
-  const cost = estimateApiCostUsd({ promptTokens: 1_000_000, completionTokens: 1_000_000, model: 'haiku' });
-  assert.ok(Math.abs(cost - 6) < 1e-9);
+test('Haiku 5.5 prompt of 110,000 tokens is priced at 0.50 per million input, output at 2.50', () => {
+  near(estimateApiCostUsd({ promptTokens: 110000, model: 'claude-haiku-5-5' }), 0.055);
+  near(estimateApiCostUsd({ promptTokens: 110000, completionTokens: 1_000_000, model: 'claude-haiku-5-5' }), 2.555);
 });
 
-test('estimateApiCostUsd scales proportionally for a realistic small call', () => {
-  const cost = estimateApiCostUsd({ promptTokens: 4000, completionTokens: 800, model: 'sonnet' });
-  const expected = (4000 / 1_000_000) * 2 + (800 / 1_000_000) * 10;
-  assert.ok(Math.abs(cost - expected) < 1e-12);
+test('Sonnet stays at 2 input and 10 output per million', () => {
+  near(estimateApiCostUsd({ promptTokens: 1_000_000, model: 'claude-sonnet-4-5' }), 2);
+  near(estimateApiCostUsd({ promptTokens: 1_000_000, completionTokens: 1_000_000, model: 'claude-sonnet-4-5' }), 12);
 });
 
-test('estimateApiCostUsd returns 0 (not null/NaN) for zero or missing token counts', () => {
-  assert.equal(estimateApiCostUsd({ model: 'sonnet' }), 0);
-  assert.equal(estimateApiCostUsd({ promptTokens: 0, completionTokens: 0, model: 'sonnet' }), 0);
+test('Opus is priced at 4 input and 20 output per million', () => {
+  near(estimateApiCostUsd({ promptTokens: 1_000_000, model: 'claude-opus-5' }), 4);
+  near(estimateApiCostUsd({ promptTokens: 0, completionTokens: 1_000_000, model: 'claude-opus-5' }), 20);
 });
 
-test('normalizeModelName strips a claude: prefix and matches the bare tier name', () => {
-  assert.equal(normalizeModelName('claude:sonnet'), 'sonnet');
-  assert.equal(normalizeModelName('claude-opus-4-5'), 'opus');
-  assert.equal(normalizeModelName('HAIKU'), 'haiku');
+test('cache reads are priced at 0.1x the input rate', () => {
+  near(estimateApiCostUsd({ cacheReadTokens: 1_000_000, model: 'claude-sonnet-4-5' }), 0.2);
+  near(estimateApiCostUsd({ cacheReadTokens: 50_000, model: 'claude-haiku-5-5' }), 0.0005);
+  near(estimateApiCostUsd({ cacheReadTokens: 1_000_000, model: 'claude-haiku-5-5' }), 0.05);
 });
 
-test('normalizeModelName falls back to the default Claude model for an unrecognized name -- not a silent $0', () => {
-  const prev = process.env.CLAUDE_MODEL;
-  delete process.env.CLAUDE_MODEL;
-  assert.equal(normalizeModelName('qwen3.8:27b-q4_K_M'), 'sonnet');
-  if (prev !== undefined) process.env.CLAUDE_MODEL = prev;
+test('cache writes are priced at 1.25x the input rate', () => {
+  near(estimateApiCostUsd({ cacheWriteTokens: 1_000_000, model: 'claude-sonnet-4-5' }), 2.5);
 });
 
-test('defaultClaudeModel reflects CLAUDE_MODEL, defaulting to sonnet', () => {
-  const prev = process.env.CLAUDE_MODEL;
-  delete process.env.CLAUDE_MODEL;
-  assert.equal(defaultClaudeModel(), 'sonnet');
-  process.env.CLAUDE_MODEL = 'opus';
-  assert.equal(defaultClaudeModel(), 'opus');
-  if (prev === undefined) delete process.env.CLAUDE_MODEL;
-  else process.env.CLAUDE_MODEL = prev;
+test('zero or missing tokens return 0', () => {
+  assert.equal(estimateApiCostUsd({}), 0);
+  assert.equal(estimateApiCostUsd({ promptTokens: 0, completionTokens: 0, model: 'claude-opus-5' }), 0);
 });
 
-test('estimateApiCostUsd for a local model call (an Ollama result shape, e.g. qwen) prices against the default Claude tier, not $0', () => {
-  const prev = process.env.CLAUDE_MODEL;
-  delete process.env.CLAUDE_MODEL;
-  // Simulates a real Ollama result: model is a local tag, but promptTokens/completionTokens
-  // are real (Ollama's own prompt_eval_count/eval_count) -- this is the exact "what would
-  // this local call have cost on the API" case the feature exists for.
-  const cost = estimateApiCostUsd({ promptTokens: 5000, completionTokens: 1200, model: 'qwen3.8:27b-q4_K_M' });
-  assert.ok(cost > 0);
-  const expected = (5000 / 1_000_000) * 2 + (1200 / 1_000_000) * 10; // falls back to sonnet rate
-  assert.ok(Math.abs(cost - expected) < 1e-12);
-  if (prev === undefined) delete process.env.CLAUDE_MODEL;
-  else process.env.CLAUDE_MODEL = prev;
+test('unknown model name uses the default model price and is marked guessed', () => {
+  withDefaultModel(undefined, () => {
+    const detail = estimateApiCostDetail({ promptTokens: 1_000_000, model: 'gpt-something' });
+    near(detail.usd, 2);
+    assert.equal(detail.guessed, true);
+  });
+  withDefaultModel('opus', () => {
+    const detail = estimateApiCostDetail({ promptTokens: 1_000_000, model: 'gpt-something' });
+    near(detail.usd, 4);
+    assert.equal(detail.guessed, true);
+  });
+});
+
+test('a recognized model name is not marked guessed', () => {
+  const detail = estimateApiCostDetail({ promptTokens: 1_000_000, model: 'claude-haiku-5-5' });
+  assert.equal(detail.guessed, false);
 });

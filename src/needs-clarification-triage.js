@@ -190,6 +190,7 @@ const { fileGhostDebt } = require('./ghost-debt.js');
 const { surfaceDecomposeDesignQuestion } = require('./decompose-question-surface.js');
 const { detectTruncatedImplementResponse, TRUNCATION_GATE_VERSION } = require('./validate-implement-truncation.js');
 const { isDesignDecisionReason } = require('./nc-reasons');
+const { escalateParkedPremium } = require('./needs-clarification-escalation.js');
 
 // Read env inside the sweep, not at module load -- keeps tests able to toggle it and
 // matches auto-confirm-review.js's discipline.
@@ -499,6 +500,9 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
 
   const now = new Date().toISOString();
   let votesUsed = 0;
+  // Captured once per pass: escalateParkedPremium only escalates records whose triage
+  // decision was stamped BEFORE this pass started (a same-pass stamp is never re-asked).
+  const passStartedAt = new Date();
 
   for (const name of names) {
     const file = path.join(ncDir, name);
@@ -508,6 +512,19 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
     } catch {
       summary.errors += 1;
       continue;
+    }
+
+    // --- Parked-premium owner escalation (step 2 of 3) ------------------------------
+    // escalateParkedPremium (needs-clarification-escalation.js) sets ncOwnerAskedAt before
+    // askOwner runs and tests it there too, so a record already escalated is never asked
+    // again. The guard below is the same test at this call site. Runs before every skip
+    // below, so a parked premium is never missed by a later bucket's continue.
+    if (!task.ncOwnerAskedAt) {
+      escalateParkedPremium([task], {
+        passStartedAt,
+        writeRecord: (rec) => writeInPlace(file, rec, summary),
+        flagValue: process.env.NEEDS_CLARIFICATION_ESCALATION,
+      });
     }
 
     // --- Bucket K: decompose-review-blind signature -> repair in place, send to review --

@@ -9,6 +9,7 @@
 // logDeveloperCase is called, reads happen only in the CLI.
 //
 // CLI: node src/developer-case-log.js [days] [--json]
+//      node src/developer-case-log.js --line <pipelineDir>...   one line over all these projects (the Workers tab, GET /api/developer-cases)
 
 const fs = require('fs');
 const path = require('path');
@@ -21,6 +22,8 @@ const FIELDS = ['at', 'type', 'taskId', 'featureId', 'level', 'causeClass', 'act
 const LEVELS = ['feature-developer', 'general-developer', 'design-gap'];
 const UNKNOWN = 'unknown';
 const SOLVED_OUTCOME = 'solved';
+const OPEN_OUTCOME = 'open';
+const LINKED_OUTCOME = 'linked';
 const DAY_MS = 86400000;
 
 function isDeveloperCaseLogEnabled() {
@@ -92,26 +95,36 @@ function bump(map, key, solved) {
   if (solved) row.solved += 1;
 }
 
-// Counts every entry, solved or not: total, solved, and per level and per cause. A level that is not one of LEVELS,
+// Counts every entry that says how a case ended or was tried (not 'open' or 'linked' rows): total, solved, open, and per level and per cause. 'open' is the number of distinct taskIds with an open row and no counted row. A level that is not one of LEVELS,
 // or a missing causeClass, lands in the 'unknown' bucket -- nothing is filtered out by value.
 function countSolves(entries) {
-  const counts = { total: 0, solved: 0, byLevel: {}, byCause: {} };
-  for (const e of Array.isArray(entries) ? entries : []) {
+  const counts = { total: 0, solved: 0, open: 0, byLevel: {}, byCause: {} };
+  const openTasks = new Set();
+  const countedTasks = new Set();
+  for (const [i, e] of (Array.isArray(entries) ? entries : []).entries()) {
+    if (e.outcome === OPEN_OUTCOME || e.outcome === LINKED_OUTCOME) {
+      if (e.outcome === OPEN_OUTCOME) openTasks.add(e.taskId != null ? String(e.taskId) : `row:${i}`);
+      continue;
+    }
+    if (e.taskId != null) countedTasks.add(String(e.taskId));
     const solved = e.outcome === SOLVED_OUTCOME;
     counts.total += 1;
     if (solved) counts.solved += 1;
     bump(counts.byLevel, LEVELS.includes(e.level) ? e.level : UNKNOWN, solved);
     bump(counts.byCause, e.causeClass, solved);
   }
+  for (const key of openTasks) if (!countedTasks.has(key)) counts.open += 1;
   return counts;
 }
 
-// One line for the Pipeline strip: solved/total overall, then each level (always shown) and unknown (when present).
+// One line for the Workers tab: solved/total overall, then each level (always shown) and unknown (when present).
 function formatSolveRateLine(counts) {
   const c = counts || {};
   const total = c.total || 0;
   const solved = c.solved || 0;
-  if (!total) return 'Developer cases: none logged';
+  const open = c.open || 0;
+  const openText = open ? `, ${open} open` : '';
+  if (!total) return open ? `Developer cases: none tried yet, ${open} open` : 'Developer cases: none logged';
   const byLevel = c.byLevel || {};
   const parts = [`Developer cases ${solved}/${total} solved`];
   for (const level of LEVELS) {
@@ -120,7 +133,12 @@ function formatSolveRateLine(counts) {
   }
   const unk = byLevel[UNKNOWN];
   if (unk && unk.total) parts.push(`${UNKNOWN} ${unk.solved}/${unk.total}`);
-  return parts.join(' · ');
+  return parts.join(' · ') + openText;
+}
+
+// The same line over several projects: a case is logged in the pipeline folder of its task's project.
+function solveRateLineFor(pipelineDirs) {
+  return formatSolveRateLine(countSolves([...new Set(pipelineDirs)].flatMap((d) => readDeveloperCaseLog(d).entries)));
 }
 
 function printRows(title, rows) {
@@ -133,10 +151,12 @@ function printRows(title, rows) {
 
 module.exports = {
   DEVELOPER_CASES_ENV, AUDIT_FILENAME, FIELDS, LEVELS, isDeveloperCaseLogEnabled, developerCaseAuditPath,
-  logDeveloperCase, readDeveloperCaseLog, countSolves, formatSolveRateLine,
+  logDeveloperCase, readDeveloperCaseLog, countSolves, formatSolveRateLine, solveRateLineFor,
 };
 
-if (require.main === module) {
+if (require.main === module && process.argv[2] === '--line') {
+  console.log(solveRateLineFor(process.argv.slice(3)));
+} else if (require.main === module) {
   const dayArg = process.argv.slice(2).find((a) => /^\d+$/.test(a));
   const days = dayArg ? Number(dayArg) : null;
   const { entries, malformed } = readDeveloperCaseLog(defaultPipelineDir(), { days });
