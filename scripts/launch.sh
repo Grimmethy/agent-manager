@@ -214,7 +214,9 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
   if [[ -n "${LOCAL_MODEL:-}" ]]; then
     printf '[launch] pre-warming local model %s (keeps it loaded first, before any task can evict it) -- this can take ~100s...\n' "$LOCAL_MODEL"
     warm_started_at=$(date +%s)
-    if curl -s -m 180 "${OLLAMA_URL:-http://localhost:11434}/api/generate" \
+    if ! command -v node >/dev/null 2>&1; then
+      printf '[launch] pre-warm skipped: node not on PATH; local model not pre-warmed\n'
+    elif curl -s -m 180 "${OLLAMA_URL:-http://localhost:11434}/api/generate" \
       -d "$(node -e 'const { PINNED_NUM_CTX } = require(process.argv[2]); console.log(JSON.stringify({model: process.argv[1], prompt: "hi", stream: false, keep_alive: -1, options: { num_ctx: PINNED_NUM_CTX }}))' "$LOCAL_MODEL" "${SCRIPT_DIR}/../src/gpu-capacity.js")" \
       -o /dev/null -w '%{http_code}' > /tmp/agent-manager-prewarm-http-code 2>/dev/null; then
       warm_code="$(cat /tmp/agent-manager-prewarm-http-code 2>/dev/null)"
