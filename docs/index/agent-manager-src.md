@@ -1330,7 +1330,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/pipeline-health-audit-sweep.js` -- Runs the pipeline health audit directly from the queue watchdog tick, so it executes regardless of task backlog priority.
 - `src/pipeline-health-audit-sweep.test.js` -- Unit and wiring tests for the pipeline health audit sweep, which checks injected or default next/write behavior, core-scope skipping, and error handling.
 - `src/pipeline-health-audit.js`
-- `src/pipeline-health-audit.test.js` -- It contains Node.js unit tests for pipeline health checks including due scheduling, completion counting, daemon validation, and anomaly detection.
+- `src/pipeline-health-audit.test.js`
 - `src/pipeline-history.js` -- Writes and reads a unified NDJSON pipeline history log that replaces four separate audit-logging helpers, with best-effort writes and filtered reads.
 - `src/pipeline-history.test.js` -- Unit tests for pipeline-history.js, checking that the unified pipeline history log writes, reads, and filters events by type, taskId, and timestamp correctly.
 - `src/pipeline-self-audit-inconclusive.test.js` -- Tests that verify the audit text builder labels all-inconclusive gate clusters neutrally, omitting the "OWN code" conclusion, while keeping it for mixed and genuine clusters.
