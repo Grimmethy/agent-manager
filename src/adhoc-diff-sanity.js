@@ -442,12 +442,12 @@ function criteriaDocTargets(rawText, planText) {
 // Rule 7 of extractDeclaredTargets: "create|write|generate [the|a ... file] [at] <path>" or "deliverable is ... <path>" in a sentence that is not itself a restriction.
 function createTargets(text) {
   const out = [];
-  const PATH = '`?([\w./@-]+\.\w+)`?(?!\\()';
+  const PATH = "`?([\\w./@-]+\\.\\w+)`?(?!\\()";
   for (const frag of String(text || '').split(/(?<=[.!?;])\s+|\n+/)) {
     if (RESTRICTION_SENTENCE_RE.test(frag) || IMPERATIVE_PROHIBITION_RE.test(frag)) continue;
-    const a = new RegExp(`^[\s\\d.)*>#-]*(?:create|write|generate|author)\s+(?:the\s+|a\s+|an\s+|new\s+|single\s+|plain-text\s+|deliverable\s+|as\s+)*(?:file\s+)?(?:at\s+|named\s+)?${PATH}`, 'i').exec(frag);
+    const a = new RegExp(String.raw`^[\s\d.)*>#-]*(?:create|write|generate|author)\s+(?:the\s+|a\s+|an\s+|new\s+|single\s+|plain-text\s+|deliverable\s+|as\s+)*(?:file\s+)?(?:at\s+|named\s+)?${PATH}`, 'i').exec(frag);
     if (a) out.push(a[1]);
-    const b = new RegExp(`\bdeliverable\s+is\s+(?:exactly\s+)?(?:the\s+|one\s+)?(?:\w+\s+){0,3}?(?:file\s+)?${PATH}`, 'i').exec(frag);
+    const b = new RegExp(String.raw`\bdeliverable\s+is\s+(?:exactly\s+)?(?:the\s+|one\s+)?(?:\w+\s+){0,3}?(?:file\s+)?${PATH}`, 'i').exec(frag);
     if (b) out.push(b[1]);
   }
   return out;
