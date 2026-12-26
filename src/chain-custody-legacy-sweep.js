@@ -161,14 +161,26 @@ module.exports = { runLegacySweep, watchRules };
 
 // CLI: node src/chain-custody-legacy-sweep.js <pipelineDir>
 // Dry run: no hand-off is wired in this step, so every case is reported as not handed off and nothing moves.
+// Each run also writes `ceo-status.json` in the pipeline dir so the CEO dashboard can render one column
+// per stuck category (plus one for unclassified) with before/after counts and the unclassified id list.
 if (require.main === module) {
   const dir = process.argv[2];
   if (!dir) {
     process.stderr.write('usage: node src/chain-custody-legacy-sweep.js <pipelineDir>\n');
     process.exitCode = 2;
   } else {
+    const { formatStatus, writeStatus } = require('./ceo-status-surface.js');
+    const statusPath = path.join(dir, 'ceo-status.json');
     runLegacySweep(dir, { handOff: async () => false }).then(
-      (out) => { process.stdout.write(`${JSON.stringify(out)}\n`); },
+      async (out) => {
+        try {
+          const status = formatStatus(out);
+          await writeStatus(status, statusPath);
+        } catch (err) {
+          process.stderr.write(`ceo-status write failed: ${err && err.message ? err.message : err}\n`);
+        }
+        process.stdout.write(`${JSON.stringify(out)}\n`);
+      },
       (err) => { process.stderr.write(`${err && err.message ? err.message : err}\n`); process.exitCode = 1; }
     );
   }
