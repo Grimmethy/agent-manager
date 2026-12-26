@@ -364,4 +364,4 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
   return 'restarted';
 }
 
-module.exports = { drainStep, finishDrain, readLanes, readLaneStatuses, draftingHasTask, workerUnits, DRAIN_PAUSE_TTL_MIN, DEFAULT_MAX_MIN };
+module.exports = { drainStep, finishDrain, readLanes, readLaneStatuses, draftingHasTask, workerUnits, restartUnits, DRAIN_PAUSE_TTL_MIN, DEFAULT_MAX_MIN };
