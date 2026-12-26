@@ -83,3 +83,54 @@ test('the claim path gives a freed lane the same task pickAssignment picks', () 
   });
   assert.strictEqual(pickNextPendingTask(pendingDir, 'worker-a'), `${expected.taskId}.json`);
 });
+
+test('skips a task with one merged and one unmerged dependency (every, not some)', () => {
+  const root = mkPipeline();
+  doneRecord(root, 'MERGED-DEP');
+  const pick = pickAssignment({
+    pipelineDir: root,
+    freeLane: 'worker-a',
+    rankedPending: [{ taskId: 'A', dependsOn: ['MERGED-DEP', 'UNMERGED-DEP'] }, { taskId: 'B', dependsOn: ['MERGED-DEP'] }],
+  });
+  assert.deepStrictEqual(pick, { taskId: 'B', lane: 'worker-a' });
+});
+
+test('skips a ranked item with no taskId and returns the next valid task', () => {
+  const root = mkPipeline();
+  const pick = pickAssignment({
+    pipelineDir: root,
+    freeLane: 'worker-a',
+    rankedPending: [{ dependsOn: [] }, null, { taskId: 'B', dependsOn: [] }],
+  });
+  assert.deepStrictEqual(pick, { taskId: 'B', lane: 'worker-a' });
+});
+
+test('a non-array dependsOn is treated as no dependencies and the task is eligible', () => {
+  const root = mkPipeline();
+  const pick = pickAssignment({
+    pipelineDir: root,
+    freeLane: 'worker-a',
+    rankedPending: [{ taskId: 'A', dependsOn: 'UNMERGED-DEP' }],
+  });
+  assert.deepStrictEqual(pick, { taskId: 'A', lane: 'worker-a' });
+});
+
+test('the returned lane is the freeLane passed in, not a fixed value', () => {
+  const root = mkPipeline();
+  const pick = pickAssignment({
+    pipelineDir: root,
+    freeLane: 'worker-b',
+    rankedPending: [{ taskId: 'A', dependsOn: [] }],
+  });
+  assert.strictEqual(pick.lane, 'worker-b');
+});
+
+test('when every pending task has an unmerged dependency it returns null, not the first item', () => {
+  const root = mkPipeline();
+  const pick = pickAssignment({
+    pipelineDir: root,
+    freeLane: 'worker-a',
+    rankedPending: [{ taskId: 'A', dependsOn: ['UNMERGED-1'] }, { taskId: 'B', dependsOn: ['UNMERGED-2'] }],
+  });
+  assert.strictEqual(pick, null);
+});
