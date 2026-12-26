@@ -297,7 +297,7 @@ function isRejectedSplit(data, state) {
 // Mirrors api_task_requeue, task.py:188-367 (state ∈ blocked/done/archived -> pending),
 // the most complex of the four -- repeated-blocker guard, superseded-branch abandonment,
 // and the exact fresh-record field allowlist, all ported.
-async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false, feedback } = {}) {
+async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false, feedback, keepPriority = false } = {}) {
   if (typeof taskId !== 'string' || !taskId.trim()) {
     return { ok: false, error: 'taskId is required' };
   }
@@ -399,11 +399,14 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   // Coordination fields -- never part of the drafting/review/apply history this reset
   // clears, always carried over verbatim when present (see task.py's own docstring on
   // two real incidents this allowlist protects against).
-  for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose']) {
+  for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose', 'featureSlug']) {
     if (key in data) fresh[key] = data[key];
   }
-  for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt', 'featureSlug']) {
-    if (key in data) fresh[key] = data[key];
+  // Priority fields are dropped by default; a caller that means to keep them (the readmit sweep) passes keepPriority: true.
+  if (keepPriority) {
+    for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt']) {
+      if (key in data) fresh[key] = data[key];
+    }
   }
 
   // A rejected split (decompose verdict that review refused) is redone with the reviewers' reasons rather than built whole (lib/draft-context.js reads redoSplit).
