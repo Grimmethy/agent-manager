@@ -24,12 +24,16 @@ test('two nodes resolve independently with their own settings', (t) => {
         dispatch: 'http://dispatch-a:3000',
         pipelineDirs: ['/pipeline/a'],
         tokenFile: '/tokens/node-a.token',
+        heartbeatTimeoutSec: 90,
+        heartbeatIntervalSec: 5,
       },
       'node-b': {
         stampedOnly: false,
         dispatch: 'http://dispatch-b:3000',
         pipelineDirs: ['/pipeline/b', '/pipeline/b-secondary'],
         tokenFile: '/tokens/node-b.token',
+        heartbeatTimeoutSec: 90,
+        heartbeatIntervalSec: 5,
       },
     },
   });
@@ -71,7 +75,7 @@ test('unknown node id throws with the id in the message', (t) => {
   );
 });
 
-test('exposes the contract fields and leaves absent heartbeat keys undefined', (t) => {
+test('exposes the contract fields including the heartbeat keys', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-config-'));
   const configPath = writeNodesConfig(root, {
     nodes: {
@@ -94,6 +98,8 @@ test('exposes the contract fields and leaves absent heartbeat keys undefined', (
         nodeHost: 'node-d.local',
         nodeTokenPath: '/tokens/node-d.node-token',
         lanes: ['review'],
+        heartbeatTimeoutSec: 120,
+        heartbeatIntervalSec: 10,
       },
     },
   });
@@ -113,11 +119,34 @@ test('exposes the contract fields and leaves absent heartbeat keys undefined', (
 
   const d = getNodeSettings('node-d', env);
   assert.equal(d.nodeHost, 'node-d.local');
-  for (const key of ['heartbeatTimeoutSec', 'heartbeatIntervalSec']) {
-    assert.ok(Object.prototype.hasOwnProperty.call(d, key), `${key} should be present as a key`);
-    assert.equal(d[key], undefined);
-  }
+  assert.equal(d.heartbeatTimeoutSec, 120);
+  assert.equal(d.heartbeatIntervalSec, 10);
 });
+
+function nodeWithoutKey(omitKey) {
+  const entry = {
+    stampedOnly: false,
+    dispatch: 'http://dispatch-h:3000',
+    pipelineDirs: ['/pipeline/h'],
+    tokenFile: '/tokens/node-h.token',
+    heartbeatTimeoutSec: 90,
+    heartbeatIntervalSec: 5,
+  };
+  delete entry[omitKey];
+  return entry;
+}
+
+for (const key of ['heartbeatTimeoutSec', 'heartbeatIntervalSec']) {
+  test(`entry missing ${key} throws naming the field and the node id`, (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-config-'));
+    const configPath = writeNodesConfig(root, { nodes: { 'node-h': nodeWithoutKey(key) } });
+    const env = { ...process.env, AGENT_MANAGER_NODES_CONFIG: configPath };
+    assert.throws(
+      () => getNodeSettings('node-h', env),
+      (err) => err instanceof Error && err.message.includes(`"${key}"`) && err.message.includes('node-h'),
+    );
+  });
+}
 
 test('missing config path throws with the path in the message', (t) => {
   const never = '/tmp/agent-manager-does-not-exist-' + Date.now() + '/nodes-config.json';
