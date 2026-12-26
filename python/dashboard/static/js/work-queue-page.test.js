@@ -66,6 +66,7 @@ test('the shared .wq-bar rule keeps its column-gap and row-gap on the 4px grid',
   const gap = barRule[0].match(/(?:^|[;{])gap:(\d+)px/);
   assert.ok(gap, 'the .wq-bar rule sets gap in px');
   assert.equal(Number(gap[1]) % 4, 0, `.wq-bar gap ${gap[1]}px is not a multiple of 4px`);
+  assert.equal(Number(gap[1]), 8, `.wq-bar gap is ${gap[1]}px; the shared rule is 8px`);
 });
 test.afterEach(() => { delete globalThis.ListView; });
 

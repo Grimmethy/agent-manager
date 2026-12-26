@@ -63,3 +63,10 @@ test('a thrown call returns escalate with the step and reason and no further cal
   assert.match(r.reason, /socket hang up/);
   assert.deepStrictEqual(Object.keys(r.found), ['cause']);
 });
+
+test('FF-11: the escalate answer has the raw reply of the failed step, and none when no reply came', async () => {
+  const { runSteps: go, PROMPT_LIMIT_TOKENS: limit } = require('./stall-steps.js');
+  assert.strictEqual((await go({}, {}, async () => ({ response: 'words only' }))).reply, 'words only');
+  assert.ok(!('reply' in await go({}, {}, async () => { throw new Error('down'); })));
+  assert.ok(!('reply' in await go('x'.repeat(limit * 5), {}, async () => 'never asked')));
+});

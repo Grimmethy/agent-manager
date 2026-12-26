@@ -88,6 +88,14 @@ function summariseUnpinned(u) {
   };
 }
 
+// The output tail of a failed run: from the first failure line ('not ok' or 'FAIL:') of the raw test output, so the reason names what failed; with no such line, the last 1200 characters.
+function rawOutputTail(raw) {
+  const m = /^not ok|FAIL:/m.exec(raw);
+  if (!m) return raw.slice(-1200);
+  const lineStart = raw.lastIndexOf('\n', m.index) + 1;
+  return raw.slice(lineStart, lineStart + 1200);
+}
+
 // The block reason doubles as the redraft feedback (reject-retry-check hands blockedReason back to the drafter), so it names what failed.
 function executedVerificationBlockReason(ev, options = {}) {
   const mode = options.mode || 'block';
@@ -114,8 +122,8 @@ function executedVerificationBlockReason(ev, options = {}) {
   if (ev.blockedTests && Array.isArray(ev.blockedTests) && ev.blockedTests.length) {
     bits.push(`test pinning failed: the covering tests pass on the base without the diff (${ev.blockedTests.length} test(s) unverified)`);
   }
-  // Only the last 1200 characters of the test output reach the block reason (it is copied into the next draft's prompt).
-  const tail = (ev.tests && ev.tests.passed === false && ev.tests.raw ? String(ev.tests.raw).slice(-1200) : null)
+  // Only a 1200-character tail of the test output reaches the block reason (it is copied into the next draft's prompt).
+  const tail = (ev.tests && ev.tests.passed === false && ev.tests.raw ? rawOutputTail(String(ev.tests.raw)) : null)
     || ((ev.commands || []).find((c) => c.outcome === 'contradicted') || {}).detail
     || (ev.blockedTests && ev.blockedTests[0] ? String(ev.blockedTests[0]).slice(-700) : '');
   return `Deterministic gate: executed verification failed -- the diff was applied in a scratch worktree and ${bits.join('; ') || (ev.reasons || []).join('; ')}.${tail ? ` Output tail: ${tail}` : ''} No local-model review call spent on a draft whose own tests or claimed checks demonstrably fail.`;

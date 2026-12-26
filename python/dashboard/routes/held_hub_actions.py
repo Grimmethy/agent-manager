@@ -1,8 +1,10 @@
 """Held-hub action routes: retire a held piece, merge built pieces, discard a hub."""
+import os
 from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, jsonify, request
 
+import branch_projects
 from app_branch_helpers import hub_child_is_held
 from branch_discard import discard_branch
 from hub_record import load_hub_record, write_hub_record
@@ -131,6 +133,22 @@ def merge_built():
     return jsonify({"ok": True, "merged": merged_count})
 
 
+def _registered_project_roots():
+    """Real repo roots of the registered projects, or None when the registry cannot be read."""
+    try:
+        return [os.path.realpath(p["repoRoot"]) for p in branch_projects.registered_projects(None)]
+    except Exception:
+        return None
+
+
+def _is_registered_repo(repo):
+    """True only when repo resolves to exactly one registered project root (no sibling, parent or subfolder path)."""
+    roots = _registered_project_roots()
+    if not roots:
+        return False
+    return os.path.realpath(repo) in roots
+
+
 @bp.post("/api/held-hub/discard")
 def discard():
     b, bad = _body(["repo", "hubId", "confirm"])
@@ -139,6 +157,10 @@ def discard():
 
     if b["confirm"] != "yes":
         return _err("confirm must be 'yes'", 400)
+
+    # The repo comes from the request body. Only a registered project root may be written to.
+    if not _is_registered_repo(b["repo"]):
+        return _err("repo is not a registered project root", 403)
 
     hub = _load_hub(current_app, b["hubId"])
     if hub is None:

@@ -308,8 +308,24 @@ class StoreAndStaleness(unittest.TestCase):
 
     def test_store_is_pruned_to_recent_shas(self):
         for i in range(bv._KEEP_SHAS + 3):
-            bv.record_verdict(self.q, "agent/x", f"sha{i}", "needs-work", [], "manual")
+            bv.record_verdict(self.q, "agent/x", f"sha{i}", "discard", [], "deterministic")
         self.assertEqual(len(bv.load_verdicts(self.q)["agent/x"]), bv._KEEP_SHAS)
+
+    def test_human_hold_on_oldest_head_survives_pruning(self):
+        bv.record_verdict(self.q, "agent/h", "old", "hold", ["waiting on hub"], "chat")
+        for i in range(bv._KEEP_SHAS + 3):
+            bv.record_verdict(self.q, "agent/h", f"sha{i}", "discard", [], "deterministic")
+        store = bv.load_verdicts(self.q)["agent/h"]
+        self.assertEqual(store["old"]["verdict"], "hold")
+        self.assertEqual(store["old"]["source"], "chat")
+        self.assertEqual(sum(1 for r in store.values() if r["source"] == "deterministic"), bv._KEEP_SHAS)
+
+    def test_deterministic_records_still_pruned_past_cap(self):
+        for i in range(bv._KEEP_SHAS + 3):
+            bv.record_verdict(self.q, "agent/d", f"sha{i}", "discard", [], "deterministic")
+        store = bv.load_verdicts(self.q)["agent/d"]
+        self.assertEqual(len(store), bv._KEEP_SHAS)
+        self.assertNotIn("sha0", store)
 
     def test_corrupt_store_reads_as_empty(self):
         (self.q / bv.STORE_NAME).write_text("{not json")

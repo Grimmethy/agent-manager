@@ -16,7 +16,7 @@ class FakeEventSource {
 
 function load(over = {}) {
   const calls = [];
-  const status = { textContent: '' };
+  const status = { textContent: '', attributes: {}, setAttribute(n, v) { this.attributes[n] = String(v); }, getAttribute(n) { return Object.prototype.hasOwnProperty.call(this.attributes, n) ? this.attributes[n] : null; } };
   const timers = [];
   const ctx = {
     console,

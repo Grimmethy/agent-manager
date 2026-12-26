@@ -440,3 +440,45 @@ test('a dispatched tick that stops for host RAM pressure keeps its entry first: 
     assert.equal(lane.log().match(/claiming (first|second|home)-task\.json/)[1], 'first', lane.log());
   } finally { stop(lane.child); }
 });
+
+// A pinned or critical task goes before an ordinary review (urgent_before_review_tick). The fake reviewer always finds one more review, as on a full review queue.
+function reviewingLane(sb, reason) {
+  const ran = path.join(sb.root, 'reviews-ran');
+  const runner = path.join(sb.root, 'fake-review.sh');
+  fs.writeFileSync(runner, `#!/bin/bash\necho ran >> '${ran}'\nexit 10\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(sb.A, 'queue', 'review', 'rev-item.json'), JSON.stringify({ id: 'rev-item', domain: 'default', source: 'trouble_log', title: 'r', promptContext: {} }));
+  task(sb.B, 'far-task');
+  fs.writeFileSync(sb.queueFile, JSON.stringify([{ ...entry('far-task', sb.repoB), reason }]));
+  const reviews = () => { try { return fs.readFileSync(ran, 'utf8').trim().split('\n').length; } catch { return 0; } };
+  const lane = startLane(sb, { ...NO_IDLE_WAIT, AGENT_MANAGER_LANE_DOES_REVIEW: 'true', AGENT_MANAGER_LANE_REVIEW_RUNNER: runner, AGENT_MANAGER_CRITICAL_STATE_DIR: path.join(sb.root, 'state') });
+  return { lane, reviews };
+}
+
+test('a critical task is claimed before an ordinary review, and the review follows', async () => {
+  const sb = sandbox();
+  const { lane, reviews } = reviewingLane(sb, 'score 1; critical slot');
+  try {
+    assert.ok(await waitFor(() => /claiming far-task\.json/.test(lane.log()) || reviews() >= 3), lane.log());
+    assert.match(lane.log(), /claiming far-task\.json/, 'claimed while reviews were waiting');
+    assert.ok(await waitFor(() => reviews() > 0), 'the ordinary review is done in a later tick');
+  } finally { stop(lane.child); }
+});
+
+test('an ordinary queue entry still waits behind reviews', async () => {
+  const sb = sandbox();
+  const { lane, reviews } = reviewingLane(sb, 'test');
+  try {
+    assert.ok(await waitFor(() => reviews() >= 2), lane.log());
+    assert.doesNotMatch(lane.log(), /claiming far-task\.json/);
+  } finally { stop(lane.child); }
+});
+
+test('a critical draft waiting for review goes before a critical task', async () => {
+  const sb = sandbox();
+  setCritical(sb, 'rev-item', sb.repoA);
+  const { lane, reviews } = reviewingLane(sb, 'score 1; critical slot');
+  try {
+    assert.ok(await waitFor(() => reviews() >= 2), lane.log());
+    assert.doesNotMatch(lane.log(), /claiming far-task\.json/);
+  } finally { stop(lane.child); }
+});

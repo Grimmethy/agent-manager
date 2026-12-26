@@ -239,3 +239,23 @@ test('a lane answer is sent under the name that gave it, never as the owner', as
   });
   assert.strictEqual(body.by, 'ceo (local)');
 });
+
+test('readChat: the turns in time order, without empty, pending, failed and marker ones', async () => {
+  const asked = [];
+  const transcript = [{ role: 'user', text: ' a ' }, { role: 'assistant', text: 'b' }, { role: 'assistant', text: '' }, { role: 'assistant', text: 'c', pending: true },
+    { role: 'assistant', text: 'd', error: 'x' }, { role: 'assistant', text: 'e', marker: true }, { role: 'system', text: 'f' }, null];
+  const r = await notify.readChat('a/b', { env: { AGENT_MANAGER_CHAT_PLUGIN_URL: 'http://chat.test/' }, fetch: async (url) => { asked.push(url); return { ok: true, status: 200, json: async () => ({ transcript }) }; } });
+  assert.deepStrictEqual(r, { ok: true, turns: [{ role: 'user', text: 'a' }, { role: 'assistant', text: 'b' }] });
+  assert.deepStrictEqual(asked, ['http://chat.test/api/chat/a%2Fb']);
+});
+
+test('readChat: every way it can fail is a reason, never a throw', async () => {
+  const box = sandbox();
+  const read = (fetch, env = { AGENT_MANAGER_CHAT_PLUGIN_URL: 'http://chat.test' }) => notify.readChat('c', { pipelineDir: box.dir, env, fetch });
+  assert.match((await read(async () => ({ ok: false, status: 404 }))).reason, /closed or unknown/);
+  assert.match((await read(async () => ({ ok: false, status: 500 }))).reason, /answered 500/);
+  assert.match((await read(async () => { throw new Error('refused'); })).reason, /did not answer: refused/);
+  assert.match((await read(async () => ({ ok: true, status: 200, json: async () => { throw new Error('bad json'); } }))).reason, /bad json/);
+  assert.match((await read(async () => ({ ok: true, status: 200, json: async () => ({}) }))).reason, /without a transcript/);
+  assert.match((await read(async () => { throw new Error('must not be called'); }, {})).reason, /no chat plugin address/);
+});

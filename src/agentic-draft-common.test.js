@@ -357,6 +357,18 @@ test('resolveAgenticDraft(no-changes-needed + empty change + no Already covered 
   });
 });
 
+test('resolveAgenticDraft(implemented + empty change): sent back at once with the reason, never on to review', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'timplempty', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.' } };
+    const out = resolveAgenticDraft(task, { result: { response: 'RESOLUTION: implemented\n\nI changed src/app.js.' }, worktreeDir: wt });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /produced no diff/);
+    assert.equal(task.retryableDraftBlock, true, 'the task gets another pass by itself');
+    assert.match(task.adhocDiffSubstanceFeedback, /no file in the worktree differed/);
+    assert.notEqual(task.adhocResolution, 'implemented');
+  });
+});
+
 test('resolveAgenticDraft(implemented): a docs-only diff for a code task -> retryable block with pointed feedback', () => {
   withRealRepo((wt) => {
     fs.mkdirSync(path.join(wt, 'docs', 'adr'), { recursive: true });
@@ -2331,4 +2343,21 @@ test('resolveAgenticDraft: a non-compliant final turn with text and a partial di
     assert.equal(resolveAgenticDraft(capped, { result: res, worktreeDir: wt }).needsClarification, undefined);
     assert.equal(capped.turnBudgetExhaustedBefore, true);
   });
+});
+
+test('resolveDraftBase: a task on its own branch starts from that branch although local master is ahead of it; a master task still uses the synced local master', () => {
+  const { resolveDraftBase } = require('./agentic-draft-common.js');
+  const { execFileSync } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-base-'));
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  try {
+    git('init', '-q', '-b', 'master');
+    git('commit', '-q', '--allow-empty', '-m', 'one');
+    git('update-ref', 'refs/remotes/origin/master', 'HEAD');
+    git('update-ref', 'refs/remotes/origin/agent/x', 'HEAD');
+    assert.strictEqual(resolveDraftBase('master', dir), 'origin/master');
+    git('commit', '-q', '--allow-empty', '-m', 'two');
+    assert.strictEqual(resolveDraftBase('master', dir), 'master');
+    assert.strictEqual(resolveDraftBase('agent/x', dir), 'origin/agent/x');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

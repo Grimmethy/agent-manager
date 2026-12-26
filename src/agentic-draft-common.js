@@ -574,7 +574,10 @@ function configuredAdhocAnchorPaths() {
 // resolveDraftBase(mainBranch, repoRoot): returns the ref to use as the draft base. Prefers the synced local `master` (moved by the heartbeat code sync) so the
 // worktree starts from the same base the primary merges into; falls back to `origin/master` when the sync state is missing or the synced sha is not an ancestor of local master.
 // The fallback keeps the old behavior for nodes that have not yet run a sync or whose sync recorded a bad ref.
+// Only for a draft whose base IS master. A repair or a stacked child passes its own branch: local master is "ahead" of every branch cut before the last merge, so
+// comparing the two started those drafts on master, without the branch's work (2026-12-24 to 12-26: repairs answered 'the checkout is not at the branch tip').
 function resolveDraftBase(mainBranch, repoRoot) {
+  if (mainBranch !== 'master') return `origin/${mainBranch}`;
   let localMaster;
   try {
     localMaster = runGit(['rev-parse', 'master'], repoRoot).trim();
@@ -1555,6 +1558,19 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
         capturedDiff: trimmedDiff,
       };
     }
+  } else if (resolution === 'implemented') {
+    // "implemented" with nothing changed in the worktree: review refuses it for certain (review-task.js emptyAdhocDraftReason), but only after the whole wait there.
+    // Send it back now, with the reason, so the next pass writes the change (2026-12-26: two critical drafts sat in review with a summary and no diff).
+    const reason = 'the closing text says implemented, but the worktree holds no change';
+    task.retryableDraftBlock = true;
+    task.adhocDiffSubstanceFeedback = 'Your last pass said RESOLUTION: implemented, but no file in the worktree differed from the base branch, so there was nothing to review. '
+      + 'Make the change in the worktree itself (not in a copy elsewhere), do not commit or stash it, and check that `git status --short` lists your files before you finish.';
+    return {
+      succeeded: true,
+      blocked: true,
+      blockedReason: `Agentic implement pass produced no diff -- ${reason}`,
+      ...meta,
+    };
   } else if (resolution === 'no-changes-needed') {
     // Sibling of the check above: an empty diff sailed past adhocDiffSubstanceProblem
     // entirely (it early-returns on an empty diff) with zero verification, landing only on

@@ -332,7 +332,7 @@ async function sweepBranchDefects({
   return summary;
 }
 
-module.exports = { sweepBranchDefects, slimCandidate, defectVerdict, storeDefectVerdict, countReadmits, checkOnlyVerdict, checksChangedAtMs, SETTLE_MS, MAX_READMITS, STATE_FILE, READMIT_STAGE };
+module.exports = { taskIdOfBranch, sweepBranchDefects, slimCandidate, defectVerdict, storeDefectVerdict, countReadmits, checkOnlyVerdict, checksChangedAtMs, SETTLE_MS, MAX_READMITS, STATE_FILE, READMIT_STAGE };
 
 if (require.main === module) {
   const { getConfig } = require('./config.js');

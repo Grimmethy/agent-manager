@@ -39,7 +39,7 @@ test('an older commit correction superseded by a newer ordinary one allows a spl
 });
 
 test('rawText with a line asking to build it whole, and no correction, forbids the split', () => {
-  assert.ok(noSplitReason({ promptContext: { rawText: 'Fix the parser.\nBUILD IT WHOLE, do not split' } }));
+  assert.equal(noSplitReason({ promptContext: { rawText: 'Fix the parser.\nBUILD IT WHOLE, do not split' } }), 'the request text asks to build the task whole');
 });
 
 test('rawText with no directive does not forbid the split', () => {
@@ -51,7 +51,7 @@ test('build the whole mid-sentence in a bug description does not forbid the spli
 });
 
 test('an apply-commit directive at the start of a rawText line forbids the split', () => {
-  assert.ok(noSplitReason({ promptContext: { rawText: 'Context here\napply commit 1ab3baf95de8 and run the tests.' } }));
+  assert.equal(noSplitReason({ promptContext: { rawText: 'Context here\napply commit 1ab3baf95de8 and run the tests.' } }), 'the request text names a commit to apply');
 });
 
 test('missing, non-string or blank rawText returns null', () => {

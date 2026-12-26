@@ -305,13 +305,16 @@ async function sweep(opts = {}) {
   const lastLine = Number.isInteger(prev.lastLine) ? prev.lastLine : 0;
 
   const all = readTranscript(transcriptPath);
-  const fresh = all.filter((l) => l.line > lastLine);
+  const fromLine = lastLine + 1;
+  // A journaled in-flight record for the same start line wins: a retry reuses its note and end line so it targets the same chunk.
+  const inflight = prev.inflight && typeof prev.inflight === 'object' ? prev.inflight : null;
+  const reuse = Boolean(inflight && inflight.from === fromLine && Number.isInteger(inflight.to) && typeof inflight.note === 'string' && inflight.note);
+  const toLine = reuse ? inflight.to : all.length;
+  const fresh = all.filter((l) => l.line > lastLine && l.line <= toLine);
   const ex = extract(fresh);
   const topic = extract(all).slugs[0] || 'session';
-  const note = prev.note || noteName(opts.now ?? Date.now(), topic);
+  const note = reuse ? inflight.note : prev.note || noteName(opts.now ?? Date.now(), topic);
   const notePath = path.join(secondBrainDir, MACHINE_SUBDIR, `${note}.md`);
-  const fromLine = lastLine + 1;
-  const toLine = all.length;
   const duration = computeDuration(fresh);
 
   if (dryRun) {
@@ -366,13 +369,21 @@ async function sweep(opts = {}) {
   const tags = [...new Set([...prevTags, ...found])].sort();
   const addedTags = tags.filter((t) => !prevTags.includes(t));
   const tagsBlock = addedTags.length ? `\n${renderTagsLine(addedTags)}\n` : '';
-  const fullContent = tagsBlock + summaryBlock + chunk + tasksBlock + reposBlock + designBlock;
+  // FF-4 wiki links: one [[slug]] per feature slug, so discussed-in-sweep.js can find this note.
+  const linkSlugs = [...new Set(ex.slugs)].filter((s) => typeof s === 'string' && s.length > 0);
+  const linksBlock = linkSlugs.length ? `\n## Linked Features\n\n${linkSlugs.map((s) => `- [[${s}]]`).join('\n')}\n` : '';
+  const fullContent = tagsBlock + summaryBlock + chunk + tasksBlock + reposBlock + designBlock + linksBlock;
 
   fs.mkdirSync(path.dirname(notePath), { recursive: true });
   // Idempotent retry: an earlier run may have appended this exact line range and then failed on a later write, leaving the cursor behind. Skip the append when the chunk header is already in the note.
   const chunkHeader = `## Transcript lines ${fromLine}-${toLine}\n`;
   const noteHasChunk = fs.existsSync(notePath) && fs.readFileSync(notePath, 'utf8').includes(chunkHeader);
-  if (!noteHasChunk) appendMarkdownLineAtomic(notePath, fullContent);
+  if (!noteHasChunk) {
+    // Journal the intent before the append. lastLine is not advanced here, so a crash or a failed later write leaves this record for the next run to reuse, and the header guard above stops a second append.
+    cursors[key] = { ...prev, inflight: { note, from: fromLine, to: toLine } };
+    saveCursors(cursorFile, cursors);
+    appendMarkdownLineAtomic(notePath, fullContent);
+  }
 
   const pendingFile = path.join(pipelineDir, 'transcript-index-pending', `${key}.json`);
   const prevPending = readJsonOr(pendingFile, {});

@@ -516,15 +516,16 @@ function currentWorkerHeartbeatPids(instancesDir) {
   try {
     names = fs.readdirSync(instancesDir).filter((f) => f.endsWith('.json') && !f.startsWith('.'));
   } catch (e) {
-    return pids; // instances/ unreadable -- best-effort, same as deadProcessCheck() above.
+    return null; // instances/ unreadable -- liveness is unknown, so the caller must flag nothing (fail safe).
   }
   for (const name of names) {
     try {
       const hb = JSON.parse(fs.readFileSync(path.join(instancesDir, name), 'utf8'));
       if (hb.instanceId && hb.instanceId.startsWith('worker-') && hb.pid) pids.add(hb.pid);
     } catch (e) {
-      // Unreadable/mid-write heartbeat file -- skip it this pass, same per-item tolerance
-      // deadProcessCheck() already gives this exact class of file.
+      // Unparsable/unreadable heartbeat -- its pid is unknown, so a live worker's child could
+      // look like an orphan. Liveness is unknown: the caller must flag nothing (fail safe).
+      return null;
     }
   }
   return pids;
@@ -631,9 +632,16 @@ function findOrphanedModelCallProcesses({ listProcesses = listProcessesWithPpid,
   try {
     processes = listProcesses();
   } catch (e) {
-    return []; // `ps` unavailable/failed -- best-effort, same as every other check here.
+    console.error(`[dead-process-check] ps failed; skipping orphan sweep this pass -- ${e.message}`);
+    return []; // `ps` unavailable/failed -- never guess a kill on uncertainty.
   }
   const liveWorkerPids = currentWorkerHeartbeatPids(instancesDir);
+  if (liveWorkerPids === null) {
+    // Heartbeat state could not be fully read. Absence of evidence is not evidence of death:
+    // never report a process as an orphan on uncertainty. Worst case is a missed orphan, retried next sweep.
+    console.error('[dead-process-check] heartbeat state unreadable; skipping orphan sweep this pass');
+    return [];
+  }
   const pidToPpid = new Map(processes.map((p) => [p.pid, p.ppid]));
   const orphans = [];
   for (const p of processes) {

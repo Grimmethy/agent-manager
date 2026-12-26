@@ -937,10 +937,19 @@ def reviewer_instance_ids() -> list[str]:
 
 def _expected_instance_ids() -> list[str]:
     """Every daemon scripts/launch.sh starts: one worker lane per GPU (worker_lane_ids()), the
-    review daemons (reviewer_instance_ids()), and the queue-watchdog. apply-task-loop is deliberately excluded -- it's a single-shot
+    review daemons (reviewer_instance_ids()) and the queue-watchdog, which are listed only when an active repo root is set
+    (get_active_repo_root()). The worker lanes come from this machine's own registry (worker_lane_defs(), src/lanes.js), so a
+    machine only gets cards for lanes it runs. apply-task-loop is deliberately excluded -- it's a single-shot
     pass with no heartbeat file of its own (see launch.sh's own comment), so it never has a slot to
     be "offline" in."""
-    return [*worker_lane_ids(), *reviewer_instance_ids(), "watchdog"]
+    # Worker lanes come from this machine's registry (worker_lane_defs(), src/lanes.js). worker_lane_defs() is [] when lanes.js or node
+    # is unavailable, so such a machine shows no worker cards rather than a guessed one. Reviewers and the watchdog only run where a
+    # project (repo root) is active, so they are listed only then.
+    ids = [lane["id"] for lane in worker_lane_defs() if lane.get("id")]
+    if get_active_repo_root():
+        ids += reviewer_instance_ids()
+        ids.append("watchdog")
+    return ids
 
 
 def _is_live_worker_instance(instance_id: str) -> bool:
@@ -3672,6 +3681,7 @@ from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
 from routes.failures import failures_bp  # noqa: E402
 from routes.concerns import concerns_bp  # noqa: E402
+from routes.ceo_rules import ceo_rules_bp  # noqa: E402
 from routes.schedule import schedule_bp; from routes.nav_usage import nav_usage_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
 from routes.stranded_sources import stranded_sources_bp  # noqa: E402
@@ -3704,13 +3714,14 @@ app.register_blueprint(plugin_proxy_bp)
 app.register_blueprint(unlaunched_workers_bp)
 app.register_blueprint(failures_bp)
 app.register_blueprint(concerns_bp)
+app.register_blueprint(ceo_rules_bp)
 app.register_blueprint(schedule_bp); app.register_blueprint(nav_usage_bp)
 app.register_blueprint(lane_idle_bp)
 app.register_blueprint(stranded_sources_bp)
 app.register_blueprint(project_bp)
 app.register_blueprint(task_anywhere_1_more_bp)
 app.register_blueprint(task_anywhere_other_pipelines_bp)
-app.register_blueprint(pipeline_1_more_bp)
+app.register_blueprint(pipeline_1_more_bp); from routes.merge_batch import merge_batch_bp; app.register_blueprint(merge_batch_bp)  # noqa: E402
 app.register_blueprint(branch_verdicts_bp)
 app.register_blueprint(plugins_bp)
 app.register_blueprint(new_task_bp)

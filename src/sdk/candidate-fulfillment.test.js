@@ -14,6 +14,40 @@ const { test } = require('node:test');
 const { windowFetchedFileContent } = require('./candidate-fulfillment.js');
 const { selectAnchorHits, collectAnchorHits } = require('./lib/file-grounding.js');
 
+// Bare-identifier fallback anchoring (step 1 of 3): a prose-only section that names a rare identifier, with no backticks and no Snippet: block, is still anchored.
+test('windowFetchedFileContent: a bare rare identifier named in prose (no backticks) anchors a strong window when it occurs twice in a 20 KB file', () => {
+  const padding = 'x'.repeat(10000);
+  const content = `${padding}\nsome_rare_function();\n${padding}\nsome_rare_function();\n${padding}`;
+  const section = 'Problem:\nThe some_rare_function helper drops errors.\n\nSolution:\nFix it.';
+  const result = windowFetchedFileContent(content, section);
+  assert.equal(result.confidence, 'strong');
+  assert.match(result.text, /some_rare_function/);
+});
+
+test('windowFetchedFileContent: a section whose only bare tokens are function, the and value yields none', () => {
+  const content = 'y'.repeat(20000);
+  const section = 'Problem:\nThe function must return a value of the data type.\n\nSolution:\nFix it.';
+  const result = windowFetchedFileContent(content, section);
+  assert.equal(result.confidence, 'none');
+});
+
+test('windowFetchedFileContent: a real Snippet: block wins at rank 0 over a bare identifier named in the same section', () => {
+  const padding = 'x'.repeat(9000);
+  const content = `${padding}\nfunction realTarget() { return 1; }\n${padding}\nsome_rare_function();\n${padding}`;
+  const section = [
+    'Files: foo.js',
+    'Snippet:',
+    '```',
+    'function realTarget() { return 1; }',
+    '```',
+    '',
+    'Problem:\nThe some_rare_function call is wrong.',
+  ].join('\n');
+  const result = windowFetchedFileContent(content, section, 2000);
+  assert.equal(result.usedSnippetFuzzyMatch, true);
+  assert.match(result.text, /realTarget/);
+});
+
 test('windowFetchedFileContent: content under the cap is returned unchanged with strong confidence', () => {
   const content = 'small content, well under the cap';
   const result = windowFetchedFileContent(content, 'Problem:\n`whatever`', 2000);
@@ -88,7 +122,7 @@ test('windowFetchedFileContent: zero anchors at all falls back to flat truncatio
 // were dropped, leaving only unrelated/false-positive matches spread across the whole
 // budget as if confident. After this fix, a too-common symbol still anchors (weakly) and
 // is never treated as confident enough to justify the multi-region path.
-test('windowFetchedFileContent: AC-111 regression -- stale Snippet + all-too-common symbols degrade to weak, not silent false confidence', () => {
+test('windowFetchedFileContent: AC-111 regression -- stale Snippet + all-too-common symbols never fake confidence (a real bare identifier anchors instead)', () => {
   const commonLine = 'logger.info("noop")\n';
   const content = commonLine.repeat(50)
     + 'def handle_request():\n    pass\n'
@@ -107,9 +141,12 @@ test('windowFetchedFileContent: AC-111 regression -- stale Snippet + all-too-com
   const result = windowFetchedFileContent(content, section, 1000);
 
   assert.equal(result.usedSnippetFuzzyMatch, false, 'the stale Snippet must not fuzzy-match the current file');
-  assert.equal(result.confidence, 'weak');
-  assert.equal(result.anchorCount, 1, 'only ONE weak anchor, never a multi-region spread across too-common hits');
-  assert.match(result.text, /LOW-CONFIDENCE GROUNDING/);
+  // Bare-identifier fallback (step 1 of 3): `handle_request` is named in the prose and occurs once in the file, so it is a real rank-1 anchor and the window is strong.
+  // The stale Snippet still contributes nothing (usedSnippetFuzzyMatch is false above), and the too-common `logger.info` never widens the window into a multi-region spread.
+  assert.equal(result.confidence, 'strong');
+  assert.equal(result.anchorCount, 1, 'one anchor (handle_request), never a multi-region spread across too-common hits');
+  assert.match(result.text, /handle_request/);
+  assert.doesNotMatch(result.text, /LOW-CONFIDENCE GROUNDING/);
 });
 
 test('collectAnchorHits: a too-common symbol is still returned (rank 3), not dropped outright', () => {
@@ -342,4 +379,44 @@ test('refreshCandidateFetchedFiles respects the cap of three context files in to
     refresh(task);
     assert.deepEqual(task.promptContext.fetchedFiles.filter((f) => f.context).map((f) => f.path), ['app/a.js', 'app/b.js', 'app/c.js']);
   });
+});
+
+// Boundary tests for the bare-identifier fallback constants (MIN_ANCHOR_SYMBOL_CHARS, MAX_ANCHOR_OCCURRENCES, BARE_IDENTIFIER_STOPWORDS) and LONG_SPAN_MIN_CHARS.
+test('windowFetchedFileContent: a 3-character bare identifier is too short to anchor, a 4-character one anchors (MIN_ANCHOR_SYMBOL_CHARS boundary)', () => {
+  const pad10 = 'x'.repeat(10000);
+  const section3 = 'Problem:\nThe a_b helper drops errors.\n\nSolution:\nFix it.';
+  const content3 = `${pad10}\na_b();\n${pad10}\na_b();\n${pad10}`;
+  assert.equal(windowFetchedFileContent(content3, section3).confidence, 'none');
+  const section4 = 'Problem:\nThe ab_c helper drops errors.\n\nSolution:\nFix it.';
+  const content4 = `${pad10}\nab_c();\n${pad10}\nab_c();\n${pad10}`;
+  assert.equal(windowFetchedFileContent(content4, section4).confidence, 'strong');
+});
+
+test('windowFetchedFileContent: a bare identifier occurring exactly MAX_ANCHOR_OCCURRENCES (5) times anchors strongly, 6 times is demoted to weak (MAX_ANCHOR_OCCURRENCES boundary)', () => {
+  const occurrences = (k) => `${Array.from({ length: k }, () => `${'x'.repeat(3000)}\nsome_rare_fn();\n`).join('')}${'x'.repeat(3000)}`;
+  const section = 'Problem:\nThe some_rare_fn helper drops errors.\n\nSolution:\nFix it.';
+  const five = windowFetchedFileContent(occurrences(5), section, 2000);
+  assert.equal(five.confidence, 'strong');
+  assert.equal(five.anchorCount, 5);
+  const six = windowFetchedFileContent(occurrences(6), section, 2000);
+  assert.equal(six.confidence, 'weak');
+});
+
+test('windowFetchedFileContent: data() is a stopword, so it is not an anchor even when it occurs twice in a call form (BARE_IDENTIFIER_STOPWORDS)', () => {
+  const pad3 = 'x'.repeat(3000);
+  const content = `${pad3}\ndata();\n${pad3}\ndata();\n${pad3}`;
+  const result = windowFetchedFileContent(content, 'Problem:\nThe data() helper is wrong.\n\nSolution:\nFix it.', 2000);
+  assert.equal(result.confidence, 'none');
+});
+
+test('windowFetchedFileContent: a backtick span of exactly 81 chars is a long-span anchor, 80 chars is not (LONG_SPAN_MIN_CHARS boundary)', () => {
+  const pad9 = 'x'.repeat(9000);
+  const longSpan = (n) => `target = ${'z'.repeat(n - 13)}, w;`;
+  const flatCall = (n) => `target = ${'z'.repeat(n - 13)},\n    w;\n`;
+  const at81 = windowFetchedFileContent(`${pad9}\n${flatCall(81)}${pad9}`, `Problem:\nThe file calls \`${longSpan(81)}\` unconditionally.`, 2000);
+  assert.equal(at81.confidence, 'strong');
+  assert.match(at81.text, /target = z/);
+  const at80 = windowFetchedFileContent(`${pad9}\n${flatCall(80)}${pad9}`, `Problem:\nThe file calls \`${longSpan(80)}\` unconditionally.`, 2000);
+  assert.equal(at80.confidence, 'none');
+  assert.doesNotMatch(at80.text, /target = z/);
 });

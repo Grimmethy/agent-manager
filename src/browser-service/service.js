@@ -63,7 +63,10 @@ async function startBrowserService({ host = '127.0.0.1', port, logDir, allowedUr
           refuse(`invalid navigate url: ${url}`, step);
           continue;
         }
-        if (!allowedUrls.includes(parsed.origin)) {
+        if (parsed.username !== '' || parsed.password !== '') {
+          console.error(`browser-service: refused navigate to ${url} (URL credentials are not allowed)`);
+          refuse(`navigate to ${url} not allowed: URL credentials`, step);
+        } else if (!allowedUrls.includes(parsed.origin)) {
           console.error(`browser-service: refused navigate to ${url} (not in allowedUrls)`);
           refuse(`navigate to ${url} not allowed`, step);
         }

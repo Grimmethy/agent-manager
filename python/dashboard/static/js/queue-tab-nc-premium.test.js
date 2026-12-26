@@ -84,6 +84,16 @@ test('success posts enabled true to the premium-priority route', async () => {
   assert.equal(errEl.textContent, '');
 });
 
+test('premium button carries the task project as data-project', () => {
+  const html = ncQuestionRowHtml({ id: 'HUB1332-11', project: 'alpha-proj', needsClarification: { question: 'Q?' } });
+  assert.ok(html.includes('data-project="alpha-proj"'), 'data-project equals the task project');
+});
+
+test('premium button data-project is empty when the task has no project', () => {
+  const html = ncQuestionRowHtml({ id: 'HUB1332-12', needsClarification: { question: 'Q?' } });
+  assert.ok(html.includes('data-project=""'), 'empty data-project fallback');
+});
+
 test('escapes openQuestions HTML', () => {
   const html = ncQuestionRowHtml({ id: 'HUB1332-10', needsClarification: { question: '<img src=x onerror=alert(1)>' } });
   assert.ok(html.includes('&lt;img'), 'question is escaped');

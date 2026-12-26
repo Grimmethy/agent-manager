@@ -149,6 +149,12 @@ function parseCriteriaBullets(planText) {
   return normalizeList(out);
 }
 
+// Lines starting with AFTER MERGE: (optionally bulleted or numbered) -> the text after the prefix, trimmed, empty entries dropped. These are checks for after the branch merges, not criteria.
+function parseAfterMergeChecks(planText) {
+  const re = /^(?:[-*]|\d+[.)])?\s*AFTER MERGE:/;
+  return String(planText || '').split('\n').map((l) => l.trim()).filter((l) => re.test(l)).map((l) => l.replace(re, '').trim()).filter(Boolean);
+}
+
 // Plan CRITERIA: bullets -> strings. Without opts this is the plain parse; with opts the
 // invented-identifier guard (tagInventedIdentifiers) runs on the result.
 function parseCriteriaBlock(planText, opts) {
@@ -312,6 +318,12 @@ function dropPlanScopeContradictions(task, criteria, opts) {
 // original text of each plan criterion that was tagged. The older filters (fix) run on the
 // original text, before the tag: a name moved into the tag must not make them drop a criterion.
 function resolveAcceptanceCriteria(task, opts = {}) {
+  const r = resolveAcceptanceCriteriaCore(task, opts);
+  const planText = String((task && (task.planResponse || task.lastGoodPlan)) || '');
+  return { ...r, afterMergeChecks: parseAfterMergeChecks(planText) };
+}
+
+function resolveAcceptanceCriteriaCore(task, opts = {}) {
   const repoRoot = opts && opts.repoRoot;
   const fix = (criteria) => rewritePythonTestCriteria(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), repoRoot);
   const pc = (task && task.promptContext) || {};
@@ -452,4 +464,4 @@ function detectContradictoryLiteralAcceptance(task) {
   };
 }
 
-module.exports = { tagInventedIdentifiers, resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria, ZERO_FAIL_RE };
+module.exports = { tagInventedIdentifiers, resolveAcceptanceCriteria, parseAfterMergeChecks, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria, ZERO_FAIL_RE };

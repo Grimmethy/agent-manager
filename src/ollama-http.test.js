@@ -53,14 +53,14 @@ test('429 rate-limit: exactly 4 requests (1 + 3 retries), then rethrows classed 
   });
 });
 
-test('429 plan-limit: bounded to exactly 4 requests, then rethrown classed plan-limit (the caller defers it)', async () => {
+test('429 plan-limit: exactly 1 request, then rethrown classed plan-limit (the caller defers it)', async () => {
   let hits = 0;
   await withServer((req, res) => { hits += 1; serve429('{"error":"You have reached your plan limit"}')(req, res); }, async (base) => {
     await assert.rejects(
       postJson(`${base}/api/generate`, { a: 1 }, 5000),
       (e) => e.statusCode === 429 && e.rateLimitClass === 'plan-limit',
     );
-    assert.equal(hits, 4, 'a plan-limit 429 is bounded to the same 4 requests');
+    assert.equal(hits, 1, 'a plan-limit 429 is never retried: exactly one request');
   });
 });
 
@@ -73,7 +73,7 @@ test('429 outcomes are logged to pipeline history (type ollama-429) once per out
       await assert.rejects(postJson(`${base}/api/generate`, { a: 1 }, 5000), (e) => e.rateLimitClass === 'plan-limit');
     });
     const outcomes = readPipelineHistory(dir, { type: 'ollama-429' }).map((e) => e.outcome);
-    assert.deepEqual(outcomes, ['rate-limit-retry', 'rate-limit-retry', 'rate-limit-retry', 'plan-limit-deferred']);
+    assert.deepEqual(outcomes, ['plan-limit-deferred']);
     const raw = fs429.readFileSync(path429.join(dir, 'instances', 'pipeline-history.log'), 'utf8');
     assert.ok(!raw.includes('plan limit'), 'the 429 body (account or plan details) is never written to the log');
   } finally {

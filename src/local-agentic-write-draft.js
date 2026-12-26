@@ -1231,7 +1231,9 @@ function couldNotCheckLines(text) {
   for (const line of String(text || '').split('\n')) {
     if (!NOT_RUN_RE.test(line)) continue;
     if (!/^\s*(?:[-*]|\d+[.)])\s+/.test(line)) continue;
-    if (SANDBOX_LIMIT_RE.test(line.replace(/--\s*could not check\s*--/i, ''))) continue;
+    const marker = NOT_RUN_RE.exec(line);
+    const reason = marker ? line.slice(marker.index + marker[0].length) : '';
+    if (SANDBOX_LIMIT_RE.test(reason)) continue;
     out.push(line.trim());
   }
   return out;

@@ -48,8 +48,9 @@ function parseStep(step, response) {
   return out;
 }
 
-function escalate(step, reason, found) {
-  return { escalate: true, step, reason, found: { ...found } };
+// reply: the raw text of the failed step; absent when no call was made or the call threw.
+function escalate(step, reason, found, reply) {
+  return { escalate: true, step, reason, found: { ...found }, ...(typeof reply === 'string' ? { reply } : {}) };
 }
 
 // Builds the one reply the question handler's parser reads from the three step results.
@@ -66,6 +67,7 @@ function combine(found) {
 // failed step, over-limit prompt or thrown call and returns { escalate: true, step, reason, found }.
 async function runSteps(facts, code, call) {
   const found = {};
+  let response;
   for (const step of STEPS) {
     const prompt = buildPrompt(step, facts, code, found);
     const tokens = estimateTokens(prompt);
@@ -78,18 +80,18 @@ async function runSteps(facts, code, call) {
     } catch (err) {
       return escalate(step.name, `call threw: ${err.message}`, found);
     }
-    const response = raw && typeof raw === 'object' ? raw.response : raw;
+    response = raw && typeof raw === 'object' ? raw.response : raw;
     try {
       found[step.name] = parseStep(step, response);
     } catch (err) {
-      return escalate(step.name, err.message, found);
+      return escalate(step.name, err.message, found, response);
     }
   }
   try {
     return parseReply(JSON.stringify(combine(found)), false, true);
   } catch (err) {
-    return escalate('combine', err.message, found);
+    return escalate('combine', err.message, found, response);
   }
 }
 
-module.exports = { runSteps, REPLY_ROOM_TOKENS, PROMPT_LIMIT_TOKENS, STEPS };
+module.exports = { runSteps, estimateTokens, REPLY_ROOM_TOKENS, PROMPT_LIMIT_TOKENS, STEPS };

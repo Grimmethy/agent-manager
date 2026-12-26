@@ -30,7 +30,7 @@ test('resolveAcceptanceCriteria: a list written on the task is never scope-dropp
   const task = {
     promptContext: { rawText: 'Change nothing else. Edit src/x.js.', acceptanceCriteria: ['`src/other.js` has foo'] },
   };
-  assert.deepEqual(resolveAcceptanceCriteria(task), { criteria: ['`src/other.js` has foo'], source: 'promptContext' });
+  assert.deepEqual(resolveAcceptanceCriteria(task), { criteria: ['`src/other.js` has foo'], source: 'promptContext', afterMergeChecks: [] });
 });
 
 test('resolveAcceptanceCriteria: when every plan criterion is dropped, the task test command is the acceptance line', () => {
@@ -43,9 +43,18 @@ test('resolveAcceptanceCriteria: when every plan criterion is dropped, the task 
   assert.equal(r.source, 'plan-derived');
 });
 
+test('resolveAcceptanceCriteria: a promptContext list is capped at 8 criteria, and each criterion at 240 characters', () => {
+  const many = Array.from({ length: 11 }, (_, i) => 'c' + i + ' passes');
+  const r = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: many } });
+  assert.deepEqual(r.criteria, many.slice(0, 8));
+  const r2 = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: ['x'.repeat(300), 'y'.repeat(240)] } });
+  assert.equal(r2.criteria[0], 'x'.repeat(240));
+  assert.equal(r2.criteria[1], 'y'.repeat(240));
+});
+
 test('resolveAcceptanceCriteria: promptContext array', () => {
   const r = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: ['x passes', 'y is 200'] } });
-  assert.deepEqual(r, { criteria: ['x passes', 'y is 200'], source: 'promptContext' });
+  assert.deepEqual(r, { criteria: ['x passes', 'y is 200'], source: 'promptContext', afterMergeChecks: [] });
 });
 
 test('resolveAcceptanceCriteria: promptContext newline string, bullet-stripped', () => {
@@ -62,7 +71,14 @@ test('resolveAcceptanceCriteria: falls back to a trailing CRITERIA: block in the
 });
 
 test('resolveAcceptanceCriteria: none -> empty + null source', () => {
-  assert.deepEqual(resolveAcceptanceCriteria({ planResponse: '1. just a plan' }), { criteria: [], source: null });
+  assert.deepEqual(resolveAcceptanceCriteria({ planResponse: '1. just a plan' }), { criteria: [], source: null, afterMergeChecks: [] });
+});
+
+test('resolveAcceptanceCriteria: AFTER MERGE line is returned as afterMergeChecks, not as a criterion', () => {
+  const plan = '1. edit\n\nCRITERIA:\n- first criterion\n- second criterion\n- AFTER MERGE: open the page in a browser';
+  const r = resolveAcceptanceCriteria({ promptContext: {}, planResponse: plan });
+  assert.equal(r.criteria.length, 2);
+  assert.deepEqual(r.afterMergeChecks, ['open the page in a browser']);
 });
 
 test('parseCriteriaBlock: stops at a blank line after the bullets', () => {

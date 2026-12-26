@@ -567,7 +567,11 @@ async function wireTaskCriticalControl(task) {
     if (!res.ok || data.ok !== true) throw new Error(data.error || `HTTP ${res.status}`);
     if (document.getElementById('task-critical') === btn) draw(data.critical || null);   // the modal may have been redrawn meanwhile
   } catch (e) {
+    // The slot is unknown, so offer Set (the server still refuses with 409 if something else holds it). draw(null) re-enables the button and wires its click;
+    // it overwrites btn.title, so the tooltip is set again after it, and the reason is also shown as visible text under the buttons.
+    draw(null);
     btn.title = 'The critical slot could not be read: ' + e.message;
+    showError('Could not read the critical slot: ' + e.message);
   }
 }
 

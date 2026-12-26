@@ -79,25 +79,34 @@ release_current_claim() {
   [[ -n "$CURRENT_CLAIM" ]] && rm -rf "${CLAIM_DIR}/${CURRENT_CLAIM}.d"
   CURRENT_CLAIM=""
 }
+# install_review_claim <claim dir> -> 0 when this daemon now holds it. The claim is built aside with its owner file and renamed into place: rename fails on a claim that
+# exists, so one daemon wins, and a claim is never seen without its owner (same layout and rule as src/record-claim.js).
+install_review_claim() {
+  local d="$1" stage
+  stage="${CLAIM_DIR}/.${d##*/}.stage-${BASHPID}-${RANDOM}"
+  mkdir "$stage" 2>/dev/null || return 1
+  printf '%s %s\n' "$$" "$INSTANCE_ID" > "${stage}/owner"
+  mv -T "$stage" "$d" 2>/dev/null && return 0
+  rm -rf "$stage"
+  return 1
+}
 claim_review_item() {
-  local name="$1" d="${CLAIM_DIR}/${1}.d" owner_pid age
+  local name="$1" d="${CLAIM_DIR}/${1}.d" owner owner_pid age tomb
   mkdir -p "$CLAIM_DIR" 2>/dev/null
-  if mkdir "$d" 2>/dev/null; then
-    printf '%s %s\n' "$$" "$INSTANCE_ID" > "${d}/owner"
-    CURRENT_CLAIM="$name"
-    return 0
+  if install_review_claim "$d"; then CURRENT_CLAIM="$name"; return 0; fi
+  owner="$(cat "${d}/owner" 2>/dev/null)"; owner_pid="${owner%% *}"
+  age=$(( $(date +%s) - $(stat -c %Y "$d" 2>/dev/null || date +%s) ))
+  if (( age < 10800 )); then
+    [[ -n "$owner_pid" ]] || return 1                 # just released, or being taken over: another daemon is acting on it
+    kill -0 "$owner_pid" 2>/dev/null && return 1      # another live daemon is reviewing it
   fi
-  owner_pid="$(awk '{print $1}' "${d}/owner" 2>/dev/null)"
-  age=$(( $(date +%s) - $(stat -c %Y "$d" 2>/dev/null || echo 0) ))
-  if [[ -n "$owner_pid" ]] && kill -0 "$owner_pid" 2>/dev/null && (( age < 10800 )); then
-    return 1   # another live daemon is reviewing it
-  fi
-  rm -rf "$d"
-  if mkdir "$d" 2>/dev/null; then
-    printf '%s %s\n' "$$" "$INSTANCE_ID" > "${d}/owner"
-    CURRENT_CLAIM="$name"
-    return 0
-  fi
+  # Stale. One daemon at a time takes it over: the marker is created exclusively, then the owner is read again, so a claim somebody else has just made is left alone.
+  mkdir "${d}/.takeover" 2>/dev/null || (( age >= 10800 )) || return 1
+  if [[ "$(cat "${d}/owner" 2>/dev/null)" != "$owner" ]]; then rmdir "${d}/.takeover" 2>/dev/null; return 1; fi
+  tomb="${CLAIM_DIR}/.${name}.d.tomb-${BASHPID}-${RANDOM}"
+  mv -T "$d" "$tomb" 2>/dev/null || return 1
+  rm -rf "$tomb"
+  if install_review_claim "$d"; then CURRENT_CLAIM="$name"; return 0; fi
   return 1
 }
 trap release_current_claim EXIT
@@ -193,6 +202,21 @@ borrow_critical_review_from_projects() {
   return 1
 }
 
+# urgent_review_elsewhere -> 0 when another registered project holds a critical or premium draft no live reviewer has claimed. Asked between two items of the home list,
+# before an ordinary one: the borrow calls run only at the start of a tick, and a tick drains the whole home list (seen 2026-12-26: a critical draft waited 40+ minutes behind
+# ordinary home drafts). Leaving the list is enough: the next tick starts at once and its borrow calls take the draft. A failed lookup is 1: the home list goes on.
+urgent_review_elsewhere() {
+  local pick=''
+  if [[ "${AGENT_MANAGER_CRITICAL_REACH:-true}" != "false" ]]; then
+    pick="$(node "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")" || pick=''
+    if [[ "$pick" == *$'\t'* && "${pick%%$'\t'*}" != "$PIPELINE_DIR" ]]; then return 0; fi
+  fi
+  if [[ "${AGENT_MANAGER_PREMIUM_REACH:-true}" != "false" ]]; then
+    [[ -n "$(node "${PACKAGE_SRC_DIR}/pool-projects.js" --premium-projects reviewer 2>>"$LOG_FILE")" ]] && return 0
+  fi
+  return 1
+}
+
 # Premium reach (2026-10-18, Grimmethy: "premium priority tasks happen regardless of what project repo is currently selected (currently
 # selected repo still wins the tie)"). Called by the daemon BEFORE its home review scan: when the home review/ holds no premium task and
 # another registered project (pooled or not) does, run ONE premium-only --once review tick there (least-recently-premium-borrowed first) and
@@ -285,6 +309,7 @@ while :; do
   # Premium reach: another project's premium review goes before this reviewer's home REGULAR reviews (home premium still wins -- see the function).
   if ! "$ONCE" && borrow_premium_review_from_projects; then sleep 1; continue; fi
   items=()
+  declare -A item_reason=()                                                      # file name -> critical | premium | rest, from review-picker.js below; empty when it did not run
   while IFS= read -r name; do
     [[ "$name" == *.json ]]                                                    || continue        # only process JSON files, same filter as local-worker.sh's own claim loop (and same class of bug fixed there: a bare `!` would silently skip every real task file).
     items+=("$name")
@@ -308,14 +333,16 @@ while :; do
   # 30; done` loop has no equivalent fast-repeat path, so processing the whole snapshot
   # per tick is what keeps a backlog from taking N*30s longer than it needs to).
   # Critical-first order (HUB1117): review-picker.js reorders the mtime list above (critical task and its hub pieces first, then premium, then the rest).
-  # Skipped in the filter-only modes, which already narrow the list. The slot is read by node inside review-picker.js, not in bash.
+  # Skipped in the filter-only modes, which already narrow the list. The slot path is resolved by critical-state.js (_statePath) and read by review-picker.js.
   if ! { "$TICK_NODE_DRAFT_ONLY" || "$TICK_PREMIUM_ONLY"; } && (( ${#items[@]} > 1 )); then
-    picker_out="$(node "${PACKAGE_SRC_DIR}/review-picker.js" "$review_dir" "${INSTANCES_DIR}/critical-state.json" "$(basename "$PIPELINE_DIR")" 2>>"$LOG_FILE")" || picker_out=""
+    # The slot path comes from critical-state.js _statePath (the same resolver the writer uses), so the picker never reads a different folder than the one that is written.
+    critical_state_file="$(node -e 'process.stdout.write(require(process.argv[1] + "/critical-state.js")._statePath(process.argv[2]))' "${PACKAGE_SRC_DIR}" "$PIPELINE_DIR" 2>>"$LOG_FILE")" || critical_state_file=""
+    picker_out="$(node "${PACKAGE_SRC_DIR}/review-picker.js" "$review_dir" "$critical_state_file" "$(basename "$PIPELINE_DIR")" 2>>"$LOG_FILE")" || picker_out=""
     if [[ -n "$picker_out" ]]; then
       items=()
       while IFS=$'\t' read -r p_proj p_name p_id p_reason p_passed; do
         [[ -n "$p_name" ]] || continue
-        items+=("$p_name")
+        items+=("$p_name"); item_reason["$p_name"]="$p_reason"
         printf 'picked %s/%s reason=%s\n' "$p_proj" "$p_id" "$p_reason" >>"$LOG_FILE"
         if [[ "$p_reason" == critical ]] && (( p_passed > 0 )); then
           printf 'critical-first: moved %s ahead of %s items\n' "$p_id" "$p_passed" >>"$LOG_FILE"
@@ -336,6 +363,10 @@ while :; do
   fi
   for name in "${items[@]}"; do
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
+    if "$did_work" && ! "$ONCE" && [[ "${item_reason[$name]:-rest}" == rest ]] && urgent_review_elsewhere; then
+      printf '[review-%s] another project holds a critical or premium review -- leaving the home list, the next tick takes it\n' "$INSTANCE_ID"
+      break
+    fi
     file="${review_dir}/${name}"
     [[ -f "$file" && -s "$file" ]]                                             || continue        # skip non-file / empty (likely mid-write by another process) — same safety check local-worker.sh's claim loop uses.
 

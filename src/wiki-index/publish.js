@@ -4,7 +4,7 @@
 //
 // The pages are committed in a scratch worktree on an agent/ branch of the repo, pushed to its existing remote `origin`, and given a
 // finished task record, so the existing branch checks and the merger land them. A live checkout is never written. Pages equal to
-// main make no branch, so merging an index branch starts nothing new. While an earlier index branch waits, no second one is made.
+// main make no branch, so merging an index branch starts nothing new. An earlier index branch still waiting does not hold a new one back; only a rejected one does.
 
 const fs = require('fs');
 const path = require('path');
@@ -119,10 +119,8 @@ function publishPages(repoRoot, pages, options = {}) {
     git(repoRoot, ['fetch', '-q', 'origin', base]);
     const waiting = waitingBranch(repoRoot, namePart(repoName), base, options.pipelineDir);
     if (waiting && REJECTED.includes(waiting.verdict)) return { ok: false, reason: `the earlier index branch ${waiting.branch} was rejected (${waiting.verdict})` };
-    if (waiting) {
-      backfillDiff(repoRoot, base, waiting, repoName, options.pipelineDir, new Date(stamp).toISOString());
-      return { ok: true, action: 'waiting', branch: waiting.branch };
-    }
+    // An earlier unmerged index branch without a rejection no longer holds publishing: its record is backfilled and this call makes its own branch.
+    if (waiting) backfillDiff(repoRoot, base, waiting, repoName, options.pipelineDir, new Date(stamp).toISOString());
 
     const id = `${branchPrefix(namePart(repoName)).slice('agent/'.length)}${stamp}`;
     const work = path.join(state.stateDir(env), 'worktrees');
