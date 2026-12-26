@@ -19,6 +19,8 @@ const path = require('path');
 const { lineRangeOf, extractChangedSpan, normalizeCode } = require('./lib/fact-checker-text-utils.js');
 const { extractDomainRoot } = require('./lib/fact-checker-url-utils.js');
 const { isArchivedDirName } = require('./lib/archived-dirs.js');
+const { underNegatedHeading, isUnsafeSplitPath, normalizeSplitPath, splitPieceList } = require('./lib/fact-checker-paths.js');
+const { isNamedServiceUrl } = require('./lib/fact-checker-urls.js');
 
 // (?!\s*:\s*\d) rejects a match where a ":NNN" line-number suffix follows, so
 // "foo.js:310" is not silently truncated to the bare path "foo.js".
@@ -120,19 +122,6 @@ const ACCEPTED_CREATE_TAIL_WORD_RE = /^(?:with|that|which|for|exporting|containi
 // ACCEPTED_CREATE_WORD_RE, then the path as a whole token, then the end of the clause, punctuation, or an ACCEPTED_CREATE_TAIL_WORD_RE word;
 // (b) "X (new)" or "X (new file)" with the bracket closing at once and nothing else in the clause before or after it.
 // A bullet under a heading line ending in ":" that holds out of scope, not, never or don't is a negated block: its create wording stays flagged.
-function underNegatedHeading(text, idx) {
-  const lines = text.split('\n');
-  const lineNo = text.slice(0, idx).split('\n').length - 1;
-  const bullet = /^\s*(?:[-*+]|\d+[.)])\s+/;
-  if (!bullet.test(lines[lineNo] || '')) return false;
-  let h = lineNo - 1;
-  while (h >= 0 && lines[h].trim() !== '' && bullet.test(lines[h])) h -= 1;
-  if (h < 0 || lines[h].trim() === '' || !/:\s*$/.test(lines[h])) return false;
-  let end = lineNo;
-  while (end + 1 < lines.length && lines[end + 1].trim() !== '') end += 1;
-  return /\b(?:out of scope|not|never|don't)\b/i.test(lines.slice(h, end + 1).join('\n'));
-}
-
 function classifySplitMention(text, idx, len) {
   if (underNegatedHeading(text, idx)) return null;
   let start = 0;
@@ -166,31 +155,6 @@ function classifySplitMention(text, idx, len) {
   const tw = /^\s*([A-Za-z-]+)\b/.exec(tail);
   if (tw && ACCEPTED_CREATE_TAIL_WORD_RE.test(tw[1])) return 'create';
   return null;
-}
-
-function isUnsafeSplitPath(p) {
-  const s = String(p).replace(/\\/g, '/');
-  return s.startsWith('/') || /^[A-Za-z]:/.test(s) || s.split('/').includes('..');
-}
-
-function normalizeSplitPath(p) {
-  return String(p).replace(/\\/g, '/').replace(/^\.\//, '');
-}
-
-function splitPieceList(task) {
-  if (!task || typeof task !== 'object') return [];
-  // An 'implemented' record is a finished change, not a split: it yields no create targets.
-  if (task.adhocResolution === 'implemented') return [];
-  const asList = (v) => {
-    let parsed = v;
-    if (typeof v === 'string') { try { parsed = JSON.parse(v); } catch (e) { return []; } }
-    return Array.isArray(parsed) ? parsed : [];
-  };
-  const candidates = asList(task.candidateSplitProposals);
-  const isSplit = task.adhocResolution !== 'implemented' && (task.adhocResolution === 'decompose' || candidates.length > 0);
-  if (!isSplit) return [];
-  const subTasks = asList(task.subTaskProposals);
-  return subTasks.length > 0 ? subTasks : candidates;
 }
 
 // -> Set of repo-relative paths the split's pieces say they create. Empty for a non-split or 'implemented' task, or on malformed input. Pure: no model, no fs.
@@ -932,13 +896,6 @@ function extractPrintedAndReadMarkers(text) {
 // source material the drafter was given (a fabricated domain the human never mentioned still
 // gets flagged, same as before). Root length>=3 guard avoids a short/common label (e.g. a "co"
 // or "io" TLD-adjacent segment) incidentally matching unrelated prose.
-function isNamedServiceUrl(url, sourceText) {
-  const root = extractDomainRoot(url);
-  if (!root || root.length < 3) return false;
-  const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`\\b${escaped}\\b`, 'i').test(sourceText);
-}
-
 // 2026-08-25, root-caused live via a real blocked adhoc task (a Hardware tab UI diff):
 // the draft's own comment correctly cited AGENT_MANAGER_MIN_FREE_VRAM_MB -- a real,
 // pre-existing env var defined in gpu-guard.js -- as justification for surfacing VRAM
