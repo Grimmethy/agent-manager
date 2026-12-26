@@ -20,7 +20,7 @@
 const { parseDiffFiles, isTestPath } = require('./review-inert.js');
 
 const MAX_PATHS = 8;
-const SOURCE_RE = /\.(?:[cm]?js|py)$/;
+const { SOURCE_RE } = require('./source-file-patterns.js');
 const COMMENT_RE = /^(?:\/\/|\/\*|\*|#)/;
 const STATUS_LABEL_RE = /\b(?:status|verdict|outcome|disposition|result|state)\s*[:=]\s*['"](?:archive[d]?|dismiss(?:ed)?|skip(?:ped)?|ignored|noop|no-op|suppressed|short-circuit(?:ed)?)['"]/i;
 const SKIP_FLAG_RE = /\b(?:skipped|archived|dismissed|suppressed|short_?[cC]ircuited|shortCircuited)\s*[:=]\s*true\b/;
