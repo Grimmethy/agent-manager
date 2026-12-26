@@ -418,6 +418,31 @@ test('fetchBranch never throws for an unknown branch', () => {
   assert.doesNotThrow(() => runner.fetchBranch('agent/decompose-does-not-exist'));
 });
 
+test('fetchBranch returns null and logs one [git-runner] line when the fetch fails', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  const realError = console.error;
+  const lines = [];
+  console.error = (...args) => lines.push(args.join(' '));
+  let got;
+  try {
+    got = runner.fetchBranch('agent/decompose-does-not-exist');
+  } finally {
+    console.error = realError;
+  }
+  assert.equal(got, null);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^\[git-runner\] fetchBranch\(agent\/decompose-does-not-exist\) failed:/);
+});
+
+test('fetchBranch returns the fetch output (not null) when the fetch succeeds', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  const got = runner.fetchBranch('main');
+  assert.notEqual(got, null);
+  assert.equal(typeof got, 'string');
+});
+
 // --- prepareStackedBranch (2026-09-08) --------------------------------------------------
 // Grimmethy: "harden it properly with tests" -- root-caused live: the OLD apply-task.js
 // logic trusted branchExists(name) (LOCAL-only) as proof a stacked branch was safe to
