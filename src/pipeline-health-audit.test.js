@@ -238,6 +238,24 @@ test('tailLogErrorSignatures does not throw when the log dir does not exist -- i
   assert.match(out[0], /unreadable/);
 });
 
+test('tailLogErrorSignatures reads only a bounded tail of an oversized log and reports the skipped bytes', () => {
+  const dir = tempDir('health-audit-logs-test-');
+  const filler = 'x'.repeat(99) + '\n';
+  const body = filler.repeat(30000); // ~3 MB of filler
+  fs.writeFileSync(path.join(dir, 'queue-watchdog.log'), body + 'Ollama request timed out after 300s\n');
+  const findings = tailLogErrorSignatures(dir, 200, 1024 * 1024);
+  assert.ok(findings.some((f) => f.startsWith('queue-watchdog.log: tail read,') && /bytes skipped/.test(f)));
+  assert.ok(findings.some((f) => f === 'queue-watchdog.log: 1 recent line(s) matching "ollama-request-timeout"'));
+  assert.equal(findings.length, 2);
+});
+
+test('tailLogErrorSignatures yields exactly one finding for one ollama-request-timeout line, naming the file', () => {
+  const dir = tempDir('health-audit-logs-test-');
+  fs.writeFileSync(path.join(dir, 'local-worker-worker-once1.log'), 'tick\nOllama request timed out\ntick\n');
+  const findings = tailLogErrorSignatures(dir);
+  assert.deepEqual(findings, ['local-worker-worker-once1.log: 1 recent line(s) matching "ollama-request-timeout"']);
+});
+
 // --- checkPipelineHealth (integration) ------------------------------------------------------
 
 test('checkPipelineHealth reports the throughput-stall anomaly when real backlog exists but nothing completed', () => {
