@@ -287,6 +287,14 @@ function isRuntimePath(target, text, repoRoot = '') {
   return runtimeHits > 0 && repoHits === 0;
 }
 
+// A short name the plan path stage (local-draft.js runPlanPathStage) already resolved to one tracked file: that answer stands here too. The newest entry
+// for the name counts; anything but a correction to a file that exists leaves the name unresolved.
+function correctedPath(task, claimedPath, repoRoot) {
+  const rows = Array.isArray(task && task.planPathResolutions) ? task.planPathResolutions : [];
+  const last = rows.filter((r) => r && r.path === claimedPath).pop();
+  return last && last.action === 'corrected' && typeof last.to === 'string' && fs.existsSync(path.join(repoRoot, last.to)) ? last.to : null;
+}
+
 function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef = null) {
   let targets = [];
   try { targets = extractDeclaredTargets(task, planText); } catch { targets = []; }
@@ -309,6 +317,7 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
 
   if (!targets.length || !repoRoot) return { blocked: false };
 
+  targets = [...new Set(targets.map((t) => correctedPath(task, t, repoRoot) || t))];
   const checked = checkFilePaths(targets.join(', '), repoRoot, extraRoots);
   
   // 2026-11-08: categorize targets by type, using resolvedPath when available
@@ -396,6 +405,13 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
     blocked: true,
     reason: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback + (hasHumanDecision(task) ? HUMAN_DECISION_HINT : ''),
     missing: paths,
+    // Records, per missing path, which resolution was attempted, so a stuck block is distinguishable from an unattempted one.
+    attempted: resolvedMissing.map((e) => ({
+      path: e.effectivePath,
+      createIntent: false,
+      correction: Array.isArray(e.candidates) && e.candidates.length > 1 ? 'ambiguous:' + e.candidates.length : 'none',
+      revisionCount,
+    })),
     targetSummary: { create: createPaths, modify: modifyPaths },
   };
 }

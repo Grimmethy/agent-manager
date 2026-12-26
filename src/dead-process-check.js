@@ -432,7 +432,52 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
 // file it was working from is untouched on disk, so a fresh worker claim just starts a
 // real new attempt -- same "always reversible, never lose real queued work" property
 // dead-process-check.js's own daemon restarts already have.
-const MODEL_CALL_SCRIPT_RE = /\blocal-draft\.js\b/;
+const DRAFT_RUNNER_SCRIPT = 'local-draft.js';
+// Node options that take their value as the NEXT argument (the --opt=value form needs no entry).
+const NODE_OPTS_WITH_VALUE = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--env-file', '--title', '--input-type', '--stack-size']);
+// Node options that make node run something other than a script file: a local-draft.js
+// mention after one of these is not the draft runner (e.g. `node --test src/local-draft.js`).
+const NODE_OPTS_NOT_A_SCRIPT = new Set(['-e', '--eval', '-p', '--print', '--test', '-i', '--interactive']);
+
+function baseName(s) { return String(s).split('/').pop(); }
+
+// Decides from the argument list alone (2026-12-25 merge-run incident: a merge whose --reason
+// text named local-draft.js was SIGKILLed because a whole-command-line regex matched it).
+// True only when the program is node and its first non-option argument is a path whose file
+// name is exactly local-draft.js. Node options before the script are skipped.
+function isDraftRunnerArgv(argv) {
+  if (!Array.isArray(argv) || argv.length < 2) return false;
+  if (baseName(argv[0]) !== 'node') return false;
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = String(argv[i]);
+    if (NODE_OPTS_NOT_A_SCRIPT.has(arg)) return false;
+    if (arg.startsWith('-')) {
+      if (NODE_OPTS_WITH_VALUE.has(arg)) i += 1;
+      continue;
+    }
+    return baseName(arg) === DRAFT_RUNNER_SCRIPT;
+  }
+  return false;
+}
+
+// Reads /proc/<pid>/cmdline split at NUL. Null when unreadable or empty: such a process is never killed.
+function readProcArgv(pid, readFile = (p) => fs.readFileSync(p, 'utf8')) {
+  let raw;
+  try { raw = readFile(`/proc/${pid}/cmdline`); } catch (e) { return null; }
+  const parts = String(raw).split('\0');
+  if (parts.length && parts[parts.length - 1] === '') parts.pop();
+  return parts.length && parts[0] !== '' ? parts : null;
+}
+
+// One line per kill, written before the signal (P-4): pid, parent, reason and argv cut to 160 characters.
+function killLogLine({ pid, ppid, argv, reason }) {
+  const shown = (Array.isArray(argv) ? argv.join(' ') : '').slice(0, 160);
+  return `[dead-process-check] kill pid=${pid} ppid=${ppid} reason=${reason} argv=${shown}`;
+}
+
+function defaultKillLog(line) {
+  try { console.error(line); return true; } catch (e) { return false; }
+}
 
 function listProcessesWithPpid() {
   const { execFileSync } = require('child_process');
@@ -471,15 +516,16 @@ function currentWorkerHeartbeatPids(instancesDir) {
   try {
     names = fs.readdirSync(instancesDir).filter((f) => f.endsWith('.json') && !f.startsWith('.'));
   } catch (e) {
-    return pids; // instances/ unreadable -- best-effort, same as deadProcessCheck() above.
+    return null; // instances/ unreadable -- liveness is unknown, so the caller must flag nothing (fail safe).
   }
   for (const name of names) {
     try {
       const hb = JSON.parse(fs.readFileSync(path.join(instancesDir, name), 'utf8'));
       if (hb.instanceId && hb.instanceId.startsWith('worker-') && hb.pid) pids.add(hb.pid);
     } catch (e) {
-      // Unreadable/mid-write heartbeat file -- skip it this pass, same per-item tolerance
-      // deadProcessCheck() already gives this exact class of file.
+      // Unparsable/unreadable heartbeat -- its pid is unknown, so a live worker's child could
+      // look like an orphan. Liveness is unknown: the caller must flag nothing (fail safe).
+      return null;
     }
   }
   return pids;
@@ -510,7 +556,7 @@ const MAX_ANCESTOR_DEPTH = 25;
 // overwrites `pid` with its own pid during a call. Walk downward from that pid, SIGTERM any
 // local-draft.js process found, wait one bounded interval, then SIGKILL survivors.
 // Only the restart (non-zombie) path calls this, so the owning daemon is already gone.
-function killSurvivingDraftChild({ heartbeatPid, listProcesses = listProcessesWithPpid, sleepMs = 500 }) {
+function killSurvivingDraftChild({ heartbeatPid, listProcesses = listProcessesWithPpid, sleepMs = 500, readArgv = readProcArgv, kill = (pid, sig) => process.kill(pid, sig), isAlive = isProcessAlive, log = defaultKillLog }) {
   const killed = [];
   if (!heartbeatPid) return killed;
   let processes;
@@ -529,17 +575,21 @@ function killSurvivingDraftChild({ heartbeatPid, listProcesses = listProcessesWi
     if (seen.has(pid)) continue;
     seen.add(pid);
     const proc = byPid.get(pid);
-    if (proc && MODEL_CALL_SCRIPT_RE.test(proc.cmd)) candidates.push(pid);
+    if (proc && proc.cmd.includes(DRAFT_RUNNER_SCRIPT)) { const argv = readArgv(pid); if (isDraftRunnerArgv(argv)) candidates.push({ pid, ppid: proc.ppid, argv }); }
     for (const child of childrenOf.get(pid) || []) queue.push(child);
   }
-  for (const pid of candidates) {
-    try { process.kill(pid, 'SIGTERM'); killed.push(pid); } catch (e) { /* already gone */ }
+  const info = new Map(candidates.map((c) => [c.pid, c]));
+  for (const c of candidates) {
+    const line = killLogLine({ pid: c.pid, ppid: c.ppid, argv: c.argv, reason: `surviving draft child of dead worker heartbeat pid ${heartbeatPid}` });
+    if (!log(line)) continue; // no log line, no kill (P-4)
+    try { kill(c.pid, 'SIGTERM'); killed.push(c.pid); } catch (e) { /* already gone */ }
   }
   if (killed.length === 0) return killed;
   const sab = new Int32Array(new SharedArrayBuffer(4));
   Atomics.wait(sab, 0, 0, sleepMs);
   for (const pid of killed) {
-    if (isProcessAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch (e) { /* already gone */ } }
+    const c = info.get(pid);
+    if (isAlive(pid) && log(killLogLine({ pid, ppid: c.ppid, argv: c.argv, reason: 'SIGTERM ignored, escalating to SIGKILL' }))) { try { kill(pid, 'SIGKILL'); } catch (e) { /* already gone */ } }
   }
   return killed;
 }
@@ -577,19 +627,31 @@ function isDryRunProcess(pid, readEnviron = (p) => fs.readFileSync(`/proc/${p}/e
   try { return readEnviron(pid).split('\0').includes('AGENT_MANAGER_DRY_RUN=1'); } catch (_) { return false; }
 }
 
-function findOrphanedModelCallProcesses({ listProcesses = listProcessesWithPpid, instancesDir, readEnviron } = {}) {
+function findOrphanedModelCallProcesses({ listProcesses = listProcessesWithPpid, instancesDir, readEnviron, readArgv = readProcArgv } = {}) {
   let processes;
   try {
     processes = listProcesses();
   } catch (e) {
-    return []; // `ps` unavailable/failed -- best-effort, same as every other check here.
+    console.error(`[dead-process-check] ps failed; skipping orphan sweep this pass -- ${e.message}`);
+    return []; // `ps` unavailable/failed -- never guess a kill on uncertainty.
   }
   const liveWorkerPids = currentWorkerHeartbeatPids(instancesDir);
+  if (liveWorkerPids === null) {
+    // Heartbeat state could not be fully read. Absence of evidence is not evidence of death:
+    // never report a process as an orphan on uncertainty. Worst case is a missed orphan, retried next sweep.
+    console.error('[dead-process-check] heartbeat state unreadable; skipping orphan sweep this pass');
+    return [];
+  }
   const pidToPpid = new Map(processes.map((p) => [p.pid, p.ppid]));
-  return processes.filter((p) => MODEL_CALL_SCRIPT_RE.test(p.cmd)
-    && !liveWorkerPids.has(p.pid)
-    && !hasLiveWorkerAncestor(p.ppid, pidToPpid, liveWorkerPids)
-    && !isDryRunProcess(p.pid, readEnviron));
+  const orphans = [];
+  for (const p of processes) {
+    if (!p.cmd || !p.cmd.includes(DRAFT_RUNNER_SCRIPT)) continue;
+    if (liveWorkerPids.has(p.pid) || hasLiveWorkerAncestor(p.ppid, pidToPpid, liveWorkerPids)) continue;
+    const argv = readArgv(p.pid);
+    if (!isDraftRunnerArgv(argv) || isDryRunProcess(p.pid, readEnviron)) continue;
+    orphans.push({ ...p, argv });
+  }
+  return orphans;
 }
 
 async function main() {
@@ -610,14 +672,15 @@ async function main() {
   const actions = await deadProcessCheck({ instancesDir, cooldownPath, dryRun, hotplug });
   for (const action of actions) process.stdout.write(`${JSON.stringify(action)}\n`);
 
-  const orphans = findOrphanedModelCallProcesses({ instancesDir });
+  // A kill line is written before each stdout kill-orphan action; a failed log write means no kill (P-4).
+  const orphans = findOrphanedModelCallProcesses({ instancesDir }).filter((orphan) => defaultKillLog(killLogLine({ pid: orphan.pid, ppid: orphan.ppid, argv: orphan.argv, reason: 'orphaned model-call process, no live worker in its ancestor chain' })));
   for (const orphan of orphans) {
     process.stdout.write(`${JSON.stringify({ action: 'kill-orphan', pid: orphan.pid, reason: `orphaned model-call process (no live worker in its ancestor chain, ppid=${orphan.ppid}, cmd: ${orphan.cmd.slice(0, 120)})` })}\n`);
   }
 }
 
 module.exports = {
-  deadProcessCheck, restartTargetFor, restartMarkerPath, isProcessAlive, findOrphanedModelCallProcesses, isDryRunProcess, killSurvivingDraftChild,
+  deadProcessCheck, restartTargetFor, restartMarkerPath, isProcessAlive, findOrphanedModelCallProcesses, isDryRunProcess, killSurvivingDraftChild, isDraftRunnerArgv, readProcArgv, killLogLine,
   // Exported for pipeline-health-audit.js's checkDaemonCounts, which needs the exact same
   // "walk the ancestor chain through bash's own subshell forks" logic -- see this
   // function's own header for the full incident history. Generic in its target set (any

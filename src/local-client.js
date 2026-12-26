@@ -300,8 +300,14 @@ function withoutThink(body) {
   void think;
   return rest;
 }
+// The whole-call deadline (ollama-http.js opts.deadlineMs, fires whatever the socket does: a server that closed or went silent cannot hold the call or
+// its GPU lease) is the same bound as timeoutMs: resolveRequestTimeoutMs derives it from this model's own throughput records (local-throughput.js),
+// or from the owner's LOCAL_TIMEOUT_MS when set. Without it the call fell to ollama-http.js's fixed default, shorter than a slow lane's real bound.
 async function postGenerate({ url, body, timeoutMs, headers, post = postJson, unsupported = THINK_UNSUPPORTED, gpuClass }) {
-  const lease = gpuClass ? [{ cls: gpuClass }] : []; // the arbiter class of this call; none = postJson's own default
+  const opts = {};
+  if (gpuClass) opts.cls = gpuClass; // the arbiter class of this call; none = postJson's own default
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) opts.deadlineMs = timeoutMs;
+  const lease = Object.keys(opts).length ? [opts] : [];
   const key = `${url}|${body.model}`;
   const target = `${url}/api/generate`;
   const sent = (body.think && unsupported.has(key)) ? withoutThink(body) : body;

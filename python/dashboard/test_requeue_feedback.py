@@ -343,5 +343,138 @@ class RequeueFeedbackTest(unittest.TestCase):
         self.assertNotIn("priorCorrections", pending)
 
 
+def _build_whole_requeue_test(self):
+        """A requeue of a task whose promptContext.rawText carries a build-whole directive keeps that line in the fresh record's rawText."""
+        task_id = "adhoc-requeue-build-whole-keeps-rawtext"
+        directive = "BUILD IT WHOLE, do not split the work into pieces."
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "promptContext": {"rawText": f"Add the thing.\n{directive}\nFiles: src/a.js"},
+            "history": [{"stage": "created", "at": "1"}],
+        })
+        resp = self._requeue("blocked", task_id)
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        raw = self._read_pending(task_id)["promptContext"]["rawText"]
+        self.assertIn(directive, raw.splitlines())
+
+
+RequeueFeedbackTest.test_requeue_keeps_build_whole_directive_in_raw_text = _build_whole_requeue_test
+
+
+class RequeueCallerTest(unittest.TestCase):
+    """The optional `caller` body key is recorded on the requeue and answer history
+    entries; a missing, empty or non-string caller is stored as 'unknown' and never
+    refused (P-4). The hard-coded note and HUMAN DESIGN DECISION stamp are unchanged."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_env_path = app.ENV_FILE_PATH
+        app.ENV_FILE_PATH = Path(self._tmp.name) / "agent-manager.env"
+        self._saved = {k: os.environ.get(k) for k in
+                       ("AGENT_MANAGER_REPO_ROOT", "AGENT_MANAGER_PIPELINE_DIR")}
+        for k in self._saved:
+            os.environ.pop(k, None)
+        self.pipeline_dir = Path(self._tmp.name) / "pipeline"
+        self.pipeline_dir.mkdir(parents=True, exist_ok=True)
+        app.ENV_FILE_PATH.write_text(
+            f"AGENT_MANAGER_PIPELINE_DIR={self.pipeline_dir}\n",
+            encoding="utf-8",
+        )
+        self.client = app.app.test_client()
+        for state in ("blocked", "needs-clarification", "done", "pending", "adhoc"):
+            (self.pipeline_dir / "queue" / state).mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        app.ENV_FILE_PATH = self._orig_env_path
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def _write_task(self, state, task_id, data):
+        p = self.pipeline_dir / "queue" / state / f"{task_id}.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return p
+
+    def _requeue(self, task_id, body=None):
+        return self.client.post(
+            f"/api/task/blocked/{task_id}/requeue",
+            data=json.dumps(body or {}),
+            content_type="application/json",
+        )
+
+    def _answer(self, task_id, body):
+        return self.client.post(
+            f"/api/task/needs-clarification/{task_id}/answer",
+            data=json.dumps(body),
+            content_type="application/json",
+        )
+
+    def _blocked_task(self, task_id):
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "history": [{"stage": "created", "at": "1"}],
+        })
+
+    def _clarification_task(self, task_id):
+        self._write_task("needs-clarification", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "promptContext": {"rawText": "do the thing"},
+            "history": [{"stage": "created", "at": "1"}],
+            "needsClarification": {"question": "which?"},
+        })
+
+    def _event(self, record, stage):
+        return next(
+            (ev for ev in record["history"] if isinstance(ev, dict) and ev.get("stage") == stage),
+            None,
+        )
+
+    def _read(self, folder, task_id):
+        return json.loads((self.pipeline_dir / "queue" / folder / f"{task_id}.json").read_text())
+
+    def test_requeue_keeps_named_caller(self):
+        self._blocked_task("caller-requeue-1")
+        resp = self._requeue("caller-requeue-1", {"caller": "session-abc"})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        ev = self._event(self._read("pending", "caller-requeue-1"), "requeued")
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.get("caller"), "session-abc")
+        self.assertIn("manually requeued from", ev.get("note", ""))
+
+    def test_requeue_without_caller_is_unknown_and_succeeds(self):
+        self._blocked_task("caller-requeue-2")
+        resp = self._requeue("caller-requeue-2")
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        ev = self._event(self._read("pending", "caller-requeue-2"), "requeued")
+        self.assertEqual(ev.get("caller"), "unknown")
+
+    def test_requeue_with_non_string_caller_is_unknown_and_succeeds(self):
+        self._blocked_task("caller-requeue-3")
+        resp = self._requeue("caller-requeue-3", {"caller": 12345})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        ev = self._event(self._read("pending", "caller-requeue-3"), "requeued")
+        self.assertEqual(ev.get("caller"), "unknown")
+
+    def test_answer_keeps_named_caller(self):
+        self._clarification_task("caller-answer-1")
+        resp = self._answer("caller-answer-1", {"answer": "option B", "caller": "person-jo"})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        record = self._read("adhoc", "caller-answer-1")
+        ev = self._event(record, "needs-clarification-resolved")
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.get("caller"), "person-jo")
+        self.assertIn("HUMAN DESIGN DECISION", record["promptContext"]["rawText"])
+
+    def test_answer_without_caller_is_unknown(self):
+        self._clarification_task("caller-answer-2")
+        resp = self._answer("caller-answer-2", {"answer": "option A"})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        ev = self._event(self._read("adhoc", "caller-answer-2"), "needs-clarification-resolved")
+        self.assertEqual(ev.get("caller"), "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

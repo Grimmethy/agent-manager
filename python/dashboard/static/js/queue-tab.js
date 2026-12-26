@@ -213,12 +213,37 @@ function ncQuestionHtml(nc) {
   return `<div class="nc-row-question" style="font-size:12px;white-space:normal;word-break:break-word">${s.question ? escapeHtml(s.question) : ''}${s.options ? ` <span class="chip">${s.options} option${s.options === 1 ? '' : 's'}</span>` : ''}</div>`;
 }
 
+// Set premium (HUB1332 3/3): one POST per click, disabled while pending, a failure keeps the row and shows the error beside the button. No retry, no timer.
+function wireNcPremium(root) {
+  root.querySelectorAll('.nc-premium-btn').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const errEl = btn.parentElement.querySelector('.nc-premium-error');
+      btn.disabled = true;
+      if (errEl) errEl.textContent = '';
+      try {
+        const res = await fetch(`/api/task-anywhere/${encodeURIComponent(btn.dataset.id)}/premium-priority`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        showToast(`Premium priority set on '${btn.dataset.id}'.`, 'info');
+      } catch (err) {
+        if (errEl) errEl.textContent = `Could not set premium: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  });
+}
+
 // The question as its own row under the task row, pinned to the left edge of the scrolling table (position:sticky) and no wider than the screen, so on a phone it is read
 // without a sideways swipe. Clicking it opens the same modal as the task row.
 function ncQuestionRowHtml(t) {
   const q = ncQuestionHtml(t.needsClarification);
-  if (!q) return '';
-  return `<tr class="clickable nc-question-row" data-id="${t.id}" data-state="needs-clarification"><td colspan="9" style="padding-top:0"><div style="position:sticky;left:0;max-width:calc(100vw - 48px)">${q}</div></td></tr>`;
+  const hidden = t.hiddenRepeats > 0 ? `<div class="meta nc-repeats-hidden" style="font-size:12px">+${t.hiddenRepeats} repeats hidden</div>` : '';
+  return `<tr class="clickable nc-question-row" data-id="${escapeAttr(t.id)}" data-state="needs-clarification"><td colspan="9" style="padding-top:0"><div style="position:sticky;left:0;max-width:calc(100vw - 48px)">${q}${hidden}<div class="nc-premium-cell" style="margin-top:4px"><button type="button" class="secondary nc-premium-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Set premium</button> <span class="nc-premium-error" role="alert" style="color:var(--err, #c00);font-size:12px"></span></div></div></td></tr>`;
 }
 
 async function renderQueueTab(state) {
@@ -458,6 +483,7 @@ async function renderQueueTab(state) {
   if (isStale()) return;
   const focus = isHubs ? hubFocusSnapshot(document) : null;
   main.innerHTML = filterHtml + `<div class="table-scroll"><table><thead><tr><th>ID</th><th>Title</th><th>Domain/Source</th><th>Detail</th>${actionHeader}</tr></thead><tbody>${rows}</tbody></table></div>${footer}`;
+  wireNcPremium(main);
   main.querySelectorAll('.queue-load-more').forEach((more) => { more.onclick = () => { queueLoadedCount[state] = (queueLoadedCount[state] || QUEUE_PAGE_SIZE) + QUEUE_PAGE_SIZE; renderQueueTab(state); }; });
   wireQueueSourceFilter(state);
   wireQueueProjectFilter(state, projects);

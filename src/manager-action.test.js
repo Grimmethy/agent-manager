@@ -116,3 +116,183 @@ test('premium on a premium task is refused, names leave, and calls no route', as
   assert.match(out.reason, /leave/);
   assert.equal(routeCalls, 0);
 });
+
+function rewriteFixture() {
+  const calls = [];
+  const hist = fakeHistory();
+  const task = {
+    id: 'R1',
+    promptContext: {
+      rawText: 'old text',
+      acceptanceCriteria: ['widget renders fast (src/widget.js:12)', 'owner check: only the owner can amend (src/chain.js:40)'],
+    },
+  };
+  const routes = {
+    rewrite: async (t, args) => { calls.push({ t, args }); return { ok: true }; },
+    readChain: () => ({ ownerOnlyKinds: [] }),
+    appendHistory: hist.appendHistory,
+  };
+  return { task, calls, hist, routes };
+}
+
+// A task whose old text and old list are given by the test.
+function rewriteTask(rawText, list) {
+  const calls = [];
+  const hist = fakeHistory();
+  const task = { id: 'R2', promptContext: { rawText, acceptanceCriteria: list } };
+  const routes = {
+    rewrite: async (t, args) => { calls.push({ t, args }); return { ok: true }; },
+    readChain: () => ({ ownerOnlyKinds: [] }),
+    appendHistory: hist.appendHistory,
+  };
+  return { task, calls, hist, routes };
+}
+
+const OWNER_LINE = 'owner check: only the owner can amend (src/chain.js:40)';
+const WIDGET_LINE = 'widget renders fast (src/widget.js:12)';
+const GUARD_LINE = 'refuse empty input (src/guard.js:9)';
+
+test('rewrite with a dropped entry for each missing line calls the route once with the new text and list', async () => {
+  const { task, calls, routes } = rewriteFixture();
+  const newList = [OWNER_LINE];
+  const out = await takeAction({ task, action: 'rewrite', reason: 'the plan changed', by: 'dev-manager', text: 'new text', acceptanceCriteria: newList, dropped: [{ line: WIDGET_LINE, shownBy: 'src/widget.js:12' }] }, routes);
+  assert.equal(out.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].args.rawText, 'new text');
+  assert.deepEqual(calls[0].args.acceptanceCriteria, newList);
+  assert.equal('dropped' in calls[0].args, false);
+});
+
+test('rewrite with a missing old line that has no dropped entry is refused unlisted-drop and calls no route', async () => {
+  const { task, calls, routes } = rewriteFixture();
+  const out = await takeAction({ task, action: 'rewrite', reason: 'the plan changed', by: 'dev-manager', text: 'new text', acceptanceCriteria: [OWNER_LINE] }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'unlisted-drop');
+  assert.equal(calls.length, 0);
+});
+
+test('rewrite with a shownBy that is not path:number is refused unlisted-drop and calls no route', async () => {
+  for (const shownBy of ['src/widget.js', 'src/widget.js:abc']) {
+    const { task, calls, routes } = rewriteFixture();
+    const out = await takeAction({ task, action: 'rewrite', reason: 'the plan changed', by: 'dev-manager', text: 'new text', acceptanceCriteria: [OWNER_LINE], dropped: [{ line: WIDGET_LINE, shownBy }] }, routes);
+    assert.equal(out.ok, false);
+    assert.equal(out.refusedBy, 'unlisted-drop');
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('rewrite dropping a check line with no same-file replacement is refused drops-check and calls no route', async () => {
+  const { task, calls, routes } = rewriteTask('old text', [WIDGET_LINE, GUARD_LINE]);
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text',
+    acceptanceCriteria: [WIDGET_LINE],
+    dropped: [{ line: GUARD_LINE, shownBy: 'src/guard.js:9' }],
+  }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'drops-check');
+  assert.equal(calls.length, 0);
+});
+
+test('rewrite of a check line reworded to name the same file is accepted even when its line number moved', async () => {
+  const { task, calls, routes } = rewriteTask('old text', [WIDGET_LINE, GUARD_LINE]);
+  const newList = [WIDGET_LINE, 'refuse empty input, enforced in src/guard.js'];
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text',
+    acceptanceCriteria: newList,
+    dropped: [{ line: GUARD_LINE, shownBy: 'src/guard.js:9' }],
+  }, routes);
+  assert.equal(out.ok, true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args.acceptanceCriteria, newList);
+});
+
+test('an owner acceptance line reworded to name the same file is refused owner-line and calls no route', async () => {
+  const { task, calls, routes } = rewriteFixture();
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text',
+    acceptanceCriteria: ['only the owner can amend, enforced in src/chain.js'],
+    dropped: [{ line: OWNER_LINE, shownBy: 'src/chain.js:40' }],
+  }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'owner-line');
+  assert.equal(calls.length, 0);
+});
+
+test('a rewrite whose text loses an owner line is refused text-drop and calls no route', async () => {
+  const { task, calls, routes } = rewriteTask('old text\nonly the owner can amend', [WIDGET_LINE]);
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text',
+    acceptanceCriteria: [WIDGET_LINE],
+  }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'text-drop');
+  assert.match(out.reason, /only the owner can amend/);
+  assert.equal(calls.length, 0);
+});
+
+test('a rewrite whose text loses a line with a check word is refused text-drop and calls no route', async () => {
+  const { task, calls, routes } = rewriteTask('old text\nrefuse empty input', [WIDGET_LINE]);
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text',
+    acceptanceCriteria: [WIDGET_LINE],
+  }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'text-drop');
+  assert.match(out.reason, /refuse empty input/);
+  assert.equal(calls.length, 0);
+});
+
+test('a rewrite that keeps every owner and check line and changes the rest is accepted', async () => {
+  const { task, calls, routes } = rewriteTask('old text\nrefuse empty input\nonly the owner can amend', [WIDGET_LINE, OWNER_LINE]);
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text\nrefuse empty input\nonly the owner can amend',
+    acceptanceCriteria: [OWNER_LINE],
+    dropped: [{ line: WIDGET_LINE, shownBy: 'src/widget.js:12' }],
+  }, routes);
+  assert.equal(out.ok, true);
+  assert.equal(calls.length, 1);
+});
+
+test('a successful rewrite leaves the old text and old list in history', async () => {
+  const { task, hist, routes } = rewriteFixture();
+  const out = await takeAction({ task, action: 'rewrite', reason: 'the plan changed', by: 'dev-manager', text: 'new text', acceptanceCriteria: [OWNER_LINE], dropped: [{ line: WIDGET_LINE, shownBy: 'src/widget.js:12' }] }, routes);
+  assert.equal(out.ok, true);
+  const entry = hist.calls.find((c) => c.event === 'manager-action-rewrite-old');
+  assert.ok(entry);
+  assert.equal(entry.fields.old.text, 'old text');
+  assert.deepEqual(entry.fields.old.acceptanceCriteria, [WIDGET_LINE, OWNER_LINE]);
+});
+
+test('rewrite without text or with an empty list is refused as input and calls no route', async () => {
+  for (const fields of [{ text: '', acceptanceCriteria: [OWNER_LINE] }, { text: 'new text', acceptanceCriteria: [] }]) {
+    const { task, calls, routes } = rewriteFixture();
+    const out = await takeAction({ task, action: 'rewrite', reason: 'the plan changed', by: 'dev-manager', ...fields }, routes);
+    assert.equal(out.ok, false);
+    assert.equal(out.refusedBy, 'input');
+    assert.equal(calls.length, 0);
+  }
+});

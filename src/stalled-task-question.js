@@ -18,6 +18,7 @@ const questionStore = require('./question.js');
 const failureCase = require('./failure-case.js');
 const { checkNextSteps } = require('./next-step-check.js');
 const { readBaseSha } = require('./base-ref-sha.js');
+const { taskIdOfBranch } = require('./branch-defect-readmit-sweep.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { execFileSync, spawnSync } = require('child_process');
 
@@ -30,6 +31,8 @@ const KEY_REASON_CHARS = 200;
 const HISTORY_LINES = 5;
 const WAIT_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification'];
 const ALL_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification', 'review', 'approved', 'coordinating', 'done'];
+// Verdict sources that are a person's (src/queue-events.js and python/dashboard/branch_verdicts.py HUMAN_SOURCES); any other source is the system.
+const HUMAN_SOURCES = ['chat', 'manual'];
 
 function readTask(fs, file) {
   let raw;
@@ -43,6 +46,16 @@ function readTask(fs, file) {
 // The folders where a stall's record is looked up: its own stage folder, or adhoc and pending for any other stage.
 function stageFolders(stage) {
   return stage === 'blocked' || stage === 'needs-clarification' ? [stage] : ['adhoc', 'pending'];
+}
+
+// The `at` of the record's last history entry that has a readable time, or null when there is none.
+function lastHistoryAt(record) {
+  const history = Array.isArray(record && record.history) ? record.history : [];
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const at = history[i] && history[i].at;
+    if (typeof at === 'string' && Number.isFinite(Date.parse(at))) return at;
+  }
+  return null;
 }
 
 function oneLine(text) { return String(text == null ? '' : text).replace(/\s+/g, ' ').trim(); }
@@ -226,7 +239,8 @@ function start(opts = {}) {
     let last = { missing: true };
     for (const name of names) {
       const r = readTask(fs, path.join(pipelineDir, 'queue', name, `${id}.json`));
-      if (r.rec || r.error) return r;
+      if (r.rec) return { ...r, folder: name };
+      if (r.error) return r;
       last = r;
     }
     return last;
@@ -415,11 +429,13 @@ function start(opts = {}) {
       return true;
     }
     const body = bodyOf(pipelineDir, taskId, stage, reason, record, key);
-    const stalledTask = { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, critical: true };
+    // The task as it stands when asked: its folder and the time of its last dated history entry (null when it has none). The claim compares them.
+    const snapshot = { folder: found.folder, lastHistoryAt: lastHistoryAt(record) };
+    const stalledTask = { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, critical: true, ...snapshot };
     const waiting = findWaitingForTask(taskId);
     // A question no lane has started yet takes the new stall in place. One a lane holds gets a new question, as before.
     if (waiting && ['adhoc', 'pending', 'questions'].includes(waiting.folder)) {
-      const r = questions.restall(waiting.id, { stage, reason }, body, { pipelineDir: homeDir });
+      const r = questions.restall(waiting.id, { stage, reason, ...snapshot }, body, { pipelineDir: homeDir });
       if (!r || !r.ok) {
         log(`stalled-task-question: ${waiting.id} for ${taskId} not restarted: ${r && r.reason ? r.reason : 'no result'}`);
         return false;
@@ -435,17 +451,61 @@ function start(opts = {}) {
     return true;
   }
 
-  // One pass: handle every task_stalled event, then commit the journal position only when every event was handled.
+  // The first reason recorded with a verdict, from queue/branch-verdicts.json; '' when the file, the branch or the head is not there (the question then names the verdict and its source only).
+  function recordedReason(pipelineDir, branch, head) {
+    try {
+      const all = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'branch-verdicts.json'), 'utf8'));
+      const entry = ((all.verdicts || all)[branch] || {})[head];
+      return String((entry && Array.isArray(entry.reasons) && entry.reasons[0]) || '');
+    } catch { return ''; }
+  }
+
+  // Handles one verdict_recorded event: a needs-work verdict, or a system hold, on a critical task (or one a critical task waits on) files one question for the dev manager. Merge verdicts and a person's hold are skipped. true = filed or skipped; false = not handled, so the pass is not committed.
+  function handleVerdict(pipelineDir, ev, scope) {
+    const verdict = typeof ev.verdict === 'string' ? ev.verdict : '';
+    const source = typeof ev.source === 'string' ? ev.source : '';
+    if (verdict !== 'needs-work' && !(verdict === 'hold' && !HUMAN_SOURCES.includes(source))) return true;
+    if (ev.refused === true) return true;   // the writer refused it: nothing was recorded
+    // The writer (python/dashboard/branch_verdicts.py) names the branch and leaves taskId null; the branch is agent/<task id>.
+    const taskId = typeof ev.taskId === 'string' && ev.taskId ? ev.taskId : taskIdOfBranch(typeof ev.branch === 'string' ? ev.branch : '');
+    if (!taskId) return true;
+    const found = findTask(pipelineDir, taskId, ALL_FOLDERS);
+    if (found.error) { log(`stalled-task-question: verdict on ${taskId} in ${pipelineDir} cannot be read: ${found.error}`); return false; }
+    if (found.missing) return true;
+    const ctx = () => ({ pipelineDir, cache: new Map() });
+    const critical = crit.isCritical(found.rec, scope.list, ctx()) || waitingOn(pipelineDir, taskId).some((id) => {
+      const r = findTask(pipelineDir, id, ['adhoc', 'pending']);
+      return !!r.rec && crit.isCritical(r.rec, scope.list, ctx());
+    });
+    if (!critical) return true;
+    const head = typeof ev.sha === 'string' ? ev.sha : '';
+    const reason = oneLine(typeof ev.reason === 'string' && ev.reason ? ev.reason : recordedReason(pipelineDir, ev.branch, head) || `${verdict} verdict from ${source || 'unknown source'}`).slice(0, KEY_REASON_CHARS);
+    const marker = `Verdict key sha256: ${sha256(`Verdict key: ${taskId} | ${head} | ${reason}`)}`;
+    try {
+      if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(marker))) return true;
+      questions.fileQuestion({
+        fromRole: 'overseer',
+        title: `Verdict on critical task: ${found.rec.title || taskId}`,
+        body: [`Task: ${taskId}`, `Project folder: ${pipelineDir}`, 'Stage: merge', `Verdict: ${verdict} (${source || 'unknown source'})`, `Branch: ${ev.branch || ''}`, `Reason: ${reason}`, marker].join('\n'),
+      }, { pipelineDir: homeDir });
+      return true;
+    } catch (e) {
+      log(`stalled-task-question: verdict question for ${taskId} in ${pipelineDir} not filed: ${e.message}`);
+      return false;
+    }
+  }
+
+  // One pass: handle every task_stalled and verdict_recorded event, then commit the journal position only when every event was handled.
   function pass(pipelineDir) {
     const drained = events.drain(pipelineDir, CONSUMER, { fs });
     let allHandled = true;
     let scope = null;
     for (const ev of drained.events) {
-      if (!ev || ev.type !== 'task_stalled') continue;
+      if (!ev || (ev.type !== 'task_stalled' && ev.type !== 'verdict_recorded')) continue;
       let ok;
       try {
         if (!scope) scope = criticalScope(pipelineDir);
-        ok = handleStall(pipelineDir, ev, scope);
+        ok = ev.type === 'verdict_recorded' ? handleVerdict(pipelineDir, ev, scope) : handleStall(pipelineDir, ev, scope);
       } catch (e) {
         log(`stalled-task-question: ${pipelineDir}: ${ev.taskId}: ${e.message}`);
         ok = false;
@@ -498,7 +558,7 @@ function start(opts = {}) {
   };
 }
 
-module.exports = { start, stallKey, pass };
+module.exports = { start, stallKey, pass, lastHistoryAt };
 
 if (require.main === module) {
   const s = start({});

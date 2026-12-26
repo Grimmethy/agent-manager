@@ -32,7 +32,7 @@ def api_new_task():
 
     body = request.get_json(silent=True) or {}
     title = _clean(body.get("title"))
-    text = _clean(body.get("text"))
+    text = _clean(body.get("text")) or _clean(body.get("description"))
     raised_from = _clean(body.get("raisedFrom"))
     repo = _clean(body.get("repo"))
     premium = body.get("premium") is True
