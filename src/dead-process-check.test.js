@@ -131,6 +131,39 @@ test('readProcArgv splits cmdline at NUL and returns null when unreadable or emp
   assert.equal(readProcArgv(42, () => ''), null);
 });
 
+// Zombie-threshold boundaries (mutant-kill tests, change-review-fix-ac-86). A live worker whose
+// heartbeat is stale for exactly the general zombie threshold IS a zombie (`>=`); one second
+// short of it is not. A slow lane (worker-p40) one second short of its own, longer threshold
+// is not a zombie either.
+test('a live worker stale for exactly WORKER_ZOMBIE_THRESHOLD_SECONDS is restarted as a zombie (boundary is inclusive)', async () => {
+  const { WORKER_ZOMBIE_THRESHOLD_SECONDS } = require('./heartbeat-thresholds.js');
+  const dir = tempInstancesDir();
+  const now = Date.now();
+  writeHeartbeat(dir, 'worker-3090', { pid: process.pid, daemonPid: process.pid, lastHeartbeat: new Date(now - WORKER_ZOMBIE_THRESHOLD_SECONDS * 1000).toISOString() });
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath: path.join(dir, '.watchdog-restart-cooldown.json'), now });
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].instanceId, 'worker-3090');
+  assert.equal(actions[0].action, 'restart-after-kill');
+});
+
+test('a live worker stale for one second under WORKER_ZOMBIE_THRESHOLD_SECONDS is not a zombie', async () => {
+  const { WORKER_ZOMBIE_THRESHOLD_SECONDS } = require('./heartbeat-thresholds.js');
+  const dir = tempInstancesDir();
+  const now = Date.now();
+  writeHeartbeat(dir, 'worker-3090', { pid: process.pid, daemonPid: process.pid, lastHeartbeat: new Date(now - (WORKER_ZOMBIE_THRESHOLD_SECONDS - 1) * 1000).toISOString() });
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath: path.join(dir, '.watchdog-restart-cooldown.json'), now });
+  assert.deepEqual(actions, []);
+});
+
+test('a slow lane (worker-p40) stale one second under its slow threshold is not a zombie', async () => {
+  const dir = tempInstancesDir();
+  const now = Date.now();
+  const slowThreshold = 3840; // WORKER_ZOMBIE_THRESHOLD_SECONDS_SLOW in src/dead-process-check.js
+  writeHeartbeat(dir, 'worker-p40', { pid: process.pid, daemonPid: process.pid, lastHeartbeat: new Date(now - (slowThreshold - 1) * 1000).toISOString() });
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath: path.join(dir, '.watchdog-restart-cooldown.json'), now });
+  assert.deepEqual(actions, []);
+});
+
 process.once('exit', () => {
   for (const prefix of ['dead-process-check-test-', 'dc-pids-']) {
     let entries;
