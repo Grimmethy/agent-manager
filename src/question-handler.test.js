@@ -339,6 +339,19 @@ test('the reference pages come from the page folder setting', () => {
   assert.deepStrictEqual(referencePages(ceoTask.question, env).map((r) => r.title.split(' (')[0]), ['THE PRINCIPLES']);
 });
 
+test('a stalled task that is a top feature, with no critical mark, is handled as a stalled task', async () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-topfeature-'));
+  assert.ok(pipelineDir.startsWith(os.tmpdir() + path.sep), 'the scratch pipeline must be a temp folder');
+  const task = claimed({ fromRole: 'developer' });
+  task.question.stalledTask = { id: 'T-TOP', topFeature: true, project: pipelineDir, stage: 'implement', reason: 'blocked' };
+  const find = async () => ({ data: { history: [], promptContext: { rawText: 'the task' } } });
+  let calls = 0;
+  const claude = { callOnce: async () => { calls += 1; return { response: JSON.stringify({ kind: 'other', action: 'up', reason: 'needs a look', recommendation: 'look', evidence: 'x' }) }; } };
+  const res = await handleQuestion(task, { env: pages(), projects: [{ pipelineDir, repoRoot: pipelineDir }], find, claude, actionRoutes: () => ({ appendHistory: async () => true }) });
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(res.outcome, 'passed-up');
+});
+
 // A stalled critical question held by the dev manager, read through the handler. The record reader, the claude stand-in and the routes are injected; the gate is the real takeAction.
 const PREMIUM_REPLY = { kind: 'other', action: 'answer', answer: 'Mark it premium.', basis: 'the stall needs it', evidence: 'src/x.js:1', do: { action: 'premium', text: '', reason: 'the task waits' } };
 

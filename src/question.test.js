@@ -265,6 +265,28 @@ test('missing words are refused and nothing changes', () => {
   assert.throws(() => questions.decide(box.read('pending', r.id), { action: 'drop' }, { by: 'owner' }), /unknown action/);
 });
 
+test('fileQuestion keeps topFeature true and a whole-number rank on stalledTask', () => {
+  const box = sandbox();
+  const base = { id: 'T-1', project: box.dir, stage: 'implement', reason: 'blocked', critical: false };
+  const kept = ask(box, { stalledTask: { ...base, topFeature: true, rank: 3 } });
+  const st = box.read('pending', kept.id).question.stalledTask;
+  assert.strictEqual(st.topFeature, true);
+  assert.strictEqual(st.rank, 3);
+});
+
+test('fileQuestion leaves topFeature and rank out when they are not true or a whole number', () => {
+  const box = sandbox();
+  const base = { id: 'T-2', project: box.dir, stage: 'implement', reason: 'blocked', critical: true };
+  const plain = ask(box, { stalledTask: base });
+  const st = box.read('pending', plain.id).question.stalledTask;
+  assert.strictEqual('topFeature' in st, false);
+  assert.strictEqual('rank' in st, false);
+  const odd = ask(box, { stalledTask: { ...base, topFeature: false, rank: 2.5 } });
+  const st2 = box.read('pending', odd.id).question.stalledTask;
+  assert.strictEqual('topFeature' in st2, false);
+  assert.strictEqual('rank' in st2, false);
+});
+
 test('a background task has no chat and is filed with an empty chat id', () => {
   const box = sandbox();
   assert.strictEqual(ask(box, { chatId: undefined }).question.chatId, '');
