@@ -140,3 +140,42 @@ test('non-2xx non-429 status throws non-retryable error', async () => {
   const fetch = stubFetch(makeResponse(null, { status: 500 }));
   await assert.rejects(search('q', { fetch }), /status 500/);
 });
+
+test('isRetryable recognises statusCode 429', () => {
+  const err = new Error('too many requests');
+  err.statusCode = 429;
+  assert.equal(isRetryable(err), true);
+});
+
+test('isRetryable recognises rate limit message case-insensitively', () => {
+  const err = new Error('Rate Limit exceeded');
+  assert.equal(isRetryable(err), true);
+});
+
+test('isRetryable recognises every transport error code', () => {
+  for (const code of ['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN']) {
+    const err = new Error('transport failure');
+    err.code = code;
+    assert.equal(isRetryable(err), true, code);
+  }
+});
+
+test('isRetryable returns false for null and non-object input', () => {
+  assert.equal(isRetryable(null), false);
+  assert.equal(isRetryable('boom'), false);
+});
+
+test('negative weekly downloads become null', () => {
+  const rows = parseNpmSearchOutput({ objects: [{ package: { name: 'neg' }, downloads: { weekly: -1 } }] });
+  assert.equal(rows[0].downloads, null);
+});
+
+test('non-finite weekly downloads become null', () => {
+  const rows = parseNpmSearchOutput({ objects: [{ package: { name: 'inf' }, downloads: { weekly: Infinity } }] });
+  assert.equal(rows[0].downloads, null);
+});
+
+test('non-string date becomes null lastCommit', () => {
+  const rows = parseNpmSearchOutput({ objects: [{ package: { name: 'num', date: new Date('2024-06-15T10:00:00.000Z') } }] });
+  assert.equal(rows[0].lastCommit, null);
+});
