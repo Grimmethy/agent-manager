@@ -48,6 +48,16 @@ test('removing a pin leaves an unpin record in the pins file: the id, its old nu
   assert.deepStrictEqual(Object.keys(workQueuePins.readUnpinRecords(env)), ['a']);
 });
 
+test('removing a pin with no order file records orderMtimeAtUnpin as null', (t) => {
+  const { dir, env } = world(t);
+  env.AGENT_MANAGER_WORK_QUEUE_PINS = path.join(dir, 'pins.json');
+  workQueuePins.setPin(env, { id: 'a', number: 3 });
+  workQueuePins.removePin(env, { id: 'a' });
+  const record = JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_PINS, 'utf8')).find((e) => e.id === 'a');
+  assert.deepStrictEqual(record, { id: 'a', unpinned: true, wasNumber: 3, orderMtimeAtUnpin: null });
+  assert.deepStrictEqual(Object.keys(workQueuePins.readUnpinRecords(env)), ['a']);
+});
+
 function manyRows(n) {
   return Array.from({ length: n }, (_, i) => row(`t${i + 1}`, 'task', i + 1));
 }
