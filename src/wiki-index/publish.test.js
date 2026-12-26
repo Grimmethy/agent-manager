@@ -174,4 +174,65 @@ test('a rejected waiting branch record is left unchanged, even without rawDiff',
   assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
 });
 
+test('a branch rejected with verdict discard holds a new publish, and the reason says so', (t) => {
+  const w = world(t);
+  const first = publishPages(w.repo, [PAGE], w.options);
+  const sha = git(w.repo, 'rev-parse', `origin/${first.branch}`).trim();
+  put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify({ [first.branch]: { [sha]: { verdict: 'discard' } } }) });
+  const out = publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], { ...w.options, now: () => 2000 });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.reason, /was rejected \(discard\)/);
+});
+
+test('an agent branch with the prefix and a non-numeric suffix does not hold a new publish', (t) => {
+  const w = world(t);
+  put(w.repo, { 'docs/index/x.md': 'x\n' });
+  git(w.repo, 'add', '-A');
+  git(w.repo, 'commit', '-q', '-m', 'unmerged');
+  const sha = git(w.repo, 'rev-parse', 'HEAD').trim();
+  const extra = 'agent/adhoc-wiki-index-pages-of-sample-1000-extra';
+  git(w.repo, 'push', '-q', 'origin', `${sha}:refs/heads/${extra}`);
+  put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify({ [extra]: { [sha]: { verdict: 'needs-work' } } }) });
+  const out = publishPages(w.repo, [PAGE], w.options);
+  assert.strictEqual(out.action, 'published');
+  assert.strictEqual(out.branch, 'agent/adhoc-wiki-index-pages-of-sample-1000');
+});
+
+test('the codebase map is published with the pages when main has none', (t) => {
+  const w = world(t);
+  const MAP = 'docs/agents/codebase-map.md';
+  const out = publishPages(w.repo, [PAGE, { path: MAP, text: '# map\n' }], w.options);
+  assert.strictEqual(out.action, 'published');
+  assert.strictEqual(git(w.repo, 'diff', '--name-only', 'origin/main', `origin/${out.branch}`), `${MAP}\n${PAGE.path}\n`);
+});
+
+test('the codebase map is left out of the index branch when main already has one', (t) => {
+  const w = world(t);
+  const MAP = 'docs/agents/codebase-map.md';
+  put(w.repo, { [MAP]: '# old\n' });
+  git(w.repo, 'add', '-A');
+  git(w.repo, 'commit', '-q', '-m', 'map');
+  git(w.repo, 'push', '-q', 'origin', 'main');
+  const out = publishPages(w.repo, [PAGE, { path: MAP, text: '# new\n' }], w.options);
+  assert.strictEqual(out.action, 'published');
+  assert.strictEqual(git(w.repo, 'diff', '--name-only', 'origin/main', `origin/${out.branch}`), `${PAGE.path}\n`);
+});
+
+test('the index commit is titled with the repo name', (t) => {
+  const w = world(t);
+  const out = publishPages(w.repo, [PAGE], w.options);
+  assert.strictEqual(git(w.repo, 'log', '-1', '--format=%s', `origin/${out.branch}`), 'Wiki index pages of sample\n');
+});
+
+test('a waiting branch whose task record is missing gets one, with its diff and pages', (t) => {
+  const w = world(t);
+  const first = publishPages(w.repo, [PAGE], w.options);
+  fs.rmSync(recordOf(w, first.branch));
+  const out = publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], { ...w.options, now: () => 2000 });
+  assert.strictEqual(out.action, 'published');
+  const back = JSON.parse(fs.readFileSync(recordOf(w, first.branch), 'utf8'));
+  assert.strictEqual(back.rawDiff, git(w.repo, 'diff', 'origin/main', `origin/${first.branch}`));
+  assert.deepStrictEqual(back.promptContext.rawText.split('\n').slice(1), [PAGE.path]);
+});
+
 function spawnGitDeleteHead(repo) { try { git(repo, 'remote', 'set-head', 'origin', '-d'); } catch { /* none set */ } }
