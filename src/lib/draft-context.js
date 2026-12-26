@@ -373,6 +373,7 @@ async function redoUncoveredSplit(task, ctx, split) {
 }
 
 const { noSplitReason } = require('./no-split-correction.js');
+const { detectNoSplitDirective } = require('./no-split-directive.js');
 const { foldDraftSplit, isVerificationOnlyPiece } = require('./tests-only-fold.js');
 
 async function runPreliminaryDecomposeGate(task, ctx) {
@@ -383,6 +384,13 @@ async function runPreliminaryDecomposeGate(task, ctx) {
   // HUB1138-01: a confirmed-atomic leaf is skipped FIRST, before any other decision, and the skip is recorded on the task history so a wrong skip can be found later.
   if (isLeafTask(task)) {
     appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check skipped -- leaf-lock (${task.id})`);
+    return false;
+  }
+  // A "Do NOT split" line in the task text is the person's own instruction to build it whole: skip the preliminary size check and record the skip, like leaf-lock.
+  const noSplit = detectNoSplitDirective(task.promptContext?.rawText);
+  if (noSplit.forbidden) {
+    appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check skipped -- do-not-split (line ${noSplit.line})`);
+    delete task.redoSplit;
     return false;
   }
   // A split that review rejected is redone once with the reviewers' reasons (reject-retry-check sets redoSplit), instead of building the
