@@ -46,7 +46,7 @@
     if (cls) node.className = cls;
     return node;
   }
-  function name(role) { return NAMES[role] || role; }
+  function name(role) { return /^developer:/.test(role) ? 'Developer of ' + role.slice(10) : NAMES[role] || role; }
   function when(iso) {
     var date = new Date(iso);
     if (isNaN(date.getTime())) return 'an unknown time';
