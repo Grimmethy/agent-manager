@@ -232,6 +232,37 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         self.assertFalse(uncached.called)
         self.assertIsNotNone(bvp.get_pending_verdict(self.qdir, BRANCH))
 
+    def test_a_worker_merge_over_a_parked_hold_is_refused_and_the_hold_stays(self):
+        self.assertEqual(self._park({"verdict": "hold", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        resp = self._park({"verdict": "merge", "source": "worker", "reasons": ["tests pass"]})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["verdict"], "hold")
+
+    def test_a_worker_merge_over_a_parked_needs_work_is_refused_and_it_stays(self):
+        self.assertEqual(self._park({"verdict": "needs-work", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        resp = self._park({"verdict": "merge", "source": "worker", "reasons": ["tests pass"]})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["verdict"], "needs-work")
+
+    def test_an_unreadable_parked_file_refuses_the_new_verdict_and_is_not_overwritten(self):
+        self.assertEqual(self._park({"verdict": "hold", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        path = bvp._pending_path(self.qdir, BRANCH)
+        path.write_text("{not json", encoding="utf-8")
+        resp = self._park({"verdict": "merge", "source": "worker", "reasons": ["tests pass"]})
+        self.assertEqual(resp.status_code, 500)
+        self.assertIn("cannot be read", resp.get_json()["reason"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "{not json")
+
+    def test_a_new_head_parks_normally_over_a_parked_hold_on_the_old_head(self):
+        self.assertEqual(self._park({"verdict": "hold", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        listing, self.listing = self.listing, []
+        with mock.patch("app._run_git", return_value=SHA2 + "\n"):
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "worker", "sha": SHA2})
+        self.listing = listing
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["pending"])
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["headSha"], SHA2)
+
     def test_a_branch_on_neither_the_list_nor_origin_answers_404(self):
         self.listing = []
         with mock.patch("app._run_git", side_effect=RuntimeError("no such ref")):

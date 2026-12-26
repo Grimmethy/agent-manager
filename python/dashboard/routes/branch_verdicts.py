@@ -69,6 +69,8 @@ def api_git_record_branch_verdict(branch):
             replaces = {"replaces_time": body.get("replaces_time"), "supersede_reason": body.get("supersede_reason")}
             try:
                 bv.check_supersede(qdir, branch, head_sha, verdict, source, **replaces)
+            except bv.VerdictStoreCorruptError as e:
+                return jsonify({"succeeded": False, "reason": str(e)}), 500
             except bv.VerdictSupersedeRefused as e:
                 return jsonify({"succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()}), 409
             try:
@@ -214,6 +216,9 @@ def api_git_record_branch_verdicts_batch():
                 replaces = {"replaces_time": item.get("replaces_time"), "supersede_reason": item.get("supersede_reason")}
                 try:
                     bv.check_supersede(item_qdir, branch, head_sha, verdict, source, **replaces)
+                except bv.VerdictStoreCorruptError as e:
+                    results.append({"branch": branch, "succeeded": False, "reason": str(e), "status": 500})
+                    continue
                 except bv.VerdictSupersedeRefused as e:
                     results.append({"branch": branch, "succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()})
                     continue

@@ -93,6 +93,11 @@ def _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason
 def check_supersede(queue_dir, branch, sha, verdict, source, replaces_time=None, supersede_reason=None):
     """The same refusal for a verdict that is parked now and recorded later, so the caller hears it at once."""
     _refuse_supersede((load_verdicts(queue_dir).get(branch) or {}).get(sha), verdict, source, replaces_time, supersede_reason)
+    # The parked verdict for the same head is overwritten by the next store, so the same rule applies to it; its time is parkedAt.
+    import branch_verdicts_pending as bvp
+    parked = bvp.parked_for_supersede(queue_dir, branch)
+    if parked and parked.get("headSha") == sha:
+        _refuse_supersede({"verdict": parked.get("verdict"), "source": parked.get("source"), "reasons": parked.get("reasons"), "verifiedAt": parked.get("parkedAt")}, verdict, source, replaces_time, supersede_reason)
 
 
 def history_reasons(reasons, verdict, prior, supersede_reason):
