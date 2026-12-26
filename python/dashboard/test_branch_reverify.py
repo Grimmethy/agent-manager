@@ -59,6 +59,12 @@ class Reasons(unittest.TestCase):
         self.assertEqual(br.Reasons.of(B(hub={"id": "HUB1", "state": "coordinating"}), NOW, {}), ["hub piece: an earlier piece or the hub is unfinished"])
         self.assertEqual(br.Reasons.of(B(hub={"id": "HUB1", "state": "done"}), NOW, {}), [])
 
+    def test_a_hub_marked_ready_to_merge_clears_the_hub_reason(self):
+        self.assertEqual(br.Reasons.of(B(hub={"id": "HUB1", "state": "coordinating", "readyToMerge": True}), NOW, {}), [])
+
+    def test_a_hub_without_ready_to_merge_keeps_the_hub_reason(self):
+        self.assertEqual(br.Reasons.of(B(hub={"id": "HUB1", "state": "coordinating"}), NOW, {}), ["hub piece: an earlier piece or the hub is unfinished"])
+
     def test_several_reasons_come_together(self):
         r = br.Reasons.of(B(willConflict=True, behind=500, verifiedAt=iso(100), hub={"state": "coordinating"}), NOW, {})
         self.assertEqual(len(r), 3)
@@ -90,6 +96,23 @@ class Limits(unittest.TestCase):
         self.assertTrue(br.Limits.demote_enabled({}))
         for off in ("0", "false", "off", "No"):
             self.assertFalse(br.Limits.demote_enabled({br.DEMOTE_ENV: off}), off)
+
+
+class AgeText(unittest.TestCase):
+    def test_under_an_hour_is_named_as_such(self):
+        self.assertEqual(br.Age.text(0.5), "under an hour")
+
+    def test_exactly_one_hour_reads_as_hours(self):
+        self.assertEqual(br.Age.text(1.0), "1 h")
+
+    def test_just_under_two_days_stays_in_hours(self):
+        self.assertEqual(br.Age.text(47.0), "47 h")
+
+    def test_exactly_48_hours_reads_as_days(self):
+        self.assertEqual(br.Age.text(48.0), "2 days")
+
+    def test_a_multi_day_value_counts_whole_days(self):
+        self.assertEqual(br.Age.text(144.0), "6 days")
 
 
 class AgeAndDuplicates(unittest.TestCase):
