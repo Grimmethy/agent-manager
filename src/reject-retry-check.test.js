@@ -342,6 +342,85 @@ test('a candidateFulfillment source (a "_fix" task) exhausted rejection NOW esca
   clearRegistry();
 });
 
+test('a candidateFulfillment source one below the redraft cap is requeued, NOT escalated to needs-clarification', () => {
+  clearRegistry();
+  registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
+  const d = setupAdhocDirs();
+  const task = {
+    id: 'obs-fix-under', source: 'fixture_observability_fix', blockedStage: 'review', blockedReason: 'r',
+    localRejectCount: 1, history: [],
+  };
+  fs.writeFileSync(path.join(d.blockedDir, 'obs-fix-under.json'), JSON.stringify(task));
+
+  const summary = rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+
+  assert.equal(summary.requeued, 1);
+  assert.equal(summary.exhausted, 0);
+  assert.ok(!fs.existsSync(path.join(d.needsClarificationDir, 'obs-fix-under.json')), 'a task under the cap must not be escalated');
+  clearRegistry();
+});
+
+test('a candidateFulfillment source exactly at the redraft cap escalates with the exact exhausted and needs-clarification history details', () => {
+  clearRegistry();
+  registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
+  const d = setupAdhocDirs();
+  const task = {
+    id: 'obs-fix-exact', source: 'fixture_observability_fix', blockedStage: 'review', blockedReason: 'r',
+    localRejectCount: 2, history: [],
+  };
+  fs.writeFileSync(path.join(d.blockedDir, 'obs-fix-exact.json'), JSON.stringify(task));
+
+  const summary = rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+
+  assert.equal(summary.exhausted, 1);
+  const out = JSON.parse(fs.readFileSync(path.join(d.needsClarificationDir, 'obs-fix-exact.json'), 'utf8'));
+  const exhaustedEvents = out.history.filter((h) => h.stage === 'exhausted');
+  assert.equal(exhaustedEvents.length, 1);
+  assert.equal(exhaustedEvents[0].detail, '2/2 retries used');
+  const ncEvents = out.history.filter((h) => h.stage === 'needs-clarification');
+  assert.equal(ncEvents.length, 1);
+  assert.equal(ncEvents[0].detail, 'escalated to a human after exhausting redraft retries');
+  clearRegistry();
+});
+
+test('a candidateFulfillment source exactly at the redraft cap is MOVED out of blocked/ into needs-clarification/ with a needsClarification record', () => {
+  clearRegistry();
+  registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
+  const d = setupAdhocDirs();
+  const task = {
+    id: 'obs-fix-moved', source: 'fixture_observability_fix', blockedStage: 'review', blockedReason: 'r',
+    localRejectCount: 2, history: [],
+  };
+  fs.writeFileSync(path.join(d.blockedDir, 'obs-fix-moved.json'), JSON.stringify(task));
+
+  rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+
+  assert.ok(!fs.existsSync(path.join(d.blockedDir, 'obs-fix-moved.json')), 'escalated task must leave blocked/');
+  const out = JSON.parse(fs.readFileSync(path.join(d.needsClarificationDir, 'obs-fix-moved.json'), 'utf8'));
+  assert.equal(typeof out.needsClarification, 'object');
+  assert.ok(typeof out.needsClarification.openQuestions === 'string' && out.needsClarification.openQuestions.length > 0, 'a pre-filled question must be attached');
+  assert.equal(out.localRejectCount, 2, 'escalation does not change the redraft count');
+  assert.equal(out.needsClarification.reason, 'review-exhausted', 'an unclassifiable reason falls back to review-exhausted, not design-decision');
+  clearRegistry();
+});
+
+test('a candidateFulfillment source exactly at the redraft cap records history in the exact order exhausted then needs-clarification, with no other stages', () => {
+  clearRegistry();
+  registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
+  const d = setupAdhocDirs();
+  const task = {
+    id: 'obs-fix-order', source: 'fixture_observability_fix', blockedStage: 'review', blockedReason: 'r',
+    localRejectCount: 2, history: [],
+  };
+  fs.writeFileSync(path.join(d.blockedDir, 'obs-fix-order.json'), JSON.stringify(task));
+
+  rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
+
+  const out = JSON.parse(fs.readFileSync(path.join(d.needsClarificationDir, 'obs-fix-order.json'), 'utf8'));
+  assert.deepEqual(out.history.map((h) => h.stage), ['exhausted', 'needs-clarification']);
+  clearRegistry();
+});
+
 test('a candidateFulfillment source exhaustion escalation is idempotent across ticks, same as adhoc', () => {
   clearRegistry();
   registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
