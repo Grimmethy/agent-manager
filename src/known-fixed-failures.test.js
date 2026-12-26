@@ -8,6 +8,43 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { KNOWN_FIXED, _setEndpointProbe, entryAppliesToScope } = require('./known-fixed-failures.js');
 
+test('stale-snippet-partial-anchor: a declared file path that escapes the repo root is never read, so the grounding check fails closed', () => {
+  const e = KNOWN_FIXED.find((x) => x.id === 'stale-snippet-partial-anchor');
+  assert.ok(e, 'entry registered');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const pathMod = require('node:path');
+  const cfg = require('./config.js');
+  const realGet = cfg.getConfig;
+  const base = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'kff-contain-'));
+  const root = pathMod.join(base, 'repo');
+  fs.mkdirSync(root);
+  const body = 'Problem:\nThe `realTarget` function has a bug.';
+  const content = 'function realTarget() {\n  return 1;\n}\n';
+  fs.writeFileSync(pathMod.join(base, 'outside.js'), content);
+  fs.writeFileSync(pathMod.join(root, 'inside.js'), content);
+  try {
+    cfg.getConfig = () => ({ repoRoot: root });
+    const task = (p) => ({ blockedReason: 'could not find a reliable anchor for the declared file', promptContext: { body, fetchedFiles: [{ path: p, anchorConfidence: 'none' }] } });
+    assert.equal(e.applies(task('inside.js')), true, 'control: an in-repo file with the same content re-admits');
+    assert.equal(e.applies(task('../outside.js')), false, 'an escaping path is not read');
+  } finally {
+    cfg.getConfig = realGet;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('failureText: an entry reads the recorded failure from needsClarification.openQuestions and .reason as well as blockedReason', () => {
+  const e = KNOWN_FIXED.find((x) => x.id === 'revision-commentary-replaced-draft');
+  assert.ok(e, 'entry registered');
+  const phrase = 'consists entirely of meta-commentary';
+  assert.equal(e.applies({ blockedReason: phrase }), true, 'blockedReason');
+  assert.equal(e.applies({ needsClarification: { reason: phrase } }), true, 'reason only');
+  assert.equal(e.applies({ needsClarification: { openQuestions: phrase } }), true, 'openQuestions only');
+  assert.equal(e.applies({ needsClarification: { reason: 'design-decision', openQuestions: 'Which DB?' } }), false, 'no source carries the phrase');
+  assert.equal(e.applies({}), false);
+});
+
 const entry = KNOWN_FIXED.find((e) => e.id === 'ungrounded-field-new-env-var');
 const BLOCK = (name) => `Deterministic gate: draft cites a value that appears nowhere in its real grounding source -- ungrounded-field: ${name}. This fact-check flag is high-precision`;
 const DIFF = (lines) => ['Summary', '', '=== DIFF ===', 'diff --git a/src/a.js b/src/a.js', '@@ -1 +1,2 @@', ...lines].join('\n');
