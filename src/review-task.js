@@ -413,7 +413,8 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
     lines.push('These come from a literal-text check, not proof of a defect: a name may live in a different real file, or be one this draft proposes to create. Verify each against the real grounding source; reject only if a claim about EXISTING code is actually false.');
     lines.push('');
   }
-  for (const l of require('./review-claim-verdict.js').finishedDiffLines(task.executedVerification)) lines.push(l);
+  // A split has no code by design: leaving the finished-diff block out keeps the prompt from telling it both to judge a split and to judge the finished diff.
+  if (task.adhocResolution !== 'decompose') for (const l of require('./review-claim-verdict.js').finishedDiffLines(task.executedVerification)) lines.push(l);
   lines.push('');
   if (groundingText) {
     lines.push('--- Real grounding source (the material the drafter was actually given -- use this to verify SPECIFIC claims, not just the fact-check above) ---');
@@ -424,7 +425,11 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   lines.push('An "imprecise-file-path" flag (or a fileChecks entry with "exists": true and "resolvedVia" other than "exact") means the draft named a REAL file but with a missing or wrong directory prefix (e.g. "app.py" for "server/app.py"). The file exists -- this is a citation-style nit, NOT fabrication. Do NOT reject a draft for an imprecise path that resolves to a real file.');
   lines.push('A "fabricated-commit-reference" flag means the draft cited a specific commit hash (e.g. "already resolved in commit abc1234") that this pipeline confirmed via real `git cat-file` does NOT exist anywhere in this repo\'s history -- this is deterministic and authoritative the same way a missing-file flag is: strong, concrete evidence the draft invented a resolution instead of doing (or honestly reporting it could not do) the real work asked for. commitChecks with "exists": null means the hash could not be checked (no git access) -- treat that as unconfirmed, not as fabrication.');
   lines.push('');
-  lines.push('Judge whether this draft is correct, narrowly scoped, and safe to apply as-is. Reject if it is fabricated, over-broad, or the fact-check flags a real problem.');
+  if (task.adhocResolution === 'decompose') {
+    lines.push('Judge whether these sub-tasks together deliver the ORIGINAL REQUEST. Name the deliverable and the sub-task for every objection. The acceptance criteria are met later, by the sub-tasks; they cannot be met now. Reject if it is fabricated, over-broad, or the fact-check flags a real problem.');
+  } else {
+    lines.push('Judge whether this draft is correct, narrowly scoped, and safe to apply as-is. Reject if it is fabricated, over-broad, or the fact-check flags a real problem.');
+  }
   lines.push('Also REJECT if the draft consists mainly of meta-commentary, hedging, or a refusal ("I cannot verify this...", "I do not have enough information...", "this cannot be confirmed...") standing in for the real content the task asked for. A draft expressing uncertainty about its OWN claim is itself a reason to reject, not something to average into "seems fine." IMPORTANT EXCEPTION: this rule is about hedging PROSE, not about a genuinely EMPTY response (zero characters, or effectively so) -- several task types below are explicitly instructed to output nothing when there is nothing real to report, and that is NOT the same failure as writing evasive text instead of answering. If the draft is truly empty, judge it ONLY by the source-specific rule below (if any); do not reject an empty draft under this rule merely for containing no implementation.');
   // The PLAN section is drafted BLIND for every adhoc task, and each source's own
   // judging carve-out, now live on the source's reviewGuidance (see resolveDynamicReviewField).
@@ -460,7 +465,9 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   lines.push('Respond with EXACTLY one of these two forms, nothing else. BOTH require a concrete, specific reason -- cite an actual file name, field name, or line of the draft. A reason that just restates the verdict word ("looks correct", "seems fine", "meets requirements") is not acceptable and will be discarded as unreasoned.');
   lines.push('APPROVE: <one-sentence reason citing the specific requirement(s) you verified are met>');
   lines.push('REJECT: <one-sentence reason citing the specific problem>');
-  for (const l of reviewRejectCategory.promptLines()) lines.push(l);
+  // A split is offered only the reject words that can be true of a split; a vote that uses another word is still read as today.
+  const splitRejectWords = ['plan-gap', 'beyond-the-item', 'other'];
+  for (const l of reviewRejectCategory.promptLines(task.adhocResolution === 'decompose' ? splitRejectWords : undefined)) lines.push(l);
   return lines.join('\n');
 }
 
