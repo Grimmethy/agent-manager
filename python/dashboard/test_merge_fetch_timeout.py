@@ -133,6 +133,35 @@ class TestValidateRecordsAHonestFetchTime(unittest.TestCase):
         self.assertGreaterEqual(ctx["fetchedAt"], before)
 
 
+class TestWaivedSkipRecordFallsBackToQueueDir(unittest.TestCase):
+    HUB = "HUB9001"
+
+    def _hub_file(self, qdir):
+        d = Path(qdir) / "coordinating"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"{self.HUB}.json"
+        f.write_text('{"id": "HUB9001"}', encoding="utf-8")
+        return f
+
+    def test_scope_without_qdir_writes_under_default_queue(self):
+        import json
+        with tempfile.TemporaryDirectory() as pipe:
+            f = self._hub_file(Path(pipe) / "queue")
+            with mock.patch.object(app, "get_pipeline_dir", return_value=pipe):
+                route._record_waived_skips({"id": self.HUB}, BRANCH, ["piece-1"], {"other": 1})
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        self.assertEqual(rec["history"][-1]["stage"], "waived-abandoned-skipped-by-merge-gate")
+
+    def test_scope_with_qdir_writes_under_that_qdir(self):
+        import json
+        with tempfile.TemporaryDirectory() as pipe, tempfile.TemporaryDirectory() as other:
+            f = self._hub_file(other)
+            with mock.patch.object(app, "get_pipeline_dir", return_value=pipe):
+                route._record_waived_skips({"id": self.HUB}, BRANCH, ["piece-1"], {"qdir": other})
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        self.assertEqual(rec["history"][-1]["stage"], "waived-abandoned-skipped-by-merge-gate")
+
+
 class TestTimeoutIsARetryable503(unittest.TestCase):
     def setUp(self):
         self.client = __import__("gate_test_support").client(self)

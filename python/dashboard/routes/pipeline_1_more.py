@@ -708,7 +708,7 @@ def _record_waived_skips(hub, branch, skipped, scope):
     hub_id = hub.get('id')
     if not hub_id:
         return
-    qdir = Path(scope['qdir']) if scope else Path(get_pipeline_dir()) / 'queue'
+    qdir = Path(scope['qdir']) if scope and scope.get('qdir') else Path(get_pipeline_dir()) / 'queue'
     hub_file = qdir / 'coordinating' / f'{hub_id}.json'
     try:
         record = json.loads(hub_file.read_text(encoding='utf-8'))
