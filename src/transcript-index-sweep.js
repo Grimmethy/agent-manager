@@ -369,7 +369,10 @@ async function sweep(opts = {}) {
   const tags = [...new Set([...prevTags, ...found])].sort();
   const addedTags = tags.filter((t) => !prevTags.includes(t));
   const tagsBlock = addedTags.length ? `\n${renderTagsLine(addedTags)}\n` : '';
-  const fullContent = tagsBlock + summaryBlock + chunk + tasksBlock + reposBlock + designBlock;
+  // FF-4 wiki links: one [[slug]] per feature slug, so discussed-in-sweep.js can find this note.
+  const linkSlugs = [...new Set(ex.slugs)].filter((s) => typeof s === 'string' && s.length > 0);
+  const linksBlock = linkSlugs.length ? `\n## Linked Features\n\n${linkSlugs.map((s) => `- [[${s}]]`).join('\n')}\n` : '';
+  const fullContent = tagsBlock + summaryBlock + chunk + tasksBlock + reposBlock + designBlock + linksBlock;
 
   fs.mkdirSync(path.dirname(notePath), { recursive: true });
   // Idempotent retry: an earlier run may have appended this exact line range and then failed on a later write, leaving the cursor behind. Skip the append when the chunk header is already in the note.
