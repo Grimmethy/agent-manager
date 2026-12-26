@@ -61,7 +61,8 @@ function buildQueueSnapshot(pipelineDir) {
           try {
             const stat = fs.statSync(full);
             if (stat.isDirectory()) {
-              collectFiles(full);
+              // Only drafting/ keeps live records in subfolders (one per lane). The others are archives, which the scan without a snapshot never read either.
+              if (state === 'drafting') collectFiles(full);
             } else if (entry.endsWith('.json')) {
               try {
                 const content = fs.readFileSync(full, 'utf8');
@@ -118,6 +119,13 @@ function buildSiblingIndex(snapshot) {
   return result;
 }
 
+// One index per snapshot: building it parses every record, and a sweep asks once per candidate branch.
+const INDEX_OF = new WeakMap();
+function siblingIndexOf(snapshot) {
+  if (!INDEX_OF.has(snapshot)) INDEX_OF.set(snapshot, buildSiblingIndex(snapshot));
+  return INDEX_OF.get(snapshot);
+}
+
 // -> { siblings: [{ id, state }] } or { siblings: [], error }
 function liveSiblingsOnBranch({ pipelineDir, branch, selfId, snapshot }) {
   try {
@@ -125,7 +133,7 @@ function liveSiblingsOnBranch({ pipelineDir, branch, selfId, snapshot }) {
     
     // If snapshot provided, use precomputed index
     if (snapshot) {
-      const index = buildSiblingIndex(snapshot);
+      const index = siblingIndexOf(snapshot);
       const siblings = index[branch] || [];
       return { siblings: siblings.filter((s) => s.id !== selfId) };
     }

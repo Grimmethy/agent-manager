@@ -72,3 +72,28 @@ test('the CLI prints the same JSON and exits 0, or exits 2 with an error', () =>
   try { execFileSync('node', [cli, '--branch', BR], { encoding: 'utf8', stdio: 'pipe' }); } catch (e) { code = e.status; }
   assert.equal(code, 2);
 });
+
+test('with a snapshot: the same answers as without one, archived records are not read, and the records are parsed once for any number of branches', () => {
+  const os = require('node:os');
+  const fsx = require('node:fs');
+  const p = require('node:path');
+  const { liveSiblingsOnBranch: ask, buildQueueSnapshot } = require('./shared-branch.js');
+  const dir = fsx.mkdtempSync(p.join(os.tmpdir(), 'sib-snap-'));
+  const put = (rel, id, over = {}) => {
+    const f = p.join(dir, 'queue', rel, `${id}.json`);
+    fsx.mkdirSync(p.dirname(f), { recursive: true });
+    fsx.writeFileSync(f, JSON.stringify({ id, history: [{ stage: 'applied', detail: 'agent/b (x)' }], ...over }));
+  };
+  put('done', 'a'); put('done', 'merged', { terminalDisposition: 'merged' }); put('drafting/worker-1', 'd'); put('done/_archived_no_action', 'old');
+  const snapshot = buildQueueSnapshot(dir);
+  assert.deepStrictEqual(Object.keys(snapshot.done.files).sort(), ['a.json', 'merged.json']);
+  const ids = (r) => r.siblings.map((x) => x.id).sort();
+  assert.deepStrictEqual(ids(ask({ pipelineDir: dir, branch: 'agent/b', selfId: 'z', snapshot })), ids(ask({ pipelineDir: dir, branch: 'agent/b', selfId: 'z' })));
+  assert.deepStrictEqual(ids(ask({ pipelineDir: dir, branch: 'agent/b', selfId: 'a', snapshot })), ['d']);
+  const parse = JSON.parse;
+  let calls = 0;
+  JSON.parse = (...a) => { calls += 1; return parse(...a); };
+  try { for (let i = 0; i < 5; i += 1) ask({ pipelineDir: dir, branch: `agent/other${i}`, selfId: 'z', snapshot }); } finally { JSON.parse = parse; }
+  assert.strictEqual(calls, 0);
+  fsx.rmSync(dir, { recursive: true, force: true });
+});
