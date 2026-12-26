@@ -100,6 +100,12 @@ test('runVoteAndDecide hands the diff to the classifier and names the votes it d
   assert.match(res.blockedReason, /votes: 1\/3 real, 2 REJECT vote\(s\) not counted \(undeclared-claim: secondSighting declared in the diff before use; withdrawn/);
 });
 
+test('a REJECT with a real second objection keeps its vote even when the named identifier is declared', () => {
+  const second = '{"verdict":"REJECT","reasoning":"src/dedupe-gate.test.js line 53 contains an undefined variable reference (`secondSighting`) in the test, and the ledger migration is missing, so existing rows would not parse"}';
+  assert.equal(discountReason(second, DIFF_DECLARED), null);
+  assert.match(discountReason(VOTE_UNDECLARED, DIFF_DECLARED), /^undeclared-claim/);
+});
+
 // 2026-12-09, review rounds 5 and 6 of the same carry: the votes call a file the diff creates "does not exist ... fabricated".
 const { claimedMissingFiles, createdFiles } = require('./review-vote-discount.js');
 const VOTE_R5_FILES = "{\"verdict\":\"REJECT\",\"reasoning\":\"The draft's acceptance block claims to have run `node --test src/dedupe-gate.test.js` and `node --test src/friction-ledger.test.js`, but the fact-check confirms `src/dedupe-gate.test.js` does not exist on disk (isCreateTarget:true, so the draft itself is supposed to create it) and `src/friction-ledger.test.js` exists at a different path (`/media/model-cache/github/agent-manager-pipeline-ops/src/friction-ledger.test.js`), meaning the draft's claimed test runs are unverifiable and likely fabricated.\"}";
