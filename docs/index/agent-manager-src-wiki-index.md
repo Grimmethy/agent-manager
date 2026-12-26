@@ -15,7 +15,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## describe
 
-- `src/wiki-index/describe.js` -- This file is a Node.js module that generates one-line descriptions for wiki index pages, using a local model or cloud Haiku, batching calls and refusing non-private endpoints for local calls.
+- `src/wiki-index/describe.js` -- The file is a JavaScript module that asks a local or cloud model for one-line descriptions of files for index pages, with GPU leasing, batching, and private-host checks.
 - `src/wiki-index/describe.test.js` -- A Node test file checking describeFiles line generation, model failure handling, outside-address rejection, and short-note descriptions.
 
 ## feature
@@ -38,6 +38,17 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/wiki-index/generate-remote.test.js` -- Tests that page generation, the codebase map and publishing read the remote's head, not a lagging working tree.
 - `src/wiki-index/generate.js` -- Generates a repo's index pages in the state folder, never writing into the repo or deleting pages.
 - `src/wiki-index/generate.test.js` -- Unit tests for the wiki-index generator, checking page building, dry-run and off modes, damaged-page handling, the system index, and the registered projects list.
+
+## machine
+
+- `src/wiki-index/machine-describe.js` -- Module that writes one-line descriptions of machine files outside repos via a local model, caching by size and mtime.
+- `src/wiki-index/machine-describe.test.js` -- A JavaScript test file with six node:test cases checking that describeMachine skips name-only files, avoids re-asking unchanged files, refuses cloud addresses, and handles failed model calls.
+- `src/wiki-index/machine-files.js` -- A JavaScript module that walks the machine's configured root folders, yielding entries for folders, files, repos, links, loops, and unreadable paths.
+- `src/wiki-index/machine-files.test.js` -- The file is a Node.js test suite with cases that walk directories, handle symlink loops, unreadable folders, configured roots, process priority, and streaming, and check the source for hardcoded paths and timers.
+- `src/wiki-index/machine-pages.js` -- Builds per-folder wiki index pages and a machine page from walker entries, then writes them to the state folder.
+- `src/wiki-index/machine-pages.test.js` -- This file is a Node.js test suite that checks machine page generation, including folder reachability via links, bulk folder summarizing, failed-write handling that keeps prior pages, and that all writes stay within the state directory.
+- `src/wiki-index/machine-secrets.js` -- JavaScript module whose mayDescribeContents function allows describing only .md or .txt files not matching secret folder or name patterns.
+- `src/wiki-index/machine-secrets.test.js` -- A JavaScript test file using Node's built-in test runner that checks a 'mayDescribeContents' function, verifying it denies secret-looking file names and non-note extensions, allows normal .md notes, and returns error reasons on failure.
 
 ## map
 

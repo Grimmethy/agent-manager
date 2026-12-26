@@ -189,8 +189,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/provision-node-gateway.test.js` -- Tests for the provision-node-gateway.sh script, checking that it writes the correct systemd unit files, keeps secrets and subscription confirmation out of the unit, and validates its arguments.
 - `scripts/provision-node-lane-workers.test.js` -- This Node.js test file checks that provisioning creates one worker systemd unit per cloud lane and that the lane wrapper launches local-worker.sh with each lane's environment.
 - `scripts/provision-node-pull.test.js` -- Tests that verify the provision-node.sh script generates correctly configured systemd units (pull, send, retry) and node.env without starting them.
-- `scripts/provision-node.sh` -- Provisions a multi-node pipeline directory, its config files, and systemd unit files for a drafting node, without starting any services.
-- `scripts/provision-node.test.js` -- Tests that verify GPU detection, lane selection, node registration, and heartbeat waiting in the provision-node.sh provisioning script.
+- `scripts/provision-node.sh` -- The file is a bash script that provisions a node's pipeline directory, unit files, and low-trust secret checks, and it starts no services.
+- `scripts/provision-node.test.js` -- A Node.js test file that uses node:test and spawnSync to exercise scripts/provision-node.sh across simulated GPU setups (24 GB, 23.5 GiB, and no GPU) and checks the resulting nodes.json lane assignments, with a mirror test that is cut off mid-assertion.
 - `scripts/provision-plugin-repo.sh` -- Provisions a new private plugin repo, its dedicated pipeline directory, and registration in projects.json and Second Brain in one repeatable step.
 
 ## queue
@@ -240,7 +240,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/review-runner-claim.test.js` -- Tests that verify the per-item claim logic in scripts/review-runner.sh, so two review daemons can't process the same queue item at once, by running the shipped bash code directly.
 - `scripts/review-runner-lock-key.test.js` -- Regression tests confirming the review daemon takes the same Ollama endpoint lock as worker drafts, so a review and a draft on one GPU can't overlap.
 - `scripts/review-runner-order.test.js` -- This test file checks that the review runner's 'order_blocking_first' function lists automatic change-review items after all other review items, while keeping each group's original order.
-- `scripts/review-runner.sh` -- A bash daemon script that scans queue/review JSON tasks, runs a review-task.js majority-vote gate on each to approve or block them, and supports a --once mode.
+- `scripts/review-runner.sh` -- A bash daemon script that scans queue/review JSON task files and runs a majority-vote review gate on each one, with instance locking, heartbeats, and a --once mode.
 
 ## run
 

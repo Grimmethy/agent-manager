@@ -73,6 +73,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/memory_pressure_trail.py` -- This Python module reads the gpu-broker's memory-pressure journal and turns it into episodes, top-process snapshots, and daily views without writing anything.
 - `python/dashboard/memory_status.py` -- Reads a host-memory pressure marker written by the gpu-broker and, when memory is tight or critical, fetches pause details from the broker to feed the dashboard's memory status chip.
 
+## plugin
+
+- `python/dashboard/plugin_process_manager.py` -- Starts and stops a dashboard plugin's standalone HTTP server, tracking its pid and log under the shared launch.sh state directories and never raising on failure.
+- `python/dashboard/plugin_turn_status.py` -- Python module with plugin_turn_status, which makes one GET request to a plugin and returns running, idle, or unknown state.
+
 ## queue
 
 - `python/dashboard/queue_events.py` -- Python writer that appends validated queue-event lines (verdicts, merges, pushes, stalls) to a shared JSONL journal that the Node consumer reads.
@@ -338,7 +343,6 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/model_stats_client.py` -- Python wrapper that sends interactive dashboard chat-session model calls and outcomes to the Node model-stats database, so they appear in the Models tab.
 - `python/dashboard/ollama_client.py` -- Python client for the dashboard's Grill Me and Grill With Docs sessions, calling Ollama's /api/generate with a pinned context size and keep-alive.
 - `python/dashboard/pipeline_intent.py` -- Records the dashboard's pipeline start, stop, pause, and resume state atomically to a JSON file so crash recovery can detect unexpected running pipelines.
-- `python/dashboard/plugin_process_manager.py` -- Starts and stops a dashboard plugin's standalone HTTP server, tracking its pid and log under the shared launch.sh state directories and never raising on failure.
 - `python/dashboard/preflight.py` -- Before a pipeline starts, this module reports uncommitted tracked git changes and saves them as a patch snapshot, without ever blocking the start or modifying the repo.
 - `python/dashboard/project_checkout_sync.py` -- Safely fast-forwards another project's own checkout to its merged origin main branch, but only when no uncommitted, local-ahead, or colliding changes would be lost.
 - `python/dashboard/reload_hold.py` -- Python module that defers a reloader trigger until all in-flight holds are released, running the pending trigger once the count reaches zero.

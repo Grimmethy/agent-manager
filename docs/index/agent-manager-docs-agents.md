@@ -16,7 +16,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## multi
 
 - `docs/agents/multi-node-open-items.md` -- Open items from running grimm as a node: unverified sandbox read access, a stale registry checkout, trial-pool pipeline paths, uninstalled retry units, unencrypted LAN bearer tokens, undecided bundle transport, no-diff approvals, missing mutation checks, and cloud usage limits.
-- `docs/agents/multi-node-runbook.md` -- Sets up and operates a two-machine Agent Manager (wok and grimm), covering unattended rules, node provisioning, claim filters, and the owner's manual steps.
+- `docs/agents/multi-node-runbook.md` -- This runbook gives the owner steps for running a two-machine Agent Manager (wok and grimm) unattended, covering pause rules, node setup, claim filters, and token handling.
 - `docs/agents/multi-node.md` -- Lets a wok machine lend tasks to LAN nodes like grimm, which draft work and send back records that wok reviews and merges through its normal pipeline.
 
 ## node
