@@ -1,129 +1,83 @@
 #!/usr/bin/env node
 'use strict';
 
-// FF-48: the developer, dev-manager and CEO chats can take the same actions on a case from the chat.
-// A role chat is an ordinary chat that works under a role skill; no session record holds a role.
-// So the chat runs one command, scripts/manager-act.js, with one JSON object on stdin: taskId, action,
-// by, reason and, where the action needs it, text. The command finds the task's real record, runs
-// takeAction of src/manager-action.js with the real routes of src/manager-action-routes.js, and prints
-// one sentence for the chat. It writes no queue file and adds no critical item.
-//
-// The three role names are the chat roles: developer, dev-manager, ceo. The owner is not a chat role
-// and is refused by name. P-2: src/manager-action.js stays the only list of actions and checks and
-// src/manager-action-routes.js the only way they are carried out. The command joins them and adds no
-// rule of its own but the three role names.
-//
-// Failure states: an action is refused -> the refusal and its reason stay on the task's history and
-// go to the next role up by the same call. The "go up one step" is the chat's job: the script outputs
-// the refusal in a form the chat can forward; it does not write a queue file or add a critical item.
+// FF-48: a developer, dev manager or CEO chat takes one action on a case. Usage, from any chat that may run commands:
+//   node scripts/manager-act.js <<'EOF'
+//   {"taskId": "adhoc-...", "action": "correction", "by": "dev-manager", "reason": "why", "text": "what the task needs to know"}
+//   EOF
+// Actions and their checks: src/manager-action.js (the same ones the dev manager's own answers go through); rewrite also takes acceptanceCriteria
+// and dropped, file-fix takes fix. The chat says which role it works as; the owner is not a role here, and merge, discard, archive and the critical
+// list are refused by name. The action and its reason go on the task's history. Nothing here writes a queue file.
+// Prints one JSON line with a `say` sentence for the chat. Exit 0 done, 1 not done, 2 the input cannot be used.
+// Failure states: a refusal stays on the task's history and is filed as a question to the next role up, in this same call.
 
-const fs = require('fs');
-const path = require('path');
 const { takeAction } = require('../src/manager-action.js');
-const { actionRoutes } = require('../src/manager-action-routes.js');
-const { readChain, nextHolder } = require('../src/chain.js');
-const { find: ownerFind } = require('../src/queue-owner.js');
-
 const ROLES = ['developer', 'dev-manager', 'ceo'];
-const REQUIRED_FIELDS = ['taskId', 'action', 'by', 'reason'];
+const messageOf = (e) => (e && e.message) || String(e);
 
-function readStdin() {
-  return new Promise((resolve) => {
-    const chunks = [];
-    process.stdin.on('data', (c) => chunks.push(c));
-    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    process.stdin.on('error', () => resolve(''));
-    // If stdin is already closed (no data), emit immediately.
-    if (process.stdin.readableEnded) resolve('');
-  });
+// The task's record as it is now, with the registered project it lives in; null when no project has it.
+function findCase(taskId, projects, find) {
+  for (const project of projects) {
+    const loc = project && project.pipelineDir ? find(taskId, { pipelineDir: project.pipelineDir }) : null;
+    if (loc && loc.data) return { project, loc };
+  }
+  return null;
 }
 
-function parseInput(raw) {
-  if (!raw || !raw.trim()) return { ok: false, reason: 'empty input' };
+async function act(input, deps = {}) {
+  const { taskId, action, by, reason, text, acceptanceCriteria, dropped, fix } = input && typeof input === 'object' ? input : {};
+  const bad = (say) => ({ ok: false, code: 2, say });
+  const missing = Object.entries({ taskId, action, by, reason }).find(([, v]) => typeof v !== 'string' || !v.trim());
+  if (missing) return bad(`${missing[0]} is required.`);
+  if (!ROLES.includes(by)) return bad(`"${by}" cannot act on a case: by is one of ${ROLES.join(', ')}.`);
+  const projects = deps.projects || require('../src/pool-projects.js').registeredProjects({ active: {} });
+  let found;
   try {
-    return { ok: true, value: JSON.parse(raw) };
-  } catch (err) {
-    return { ok: false, reason: `invalid JSON: ${err.message}` };
+    found = findCase(taskId, projects, deps.find || require('../src/queue-owner.js').find);
+  } catch (e) {
+    return bad(`The record of ${taskId} could not be read: ${messageOf(e)}`);
   }
-}
-
-function validateFields(obj) {
-  for (const field of REQUIRED_FIELDS) {
-    if (typeof obj[field] !== 'string' || !obj[field].trim()) {
-      return { ok: false, reason: `${field} is required` };
-    }
+  if (!found) return bad(`No registered project has a task ${taskId}.`);
+  const { project, loc } = found;
+  const { premiumPriority, promptContext, question } = loc.data;
+  const routes = (deps.actionRoutes || require('../src/manager-action-routes.js').actionRoutes)({ text, project: project.repoRoot, pipelineDir: project.pipelineDir, fix });
+  let result;
+  try {
+    result = await (deps.takeAction || takeAction)({ task: { id: taskId, premiumPriority: premiumPriority === true, promptContext, question }, action, reason, by, text, acceptanceCriteria, dropped }, routes);
+  } catch (e) {
+    result = { ok: false, refusedBy: 'error', reason: messageOf(e) };
   }
-  return { ok: true };
-}
-
-function validateRole(by) {
-  if (!ROLES.includes(by)) {
-    return { ok: false, reason: `${by} is not a chat role` };
+  if (result && result.ok === true) return { ok: true, code: 0, say: `Done: ${action} on ${taskId}, recorded as ${by}.` };
+  const why = (result && result.reason) || 'refused';
+  if (result && result.movedOn === true) return { ok: false, code: 1, say: `Nothing was sent: ${why}.` };
+  // The caller can mend its own input, so only a real refusal goes up.
+  if (result && result.refusedBy === 'input') return bad(`${why}.`);
+  try {
+    const fileQuestion = deps.fileQuestion || require('../src/question.js').fileQuestion;
+    const q = fileQuestion({
+      fromRole: by,
+      title: `${action} refused on ${taskId}`,
+      body: `The ${by} chat wanted "${action}" on ${taskId}.\nIts reason: ${reason}\nRefused: ${why}${text ? `\nThe text it wanted to send: ${text}` : ''}`,
+      stalledTask: { id: taskId, project: project.pipelineDir, stage: loc.state, reason: why },
+    });
+    return { ok: false, code: 1, say: `Refused: ${why}. It went up to ${q.question.holder}.`, questionId: q.id };
+  } catch (e) {
+    return { ok: false, code: 1, say: `Refused: ${why}. It could not be sent up: ${messageOf(e)}` };
   }
-  return { ok: true };
-}
-
-function findTask(taskId) {
-  const pipelineDir = process.env.PIPELINE_DIR || path.join(__dirname, '..', 'pipeline');
-  const record = ownerFind(taskId, { pipelineDir });
-  if (!record) return { ok: false, reason: `task ${taskId} not found` };
-  return { ok: true, value: record };
 }
 
 async function main() {
-  const raw = await readStdin();
-  const parsed = parseInput(raw);
-  if (!parsed.ok) {
-    console.error(`Error: ${parsed.reason}`);
-    process.exit(1);
+  let input;
+  try {
+    input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+  } catch (e) {
+    input = null;
+    console.error(`the input is not JSON: ${messageOf(e)}`);
   }
-  const input = parsed.value;
-
-  const fields = validateFields(input);
-  if (!fields.ok) {
-    console.error(`Error: ${fields.reason}`);
-    process.exit(1);
-  }
-
-  const roleCheck = validateRole(input.by);
-  if (!roleCheck.ok) {
-    console.error(`Error: ${roleCheck.reason}`);
-    process.exit(1);
-  }
-
-  const taskCheck = findTask(input.taskId);
-  if (!taskCheck.ok) {
-    console.error(`Error: ${taskCheck.reason}`);
-    process.exit(1);
-  }
-  const taskRecord = taskCheck.value;
-
-  const pipelineDir = process.env.PIPELINE_DIR || path.join(__dirname, '..', 'pipeline');
-  const routes = actionRoutes({
-    text: input.text || '',
-    project: process.env.PROJECT || '',
-    pipelineDir,
-  });
-
-  const result = await takeAction(
-    { task: taskRecord, action: input.action, reason: input.reason, by: input.by, text: input.text },
-    routes,
-  );
-
-  if (result.ok) {
-    console.log(`Action ${input.action} on ${input.taskId} succeeded.`);
-  } else {
-    const chain = readChain();
-    const nextRole = nextHolder(input.by, chain);
-    if (nextRole) {
-      console.log(`Refused: ${result.reason}. Forwarding to ${nextRole}.`);
-    } else {
-      console.log(`Refused: ${result.reason}.`);
-    }
-  }
+  const out = await act(input);
+  console.log(JSON.stringify(out));
+  process.exitCode = out.code;
 }
 
-main().catch((err) => {
-  console.error(`Error: ${err.message}`);
-  process.exit(1);
-});
+if (require.main === module) main();
+module.exports = { act, ROLES };
