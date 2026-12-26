@@ -118,4 +118,30 @@ function runRescuedPrune({ git, fs, now = () => new Date(), pipelineDir, taskId 
   return { mode, results };
 }
 
-module.exports = { runRescuedPrune, resolveMode, checkBranch, MAX_PER_RUN, PREFIX };
+const nodeFs = require('fs');
+const nodePath = require('path');
+
+const MARKER_NAME = '.rescued-branch-prune.pending';
+
+function markerPath(pipelineDir) {
+  return nodePath.join(pipelineDir, MARKER_NAME);
+}
+
+function markPruneNeeded(pipelineDir) {
+  nodeFs.mkdirSync(pipelineDir, { recursive: true });
+  nodeFs.writeFileSync(markerPath(pipelineDir), `${new Date().toISOString()}\n`);
+}
+
+// One-shot: a no-op unless markPruneNeeded left the marker. The marker is removed only after a clean run;
+// a git error, a push failure, a gate skip or the off mode keeps it for the next call.
+function pruneRescuedBranches({ pipelineDir, git, ...opts } = {}) {
+  const marker = markerPath(pipelineDir);
+  if (!nodeFs.existsSync(marker)) return { ran: false, markerRemoved: false, results: [] };
+  const out = runRescuedPrune({ ...opts, git, pipelineDir });
+  const hadError = out.results.some((r) => r.branch === null || /^(git error|push failed)/.test(String(r.reason || '')));
+  const clean = out.mode !== 'off' && !out.skipped && !hadError;
+  if (clean) nodeFs.rmSync(marker, { force: true });
+  return { ran: true, ...out, markerRemoved: clean };
+}
+
+module.exports = { runRescuedPrune, resolveMode, checkBranch, MAX_PER_RUN, PREFIX, pruneRescuedBranches, markPruneNeeded, markerPath };
