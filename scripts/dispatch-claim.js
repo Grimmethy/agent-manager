@@ -6,7 +6,7 @@
 //
 // Usage: [AGENT_MANAGER_DISPATCH_SKIP=id1,id2] node scripts/dispatch-claim.js <instanceId> <laneType>
 // stdout: one JSON line with the claimed entry, or nothing when no entry is eligible.
-// exit 0: normal (entry printed, or empty queue, or lock busy -- the shell then uses its existing order).
+// exit 0: normal (entry printed, or empty queue). exit 3: lock busy (stderr, nothing on stdout; the shell then uses its existing order).
 // exit 1: unexpected error (stderr). exit 2: usage error.
 
 const path = require('path');
@@ -29,10 +29,10 @@ function main(argv) {
   try {
     entry = dispatchClaimNext(instanceId, laneType, { skipTaskIds: skipList(process.env.AGENT_MANAGER_DISPATCH_SKIP) });
   } catch (err) {
-    if (/lock busy/.test(String(err && err.message))) {
-      // A busy lock is not an error: fall back to the existing claim order this tick.
+    if (err && err.code === 'DISPATCH_LOCK_BUSY') {
+      // A busy lock is not an error: the shell falls back to the existing claim order this tick.
       process.stderr.write(`dispatch-claim: ${err.message}\n`);
-      return 0;
+      return 3;
     }
     process.stderr.write(`dispatch-claim: ${err && err.message ? err.message : err}\n`);
     return 1;
