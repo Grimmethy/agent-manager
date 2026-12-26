@@ -929,16 +929,8 @@ borrow_critical_from_project() {
   [[ -z "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]] || return 1   # a dispatched tick does its one dispatched task and nothing else (no borrow, no review)
   if (( CRITICAL_BORROW_TICKS > 0 )); then printf 'critical-borrow %s: recursion guard (already in a borrowed tick)\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 1; fi
   local backoff_secs=$(( ${AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS:-300} ))
-  if (( backoff_secs > 0 && CRITICAL_BORROW_TICKS > 0 )); then
-    local last_borrow="${CRITICAL_BORROW_LAST_AT:-0}"
-    local now_secs
-    now_secs="$(date +%s)"
-    if (( now_secs - last_borrow < backoff_secs )); then
-      printf 'critical-borrow %s: backoff (last borrow %s secs ago, backoff %s secs)\n' "$INSTANCE_ID" "$(( now_secs - last_borrow ))" "$backoff_secs" >>"$LOG_FILE"
-      return 1
-    fi
-  fi
-  local target='' env_args=() rc=0
+  # P-4: the backoff skip is not a failure; it is logged on the existing `critical-borrow ... backoff` line, and the lane tries again at its first tick after the backoff, or at once when the slot key changes. A resolver failure keeps today's response: the lane goes on with its normal tick.
+  local target='' env_args=() key='' ran_empty=false rc=0
   target="$(node -e '
     const fs = require("fs");
     const cs = require(process.argv[1] + "/src/critical-state.js");
@@ -947,15 +939,35 @@ borrow_critical_from_project() {
     const home = fs.realpathSync(process.argv[2]);
     const seen = new Set();
     const out = [];
+    let lane = null;
+    try { lane = require(process.argv[3] + "/lanes.js").laneById(process.argv[4]) || null; } catch (e) { lane = null; }
+    const laneClasses = lane && Array.isArray(lane.taskClasses) ? lane.taskClasses : null;
+    const elig = require(process.argv[3] + "/critical-borrow-eligibility.js");
+    let keyObj = null;
     for (const slot of list) {
       if (!slot || !slot.project || seen.has(slot.project)) continue;
       seen.add(slot.project);
       const hit = pp.registeredProjects().find((p) => p.repoRoot === slot.project);
       if (!hit || fs.realpathSync(hit.pipelineDir) === home) continue;
+      if (!elig.canLaneTakeCritical(laneClasses, slot)) continue;
+      let mtime = 0;
+      try { mtime = fs.statSync(hit.pipelineDir + "/queue").mtimeMs; } catch (e) { mtime = 0; }
+      if (!keyObj) keyObj = { id: slot.id || null, project: slot.project, mtime: mtime };
       out.push(hit.pipelineDir);
     }
-    process.stdout.write(out.join("\n"));
-  ' "${SCRIPT_DIR}/.." "$PIPELINE_DIR" 2>>"$LOG_FILE")" || return 1
+    process.stdout.write([JSON.stringify(keyObj || {}), ...out].join("\n"));
+  ' "${SCRIPT_DIR}/.." "$PIPELINE_DIR" "$PACKAGE_SRC_DIR" "$INSTANCE_ID" 2>>"$LOG_FILE")" || return 1
+  key="${target%%$'\n'*}"
+  if [[ "$target" == *$'\n'* ]]; then target="${target#*$'\n'}"; else target=''; fi
+  if (( backoff_secs > 0 )) && [[ -n "${CRITICAL_BORROW_KEY:-}" && "$key" == "$CRITICAL_BORROW_KEY" ]]; then
+    local now_secs since
+    now_secs="$(date +%s)"
+    since=$(( now_secs - ${CRITICAL_BORROW_LAST_AT:-0} ))
+    if (( since < backoff_secs )); then
+      printf 'critical-borrow %s: backoff (last borrow %s secs ago, backoff %s secs)\n' "$INSTANCE_ID" "$since" "$backoff_secs" >>"$LOG_FILE"
+      return 1
+    fi
+  fi
   local -a targets=()
   local t
   mapfile -t targets <<<"$target"
@@ -966,16 +978,18 @@ borrow_critical_from_project() {
     (( ${#env_args[@]} > 0 )) || continue
     printf '[worker-%s] the critical task lives in another project -- borrowing a tick from %s\n' "$INSTANCE_ID" "$t"
     CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS + 1))
-    CRITICAL_BORROW_LAST_AT="$(date +%s)"
     rc=0
     env "${env_args[@]}" AGENT_MANAGER_DISPATCH_TASK_ID= AGENT_MANAGER_CRITICAL_BORROW_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once </dev/null || rc=$?
     CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS - 1))
     if (( rc == 10 )); then
       did_work=true
+      unset CRITICAL_BORROW_KEY CRITICAL_BORROW_LAST_AT
       return 0
     fi
     if (( rc != 0 )); then printf '[worker-%s] critical borrowed tick from %s exited %s (trying the next critical project)\n' "$INSTANCE_ID" "$t" "$rc" >&2; fi
+    ran_empty=true
   done
+  if [[ "$ran_empty" == true ]]; then CRITICAL_BORROW_KEY="$key"; CRITICAL_BORROW_LAST_AT="$(date +%s)"; fi
   return 1
 }
 
