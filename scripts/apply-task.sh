@@ -167,8 +167,10 @@ report_id_mismatch() {
 # ~/.local/state pidfile convention, not per-project state) makes a second concurrent run
 # exit immediately instead of fighting the first one for the same branch/index -- same
 # non-fatal-skip convention as everything else in this pipeline (this is a normal outcome
-# on a busy tick, not an error).
-LOCK_DIR="${HOME}/.local/state/agent-manager/locks"
+# on a busy tick, not an error). The directory is AGENT_MANAGER_LOCK_DIR when set (non-empty),
+# else ~/.local/state/agent-manager/locks -- the same variable and default the Python apply lock reads,
+# so both sides lock the same file.
+LOCK_DIR="${AGENT_MANAGER_LOCK_DIR:-${HOME}/.local/state/agent-manager/locks}"
 mkdir -p "$LOCK_DIR"
 exec 9>"${LOCK_DIR}/apply-task.lock"
 if ! flock -n 9; then
