@@ -1677,6 +1677,7 @@ function checkCompletionClaimsInNote(noteText, repoRoot) {
 }
 
 module.exports = {
+  extractCreateModeTargets,
   isCreateTarget,
   stripVendoredDiffSections,
   urlsOnlyInAddedTestFiles,
