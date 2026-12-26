@@ -8,6 +8,12 @@ function stepNote(step, total) {
   return `\n\nStep ${step} of ${total} of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last.`;
 }
 
+// Reads a `Step N of M` note from a piece's text: {n, m}, or null when the text carries none.
+function parseStepNote(text) {
+  const m = /Step (\d+) of (\d+)/.exec(String(text || ''));
+  return m ? { n: Number(m[1]), m: Number(m[2]) } : null;
+}
+
 // Links one piece record. `prevId` is the step before it (null for the first). Returns true when the piece is a separate step.
 function linkPiece(record, { nested, branch, seq, total, step, steps, prevId }) {
   if (prevId) record.dependsOn = [prevId];
@@ -16,6 +22,8 @@ function linkPiece(record, { nested, branch, seq, total, step, steps, prevId }) 
     return false;
   }
   // Before a closing `Files:` line, which stays the last line of the step's text.
+  const note = parseStepNote(record.promptContext.rawText);
+  if (note && note.n > 1 && !prevId) throw new Error(`linkPiece: step ${note.n} of ${note.m} has no previous step to link to (prevId is ${prevId})`);
   record.promptContext.rawText = record.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => stepNote(step, steps) + (files || ''));
   return true;
 }
@@ -46,14 +54,17 @@ function becomeLastStep(task, piece, siblingIds = []) {
   if (replaced) task.acceptanceCriteriaReplaced = replaced;
   const ownCriteria = piece.promptContext.acceptanceCriteria;
   const siblings = siblingIds.length ? siblingIds.join(', ') : 'none named';
+  // With no sibling to link to, the step note must not reach the task: strip it from the piece text.
+  const pieceText = siblingIds.length ? piece.promptContext.rawText : piece.promptContext.rawText.replace(/\n\nStep \d+ of \d+ of a chain\.[^\n]*/, '');
   const gap = ownCriteria ? '' : '\n\nPlan gap: the plan gives this step no acceptance lines of its own; judge it against its Files line and its own text.';
   task.promptContext = {
     ...task.promptContext,
     // Before a closing `Files:` line, which stays the last line of the step's text.
-    rawText: piece.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${files || ''}`),
+    rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${files || ''}`),
     acceptanceCriteria: ownCriteria || [],
   };
   if (piece.dependsOn) task.dependsOn = piece.dependsOn;
+  else if (parseStepNote(piece.promptContext.rawText) && siblingIds.length) task.dependsOn = [siblingIds[siblingIds.length - 1]];
   task.acceptanceCriteria = piece.acceptanceCriteria || [];
   if (piece.prerequisiteHubs) task.prerequisiteHubs = piece.prerequisiteHubs;
   if (piece.autoDecomposeCount) task.autoDecomposeCount = piece.autoDecomposeCount; // one level deeper, so re-splits stay bounded
