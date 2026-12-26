@@ -22,8 +22,7 @@ if ! "$ONCE"; then export AGENT_MANAGER_DAEMON_PID="$$"; fi
 # resumes, seeds and claims premium tasks only, so it can never take (or generate) that project's regular work. Ignored without --once.
 PREMIUM_ONLY=false
 if "$ONCE" && [[ "${AGENT_MANAGER_PREMIUM_ONLY_TICK:-}" == "true" ]]; then PREMIUM_ONLY=true; fi
-# Critical reach recursion guard + stuck backoff: a borrowed tick must not itself borrow (nested borrowing), and a critical task that is stuck
-# in another project must not cause a nested spawn every tick (backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS, default 300, 0 = no backoff).
+# Critical reach recursion guard: a borrowed tick must not itself borrow (nested borrowing).
 CRITICAL_BORROW_TICKS=0
 if "$ONCE" && [[ "${AGENT_MANAGER_CRITICAL_BORROW_TICK:-}" == "true" ]]; then CRITICAL_BORROW_TICKS=1; fi
 # Exit 0 when the task file's top-level premiumPriority is true (same test as pool-projects.js hasPremium).
@@ -923,21 +922,12 @@ pinned_project_draft() {
 # borrow_premium_from_projects does. Inside that tick the claim order already puts the critical task and its hub pieces first. Returns 0 when the borrowed tick did work,
 # 1 otherwise (no critical task elsewhere, or it claimed nothing) so the home tick runs as usual. A slot naming home, or an empty slot, is skipped.
 # Recursion guard: a borrowed tick must not itself borrow (CRITICAL_BORROW_TICKS > 0 means we are in a borrowed tick).
-# Backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS (default 300, 0 = no backoff). If the critical task is stuck in another project, skip borrowing for the backoff period.
+# Only a project with a critical task a lane can start on is visited (critical-state.js criticalTaskIsWorkable): a blocked or held one would give every lane an ordinary
+# tick there at each turn and keep it from the work at home. A record that cannot be read is one log line and no visit.
 borrow_critical_from_project() {
   [[ "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick never leaves its task for a critical one
   [[ -z "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]] || return 1   # a dispatched tick does its one dispatched task and nothing else (no borrow, no review)
   if (( CRITICAL_BORROW_TICKS > 0 )); then printf 'critical-borrow %s: recursion guard (already in a borrowed tick)\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 1; fi
-  local backoff_secs=$(( ${AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS:-300} ))
-  if (( backoff_secs > 0 && CRITICAL_BORROW_TICKS > 0 )); then
-    local last_borrow="${CRITICAL_BORROW_LAST_AT:-0}"
-    local now_secs
-    now_secs="$(date +%s)"
-    if (( now_secs - last_borrow < backoff_secs )); then
-      printf 'critical-borrow %s: backoff (last borrow %s secs ago, backoff %s secs)\n' "$INSTANCE_ID" "$(( now_secs - last_borrow ))" "$backoff_secs" >>"$LOG_FILE"
-      return 1
-    fi
-  fi
   local target='' env_args=() rc=0
   target="$(node -e '
     const fs = require("fs");
@@ -945,17 +935,20 @@ borrow_critical_from_project() {
     const pp = require(process.argv[1] + "/src/pool-projects.js");
     const list = cs.readCriticalList(process.argv[2]);
     const home = fs.realpathSync(process.argv[2]);
-    const seen = new Set();
     const out = [];
+    const unreadable = new Map();
     for (const slot of list) {
-      if (!slot || !slot.project || seen.has(slot.project)) continue;
-      seen.add(slot.project);
+      if (!slot || !slot.project) continue;
       const hit = pp.registeredProjects().find((p) => p.repoRoot === slot.project);
-      if (!hit || fs.realpathSync(hit.pipelineDir) === home) continue;
-      out.push(hit.pipelineDir);
+      if (!hit || out.includes(hit.pipelineDir) || fs.realpathSync(hit.pipelineDir) === home) continue;
+      let reason;
+      try { reason = cs.criticalTaskIsWorkable(hit.pipelineDir, slot).reason; } catch (err) { reason = "unreadable"; }
+      if (reason === "workable") out.push(hit.pipelineDir);
+      else if (reason === "unreadable" && !unreadable.has(hit.pipelineDir)) unreadable.set(hit.pipelineDir, slot.id);
     }
+    for (const [dir, id] of unreadable) console.error("critical-borrow " + process.argv[3] + ": not visiting " + dir + ": the record of critical task " + id + " is unreadable");
     process.stdout.write(out.join("\n"));
-  ' "${SCRIPT_DIR}/.." "$PIPELINE_DIR" 2>>"$LOG_FILE")" || return 1
+  ' "${SCRIPT_DIR}/.." "$PIPELINE_DIR" "$INSTANCE_ID" 2>>"$LOG_FILE")" || return 1
   local -a targets=()
   local t
   mapfile -t targets <<<"$target"
@@ -966,7 +959,6 @@ borrow_critical_from_project() {
     (( ${#env_args[@]} > 0 )) || continue
     printf '[worker-%s] the critical task lives in another project -- borrowing a tick from %s\n' "$INSTANCE_ID" "$t"
     CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS + 1))
-    CRITICAL_BORROW_LAST_AT="$(date +%s)"
     rc=0
     env "${env_args[@]}" AGENT_MANAGER_DISPATCH_TASK_ID= AGENT_MANAGER_CRITICAL_BORROW_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once </dev/null || rc=$?
     CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS - 1))
