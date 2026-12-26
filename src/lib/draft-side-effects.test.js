@@ -210,3 +210,27 @@ test('unnamedDeletedFiles counts only the task title and raw text as naming a de
   assert.deepEqual(unnamedDeletedFiles({ rawDiff, title: 'x', promptContext: { rawText: 'drop src/gone.js' } }), []);
   assert.deepEqual(unnamedDeletedFiles(null), []);
 });
+
+test('stageDraftChanges treats only src/ JS/TS files as source: a saved TAP run outside src/, or a .txt under src/, is unstaged; a src/ .js is kept', () => {
+  const { stageDraftChanges: stage } = require('./draft-side-effects.js');
+  const log = [];
+  const files = ['docs/run.js', 'src/fixtures/run.txt', 'src/App.js'];
+  const git = fakeGit({ staged: files, added: files, files: { 'docs/run.js': TAP, 'src/fixtures/run.txt': TAP, 'src/App.js': TAP } }, log);
+  const out = stage({ worktreeDir: '/fake', runGit: git, task: { title: 'Add a parser', promptContext: { rawText: 'parse the output' } } });
+  assert.deepEqual(out.savedTestRuns, ['docs/run.js', 'src/fixtures/run.txt']);
+  assert.deepEqual(out.excluded, []);
+  assert.ok(!log.some((c) => c.startsWith('reset') && c.includes('src/App.js')));
+});
+
+test('stageDraftChanges stages only onlyPaths when it is a non-empty array, and the whole tree otherwise', () => {
+  const task = { title: 'x', promptContext: { rawText: 'y' } };
+  const a = fakeGitObj({});
+  stageDraftChanges({ worktreeDir: '/fake', runGit: a.runGit, task, onlyPaths: 'src/App.tsx' });
+  assert.equal(a.calls[0], 'add -A');
+  const b = fakeGitObj({});
+  stageDraftChanges({ worktreeDir: '/fake', runGit: b.runGit, task, onlyPaths: [] });
+  assert.equal(b.calls[0], 'add -A');
+  const c = fakeGitObj({});
+  stageDraftChanges({ worktreeDir: '/fake', runGit: c.runGit, task, onlyPaths: ['src/App.tsx'] });
+  assert.equal(c.calls[0], 'add -A -- src/App.tsx');
+});
