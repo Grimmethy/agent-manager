@@ -319,7 +319,7 @@ test('1: a listed critical task that is blocked opens exactly one question for d
   assert.equal(open.length, 1);
   assert.equal(open[0].holder, 'dev-manager');
   assert.equal(open[0].title, 'Stalled critical task: Ship the thing');
-  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true });
+  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true, folder: 'blocked', lastHistoryAt: '2026-12-22T10:00:00.000Z' });
   for (const s of ['T1', 'blocked', 'waiting on the key', 'worker stuck', 'C1', 'Stall key: T1 | blocked | waiting on the key']) {
     assert.ok(open[0].body.includes(s), `body has ${s}`);
   }
@@ -390,7 +390,7 @@ test('6: when fileQuestion throws once nothing is committed, and the next pass o
   assert.ok(fs.existsSync(positionFile(dir)), 'the next pass was committed');
 }));
 
-test('7: the question it opens carries the five stalledTask values', () => sandbox((dir, stateDir) => {
+test('7: the question it opens carries the five stalledTask values and the task snapshot (no history: lastHistoryAt null)', () => sandbox((dir, stateDir) => {
   putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', blockedReason: 'waiting on the key' });
   putCritical(stateDir, ['T1']);
   stall(dir, 'T1', 'blocked', 'waiting on the key');
@@ -398,7 +398,38 @@ test('7: the question it opens carries the five stalledTask values', () => sandb
   handle.stop();
   const open = openQuestions(dir);
   assert.equal(open.length, 1);
-  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true });
+  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true, folder: 'blocked', lastHistoryAt: null });
+}));
+
+test('a filed question keeps the task folder and the time of its last dated history entry', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'pending', { id: 'T5', title: 'Waits', history: [
+    { at: '2026-12-24T23:00:00.000Z', stage: 'claimed' },
+    { at: '2026-12-24T23:03:00.000Z', stage: 'requeued' },
+    { stage: 'note-without-time' },
+  ] });
+  putCritical(stateDir, ['T5']);
+  stall(dir, 'T5', 'pending', 'waits');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].stalledTask.folder, 'pending');
+  assert.equal(open[0].stalledTask.lastHistoryAt, '2026-12-24T23:03:00.000Z');
+}));
+
+test('a restarted question takes the new snapshot', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'T6', title: 'Ship', blockedReason: 'r1', history: [{ at: '2026-12-24T10:00:00.000Z', stage: 'blocked' }] });
+  putCritical(stateDir, ['T6']);
+  stall(dir, 'T6', 'blocked', 'r1');
+  startConsumer(dir).handle.stop();
+  fs.rmSync(path.join(dir, 'queue', 'blocked', 'T6.json'));
+  putTask(dir, 'pending', { id: 'T6', title: 'Ship', history: [{ at: '2026-12-24T10:00:00.000Z', stage: 'blocked' }, { at: '2026-12-24T11:00:00.000Z', stage: 'requeued' }] });
+  stall(dir, 'T6', 'pending', 'r2');
+  startConsumer(dir).handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].stalledTask.folder, 'pending');
+  assert.equal(open[0].stalledTask.lastHistoryAt, '2026-12-24T11:00:00.000Z');
 }));
 
 test('rule (2): a task that an open checklist item links to opens one question', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
