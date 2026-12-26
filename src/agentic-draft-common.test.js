@@ -45,6 +45,18 @@ test('askBackAllowed: a question with no build-choice match is not allowed', () 
   assert.equal(askBackAllowed('Should we proceed at all?'), false);
 });
 
+test('askBackAllowed: a design-question blocker still refuses a stop-pattern question', () => {
+  assert.equal(askBackAllowed('Does this cost more in `a.js`?', 'design-question'), false);
+  assert.equal(askBackAllowed('Does this cost more in `a.js`?'), false);
+});
+
+test('askBackAllowed: a build choice matched only by the option or file-extension alternative is allowed', () => {
+  assert.equal(BUILD_CHOICE_RE.test('Pick option A or B?'), true);
+  assert.equal(askBackAllowed('Pick option A or B?'), true);
+  assert.equal(BUILD_CHOICE_RE.test('Use the helper in utils.py or inline?'), true);
+  assert.equal(askBackAllowed('Use the helper in utils.py or inline?'), true);
+});
+
 test('askBackAllowed: each stop pattern blocks an otherwise-allowed build choice', () => {
   const stops = [
     'does this cost more in `a.js`?',
