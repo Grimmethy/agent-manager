@@ -161,8 +161,10 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         owner_decision = verdict in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
         record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
         per_branch[sha] = record
-        if len(per_branch) > _KEEP_SHAS:
-            for old in sorted(per_branch, key=lambda s: per_branch[s].get('verifiedAt', ''))[:-_KEEP_SHAS]:
+        # Only non-owner records count toward the cap and are pruned; a person's hold (owner_decision true) is kept however many newer SHAs follow.
+        unowned = [s for s in per_branch if per_branch[s].get('owner_decision') is not True]
+        if len(unowned) > _KEEP_SHAS:
+            for old in sorted(unowned, key=lambda s: per_branch[s].get('verifiedAt', ''))[:-_KEEP_SHAS]:
                 del per_branch[old]
         out['record'], out['written'] = record, True
         return True

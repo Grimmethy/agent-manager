@@ -308,8 +308,17 @@ class StoreAndStaleness(unittest.TestCase):
 
     def test_store_is_pruned_to_recent_shas(self):
         for i in range(bv._KEEP_SHAS + 3):
-            bv.record_verdict(self.q, "agent/x", f"sha{i}", "needs-work", [], "manual")
+            bv.record_verdict(self.q, "agent/x", f"sha{i}", "merge", [], "worker")
         self.assertEqual(len(bv.load_verdicts(self.q)["agent/x"]), bv._KEEP_SHAS)
+
+    def test_owner_hold_survives_pruning(self):
+        bv.record_verdict(self.q, "agent/x", "held", "hold", ["waiting on hub"], "chat")
+        for i in range(bv._KEEP_SHAS + 1):
+            bv.record_verdict(self.q, "agent/x", f"sha{i}", "merge", [], "worker")
+        rows = bv.load_verdicts(self.q)["agent/x"]
+        self.assertIn("held", rows)
+        self.assertNotIn("sha0", rows)
+        self.assertEqual(sum(1 for r in rows.values() if r.get("owner_decision") is not True), bv._KEEP_SHAS)
 
     def test_corrupt_store_reads_as_empty(self):
         (self.q / bv.STORE_NAME).write_text("{not json")
