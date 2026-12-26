@@ -42,6 +42,19 @@ function runCheck(findCallers, task = makeTask()) {
   });
 }
 
+function runCheckWithInert(findInertFn, findCallers, task) {
+  return inertAdditionsCheck({
+    task,
+    repoRoot: REPO_ROOT,
+    factCheckVerdict: null,
+    recordModelOutcome: noopOutcome,
+    findInertFn,
+    findCallers,
+  });
+}
+
+const oneInertAddition = () => ({ inert: [{ file: MODULE, line: 1, name: 'apply_override' }], considered: 1, unknown: 0 });
+
 function withEnv(name, value, fn) {
   const saved = process.env[name];
   if (value === undefined) delete process.env[name]; else process.env[name] = value;
@@ -112,6 +125,20 @@ test('"inert until" in rawText exempts the caller-less check through the shared 
   const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
   assert.ok(!isReviewBlock(result), 'expected no review block');
   assert.equal(inertExemptionPhrase(task), 'inert until');
+});
+
+test('a hub-child slice with an inert addition and no exemption phrase stays advisory when the mode is on', () => {
+  const task = makeTask({ stacked: true });
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', 'on', () => runCheckWithInert(oneInertAddition, () => [], task));
+  assert.ok(!isReviewBlock(result), 'expected no review block for a hub slice');
+  assert.ok(JSON.stringify(task.history).includes('inert-addition check: 1 unreferenced'), 'expected an advisory inert-addition event');
+});
+
+test('a non-hub task saying "no caller yet" keeps an inert addition advisory when the mode is on', () => {
+  const task = makeTask({ promptContext: { rawText: 'Feature Forge step 4: add the batch module, no caller yet' } });
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', 'on', () => runCheckWithInert(oneInertAddition, () => [], task));
+  assert.ok(!isReviewBlock(result), 'expected no review block');
+  assert.ok(JSON.stringify(task.history).includes('inert-addition check: 1 unreferenced'), 'expected an advisory inert-addition event');
 });
 
 test('inertExemptionPhrase reads only rawText and returns null when absent or empty', () => {
