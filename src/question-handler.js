@@ -417,12 +417,14 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   const queueDir = path.join(project.pipelineDir, 'queue');
   // FF-9: no rule settled it; the lane's own provider runs the small steps first. An escalate goes to the present read below with the findings; a settled reply is recorded now, naming the lane's provider in the history.
   let findings = null;
+  let missed = null; // the small step that failed, kept as a case once the bigger model settled it (FF-11)
   if (q.holder === 'dev-manager') {
     const provider = ctx.provider || require('./model-provider.js').providerFor(task);
     const label = ctx.label || require('./model-provider.js').labelFor(task);
     const small = await smallSteps(task, stalled, attempts, provider, queueDir, label);
     if (!small.escalate) return outcomeOf(task, q.holder, record(task, small, `steps: ${label}`));
     findings = Object.keys(small.found || {}).length ? small.found : null;
+    missed = { taskId: stalled.id, step: small.step, model: label, reply: small.reply, reason: small.reason };
   }
   // FF-9: after one small-step attempt that did not free the task, the default model; after one big-model attempt, the backup (Opus).
   const smallAttempt = attempts.length === 1 && /\(steps: /.test(String(attempts[0].detail || ''));
@@ -446,6 +448,10 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   try {
     reply = parseReply(response, asksCheck(q), true);
     recordUsage(task, 'bigger read', model, usage, true);
+    if (missed) {
+      const chosen = { action: (reply.do && reply.do.action) || reply.action, text: (reply.do && reply.do.text) || reply.answer || reply.recommendation };
+      await (ctx.recordMiss || require('./stall-step-misses.js').recordMiss)({ ...missed, chosen, by: q.holder }, { pipelineDir: ctx.pipelineDir });
+    }
   } catch (e) {
     recordUsage(task, 'bigger read', model, usage, false);
     const msg = (e && e.message) || String(e);

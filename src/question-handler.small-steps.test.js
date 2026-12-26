@@ -103,3 +103,30 @@ test('a second stall after a small-step action goes to the default model, not th
   assert.strictEqual(claudeSeen[0].model, process.env.STALLED_CRITICAL_MODEL || 'sonnet');
   assert.notStrictEqual(claudeSeen[0].model, process.env.STALLED_CRITICAL_BACKUP_MODEL || 'opus');
 });
+
+// FF-11: a step the small model missed is kept as a case once the bigger model settled it.
+async function missesOf(replies, claude) {
+  const { task, ctx } = setup(replies);
+  const kept = [];
+  const out = await handleQuestion(task, { ...ctx, ...(claude ? { claude } : {}), recordMiss: async (m) => { kept.push(m); } });
+  return { kept, out };
+}
+
+test('FF-11: an escalated step is recorded with its raw reply and what the bigger model chose', async () => {
+  const { kept } = await missesOf([STEP_CAUSE, STEP_ACTION, BAD_REPLY]);
+  assert.deepStrictEqual(kept, [{ taskId: 'T-STALL', step: 'text', model: 'local-model', reply: BAD_REPLY, reason: 'the reply held no JSON object', chosen: { action: 'up', text: 'Fix it.' }, by: 'dev-manager' }]);
+});
+
+test('FF-11: nothing is recorded when the steps settle it, when the bigger read fails, or when its reply cannot be used', async () => {
+  assert.strictEqual((await missesOf([STEP_CAUSE, STEP_ACTION, STEP_TEXT])).kept.length, 0);
+  assert.strictEqual((await missesOf([BAD_REPLY], { callOnce: async () => { throw new Error('down'); } })).kept.length, 0);
+  assert.strictEqual((await missesOf([BAD_REPLY], { callOnce: async () => ({ response: 'words' }) })).kept.length, 0);
+});
+
+test('FF-11: a case that cannot be kept changes nothing for the question', async () => {
+  const { task, ctx } = setup([BAD_REPLY]);
+  const file = path.join(scratch('small-steps-file-'), 'not-a-folder');
+  fs.writeFileSync(file, '');
+  const out = await handleQuestion(task, { ...ctx, pipelineDir: file });
+  assert.strictEqual(out.outcome, 'passed-up');
+});
