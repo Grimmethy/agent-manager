@@ -21,7 +21,7 @@ It prints `{record, token}` as JSON. Copy the token to the node into a file only
 
 The heartbeat is received by its own small server, `node src/node-registry-server.js`, **not** by a dashboard route. The dashboard binds loopback by default and, when opened to the LAN, protects every write endpoint with one shared secret; a heartbeat client holding that secret could merge branches. The intake accepts only a heartbeat and checks a per-node token.
 
-- Settings: `AGENT_MANAGER_NODES_BIND` (default `127.0.0.1`; set it to wok's LAN address to accept other machines) and `AGENT_MANAGER_NODES_PORT` (default `7471`).
+- Settings: `AGENT_MANAGER_NODES_BIND` (default `127.0.0.1`; set it to wok's LAN address to accept other machines) and `AGENT_MANAGER_NODES_PORT` (default `7471`). `AGENT_MANAGER_NODES_REGISTRY_URL` is new: it is the registry address (the heartbeat URL on wok, for example `http://<wok LAN address>:7471/heartbeat`) that the intake reports to, read from the node's unit environment. Intake does not read it yet; the wiring step that uses it lands later in this chain.
 - `POST /heartbeat` with `Authorization: Bearer <that node's token>` and JSON `{id, address?, state, load, freeRamGb, paused, at}` (`state` is `up` or `off`; `paused` is a boolean). Reply `200 {ok: true, globalPause, serverTime}`.
 - `globalPause` is true while a global pause marker (`src/worker-switch.js` `_pause-global`, see "Pausing a machine" in `lanes.md`) is active on wok and was not itself set from wok's heartbeat reply, so a node that applied the pause cannot echo it back.
 - Errors: 400 for a body that is not a JSON object, is over 8 KB, or has an unusable field; 401 for a missing or wrong token (the same answer for an unknown node, so ids cannot be probed); 403 when the request does not come from the address the node was registered with (a node registered without an address is accepted from anywhere that holds its token); 404 for any other path; 405 for any other method on `/heartbeat`.
@@ -77,6 +77,7 @@ Enable with `systemctl --user enable --now am-node-heartbeat.timer`.
 Description=Agent Manager node registry intake
 [Service]
 Environment=AGENT_MANAGER_NODES_BIND=192.0.2.30
+Environment=AGENT_MANAGER_NODES_REGISTRY_URL=http://<wok LAN address>:7471/heartbeat
 Environment=AGENT_MANAGER_PIPELINE_DIR=/media/model-cache/github/agent-manager
 Environment=AGENT_MANAGER_NOTIFY_URL=http://<wok tailnet address>:<port>/agentmanager
 ExecStart=/usr/bin/node /media/model-cache/github/agent-manager/src/node-registry-server.js
