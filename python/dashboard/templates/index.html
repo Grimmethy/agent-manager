@@ -87,6 +87,7 @@
   @media (pointer: coarse) { .plugin-sidebar-controls button { min-height: 44px; } }
   .plugin-sidebar-toggle { position: fixed; right: 0; top: 70px; writing-mode: vertical-rl; background: var(--panel); border: 2px solid var(--border); border-right: none; border-radius: 6px 0 0 6px; color: var(--muted); padding: 10px 6px; cursor: pointer; font-size: 12px; z-index: 5; }
   .plugin-sidebar-toggle:hover { color: var(--text); }
+  button { padding: 4px 8px; }
   nav button { display: flex; justify-content: space-between; width: 100%; padding: 8px 20px; background: none; border: none; color: var(--text); text-align: left; cursor: pointer; font-size: 14px; }
   nav button:hover { background: var(--panel); }
   nav button.active { background: var(--panel); border-left: 3px solid var(--accent); color: var(--accent); }
@@ -177,6 +178,8 @@
   .worker-card .meta { color: var(--muted); font-size: 12px; margin-top: 8px; }
   /* A <p class="meta"> keeps the browser's default 1em bottom margin (14px at the 14px body size), off the 4px grid. Reset it to the grid; inline margin-top still wins. */
   p.meta { margin: 0 0 12px; }
+  /* Unstyled buttons fell back to the browser's UA default padding (1px 6px, off the 4px grid). :where() keeps this at zero specificity, so every button that already has its own padding rule keeps it. */
+  :where(button) { padding: 4px 8px; }
   .worker-card.clickable { cursor: pointer; }
   .worker-card.worker-off { opacity: .65; }
   /* Workers Graph view (workflow-graph-view.js): edges under absolutely positioned node cards inside ONE scroll box, so the page itself never scrolls sideways. */
@@ -381,6 +384,8 @@
   .chip-gap { margin-left: 8px; }
   .chip-note { display: inline-block; max-width: 100%; min-width: 0; margin-left: 4px; font-size: 12px; overflow-wrap: anywhere; }
   .bd-entry a.jump { color: var(--link); font-size: 12px; text-decoration: none; }
+  /* Ghost telemetry line on the Concepts tab (concepts-and-adhoc-tab.js): 8px above, on the grid. Replaces an inline margin-top:6px; outranks .bd-entry .meta (4px). */
+  .bd-entry .ghost-telemetry { margin-top: 8px; }
   .note-content { white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 2px solid var(--border); border-radius: 6px; padding: 12px; font-size: 13px; max-height: 500px; overflow-y: auto; font-family: monospace; }
   .grill-transcript { max-height: 360px; overflow-y: auto; background: var(--bg); border: 2px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-top: 8px; display: flex; flex-direction: column; gap: 10px; }
   .grill-msg-role { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }

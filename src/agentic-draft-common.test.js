@@ -15,8 +15,9 @@ const { execFileSync } = require('child_process');
 
 const {
   parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock, groundedOnlyBlock,
-  RESOLUTION_RE, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
+  RESOLUTION_RE, readResolution, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
   runAgenticDraftInWorktree, SELF_DECLARED_PARTIAL_SCOPE_RE,
+  askBackAllowed, buildChoiceNote, BUILD_CHOICE_RE,
 } = require('./agentic-draft-common.js');
 
 test('groundedOnlyBlock returns empty string for an empty list', () => {
@@ -25,6 +26,52 @@ test('groundedOnlyBlock returns empty string for an empty list', () => {
 
 test('groundedOnlyBlock drops absolute paths and returns empty when only absolute paths remain', () => {
   assert.equal(groundedOnlyBlock(['/etc/x']), '');
+});
+
+test('askBackAllowed: a build choice with a non-design blocker type is not allowed', () => {
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', 'infra-error'), false);
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', 'missing-prerequisite'), false);
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', 'budget-exhausted'), false);
+});
+
+test('askBackAllowed: a design-question or absent blocker type with a build choice is allowed', () => {
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', 'design-question'), true);
+  assert.equal(askBackAllowed('Use `redis` or in-memory?'), true);
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', undefined), true);
+});
+
+test('askBackAllowed: a question with no build-choice match is not allowed', () => {
+  assert.equal(BUILD_CHOICE_RE.test('Should we proceed at all?'), false);
+  assert.equal(askBackAllowed('Should we proceed at all?'), false);
+});
+
+test('askBackAllowed: each stop pattern blocks an otherwise-allowed build choice', () => {
+  const stops = [
+    'does this cost more in `a.js`?',
+    'delete data referenced by `a.js`?',
+    'remove data referenced by `a.js`?',
+    'call an outside system from `a.js`?',
+    'call an external service from `a.js`?',
+    'change product behaviour in `a.js`?',
+    'weaken check in `a.js`?',
+    'change existing test in `a.js`?',
+    'missing prerequisite in `a.js`?',
+  ];
+  for (const q of stops) {
+    assert.equal(BUILD_CHOICE_RE.test(q), true, q);
+    assert.equal(askBackAllowed(q), false, q);
+  }
+});
+
+test('buildChoiceNote: quotes the question, gives the choose instruction and lists all seven stop lines', () => {
+  assert.equal(
+    buildChoiceNote('Use `redis`?'),
+    '"Use `redis`?"\n\nYou are building this task. Choose one option and proceed. Do not ask a human for a design decision.\n\nStop patterns:\n'
+    + 'Do not ask about: money or cost\nDo not ask about: deleting or removing data\n'
+    + 'Do not ask about: outside system or external service\nDo not ask about: product behaviour\n'
+    + 'Do not ask about: weakening a check\nDo not ask about: changing an existing test\n'
+    + 'Do not ask about: missing prerequisite',
+  );
 });
 
 test('groundedOnlyBlock renders a GROUNDED-ONLY block for a relative path', () => {
@@ -190,6 +237,49 @@ test('RESOLUTION_RE recognises all four verbs, case-insensitively', () => {
   assert.equal('RESOLUTION: something-else'.match(RESOLUTION_RE), null);
 });
 
+test('readResolution: a mid-sentence quote does not beat a final anchored verdict', () => {
+  const r = readResolution('I will avoid writing If RESOLUTION: decompose here.\nRESOLUTION: implemented');
+  assert.equal(r.verdict, 'implemented');
+  assert.equal(r.index, 1);
+});
+
+test('readResolution: anchored decompose keeps the JSON array in tail', () => {
+  const r = readResolution('RESOLUTION: decompose\n[{"title":"p1","rawText":"a"}]\nsplit');
+  assert.equal(r.verdict, 'decompose');
+  assert.equal(r.tail, '[{"title":"p1","rawText":"a"}]\nsplit');
+});
+
+test('readResolution: a markdown-bolded verdict line is anchored', () => {
+  assert.equal(readResolution('done\n**RESOLUTION: implemented**').verdict, 'implemented');
+});
+
+test('readResolution: an unanchored mid-sentence verdict falls back to RESOLUTION_RE', () => {
+  const answer = 'all done, RESOLUTION: no-changes-needed inline';
+  const r = readResolution(answer);
+  assert.equal(r.verdict, answer.match(RESOLUTION_RE)[1].toLowerCase());
+  assert.equal(r.verdictLines, 0);
+  assert.equal(r.index, 0);
+});
+
+test('readResolution: two different verdict lines make the last one win and set note', () => {
+  const r = readResolution('RESOLUTION: decompose\nchanged my mind\nRESOLUTION: implemented');
+  assert.equal(r.verdict, 'implemented');
+  assert.equal(r.verdictLines, 2);
+  assert.equal(r.index, 2);
+  assert.equal(r.note, 'RESOLUTION: decompose');
+});
+
+test('readResolution: an unknown verb on an anchored line falls back', () => {
+  const r = readResolution('RESOLUTION: bogus-verb\nI think RESOLUTION: implemented');
+  assert.equal(r.verdict, 'implemented');
+  assert.equal(r.verdictLines, 0);
+  assert.equal(r.index, 1);
+});
+
+test('readResolution: no verdict returns null', () => {
+  assert.equal(readResolution('no verdict in this text'), null);
+});
+
 // --- resolveAgenticDraft against a real worktree -----------------------------------
 
 function withRealRepo(fn) {
@@ -224,6 +314,21 @@ test('resolveAgenticDraft(no-changes-needed + non-empty change): reclassified to
   });
 });
 
+// A stale task.needsClarification from an earlier pass must be cleared by a later clean pass.
+test('resolveAgenticDraft(implemented): clears a stale task.needsClarification left by an earlier pass', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'changed\n');
+    const task = { id: 'tstalenc', source: 'manual', domain: 'adhoc',
+      needsClarification: { reason: 'design-question', openQuestions: 'which one?' },
+      promptContext: { rawText: 'Change a.txt to changed.' } };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'Changed a.txt.\n\nRESOLUTION: implemented\n\ndone' }, worktreeDir: wt,
+    });
+    assert.equal(out.blocked, false, JSON.stringify(out).slice(0, 300));
+    assert.ok(!task.needsClarification, 'stale needsClarification must be cleared');
+  });
+});
+
 test('resolveAgenticDraft(no-changes-needed + non-empty change failing substance): blocked for that substance reason', () => {
   withRealRepo((wt) => {
     fs.mkdirSync(path.join(wt, 'docs', 'adr'), { recursive: true });
@@ -248,6 +353,18 @@ test('resolveAgenticDraft(no-changes-needed + empty change + no Already covered 
     assert.equal(out.blocked, true);
     assert.match(out.blockedReason, /^Agentic implement pass resolved no-changes-needed but /);
     assert.ok(task.adhocNoChangesClaimFeedback);
+    assert.notEqual(task.adhocResolution, 'implemented');
+  });
+});
+
+test('resolveAgenticDraft(implemented + empty change): sent back at once with the reason, never on to review', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'timplempty', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.' } };
+    const out = resolveAgenticDraft(task, { result: { response: 'RESOLUTION: implemented\n\nI changed src/app.js.' }, worktreeDir: wt });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /produced no diff/);
+    assert.equal(task.retryableDraftBlock, true, 'the task gets another pass by itself');
+    assert.match(task.adhocDiffSubstanceFeedback, /no file in the worktree differed/);
     assert.notEqual(task.adhocResolution, 'implemented');
   });
 });
@@ -1713,6 +1830,30 @@ async function withOriginAndClone(fn) {
   try { return await fn(clone); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
+test('runAgenticDraftInWorktree: an unregistered repo root is labelled by its folder name, not agent-manager', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unregistered-label-'));
+  const g = (args, cwd) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const clone = path.join(dir, 'unregistered-repo-fixture');
+    g(['init', '-q', '--bare', '-b', 'main', origin], dir);
+    g(['clone', '-q', origin, clone], dir);
+    g(['config', 'user.email', 't@t'], clone); g(['config', 'user.name', 't'], clone);
+    g(['checkout', '-q', '-b', 'main'], clone);
+    fs.writeFileSync(path.join(clone, 'a.txt'), 'original\n');
+    g(['add', '-A'], clone); g(['commit', '-qm', 'init'], clone); g(['push', '-q', 'origin', 'main'], clone);
+    let wtName = null;
+    await runAgenticDraftInWorktree({ id: 'unregistered-label-1', history: [] }, {
+      repoRoot: clone, modelLabel: 'm',
+      runInWorktree: async (wtDir) => { wtName = path.basename(wtDir); return { response: 'RESOLUTION: no-changes-needed\nAlready covered: none' }; },
+    });
+    assert.ok(wtName, 'runInWorktree was called');
+    assert.ok(wtName.startsWith('unregistered-repo-fixture'), wtName);
+    assert.ok(!wtName.startsWith('agent-manager-adhoc-worktree'), wtName);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('runAgenticDraftInWorktree applies task.priorPartialDiff before the model runs and hands the outcome to runInWorktree; the result is cumulative', async () => {
   const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
   await withOriginAndClone(async (clone) => {
@@ -2202,4 +2343,21 @@ test('resolveAgenticDraft: a non-compliant final turn with text and a partial di
     assert.equal(resolveAgenticDraft(capped, { result: res, worktreeDir: wt }).needsClarification, undefined);
     assert.equal(capped.turnBudgetExhaustedBefore, true);
   });
+});
+
+test('resolveDraftBase: a task on its own branch starts from that branch although local master is ahead of it; a master task still uses the synced local master', () => {
+  const { resolveDraftBase } = require('./agentic-draft-common.js');
+  const { execFileSync } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-base-'));
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  try {
+    git('init', '-q', '-b', 'master');
+    git('commit', '-q', '--allow-empty', '-m', 'one');
+    git('update-ref', 'refs/remotes/origin/master', 'HEAD');
+    git('update-ref', 'refs/remotes/origin/agent/x', 'HEAD');
+    assert.strictEqual(resolveDraftBase('master', dir), 'origin/master');
+    git('commit', '-q', '--allow-empty', '-m', 'two');
+    assert.strictEqual(resolveDraftBase('master', dir), 'master');
+    assert.strictEqual(resolveDraftBase('agent/x', dir), 'origin/agent/x');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

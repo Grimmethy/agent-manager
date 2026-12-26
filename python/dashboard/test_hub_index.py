@@ -256,10 +256,6 @@ class SameAnswersAsTheOldScan(Tree):
         self.assertIsNone(app._hub_for_branch(None, "agent/x", []))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NameCache(Tree):
     """The matching names of a folder are remembered while the folder itself is unchanged; every matching file is still checked on each scan."""
 
@@ -348,3 +344,7 @@ class NameCache(Tree):
         hub_index.reset()
         hub_index.scan(self.q)
         self.assertEqual(hub_index.stats()["listingsReused"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

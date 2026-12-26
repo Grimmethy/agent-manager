@@ -1363,7 +1363,7 @@ function repeatedCallTail(log, n) {
   return !/^(edit_file|write_file)$/.test(String(tail[0] && tail[0].tool)) && tail.every((e) => key(e) === first);
 }
 
-async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0, consumer, taskClass, allowWholeSuite = false }) {
+async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0, consumer, taskClass, allowWholeSuite = false, featureId = null }) {
   const { pipelineDir, repoRoot } = getConfig();
   // allowWrite=true (Chat panel only) checks its OWN kill switch, separate from
   // arch_discovery's -- see WRITE_TOOLS' own header for why these must stay independent.
@@ -1580,6 +1580,10 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
         messages, turns: trajectoryTurns, result: merged,
       }));
     } catch { /* best-effort -- see trajectory.js */ }
+    // Developer-case lane end (dry-run only, see developer-case-lane-end.js). One call per run, after writeTrajectory. Never throws.
+    try {
+      require('./developer-case-lane-end.js').developerLaneEnd({ taskId, stage, featureId, response: merged.response, turns: trajectoryTurns, pipelineDir });
+    } catch { /* best-effort */ }
     return merged;
   };
 

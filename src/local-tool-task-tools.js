@@ -352,4 +352,4 @@ function queueReviewedTaskTool(pipelineDir, { title, description, project, depen
   }
 }
 
-module.exports = { searchTasksAllProjects, taskSummary, formatTaskHistory, windowSectionText, readTaskTool, candidateTaskFiles, archivedTaskFiles, searchTasksTool, queueReviewedTaskTool, READ_TASK_SECTIONS, MAX_SEARCH_TASK_RESULTS };
+module.exports = { searchTasksAllProjects, taskSummary, formatTaskHistory, windowSectionText, readTaskTool, candidateTaskFiles, archivedTaskFiles, searchTasksTool, queueReviewedTaskTool, duplicateGate, READ_TASK_SECTIONS, MAX_SEARCH_TASK_RESULTS };

@@ -154,15 +154,16 @@ function appendHistory(file, entry, pipelineDir, taskId, beforeWrite) {
   }
 }
 
-// Incoming record (not identical to the destination's) goes to queue/clash/<taskId>.clash,
-// is removed from its source, and a history line is appended to the existing destination record.
+// Incoming record (not identical to the destination's) is copied to queue/clash/<taskId>.clash.
+// The source is deliberately LEFT IN PLACE: the source may be the only copy of an approved record,
+// and a clash must never delete it. A history line is appended to the existing destination record.
+// Returns { quarantine, historyWritten }; historyWritten=false means the history line was not written.
 function quarantine(loc, dst, toState, pipelineDir, taskId, beforeHistoryWrite) {
   const clashDir = path.join(pipelineDir, 'queue', 'clash');
   fs.mkdirSync(clashDir, { recursive: true });
   let qpath = path.join(clashDir, `${taskId}.clash`);
   if (fs.existsSync(qpath)) qpath = path.join(clashDir, `${taskId}-${Date.now()}.clash`);
   writeJsonAtomic(qpath, loc.data);
-  fs.rmSync(loc.path, { force: true });
   const setAside = path.basename(qpath);
   const historyWritten = appendHistory(dst, {
     type: 'clash',
@@ -175,6 +176,25 @@ function quarantine(loc, dst, toState, pipelineDir, taskId, beforeHistoryWrite) 
     quarantine: qpath,
   }, pipelineDir, taskId, beforeHistoryWrite);
   return { quarantine: qpath, historyWritten };
+}
+
+// Replace an existing record's content in place, under the same move.<id> lock appendHistory uses.
+// Writes only if the file is still present; a file that has gone (or a lock that cannot be taken)
+// writes nothing and returns false, so a rename can never recreate a record at its old path.
+function replaceExisting(file, data, pipelineDir, taskId) {
+  let handle;
+  try {
+    handle = acquire(taskMoveInstancesDir(pipelineDir), taskMoveLockKey(taskId), { skipPriorityBackoff: true });
+  } catch (e) {
+    return false;
+  }
+  try {
+    if (!fs.existsSync(file)) return false;
+    writeJsonAtomic(file, data);
+    return true;
+  } finally {
+    release(handle);
+  }
 }
 
 // Move a record to queue/<toState>/<taskId>.json. Returns { moved, reason, ... }.
@@ -232,8 +252,8 @@ function update(taskId, patch, opts) {
       };
     }
   }
-  if (!fs.existsSync(loc.path)) return { updated: false, reason: 'moved-elsewhere' };
-  writeJsonAtomic(loc.path, next);
+  // Locked replace-only-if-present: a record moved or deleted since find() is never recreated.
+  if (!replaceExisting(loc.path, next, opts.pipelineDir, taskId)) return { updated: false, reason: 'moved-elsewhere' };
   return { updated: true, state: loc.state, record: next };
 }
 

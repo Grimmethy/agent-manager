@@ -128,7 +128,17 @@ function testTextsFor(ev, repoRoot, rawDiff) {
 }
 
 // The block the verdict prompt shows above the grounding source: the result of the run on the finished diff, or why it did not run.
-function finishedDiffLines(ev) {
+// Why an inconclusive run is inconclusive, in words for the prompt. A file with no runner or that could not start is named.
+function inconclusiveReasonText(v) {
+  const file = typeof v.file === 'string' && v.file ? v.file : 'the covering file';
+  if (v.reason === 'noRunner') return `no test runner for ${file}`;
+  if (v.reason === 'couldNotStart') return `${file} could not start`;
+  if (v.reason === 'noTestRan') return 'no covering test ran';
+  if (v.reason === 'notRun') return 'executed verification did not run';
+  return 'the result is unknown';
+}
+
+function finishedDiffLines(ev, verdictIn) {
   const lines = ['RESULT ON THE FINISHED DIFF'];
   if (!ev || ev.ran !== true) {
     const why = ev && Array.isArray(ev.reasons) && ev.reasons.length ? String(ev.reasons[0]) : 'executed verification did not run';
@@ -138,9 +148,12 @@ function finishedDiffLines(ev) {
     const files = Array.isArray(tests.ran) ? tests.ran : [];
     const failed = Array.isArray(tests.failures) ? tests.failures.length : 0;
     const passedFiles = Array.isArray(tests.passedFiles) ? tests.passedFiles.length : 0;
+    const v = verdictIn || verdictOf(ev);
     lines.push(`result: ${ev.result}`);
     lines.push(`files: ${files.length ? files.join(', ') : 'none'}`);
-    lines.push(`tests passed: ${tests.passed === true ? 'yes' : 'no'}; passed file(s): ${passedFiles}; failed test(s): ${failed}`);
+    if (v.verdict === 'inconclusive') lines.push(`tests passed: not known (${inconclusiveReasonText(v)})`);
+    else if (v.basis === 'command') lines.push('basis: passed from a confirmed command (exit 0)');
+    else lines.push(`tests passed: ${v.verdict === 'passed' ? 'yes' : 'no'}; passed file(s): ${passedFiles}; failed test(s): ${failed}`);
     const pre = Array.isArray(tests.preexisting) ? tests.preexisting.map(String) : [];
     if (pre.length) lines.push(`${pre.join(', ')} also fail on the base branch, not caused by this diff`);
   }

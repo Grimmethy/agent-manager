@@ -9,7 +9,7 @@ const path = require('path');
 
 const {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection,
+  parsePrinciplesSection, stripPrinciplesSection, isTestFile,
 } = require('./plan-principles.js');
 const { NOT_A_PLAN_NOTE, ONE_REPLY_RULE } = require('./plan-reply.js');
 
@@ -77,6 +77,62 @@ test('parser: section missing, empty, or P-n lines outside it', () => {
 
 test('parser: only not-applicable is found with an empty list', () => {
   assert.deepEqual(parsePrinciplesSection('## Principles\nnot applicable: P-1, P-2', ['P-1', 'P-2']), { found: true, principles: [] });
+});
+
+test('isTestFile: test_ names count only for code files; data files are not tests by name', () => {
+  for (const f of ['test_x.py', 'test_x.sh', 'test_x.gd', 'x_test.go', 'tests/data.json']) assert.equal(isTestFile(f), true, f);
+  for (const f of ['src/test_state.json', 'data/test_queue.jsonl', 'src/test_runner.js']) assert.equal(isTestFile(f), false, f);
+});
+
+test('front matter: a P-n line there is not a principle, and a duplicate id keeps only the first', () => {
+  const text = '---\nname: x\nP-9 Fake -- Not a principle\nPlan question: fake?\n---\n# Principles\n\n## P-1 First\nPlan question: First question?\n\n## P-1 Second\nPlan question: Second question?\n';
+  const parsed = parsePrinciplesFile(text);
+  assert.equal(parsed.principles.some((p) => p.id === 'P-9'), false);
+  assert.deepEqual(parsed.principles, [{ id: 'P-1', title: 'First', planQuestion: 'First question?' }]);
+});
+
+test('a principle with no plan question stays out when a later heading holds one; draftNote is capped at 400', () => {
+  const text = '## P-3 Empty\nSome notes only.\n\n## Other\nPlan question: leaked?\n';
+  assert.deepEqual(parsePrinciplesFile(text).principles, []);
+  const long = `DRAFT: ${'x'.repeat(500)}\n\nUnrelated paragraph here.\n`;
+  const note = parsePrinciplesFile(long).draftNote;
+  assert.ok(note.length <= 400, String(note.length));
+  assert.match(note, /^DRAFT:/);
+  assert.doesNotMatch(note, /Unrelated/);
+});
+
+test('loader: the .claude skill beats docs/agents under the repo root, and the env path beats both', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-root-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-home-'));
+  try {
+    const claude = path.join(root, '.claude', 'skills', 'principles');
+    const docs = path.join(root, 'docs', 'agents', 'skills', 'principles');
+    fs.mkdirSync(claude, { recursive: true });
+    fs.mkdirSync(docs, { recursive: true });
+    fs.writeFileSync(path.join(claude, 'SKILL.md'), '## P-1 From claude\nPlan question: A?\n');
+    fs.writeFileSync(path.join(docs, 'SKILL.md'), '## P-1 From docs\nPlan question: B?\n');
+    const r = readPrinciples({ repoRoot: root, env: {}, homeDir: home });
+    assert.equal(r.path, path.join(claude, 'SKILL.md'));
+    assert.equal(r.principles[0].title, 'From claude');
+    const pinned = path.join(root, 'pinned.md');
+    fs.writeFileSync(pinned, '## P-1 Pinned\nPlan question: C?\n');
+    assert.equal(readPrinciples({ repoRoot: root, env: { AGENT_MANAGER_PRINCIPLES_PATH: pinned }, homeDir: home }).path, pinned);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('prompt block: the P-5 visibility line appears only when P-5 is a loaded principle', () => {
+  const withP5 = buildPrinciplesPromptBlock(parsePrinciplesFile('## P-5 Visible\nPlan question: What shows?\n'));
+  const without = buildPrinciplesPromptBlock(parsePrinciplesFile(SKILL));
+  assert.match(withP5, /P-5: shows in </);
+  assert.doesNotMatch(without, /P-5: shows in </);
+});
+
+test('isTestFile: a real *.test.js counts; testing.py, contest_x.py and latest.js do not', () => {
+  assert.equal(isTestFile('src/x.test.js'), true);
+  for (const f of ['testing.py', 'contest_x.py', 'src/latest.js']) assert.equal(isTestFile(f), false, f);
 });
 
 test('strip: removes the section and keeps the rest', () => {
@@ -330,4 +386,49 @@ test('P-2: a section-only answer after a send-back gets the P-2 line on the appe
   assert.match(task.planResponse, /Create src\/widget-cache\.js/);
   assert.match(task.planResponse, /^P-2: JavaScript, because this repo is JavaScript/m);
   assert.deepEqual(task.plan.principles.map((p) => p.id).sort(), ['P-1', 'P-2']);
+});
+
+// Task-named new modules: a plan that names only the test file still gets the P-2 line when the task's Files line names a new module.
+const { ensureP2Line, taskNamedNewModules } = require('./plan-principles.js');
+const p2Repo = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-p2-'));
+fs.writeFileSync(path.join(p2Repo, 'package.json'), '{}');
+fs.mkdirSync(path.join(p2Repo, 'src'));
+after(() => fs.rmSync(p2Repo, { recursive: true, force: true }));
+const P2_IDS = ['P-1', 'P-2'];
+const TEST_ONLY_PLAN = '1. Add a focused test in src/stall-rule-facts.test.js.\n2. Run it.\n\n## Principles\nnot applicable: P-1\n\nCRITERIA:\n- the test passes\n';
+const FILES_TASK = { promptContext: { rawText: 'add the stall rule\nFiles: src/stall-rule-facts.test.js, src/widget-cache.js' } };
+
+test('task-named: a plan that names only a test file gets the P-2 line once for the task\'s new module', () => {
+  const taskFiles = taskNamedNewModules(FILES_TASK, p2Repo);
+  assert.deepEqual(taskFiles, ['src/widget-cache.js']);
+  const out = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles });
+  assert.equal(out.added, true);
+  assert.equal(out.text.match(/^P-2: /gm).length, 1);
+  assert.match(out.text, /^P-2: JavaScript, because this repo is JavaScript \(new module: src\/widget-cache\.js\)$/m);
+});
+
+test('task-named: a module that already exists in the checkout gets no P-2 line', () => {
+  fs.writeFileSync(path.join(p2Repo, 'src', 'existing-cache.js'), 'module.exports = {};\n');
+  const task = { promptContext: { rawText: 'Files: src/existing-cache.js, src/stall-rule-facts.test.js' } };
+  assert.deepEqual(taskNamedNewModules(task, p2Repo), []);
+  const out = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles: taskNamedNewModules(task, p2Repo) });
+  assert.equal(out.added, false);
+  assert.equal(out.text, TEST_ONLY_PLAN);
+});
+
+test('task-named: a plan with its own P-2 answer is unchanged even when the task names a new module', () => {
+  const planWithP2 = '1. Add a focused test in src/stall-rule-facts.test.js.\n\n## Principles\nP-2: JavaScript, because the cache is JavaScript\n\nCRITERIA:\n- the test passes\n';
+  const out = ensureP2Line(planWithP2, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles: taskNamedNewModules(FILES_TASK, p2Repo) });
+  assert.equal(out.added, false);
+  assert.equal(out.text, planWithP2);
+});
+
+test('task-named: a task with no Files line behaves exactly as before', () => {
+  const task = { promptContext: { rawText: 'tweak the cache update' } };
+  assert.deepEqual(taskNamedNewModules(task, p2Repo), []);
+  assert.deepEqual(taskNamedNewModules({}, p2Repo), []);
+  const before = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS });
+  const after2 = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles: taskNamedNewModules(task, p2Repo) });
+  assert.deepEqual(after2, before);
+  assert.equal(after2.added, false);
 });

@@ -13,9 +13,15 @@ function readChain(file = CHAIN_FILE) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
+// The role behind a holder: 'developer' for the developer of one entry ('developer:<slug>'), the holder itself otherwise.
+function roleOf(holder) {
+  const id = typeof holder === 'string' ? holder.trim() : '';
+  return id.startsWith('developer:') ? 'developer' : id;
+}
+
 // The holder a question goes to after `role`, or null when `role` is the top of the chain.
 function nextHolder(role, chain = readChain()) {
-  const id = typeof role === 'string' ? role.trim() : '';
+  const id = roleOf(role);
   if (!id) throw new Error('chain: a role is required');
   if (id === chain.top) return null;
   return Object.prototype.hasOwnProperty.call(chain.managers, id) ? chain.managers[id] : chain.noManager;
@@ -35,9 +41,9 @@ function isOwnerOnly(kind, chain = readChain()) {
 
 // True when `role` has its own line in the manager table, or is the top of the chain. False means nextHolder falls back to noManager silently.
 function hasManagerLine(role, chain = readChain()) {
-  const id = typeof role === 'string' ? role.trim() : '';
+  const id = roleOf(role);
   if (!id) return false;
   return id === chain.top || Object.prototype.hasOwnProperty.call(chain.managers, id);
 }
 
-module.exports = { CHAIN_FILE, readChain, nextHolder, holderFor, isOwnerOnly, hasManagerLine };
+module.exports = { CHAIN_FILE, readChain, roleOf, nextHolder, holderFor, isOwnerOnly, hasManagerLine };
