@@ -613,3 +613,21 @@ test('stalls of two tasks leave two questions', () => sandbox((dir, stateDir) =>
   handle.stop();
   assert.equal(openQuestions(dir).length, 2);
 }));
+
+test('a critical task that stops to ask files one question and stays in needs-clarification while it waits', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'needs-clarification', { id: 'C1', title: 'Asks first', needsClarification: { reason: 'two ways to do it', openQuestions: 'Which port should the page use?' } });
+  putCritical(stateDir, ['C1']);
+  stall(dir, 'C1', 'needs-clarification', 'two ways to do it: Which port should the page use?');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].stalledTask.stage, 'needs-clarification');
+  assert.ok(open[0].body.includes('Which port should the page use?'), 'body has the open question');
+  assert.ok(fs.existsSync(path.join(dir, 'queue', 'needs-clarification', 'C1.json')), 'the task still sits in needs-clarification');
+  const draftingDir = path.join(dir, 'queue', 'drafting');
+  if (fs.existsSync(draftingDir)) {
+    const drafted = fs.readdirSync(draftingDir).filter((n) => n.endsWith('.json'));
+    assert.ok(!drafted.includes('C1.json'), 'no lane holds C1 while the question waits');
+  }
+}));
