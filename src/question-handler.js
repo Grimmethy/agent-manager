@@ -86,6 +86,7 @@ function buildPrompt(task, page, references = [], checkAsked = false, stalled = 
     task.promptContext.rawText,
     '',
     ...(stalled && stalled.tried ? ['=== WHAT WAS TRIED ON THE STALLED TASK ===', stalled.tried, ''] : []),
+    ...(stalled && stalled.findings ? ['=== WHAT THE SMALL STEPS FOUND ===', JSON.stringify(stalled.findings, null, 2), ''] : []),
     '=== WHAT HAS HAPPENED TO IT ===',
     trail.length ? trail.join('\n') : '(nothing yet)',
     '',
@@ -348,6 +349,14 @@ async function settleByRule(task, stalled, ctx, project) {
   return actOnStalled(task, stalled, reply, { action: decision.action, text: '', reason: decision.reason }, ctx, project, by);
 }
 
+// FF-9: the three small steps (cause, action, text), run by the lane's own provider through src/stall-steps.js. Required here, not at the top: stall-steps.js requires this module.
+async function smallSteps(task, stalled, attempts, provider, queueDir) {
+  const { runSteps } = require('./stall-steps.js');
+  const facts = { stalled: { id: stalled.id, stage: stalled.stage, reason: stalled.reason }, question: task.promptContext.rawText, tried: attempts.length ? triedText(attempts, stalled) : null };
+  const call = (prompt) => provider.call({ prompt, think: true, temperature: 0.2, source: questions.SOURCE }, 1);
+  return runSteps(facts, { queueDir }, call);
+}
+
 async function readStalledQuestion(task, stalled, ctx, page, references) {
   const q = task.question;
   const defaultModel = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
@@ -366,11 +375,22 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
     const ruled = await settleByRule(task, stalled, ctx, project);
     if (ruled !== null) return ruled;
   }
-  const model = attempts.length === 1 ? (process.env.STALLED_CRITICAL_BACKUP_MODEL || 'opus') : defaultModel;
-  const by = `${q.holder} (${model})`;
   const queueDir = path.join(project.pipelineDir, 'queue');
+  // FF-9: no rule settled it; the lane's own provider runs the small steps first. An escalate goes to the present read below with the findings; a settled reply is recorded now, naming the lane's provider in the history.
+  let findings = null;
+  if (q.holder === 'dev-manager') {
+    const provider = ctx.provider || require('./model-provider.js').providerFor(task);
+    const label = ctx.label || require('./model-provider.js').labelFor(task);
+    const small = await smallSteps(task, stalled, attempts, provider, queueDir);
+    if (!small.escalate) return outcomeOf(task, q.holder, record(task, small, `steps: ${label}`));
+    findings = Object.keys(small.found || {}).length ? small.found : null;
+  }
+  // FF-9: after one small-step attempt that did not free the task, the default model; after one big-model attempt, the backup (Opus).
+  const smallAttempt = attempts.length === 1 && /\(steps: /.test(String(attempts[0].detail || ''));
+  const model = attempts.length === 1 && !smallAttempt ? (process.env.STALLED_CRITICAL_BACKUP_MODEL || 'opus') : defaultModel;
+  const by = `${q.holder} (${model})`;
   const tried = attempts.length === 1 ? triedText(attempts, stalled) : null;
-  const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir, tried });
+  const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir, tried, findings });
   let response;
   try {
     const claude = ctx.claude || require('./claude-client.js');
