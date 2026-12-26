@@ -77,12 +77,12 @@ test('(a) claim naming B returns B and leaves A unleased', async () => {
 
 // (b) a claim naming an unlendable task returns task:null with the reason and adds no ledger entry.
 test('(b) claim naming an unlendable task returns task:null with reason and no ledger entry', async () => {
-  const s = await start({ claimNamed: () => null });
+  const s = await start({ claimNamed: () => ({ task: null, reason: 'pinned-to-another-worker' }) });
   try {
     const r = await s.post({ id: 'grimm', task: 'T9' });
     assert.equal(r.status, 200);
     assert.equal(r.body.task, null);
-    assert.equal(r.body.reason, 'named-task-not-lendable');
+    assert.equal(r.body.reason, 'pinned-to-another-worker');
     assert.equal(s.calls.next, 0);
     assert.ok(!leaseFor('T9', s.env), 'no ledger entry for the unlendable task');
   } finally { await s.close(); }

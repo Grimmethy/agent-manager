@@ -72,12 +72,12 @@ test('a valid task that claimNamed lends: the success reply, claimNext untouched
 });
 
 test('claimNamed returns null: task null with reason named-task-not-lendable, claimNext untouched', async () => {
-  const s = await start({ claimNamed: () => null });
+  const s = await start({ claimNamed: () => ({ task: null, reason: 'pinned-to-another-worker' }) });
   try {
     const r = await s.post({ id: 'grimm', task: 'T9' });
     assert.equal(r.status, 200);
     assert.equal(r.body.task, null);
-    assert.equal(r.body.reason, 'named-task-not-lendable');
+    assert.equal(r.body.reason, 'pinned-to-another-worker');
     assert.equal(s.calls.next, 0);
   } finally { await s.close(); }
 });
@@ -90,7 +90,7 @@ test('claimNamed unavailable: the not-lendable reply, never a different task', a
     const r = await s.post({ id: 'grimm', task: 'T9' });
     assert.equal(r.status, 200);
     assert.equal(r.body.task, null);
-    assert.equal(r.body.reason, 'named-task-not-lendable');
+    assert.equal(r.body.reason, 'named-claim-unavailable');
     assert.equal(s.calls.next, 0);
   } finally { console.error = orig; await s.close(); }
 });

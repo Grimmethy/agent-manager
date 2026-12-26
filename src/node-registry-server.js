@@ -412,7 +412,7 @@ function createServer({
     }
     refreshPipelineDirs();
     nodeShutdowns.delete(payload.id);
-    const notLendable = () => send(res, 200, withMaxHeldIds({ ok: true, task: null, reason: 'named-task-not-lendable', retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
+    const notLendable = (reason) => send(res, 200, withMaxHeldIds({ ok: true, task: null, reason, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
     const idle = () => send(res, 200, withMaxHeldIds({ ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
     // The unusable queue entries this claim looked at (src/node-claim.js skipped). A claim that ends idle with some writes one line for them; a logger failure is logged and the idle answer still goes out.
     const skipped = [];
@@ -453,7 +453,7 @@ function createServer({
     const claimNamedFn = claimNamedOpt !== undefined ? claimNamedOpt : require('./node-claim.js').claimNamed;
     if (named && typeof claimNamedFn !== 'function') {
       console.error(`node-registry: ${payload.id} pulled task ${payload.task} but claimNamed is not available; nothing was lent`);
-      return notLendable();
+      return notLendable('named-claim-unavailable');
     }
     for (let attempt = 1; ; attempt += 1) {
       skipped.length = 0;
@@ -467,7 +467,7 @@ function createServer({
       }
     }
     if (!result || !result.task) {
-      if (named) return notLendable();
+      if (named) return notLendable(result && result.reason ? result.reason : 'named-claim-unavailable');
       if (skipped.length > 0) logIdleSkips(skipped);
       return idle();
     }
