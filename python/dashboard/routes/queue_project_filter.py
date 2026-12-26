@@ -103,6 +103,11 @@ def _pieces_in(qdir, label):
                 "state": state,
                 "dependsOn": list(deps) if isinstance(deps, (list, tuple)) else [],
                 "project": label,
+                "premiumPriority": data.get("premiumPriority") is True,
+                "ncTriageDecision": data.get("ncTriageDecision"),
+                "ncTriageReviewedAt": data.get("ncTriageReviewedAt"),
+                "ncOwnerAskedAt": data.get("ncOwnerAskedAt"),
+                "ncOwnerAskState": data.get("ncOwnerAskState"),
             })
     return out
 
@@ -241,6 +246,11 @@ def queue_response(project_param):
             'state': piece.get('state'),
             'project': piece.get('project'),
             'dependsOn': deps,
+            'premiumPriority': piece.get('premiumPriority') is True,
+            'ncTriageDecision': piece.get('ncTriageDecision'),
+            'ncTriageReviewedAt': piece.get('ncTriageReviewedAt'),
+            'ncOwnerAskedAt': piece.get('ncOwnerAskedAt'),
+            'ncOwnerAskState': piece.get('ncOwnerAskState'),
         })
     stuck_ids = [r['id'] for r in rows if r['state'] in _STUCK_STATES]
     return _sort_stuck_rows(rows, _waiting_counts(full, stuck_ids))
