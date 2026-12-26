@@ -199,6 +199,20 @@ test('takeAction ends ok for a 200 and refused for a 409', async () => {
   }
 });
 
+test('takeAction does not report a bare ok when the audit history write returns false', async () => {
+  const routes = { readChain: () => ({ ownerOnlyKinds: [] }), pin: async () => ({ ok: true }), appendHistory: () => false };
+  const out = await takeAction({ task: { id: 'T-1' }, action: 'pin', reason: 'r', by: 'dm' }, routes);
+  assert.notDeepStrictEqual(out, { ok: true });
+  assert.strictEqual(out.ok, false);
+  assert.strictEqual(out.historyWritten, false);
+});
+
+test('takeAction keeps the success result when the audit history write returns true', async () => {
+  const routes = { readChain: () => ({ ownerOnlyKinds: [] }), pin: async () => ({ ok: true }), appendHistory: () => true };
+  const out = await takeAction({ task: { id: 'T-1' }, action: 'pin', reason: 'r', by: 'dm' }, routes);
+  assert.deepStrictEqual(out, { ok: true, action: 'pin', result: { ok: true } });
+});
+
 test('the default request throws in a test run, so an action without a request fails', { skip: !process.env.NODE_TEST_CONTEXT }, async () => {
   const routes = actionRoutes({ text: 'hi', project: 'P', pipelineDir: 'pd', find: fakeQueue({}).find, update: fakeQueue({}).update });
   const out = await routes.pin({ id: 'T-1' }, { reason: 'r', by: 'dm' });

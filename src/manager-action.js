@@ -36,11 +36,13 @@ async function takeAction({ task, action, reason, by, text, acceptanceCriteria, 
   if (!task || !task.id) return { ok: false, refusedBy: 'input', reason: 'task is required' };
   const taskId = task.id;
   const base = { action, reason, by };
-  const record = (event, fields) => routes.appendHistory(taskId, event, { ...base, ...fields });
+  // true only when the audit line was written: appendHistory answers false for a missing record or a failed write.
+  const record = async (event, fields) => (await routes.appendHistory(taskId, event, { ...base, ...fields })) !== false;
+  const historyFailed = (extra = {}) => ({ ok: false, refusedBy: 'history', reason: 'audit history write failed: no manager-action line was recorded on the task', historyWritten: false, ...extra });
   const refuse = async (refusedBy, why) => {
     const count = bumpRefusal(taskId, action);
-    await record('manager-action-refused', { result: 'refused', refusedBy, refusal: why, count });
-    return { ok: false, refusedBy, reason: why };
+    const wrote = await record('manager-action-refused', { result: 'refused', refusedBy, refusal: why, count });
+    return { ok: false, refusedBy, reason: why, ...(wrote ? {} : { historyWritten: false }) };
   };
 
   // (a) reason and by are required before any route is called.
@@ -66,7 +68,7 @@ async function takeAction({ task, action, reason, by, text, acceptanceCriteria, 
   // leave: nothing changes on the task and no route runs. The reason was required by (a); the ledger line is the only write.
   if (action === 'leave') {
     try {
-      await record('manager-action-left-alone', { result: 'left-alone' });
+      if (!(await record('manager-action-left-alone', { result: 'left-alone' }))) return historyFailed();
     } catch (err) {
       return { ok: false, refusedBy: 'error', reason: err.message };
     }
@@ -110,7 +112,7 @@ async function takeAction({ task, action, reason, by, text, acceptanceCriteria, 
       }
     }
     try {
-      await record('manager-action-rewrite-old', { result: 'ok', old: { text: oldText, acceptanceCriteria: oldList, dropped: drops } });
+      if (!(await record('manager-action-rewrite-old', { result: 'ok', old: { text: oldText, acceptanceCriteria: oldList, dropped: drops } }))) return historyFailed();
     } catch (err) {
       return { ok: false, refusedBy: 'error', reason: err.message };
     }
@@ -118,11 +120,12 @@ async function takeAction({ task, action, reason, by, text, acceptanceCriteria, 
     try {
       result = await routes.rewrite(task, { reason, rawText: text, acceptanceCriteria });
     } catch (err) {
-      await record('manager-action-error', { result: 'error', error: err.message });
-      return { ok: false, refusedBy: 'error', reason: err.message };
+      const wrote = await record('manager-action-error', { result: 'error', error: err.message });
+      return { ok: false, refusedBy: 'error', reason: err.message, ...(wrote ? {} : { historyWritten: false }) };
     }
     if (!result || result.ok !== true) return refuse('route', (result && result.reason) || 'rewrite: route refused');
-    await record('manager-action', { result: 'ok' });
+    // The rewrite already ran: a missing line is reported on the result, not retried.
+    if (!(await record('manager-action', { result: 'ok' }))) return historyFailed({ action, result });
     return { ok: true, action, result };
   }
 
@@ -133,8 +136,8 @@ async function takeAction({ task, action, reason, by, text, acceptanceCriteria, 
   try {
     result = await route(task, { reason, by });
   } catch (err) {
-    await record('manager-action-error', { result: 'error', error: err.message });
-    return { ok: false, refusedBy: 'error', reason: err.message };
+    const wrote = await record('manager-action-error', { result: 'error', error: err.message });
+    return { ok: false, refusedBy: 'error', reason: err.message, ...(wrote ? {} : { historyWritten: false }) };
   }
   // A movedOn result is the route's own answer, not a refusal: it goes back to the caller unchanged, with its folder and text. No history line here.
   if (result && result.movedOn === true) return result;
@@ -143,8 +146,8 @@ async function takeAction({ task, action, reason, by, text, acceptanceCriteria, 
     return refuse('route', (result && result.reason) || `${action}: route refused`);
   }
 
-  // (f) record the success.
-  await record('manager-action', { result: 'ok' });
+  // (f) record the success. The route already ran, so a missing line is reported on the result, not retried.
+  if (!(await record('manager-action', { result: 'ok' }))) return historyFailed({ action, result });
   return { ok: true, action, result };
 }
 
