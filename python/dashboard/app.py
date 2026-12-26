@@ -937,10 +937,19 @@ def reviewer_instance_ids() -> list[str]:
 
 def _expected_instance_ids() -> list[str]:
     """Every daemon scripts/launch.sh starts: one worker lane per GPU (worker_lane_ids()), the
-    review daemons (reviewer_instance_ids()), and the queue-watchdog. apply-task-loop is deliberately excluded -- it's a single-shot
+    review daemons (reviewer_instance_ids()) and the queue-watchdog, which are listed only when an active repo root is set
+    (get_active_repo_root()). The worker lanes come from this machine's own registry (worker_lane_defs(), src/lanes.js), so a
+    machine only gets cards for lanes it runs. apply-task-loop is deliberately excluded -- it's a single-shot
     pass with no heartbeat file of its own (see launch.sh's own comment), so it never has a slot to
     be "offline" in."""
-    return [*worker_lane_ids(), *reviewer_instance_ids(), "watchdog"]
+    # Worker lanes come from this machine's registry (worker_lane_defs(), src/lanes.js). worker_lane_defs() is [] when lanes.js or node
+    # is unavailable, so such a machine shows no worker cards rather than a guessed one. Reviewers and the watchdog only run where a
+    # project (repo root) is active, so they are listed only then.
+    ids = [lane["id"] for lane in worker_lane_defs() if lane.get("id")]
+    if get_active_repo_root():
+        ids += reviewer_instance_ids()
+        ids.append("watchdog")
+    return ids
 
 
 def _is_live_worker_instance(instance_id: str) -> bool:
