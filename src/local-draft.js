@@ -1104,6 +1104,12 @@ function withCitedPrinciples(principles, text) {
 // A skipped plan that adds a new non-Rust module needs a P-2 answer, from the task text or an earlier plan of this task. Without it the skip is refused and the plan pass runs.
 // Only applies when the principles file is readable and names P-2 (P-4). Returns true when the skip is refused.
 function refuseSkipForNewModule(task, text) {
+  // A review refusal for a P-n that neither the task text nor an earlier plan answers refuses the skip too: the plan pass runs and answers it.
+  const refused = refusedPrinciples(task);
+  if (refused.length) {
+    appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the review refused the plan for not citing ${refused.join(', ')}, and neither the task text nor an earlier plan answers ${refused.join(', ')}; the plan pass runs and must answer it`);
+    return true;
+  }
   const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
   const read = readPrinciples({ repoRoot });
   if (!read || !read.principles.some((p) => p.id === 'P-2')) return false;
@@ -1112,6 +1118,37 @@ function refuseSkipForNewModule(task, text) {
   if (answersForSkippedPlan(task).some((p) => p.id === 'P-2')) return false;
   appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the plan adds a new module (${newFiles.join(', ')}) and neither the task text nor an earlier plan answers P-2; the plan pass runs`);
   return true;
+}
+
+const PLAN_NOT_CITED_RE = /the plan did not cite (P-\d+)/g;
+const REAL_PLAN_DONE_RE = /^(?:skipped plan pass|reused the prior plan|pre-dispatch gate)/;
+
+// The P-ids the review's newest refusal named as not cited. The refusal counts only while no real plan pass (a plan-done that is not a skip, a reuse or a gate verdict) ran after it, and a P-n that the task text or an earlier plan answers is left out.
+function refusedPrinciples(task) {
+  const history = Array.isArray(task.history) ? task.history : [];
+  let refusal = -1;
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const h = history[i];
+    if (h && /the plan did not cite P-\d+/.test(String(h.detail))) { refusal = i; break; }
+  }
+  if (refusal === -1) return [];
+  for (let i = refusal + 1; i < history.length; i += 1) {
+    const h = history[i];
+    if (h && h.stage === 'plan-done' && !REAL_PLAN_DONE_RE.test(String(h.detail))) return [];
+  }
+  const ids = [];
+  for (const m of String(history[refusal].detail).matchAll(PLAN_NOT_CITED_RE)) { if (!ids.includes(m[1])) ids.push(m[1]); }
+  const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
+  if (!read || !read.principles.length) return [];
+  const answered = answersForSkippedPlan(task).map((p) => p.id);
+  return ids.filter((id) => read.principles.some((p) => p.id === id) && !answered.includes(id));
+}
+
+// The plan pass a refused skip runs is told which P-n the review refused, so its '## Principles' answers them.
+function withRefusedPrinciplesLine(task, prompt) {
+  const ids = refusedPrinciples(task);
+  if (!ids.length) return prompt;
+  return `${prompt}\n\nThe review refused the plan for not citing ${ids.join(', ')}. Answer ${ids.join(', ')} under '## Principles', one 'P-n: <answer>' line each.`;
 }
 
 // Agentic-continuation plan reuse (2026-10-16): an adhoc task that already ran an agentic implement pass and was requeued as a continuation
@@ -1363,10 +1400,11 @@ async function runPlanPass(task, {
   delete task._hubStatusGrounding; // transient -- baked into planPrompt
 
   // FF-2: code-change plans (adhoc, candidate fixes) get the owner's principles; scanner and verdict "plans" do not.
-  const { loaded: principles, prompt: planPrompt } = preparePlanPrompt(task, basePlanPrompt, {
+  const { loaded: principles, prompt: principledPrompt } = preparePlanPrompt(task, basePlanPrompt, {
     applies: (substanceGated || isCandidateFulfillmentSource(task.source)) && task.domain !== 'research',
     repoRoot: getConfig().repoRoot, appendHistoryEvent,
   });
+  const planPrompt = withRefusedPrinciplesLine(task, principledPrompt);
   delete task.plan; // a fresh plan never keeps an earlier plan's answers
 
   // Extra output room for the section's lines.
