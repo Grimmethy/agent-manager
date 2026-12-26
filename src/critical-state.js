@@ -28,7 +28,7 @@ const { sharedInstancesDir } = require('./instances-dir.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
 const { assertExplicitSlotDir, logSlotChange } = require('./critical-slot-guard.js');
-const { resolveChainEnd } = require('./critical-chain.js');
+const { replacedById, resolveChainEnd } = require('./critical-chain.js');
 
 const FILE_NAME = 'critical-state.json';
 const AUDIT_FILE = 'critical-claim-audit.log';
@@ -255,11 +255,30 @@ function clearCritical(pipelineDir, id, by) {
   return { ok: true, cleared };
 }
 
+// The open end of a task id's replaced-by chain (critical-chain.js), so a listed item whose work was replaced ranks at the replacement's place. Any id with
+// no chain, or whose chain ends finished, loops or is missing, stays the id itself.
+function openReplacementId(pipelineDir, id) {
+  if (!pipelineDir || typeof id !== 'string') return id;
+  if (!replacedById(taskRecordAnywhere(pipelineDir, id))) return id;
+  const idOf = new WeakMap();
+  const loadRecord = (rid) => {
+    const record = taskRecordAnywhere(pipelineDir, rid);
+    if (record) idOf.set(record, rid);
+    return record;
+  };
+  const isFinished = (record) => taskFinishState(pipelineDir, idOf.get(record)) === 'done';
+  const end = resolveChainEnd(id, loadRecord, isFinished);
+  return end.status === 'open' ? end.openId : id;
+}
+
 // Is this task covered? `state` = one item or the list; `ctx` = { pipelineDir (the queue the task sits in), cache (hub id -> slug) } for the feature lookup.
 function isCritical(task, state, ctx = {}) {
   if (!state || !task || typeof task !== 'object') return false;
   if (Array.isArray(state)) return state.some((item) => isCritical(task, item, ctx));
-  if (state.type === 'task') return task.id === state.id || hubIdForTask(task) === state.id || task.hubPieceOf === state.id;
+  if (state.type === 'task') {
+    const id = openReplacementId(ctx.pipelineDir, state.id);
+    return task.id === id || hubIdForTask(task) === id || task.hubPieceOf === id;
+  }
   const slug = ctx.pipelineDir ? resolveFeatureSlug(ctx.pipelineDir, task, ctx.cache) : (typeof task.featureSlug === 'string' ? task.featureSlug.trim() : null);
   return !!slug && slug === state.id;
 }
