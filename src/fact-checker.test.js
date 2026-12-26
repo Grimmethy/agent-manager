@@ -979,6 +979,61 @@ test('checkGroundedValues does not flag a URL that exists literally elsewhere in
   assert.deepEqual(brief(flags), []);
 });
 
+// checkGroundedValues: a code assigned by the draft's own diff (SAW 2026-12-26, FF-6) --------
+// e.code = 'LEDGER_MISSING' defines the code; reading it (e.code === ...) does not.
+
+test('a code the draft assigns with e.code = NAME in an added line is not flagged (FF-6)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/src/merge-batch-replay.js b/src/merge-batch-replay.js',
+    '--- a/src/merge-batch-replay.js',
+    '+++ b/src/merge-batch-replay.js',
+    '@@ -1,0 +1,4 @@',
+    "+  e.code = 'LEDGER_MISSING';",
+    "+  if (e.code === 'LEDGER_MISSING') return null;",
+  ].join('\n');
+  assert.deepEqual(brief(checkGroundedValues(draftText, 'unrelated grounding material')), []);
+});
+
+test('a name only compared with e.code === NAME stays flagged', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/src/merge-batch-replay.js b/src/merge-batch-replay.js',
+    '@@ -1,0 +1,1 @@',
+    "+if (e.code === 'NEVER_DEFINED') return null;",
+  ].join('\n');
+  assert.deepEqual(brief(checkGroundedValues(draftText, 'unrelated grounding material')), [{ type: 'ungrounded-field', detail: 'NEVER_DEFINED' }]);
+});
+
+test('a name in a comment or in prose stays flagged', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/src/merge-batch-replay.js b/src/merge-batch-replay.js',
+    '@@ -1,0 +1,2 @@',
+    "+// e.code = 'COMMENT_ONLY_CODE'",
+    "+const msg = \"set e.code = 'PROSE_ONLY_CODE' here\";",
+  ].join('\n');
+  const flags = brief(checkGroundedValues(draftText, 'unrelated grounding material'));
+  assert.ok(flags.some((f) => f.detail === 'COMMENT_ONLY_CODE'));
+  assert.ok(flags.some((f) => f.detail === 'PROSE_ONLY_CODE'));
+});
+
+test('a removed or unchanged line that assigns e.code = NAME does not define the code', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/src/merge-batch-replay.js b/src/merge-batch-replay.js',
+    '--- a/src/merge-batch-replay.js',
+    '+++ b/src/merge-batch-replay.js',
+    '@@ -1,2 +1,2 @@',
+    "-  e.code = 'REMOVED_CODE';",
+    "   e.code = 'CONTEXT_CODE';",
+    "+if (x === 'REMOVED_CODE' || x === 'CONTEXT_CODE') return null;",
+  ].join('\n');
+  const details = brief(checkGroundedValues(draftText, 'unrelated grounding material')).map((f) => f.detail);
+  assert.ok(details.includes('REMOVED_CODE'));
+  assert.ok(details.includes('CONTEXT_CODE'));
+});
+
 // checkGroundedValues: IP literal URLs are never exempt as "named service" -----------
 // 2026-10-22: extractDomainRoot on an IPv4 host returns the third octet (e.g. '112'
 // from 100.96.112.78), which appears incidentally in any other IP, version string,
