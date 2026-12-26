@@ -27,6 +27,7 @@ const { pagePath } = require('./plan.js');
 const { writeMapIfMissing } = require('./codebase-map.js');
 const { mapStatus } = require('./map-status.js');
 const { writeFeatureStatus } = require('./feature-status.js');
+const { add: addPending } = require('./node-refresh-pending.js');
 const state = require('./state.js');
 const { resolveHead, hasFile } = require('./remote-head.js');
 const { MAP_REL } = require('../codebase-map-check.js');
@@ -116,8 +117,15 @@ async function runOnMerge(repoRoot, options = {}) {
       problems.push(`the codebase map was not written: ${String((e && e.message) || e).slice(0, 300)}`);
     }
     if (mode === 'on') {
-      row.published = publishPages(repoRoot, pages, { env, pipelineDir: options.pipelineDir });
+      row.published = (options.publish || publishPages)(repoRoot, pages, { env, pipelineDir: options.pipelineDir });
       if (!row.published.ok) problems.push(row.published.reason);
+      else {
+        try {
+          (options.addPending || addPending)(repoName, env);
+        } catch (e) {
+          row.pending = { error: String((e && e.message) || e).slice(0, 300) };
+        }
+      }
     }
     const status = mapStatus({ env, repos: options.repos });
     if (!status.ok) problems.push(status.reason);
