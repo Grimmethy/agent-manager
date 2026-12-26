@@ -11,7 +11,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## package
 
 - `package-lock.json` -- Records exact dependency versions for reproducible Node.js installations.
-- `package.json` -- Manages an unattended LLM-driven coding pipeline with a deterministic apply step and plugin registry.
+- `package.json`
 
 ## plugins
 
