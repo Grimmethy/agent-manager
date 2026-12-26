@@ -38,6 +38,28 @@ test('an older commit correction superseded by a newer ordinary one allows a spl
   assert.equal(noSplitReason(task), null);
 });
 
+test('rawText with a line asking to build it whole, and no correction, forbids the split', () => {
+  assert.ok(noSplitReason({ promptContext: { rawText: 'Fix the parser.\nBUILD IT WHOLE, do not split' } }));
+});
+
+test('rawText with no directive does not forbid the split', () => {
+  assert.equal(noSplitReason({ promptContext: { rawText: 'Split it into a schema piece and an endpoint piece.' } }), null);
+});
+
+test('build the whole mid-sentence in a bug description does not forbid the split', () => {
+  assert.equal(noSplitReason({ promptContext: { rawText: 'Bug: the size check blocks people who build the whole task in one pass.' } }), null);
+});
+
+test('an apply-commit directive at the start of a rawText line forbids the split', () => {
+  assert.ok(noSplitReason({ promptContext: { rawText: 'Context here\napply commit 1ab3baf95de8 and run the tests.' } }));
+});
+
+test('missing, non-string or blank rawText returns null', () => {
+  assert.equal(noSplitReason({ promptContext: null }), null);
+  assert.equal(noSplitReason({ promptContext: { rawText: 42 } }), null);
+  assert.equal(noSplitReason({ promptContext: { rawText: '   ' } }), null);
+});
+
 test('no correction, empty or non-object task returns null', () => {
   assert.equal(noSplitReason({}), null);
   assert.equal(noSplitReason(null), null);
