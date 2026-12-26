@@ -1,0 +1,4 @@
+[
+  { "gpu": "rx580", "ollamaUrl": "http://100.96.112.78:11434", "model": "qwen3-vl:8b-instruct" },
+  { "gpu": "a770", "ollamaUrl": "http://10.0.0.2:11434", "model": "qwen3-vl:4b-instruct" }
+]

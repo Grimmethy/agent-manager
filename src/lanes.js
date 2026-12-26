@@ -440,12 +440,82 @@ function isSlowLane(id, env = process.env) {
   try { const l = laneById(id, env); return !!(l && l.slow); } catch { return false; }
 }
 
-module.exports = { cloudDefaultContextTokens, reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem };
+// --validate <file>: run the real laneFromEntry on each entry of a candidate lanes file and report accept/reject per entry. No second parser:
+// a rejection's reason is the warning laneFromEntry itself raised. The collision rules are getLanes' own: an id that repeats an earlier accepted
+// lane REPLACES it (flagged replaces:true), and two GPU lanes (not cloud, not script) on one ollamaUrl are refused, the later one. A clash with
+// the host lane's id is not checked here (that needs the live host env).
+function validateLanesFile(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return { file, error: e.code === 'ENOENT' ? 'file not found' : `cannot read: ${e.message}`, entries: [] };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    return { file, error: `not valid JSON: ${e.message}`, entries: [] };
+  }
+  const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.lanes) ? parsed.lanes : null);
+  if (!list) return { file, error: 'not a JSON array of lanes (or {"lanes": [...]})', entries: [] };
+  const entries = [];
+  const byId = new Map();  // id -> { url } of the accepted lane currently holding that id
+  const byUrl = new Map(); // ollamaUrl -> id of the accepted GPU lane holding it
+  const realWarnOnce = warnOnce;
+  for (let i = 0; i < list.length; i++) {
+    const raw = list[i];
+    // laneFromEntry returns null silently for a disabled entry, so it is handled here: kept on file, launches nothing.
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.enabled === false) {
+      const id = raw.id === undefined ? `worker-${slug(raw.gpu)}` : String(raw.id).trim().toLowerCase();
+      entries.push({ index: i, id, accept: true, reason: 'disabled, launches nothing' });
+      continue;
+    }
+    // Capture the one warning laneFromEntry raises for a rejected entry (warnOnce is a plain function binding in this module).
+    let warnMsg = null;
+    warnOnce = (m) => { warnMsg = m; };
+    let lane = null;
+    try { lane = laneFromEntry(raw, i); } finally { warnOnce = realWarnOnce; }
+    if (!lane) {
+      const reason = warnMsg ? String(warnMsg).replace(/^lanes registry entry #\d+\s*/, '').replace(/; skipped$/, '') : 'invalid entry';
+      const id = raw && typeof raw === 'object' && raw.id !== undefined ? String(raw.id) : `unnamed-${i}`;
+      entries.push({ index: i, id, accept: false, reason });
+      continue;
+    }
+    const id = lane.id;
+    const isGpu = !lane.cloud && !lane.script;
+    const url = isGpu ? lane.env.OLLAMA_URL : null;
+    const holder = url ? byUrl.get(url) : undefined;
+    if (holder !== undefined && holder !== id) {
+      entries.push({ index: i, id, accept: false, reason: `shares ollamaUrl ${url} with lane ${holder}; refused` });
+      continue;
+    }
+    const replaces = byId.has(id);
+    if (replaces) {
+      // The earlier lane with this id is replaced, so its endpoint no longer counts (as in getLanes).
+      const old = byId.get(id);
+      if (old.url && byUrl.get(old.url) === id) byUrl.delete(old.url);
+    }
+    byId.set(id, { url });
+    if (url) byUrl.set(url, id);
+    const result = { index: i, id, accept: true };
+    if (replaces) result.replaces = true;
+    entries.push(result);
+  }
+  return { file, entries };
+}
+
+module.exports = { cloudDefaultContextTokens, reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem, validateLanesFile };
 
 if (require.main === module) {
   const [flag, arg] = process.argv.slice(2);
   const lanes = getLanes();
-  if (flag === '--ids') {
+  if (flag === '--validate') {
+    // --validate <file>: accept/reject per entry (validateLanesFile). Exit 0 only when the file parses and every entry is accepted.
+    const result = arg ? validateLanesFile(arg) : { file: null, error: 'usage: node src/lanes.js --validate <file>', entries: [] };
+    console.log(JSON.stringify(result, null, 2));
+    if (result.error || !result.entries.every((e) => e.accept)) process.exitCode = 1;
+  } else if (flag === '--ids') {
     for (const l of lanes) if (!l.oneShot) console.log(l.id);   // launch.sh starts these; a one-shot lane is run by its own runner
   } else if (flag === '--reviewers') {
     // "<reviewerId> <workerLaneId>" for every reviewer daemon EXCEPT the host's plain `reviewer` (launch.sh starts that one itself).
