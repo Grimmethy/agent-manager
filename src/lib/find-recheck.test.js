@@ -123,13 +123,31 @@ test('recheckFinalEdits: a fix that still fails (or is degenerate / prose) block
     // prose answer: not a valid fix either
     const prose = mkTask('fr-2b');
     assert.equal(await recheckFinalEdits(prose, ctx(['The find string is wrong, sorry.'])), true);
-    // the retry produces the same failure: waved through as an advisory, no model call
+    // the retry produces the same failure: blocked again (no downgrade), and no fix call is made
     const calls = [];
     const again = mkTask('fr-3', { findRecheckBlocked: task.findRecheckBlocked });
-    assert.equal(await recheckFinalEdits(again, ctx([GOOD], calls)), false);
+    assert.equal(await recheckFinalEdits(again, ctx([GOOD], calls)), true);
     assert.equal(calls.length, 0);
-    assert.ok(again.history.some((h) => h.stage === 'advisory' && /not blocking again/.test(h.detail || '')));
-    assert.equal(again.findRecheckBlocked, undefined);
+    assert.equal(again.blockedStage, 'review');
+    assert.ok(again.history.some((h) => h.stage === 'advisory' && /blocking again/.test(h.detail || '')));
+    assert.equal(again.findRecheckBlocked, task.findRecheckBlocked);
+  });
+});
+
+test('recheckFinalEdits: advisory mode, a repeat failure is still only an advisory and not blocked', async () => {
+  await withRepo({ 'a.py': FILE }, async () => {
+    const seed = mkTask('fr-adv-seed');
+    assert.equal(await recheckFinalEdits(seed, ctx([BAD])), true);
+    const prev = process.env.AGENT_MANAGER_FIND_RECHECK;
+    process.env.AGENT_MANAGER_FIND_RECHECK = 'advisory';
+    try {
+      const again = mkTask('fr-adv', { findRecheckBlocked: seed.findRecheckBlocked });
+      assert.equal(await recheckFinalEdits(again, ctx([GOOD])), false);
+      assert.ok(again.history.some((h) => h.stage === 'advisory' && /advisory mode/.test(h.detail || '')));
+      assert.equal(again.findRecheckBlocked, undefined);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MANAGER_FIND_RECHECK; else process.env.AGENT_MANAGER_FIND_RECHECK = prev;
+    }
   });
 });
 
@@ -192,7 +210,7 @@ test('recheckFinalEdits: an edit set that leaves a file unparsable (AC-271) gets
   });
 });
 
-test('recheckFinalEdits: a fix that still does not parse blocks the draft (edit-syntax-failed) with the parser error for the redraft; the same failure twice downgrades', async () => {
+test('recheckFinalEdits: a fix that still does not parse blocks the draft (edit-syntax-failed) with the parser error for the redraft; the same failure twice is blocked again', async () => {
   await withRepo({ 'a.py': PYFILE }, async () => {
     const task = mkTask('syn-2', { implementResponse: SPLIT });
     assert.equal(await recheckFinalEdits(task, ctx([SPLIT])), true);
@@ -202,9 +220,10 @@ test('recheckFinalEdits: a fix that still does not parse blocks the draft (edit-
     assert.match(task.priorRejectionFeedback.join('\n'), /syntax error/);
     const calls = [];
     const again = mkTask('syn-3', { implementResponse: SPLIT, findRecheckBlocked: task.findRecheckBlocked });
-    assert.equal(await recheckFinalEdits(again, ctx([FIXED], calls)), false);
+    assert.equal(await recheckFinalEdits(again, ctx([FIXED], calls)), true);
     assert.equal(calls.length, 0);
-    assert.ok(again.history.some((h) => h.stage === 'advisory' && /edit-set syntax recheck \(same failure blocked before/.test(h.detail || '')));
+    assert.equal(again.blockedStage, 'review');
+    assert.ok(again.history.some((h) => h.stage === 'advisory' && /edit-set syntax recheck \(same failure blocked before, blocking again/.test(h.detail || '')));
   });
 });
 
