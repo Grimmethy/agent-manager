@@ -101,6 +101,22 @@ function readNodeRecord(id, env = process.env) {
 const loadNodes = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes.json'));
 const loadTokens = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes-tokens.json'));
 
+// Strict map read for write paths: a missing file gives {}; an unreadable, unparseable or non-object file throws (naming the file) instead of becoming {}, so a
+// load-then-save never overwrites a corrupt registry with a partial one.
+function readMapStrict(file) {
+  let parsed;
+  try {
+    parsed = readNodesFileStrict(file);
+  } catch (e) {
+    throw new Error(`cannot read ${file}; refusing to overwrite it (${e.message})`);
+  }
+  if (parsed === null) return {};
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${file} is not a JSON object; refusing to overwrite it`);
+  return parsed;
+}
+const loadNodesStrict = (env = process.env) => readMapStrict(path.join(nodesDir(env), 'nodes.json'));
+const loadTokensStrict = (env = process.env) => readMapStrict(path.join(nodesDir(env), 'nodes-tokens.json'));
+
 function saveNodes(nodes, env = process.env) {
   fs.mkdirSync(nodesDir(env), { recursive: true });
   writeJsonAtomicSync(path.join(nodesDir(env), 'nodes.json'), nodes);
@@ -157,8 +173,8 @@ const isBlank = (v) => v === undefined || v === null || (typeof v === 'string' &
 // existing node's details keeps its token and returns token null.
 function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
   if (!isValidNodeId(spec.id)) throw new Error(`invalid node id ${JSON.stringify(spec.id)} (lowercase letters, digits and dashes, at most 31 characters)`);
-  const nodes = loadNodes(env);
-  const tokens = loadTokens(env);
+  const nodes = loadNodesStrict(env);
+  const tokens = loadTokensStrict(env);
   const previous = nodes[spec.id] || {};
   const providers = Array.isArray(spec.allowedProviders) ? spec.allowedProviders.map(String) : [];
   const capabilities = normalizeCapabilities(spec.capabilities, previous.capabilities);
@@ -251,7 +267,7 @@ function readSkillsSha(env = process.env) {
 
 // Records a heartbeat for a registered node and returns its record plus previousBehindSince (the stamp before this heartbeat, or null; not stored). Throws on an unknown node, an unusable state or a non-boolean paused.
 function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
-  const nodes = loadNodes(env);
+  const nodes = loadNodesStrict(env);
   const record = nodes[payload.id];
   if (!isValidNodeId(payload.id) || !record) throw new Error(`unknown node ${JSON.stringify(payload.id)}`);
   const state = payload.state === undefined ? 'up' : payload.state;
@@ -320,7 +336,7 @@ function behindTooLong(behindSince, now, env = process.env) {
 // field: 'behindNotified' (code, the default) or 'skillsBehindNotified' (skills).
 function markBehindNotified(id, stamp, env = process.env, field = 'behindNotified') {
   if (field !== 'behindNotified' && field !== 'skillsBehindNotified') throw new Error(`unknown field ${field}`);
-  const nodes = loadNodes(env);
+  const nodes = loadNodesStrict(env);
   if (!nodes[id]) return false;
   if (stamp === null) delete nodes[id][field];
   else nodes[id][field] = stamp;

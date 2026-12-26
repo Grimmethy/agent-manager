@@ -401,3 +401,35 @@ test('a plan-limit marker in the escalation report leaves no room for a carry an
   assert.deepEqual(rec.escalation, { inFlight: 0, freeLanes: 4 });
   for (const junk of ['spent', ['x'], 7]) assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4, planLimit: junk } }, env, T0).escalationFree, 3, JSON.stringify(junk));
 });
+
+test('registerNode refuses a corrupt nodes.json and leaves its bytes unchanged', () => {
+  const { env, dir } = setup();
+  const file = path.join(dir, 'nodes.json');
+  fs.writeFileSync(file, '{"grimm": {corrupt');
+  const before = fs.readFileSync(file);
+  assert.throws(() => registerNode(spec({ id: 'wok' }), env), /refusing to overwrite/);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test('registerNode refuses a corrupt nodes-tokens.json and leaves its bytes unchanged', () => {
+  const { env, dir } = setup();
+  const file = path.join(dir, 'nodes-tokens.json');
+  fs.writeFileSync(file, '{"grimm": "abc');
+  const before = fs.readFileSync(file);
+  assert.throws(() => registerNode(spec({ id: 'wok' }), env), /refusing to overwrite/);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test('registerNode still succeeds when neither registry file exists yet', () => {
+  const { env, dir } = setup();
+  const { token } = registerNode(spec(), env);
+  assert.match(token, /^[0-9a-f]{48}$/);
+  assert.ok(fs.existsSync(path.join(dir, 'nodes.json')));
+  assert.ok(fs.existsSync(path.join(dir, 'nodes-tokens.json')));
+});
+
+test('loadNodes on a corrupt nodes.json still returns an empty map (read-only callers unchanged)', () => {
+  const { env, dir } = setup();
+  fs.writeFileSync(path.join(dir, 'nodes.json'), '{corrupt');
+  assert.deepEqual(loadNodes(env), {});
+});
