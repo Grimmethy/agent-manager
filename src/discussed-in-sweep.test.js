@@ -160,3 +160,95 @@ test('the machine directory is excluded from the brain-dump walk', () => {
     assert.equal(fs.readFileSync(decoy, 'utf8'), before);
   });
 });
+
+const bulletLines = (text) => text.split('\n').filter((l) => l.startsWith('- [['));
+
+test('gate off: unset or not "1" returns gated-off with no writes', () => {
+  for (const value of [undefined, '0', 'true']) {
+    withBrain((root) => {
+      const before = snapshot(root);
+      if (value === undefined) delete process.env.AGENT_MANAGER_DISCUSSED_IN_SWEEP;
+      else process.env.AGENT_MANAGER_DISCUSSED_IN_SWEEP = value;
+      const r = rebuildDiscussedIn(sessionA(root));
+      assert.equal(r.status, 'gated-off');
+      assert.deepEqual(r.updated, []);
+      assert.deepEqual(snapshot(root), before);
+    });
+  }
+});
+
+test('marker validation: unbalanced or misordered markers leave the target byte-identical', () => {
+  const cases = {
+    'start without end': '# Entry X\n\n' + START + '\n- [[old]]\n',
+    'end before start': '# Entry X\n\n<!-- discussed-in:end -->\n' + START + '\n',
+  };
+  for (const [name, body] of Object.entries(cases)) {
+    withBrain((root) => {
+      fs.writeFileSync(entryPath(root), body);
+      const logs = [];
+      const savedLog = console.log;
+      console.log = (...args) => logs.push(args.join(' '));
+      let r;
+      try {
+        r = rebuildDiscussedIn(sessionA(root));
+      } finally {
+        console.log = savedLog;
+      }
+      assert.equal(fs.readFileSync(entryPath(root), 'utf8'), body, name);
+      assert.ok(!r.updated.includes(path.join('Entries', 'Entry X.md')), name);
+      assert.ok(logs.some((l) => l.includes('unbalanced or misordered markers')), name);
+    });
+  }
+});
+
+test('link forms: alias and heading links count as the linking session', () => {
+  withBrain((root) => {
+    const machine = path.join(root, MACHINE_SUBDIR);
+    fs.writeFileSync(path.join(machine, 'session-c.md'), 'Used [[Entry X|shown text]].\n');
+    fs.writeFileSync(path.join(machine, 'session-d.md'), 'See [[Entry X#Heading]].\n');
+    rebuildDiscussedIn(sessionA(root));
+    assert.deepEqual(bulletLines(fs.readFileSync(entryPath(root), 'utf8')), [
+      '- [[session-a]]',
+      '- [[session-b]]',
+      '- [[session-c]]',
+      '- [[session-d]]',
+    ]);
+  });
+});
+
+test('a target with no markers gets the exact appended block for each trailing-newline shape', () => {
+  const block = '## Discussed in\n<!-- discussed-in:start -->\n- [[session-a]]\n- [[session-b]]\n<!-- discussed-in:end -->\n';
+  const cases = [
+    ['no trailing newline', '# Entry X\n\nBody.', '\n\n'],
+    ['single trailing newline', '# Entry X\n\nBody.\n', '\n'],
+    ['double trailing newline', '# Entry X\n\nBody.\n\n', ''],
+  ];
+  for (const [name, body, sep] of cases) {
+    withBrain((root) => {
+      fs.writeFileSync(entryPath(root), body);
+      rebuildDiscussedIn(sessionA(root));
+      assert.equal(fs.readFileSync(entryPath(root), 'utf8'), body + sep + block, name);
+    });
+  }
+});
+
+test('a session linking the same target twice yields one bullet', () => {
+  withBrain((root) => {
+    fs.writeFileSync(path.join(root, MACHINE_SUBDIR, 'session-c.md'), 'Again [[Entry X]] and [[Entry X]].\n');
+    rebuildDiscussedIn(sessionA(root));
+    assert.deepEqual(bulletLines(fs.readFileSync(entryPath(root), 'utf8')), [
+      '- [[session-a]]',
+      '- [[session-b]]',
+      '- [[session-c]]',
+    ]);
+  });
+});
+
+test('a relative session note path resolves against the brain root', () => {
+  withBrain((root) => {
+    fs.writeFileSync(path.join(root, 'Loose.md'), 'Discussed [[Entry X]].\n');
+    const r = rebuildDiscussedIn('Loose.md');
+    assert.equal(r.status, 'rebuilt');
+    assert.ok(bulletLines(fs.readFileSync(entryPath(root), 'utf8')).includes('- [[Loose]]'));
+  });
+});
