@@ -67,7 +67,7 @@
 - [[doc/index/agent-manager-scripts-p40-vm-memory-guest|scripts/p40-vm-memory/guest/]] -- 1 file
 - [[doc/index/agent-manager-scripts-ssh|scripts/ssh/]] -- 1 file
 - [[doc/index/agent-manager-scripts-systemd|scripts/systemd/]] -- 7 files
-- [[doc/index/agent-manager-src|src/]] -- 1456 files
+- [[doc/index/agent-manager-src|src/]] -- 1458 files
 - [[doc/index/agent-manager-src-apply|src/apply/]] -- 1 file
 - [[doc/index/agent-manager-src-browser-service|src/browser-service/]] -- 6 files
 - [[doc/index/agent-manager-src-config|src/config/]] -- 2 files
