@@ -7,16 +7,14 @@
 //   stalls(featureId)         -> [{ durationMs, actor }], one entry per stall; actor is who stepped in
 //   tokensByModel(featureId)  -> { [model]: number of tokens }
 //   earlierFixes(featureId)   -> [{ id, count }], fixes that came before this record
-// A getter that is missing, or returns no data (undefined, null, an empty array or an empty object), makes this throw, naming it.
+// A getter that is missing, or returns undefined or null, makes this throw, naming it. An empty array or object is data.
 // A numeric 0 is data.
 
 const GETTERS = ['triesPerPiece', 'firstTryPasses', 'stalls', 'tokensByModel', 'earlierFixes'];
 
+// Only a missing value counts as no data. An empty list or object is real data (no stalls, no earlier fixes).
 function hasNoData(value) {
-  if (value === undefined || value === null) return true;
-  if (Array.isArray(value)) return value.length === 0;
-  if (typeof value === 'object') return Object.keys(value).length === 0;
-  return false;
+  return value === undefined || value === null;
 }
 
 function buildPostOpRecord(featureId, sources) {

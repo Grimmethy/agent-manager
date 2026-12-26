@@ -10,23 +10,32 @@ function buildPrompt(featureId, role, record) {
     `Record (JSON):\n${JSON.stringify(record, null, 2)}`;
 }
 
-// Returns { [role]: { status: 'sent' } | { status: 'failed', error } }.
+// Returns { [role]: { status: 'sent', answer } | { status: 'failed', error } }. An empty answer counts as failed with error 'no answer'.
 // If escalate() itself throws, every role is still processed first; the escalate error is then
 // re-thrown with the complete status object attached as err.dispatchStatus.
 async function dispatchPostOp(featureId, record, roles, client) {
   const statuses = {};
   let escalateError = null;
   for (const role of roles) {
+    let answer = '';
+    let failure = null;
     try {
-      await client.callOnce({ prompt: buildPrompt(featureId, role, record), source: role });
-      statuses[role] = { status: 'sent' };
+      // callOnce returns the raw Ollama body; its answer text is the `response` field.
+      const result = await client.callOnce({ prompt: buildPrompt(featureId, role, record), source: role });
+      answer = typeof result === 'string' ? result : (result && typeof result.response === 'string' ? result.response : '');
     } catch (error) {
-      statuses[role] = { status: 'failed', error };
-      try {
-        escalate({ featureId, stage: 'dispatch', role, error });
-      } catch (escalationError) {
-        if (!escalateError) escalateError = escalationError;
-      }
+      failure = error;
+    }
+    if (failure === null && answer.trim().length === 0) failure = 'no answer';
+    if (failure === null) {
+      statuses[role] = { status: 'sent', answer };
+      continue;
+    }
+    statuses[role] = { status: 'failed', error: failure };
+    try {
+      escalate({ featureId, stage: 'dispatch', role, error: failure });
+    } catch (escalationError) {
+      if (!escalateError) escalateError = escalationError;
     }
   }
   if (escalateError) {
