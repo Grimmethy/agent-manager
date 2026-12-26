@@ -16,6 +16,7 @@ const ctx = {
   escapeAttr: esc,
   QueueView: {
     ncRowSummary: (nc) => ({ question: (nc && nc.question) || '', options: (nc && nc.options) || 0 }),
+    ncOwnerStatus: (t) => t.ownerStatus || '',
   },
   showToast: (msg, kind) => toasts.push([msg, kind]),
   fetch: null,
@@ -98,4 +99,15 @@ test('escapes openQuestions HTML', () => {
   const html = ncQuestionRowHtml({ id: 'HUB1332-10', needsClarification: { question: '<img src=x onerror=alert(1)>' } });
   assert.ok(html.includes('&lt;img'), 'question is escaped');
   assert.ok(!html.includes('<img'), 'no raw img tag');
+});
+
+test('owner status line is rendered when QueueView supplies a status', () => {
+  const html = ncQuestionRowHtml({ id: 'HUB1332-13', project: 'alpha', ownerStatus: 'waiting on owner since 2026-11-02', needsClarification: { question: 'Q?' } });
+  assert.ok(html.includes('nc-owner-status'), 'status line element present');
+  assert.ok(html.includes('waiting on owner since 2026-11-02'), 'status text shown');
+});
+
+test('no owner status line when QueueView supplies no status', () => {
+  const html = ncQuestionRowHtml({ id: 'HUB1332-14', project: 'alpha', needsClarification: { question: 'Q?' } });
+  assert.ok(!html.includes('nc-owner-status'), 'no status line');
 });
