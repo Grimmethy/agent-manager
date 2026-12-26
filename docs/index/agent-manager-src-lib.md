@@ -87,9 +87,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## fact
 
 - `src/lib/fact-checker-paths.js`
+- `src/lib/fact-checker-paths.test.js`
 - `src/lib/fact-checker-text-utils.js` -- Utility functions for fact-checker text handling: locating line ranges of a substring, extracting the changed span between two texts, and normalizing whitespace in code.
 - `src/lib/fact-checker-url-utils.js` -- Extracts the domain root label from a URL's hostname, returning null for IP literals and invalid URLs, so named-service checks never exempt IP addresses.
 - `src/lib/fact-checker-urls.js`
+- `src/lib/fact-checker-urls.test.js`
 
 ## failure
 
