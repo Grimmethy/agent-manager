@@ -357,6 +357,18 @@ test('resolveAgenticDraft(no-changes-needed + empty change + no Already covered 
   });
 });
 
+test('resolveAgenticDraft(implemented + empty change): sent back at once with the reason, never on to review', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'timplempty', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.' } };
+    const out = resolveAgenticDraft(task, { result: { response: 'RESOLUTION: implemented\n\nI changed src/app.js.' }, worktreeDir: wt });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /produced no diff/);
+    assert.equal(task.retryableDraftBlock, true, 'the task gets another pass by itself');
+    assert.match(task.adhocDiffSubstanceFeedback, /no file in the worktree differed/);
+    assert.notEqual(task.adhocResolution, 'implemented');
+  });
+});
+
 test('resolveAgenticDraft(implemented): a docs-only diff for a code task -> retryable block with pointed feedback', () => {
   withRealRepo((wt) => {
     fs.mkdirSync(path.join(wt, 'docs', 'adr'), { recursive: true });
