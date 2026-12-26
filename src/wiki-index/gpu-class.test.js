@@ -72,7 +72,9 @@ test('the local client hands the class of a call to the model request', async (t
     return { response: 'Does A.' };
   };
   await localCall({ prompt: 'p', model: 'stand-in', gpuClass: 'review', allowSideFindings: false, post }, 0);
-  assert.deepStrictEqual(sent, [{ cls: 'review' }]);
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(sent[0].cls, 'review');
+  assert.ok(sent[0].deadlineMs > 0, 'the throughput-derived bound is sent as the whole-call deadline');
 });
 
 test('a local description call asks as review and takes its turn', async (t) => {

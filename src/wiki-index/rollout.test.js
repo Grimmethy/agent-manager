@@ -163,3 +163,19 @@ test('a repo with no origin counts its codebase map from its own folder, not pen
   assert.ok(out.rows[0].reach, JSON.stringify(out));
   assert.notStrictEqual(out.rows[0].reach.state, 'pending-map', JSON.stringify(out));
 });
+
+test('each repo row counts its files whose model call failed; the other repos still run, in the same order', async (t) => {
+  const w = world(t);
+  const second = makeRepo(path.join(w.dir, 'second'), { 'b.js': 'b\n' });
+  const repos = [w.repos[0], w.repos[1], { name: 'second', repoRoot: second }, w.repos[3]];
+  const call = async (o) => {
+    if (o.prompt.includes('a.js')) throw new Error('boom');
+    return /one JSON object per line/.test(o.prompt) ? { response: '{"id":1,"d":"Does a thing."}' } : { response: 'Does a thing.' };
+  };
+  const seen = [];
+  const out = await rollout({ env: w.env, repos, call, onRow: (r) => seen.push(r.name) });
+  assert.deepStrictEqual(seen, ['own', 'copied', 'second', 'gone'], 'the roll-out order is unchanged');
+  assert.deepStrictEqual(out.rows.map((r) => [r.name, r.failedFiles]), [['own', 1], ['copied', 0], ['second', 0], ['gone', 0]], JSON.stringify(out));
+  assert.strictEqual(out.rows[0].ok, false, 'a failed file makes its repo not clean');
+  assert.strictEqual(out.rows[2].ok, true, 'the next repo still runs and succeeds');
+});
