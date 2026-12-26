@@ -49,6 +49,29 @@ test('criteria-declared doc: the same docs-only diff is REFUSED when a criterion
   assert.equal(p.code, 'docs-only');
 });
 
+test('stray-root-patch: a root .patch file the task never named is refused with its path in the feedback', () => {
+  const t = adhoc('Add a retry counter to src/reject-retry-check.js.', '# PLAN\nEdit `src/reject-retry-check.js` only.');
+  const p = adhocDiffSubstanceProblem(t, editDiff('src/reject-retry-check.js') + createDiff('stray-example.patch'));
+  assert.equal(p.code, 'stray-root-patch');
+  assert.match(p.retryFeedback, /stray-example\.patch/);
+});
+
+test('stray-root-patch: a root .diff file the task never named is refused', () => {
+  const t = adhoc('Add a retry counter to src/reject-retry-check.js.', '# PLAN\nEdit `src/reject-retry-check.js` only.');
+  const p = adhocDiffSubstanceProblem(t, editDiff('src/reject-retry-check.js') + createDiff('stray-example.diff'));
+  assert.equal(p.code, 'stray-root-patch');
+});
+
+test('stray-root-patch: a root patch file the task names as a target is accepted', () => {
+  const t = adhoc('Save the change as stray-example.patch at the repo root.', '# PLAN\nCreate `stray-example.patch`.');
+  assert.equal(adhocDiffSubstanceProblem(t, createDiff('stray-example.patch')), null);
+});
+
+test('stray-root-patch: a .patch file in a subdirectory is not refused by this check', () => {
+  const t = adhoc('Add a retry counter to src/reject-retry-check.js.', '# PLAN\nEdit `src/reject-retry-check.js` only.');
+  assert.equal(adhocDiffSubstanceProblem(t, editDiff('src/reject-retry-check.js') + createDiff('fixtures/stray-example.patch')), null);
+});
+
 test('parseChangedFiles classifies create / edit / delete', () => {
   const d = createDiff('a.js') + editDiff('b/c.py') + deleteDiff('d.txt');
   assert.deepEqual(parseChangedFiles(d), [

@@ -671,6 +671,19 @@ function taskWantsCodeChange(task) {
   return taskWantsCodeFromText(rawText, `${rawText}\n${planText}`);
 }
 
+// A build that adds a *.patch or *.diff file at the repo root (a saved copy of the change, left in the tree) is refused unless the task names that file.
+function rootPatchFileProblem(task, files, planText) {
+  const targets = extractDeclaredTargets(task, planText, { includeCreated: true });
+  const stray = files.filter((f) => f.kind !== 'delete' && !f.path.includes('/') && /\.(?:patch|diff)$/i.test(f.path) && !targets.some((t) => pathsRefEqual(f.path, t)));
+  if (stray.length === 0) return null;
+  const list = stray.map((f) => f.path).join(', ');
+  return {
+    code: 'stray-root-patch',
+    reason: `diff adds root patch file ${list} that the task never named`,
+    retryFeedback: `Your diff adds ${list} at the repo root. The task did not name that file. A saved patch is a duplicate of the change, not part of it: delete the file entirely and make the change only in the source files the task names.`,
+  };
+}
+
 function adhocDiffSubstanceProblem(task, rawDiff, summary = '') {
   if (!isAdhoc(task) || !String(rawDiff || '').trim()) return null;
   const rawText = (task.promptContext && task.promptContext.rawText) || task.title || '';
@@ -678,6 +691,8 @@ function adhocDiffSubstanceProblem(task, rawDiff, summary = '') {
   const combined = `${rawText}\n${planText}`;
   const files = parseChangedFiles(rawDiff);
   if (files.length === 0) return null; // can't parse -- don't block on this check
+  const strayPatch = rootPatchFileProblem(task, files, planText);
+  if (strayPatch) return strayPatch;
 
   // 1. Explicit "do NOT touch X" violation -- most specific, checked first. A path the
   //    task itself declares as an edit target is never "forbidden": its own plan's
