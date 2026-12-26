@@ -675,6 +675,19 @@ class Enrich(unittest.TestCase):
         self.assertEqual((row["verdict"], row["reasons"]), ("needs-work", ["merge test with master could not run"]))
         self.assertIsNone(marker)
 
+    def test_a_clean_branch_past_the_limit_lands_in_needs_reverify_and_is_not_merge_ready(self):
+        self._far_behind()
+        row, _ = self._scan_far(60)
+        self.assertIsNone(row["verdict"])  # no worker merge verdict on this SHA: not merge-ready, not Ready to merge
+        self.assertEqual(row["reverify"]["reasons"], [bv.REVERIFY_BEHIND_TEXT])
+        self.assertNotIn("needs-work", json.dumps(bv.load_verdicts(self.fx.queue)))
+
+    def test_under_the_limit_a_clean_branch_carries_no_reverify(self):
+        self._far_behind()
+        row, _ = self._scan_far(50)
+        self.assertIsNone(row["verdict"])
+        self.assertNotIn("reverify", row)
+
     def test_reasons_that_differ_only_in_a_count_compare_equal(self):
         n = bv.normalize_reasons
         self.assertEqual(n(["stale vs master: 152 commits behind"]), n(["stale vs master: 1 commit behind"]))
