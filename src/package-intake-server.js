@@ -46,6 +46,8 @@ const { notify } = require('./notify.js');
 const { normalizeIp, bearer, TASK_ID_RE } = require('./node-intake-server.js');
 const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
 const { storeNodeReview, onPrimaryVerdict } = require('./node-review-ledger.js');
+const { duplicateGate } = require('./local-tool-task-tools.js');
+const { queueAdhocTask } = require('./queue-adhoc-task.js');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -266,6 +268,49 @@ function takeShadowReview(pipelineDir, pkg) {
   return { ok: true, prompt };
 }
 
+// A filing (kind 'filing', POST /package): a node asks the primary to queue a task it found. It needs a non-empty title (400). A duplicate of an existing task
+// (duplicateGate on the primary's own pipeline) answers 200 with the matched id and queues nothing. Otherwise queueAdhocTask writes the task (premium priority
+// inherited from the record's premiumSetBy, when set) and answers 200 with its id. A filing never touches the lease, the node-packages store or the review queue.
+// The id of a live task (queue/adhoc or queue/pending) whose title equals this filing's title, ignoring case and surrounding space, or null.
+// duplicateGate scores the title and the id, so a same-title filing can score under its threshold; this exact-title check closes that gap.
+function sameTitleTask(pipelineDir, title) {
+  const wanted = title.trim().toLowerCase();
+  for (const sub of ['adhoc', 'pending']) {
+    const dir = path.join(pipelineDir, 'queue', sub);
+    let names;
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const data = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+        if (typeof data.title === 'string' && typeof data.id === 'string' && data.title.trim().toLowerCase() === wanted) return data.id;
+      } catch { /* an unreadable file is not a match */ }
+    }
+  }
+  return null;
+}
+
+function fileFiling(res, pkg, pipelineDir, env) {
+  const title = typeof pkg.title === 'string' ? pkg.title.trim() : '';
+  if (!title) return send(res, 400, { ok: false, error: 'a filing needs a non-empty title' });
+  const description = typeof pkg.description === 'string' ? pkg.description : '';
+  const premiumSetBy = pkg.record && typeof pkg.record.premiumSetBy === 'string' ? pkg.record.premiumSetBy : undefined;
+  let dismissed = null;
+  const sameTitle = sameTitleTask(pipelineDir, title);
+  if (sameTitle) dismissed = { dismissedAsDuplicateOf: sameTitle };
+  else try { dismissed = duplicateGate(pipelineDir, title, description); } catch (e) { console.warn(`package-intake: duplicate gate failed, queueing anyway: ${e.message}`); }
+  if (dismissed) return send(res, 200, { ok: true, taskId: dismissed.dismissedAsDuplicateOf, dismissedAsDuplicateOf: dismissed.dismissedAsDuplicateOf });
+  try {
+    const { record } = queueAdhocTask(
+      { title, promptContext: { rawText: description, raisedFrom: `node:${pkg.nodeId}` }, premiumPriority: Boolean(premiumSetBy), premiumSetBy },
+      { pipelineDir, domainsPath: String(env.AGENT_MANAGER_DOMAINS_PATH || '').trim() || path.join(pipelineDir, 'task-domains.json') },
+    );
+    return send(res, 200, { ok: true, taskId: record.id });
+  } catch (e) {
+    return send(res, 500, { ok: false, error: `failed to queue filing: ${e.message}` });
+  }
+}
+
 function createServer({ env = process.env, now = () => Date.now(), send: sendNotice = notify } = {}) {
   const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
   if (!pipelineDir) throw new Error('AGENT_MANAGER_PIPELINE_DIR must be set');
@@ -307,6 +352,7 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
       if (registered && registered.address && normalizeIp(req.socket.remoteAddress) !== registered.address) {
         return send(res, 403, { ok: false, error: 'request does not come from the registered address' });
       }
+      if (pkg.kind === 'filing') return fileFiling(res, pkg, pipelineDir, env);
       const why = refusal(pkg);
       if (why) return send(res, 400, { ok: false, error: why });
       const lease = leaseFor(pkg.taskId, env);
