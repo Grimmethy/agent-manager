@@ -45,8 +45,22 @@ const { clearRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.
 
 const MAX_APPLY_RETRIES = 2;
 
+// Pure retry decision for an apply-stage failure. Reads ONLY its two arguments, never a task object.
+//   'skip'    -- blockedStage is not 'apply'; this check does not own the record.
+//   'exhaust' -- blockedStage is 'apply' and applyRetryCount has reached MAX_APPLY_RETRIES.
+//   'requeue' -- blockedStage is 'apply' and redraft attempts remain.
+// Edge case: a non-numeric applyRetryCount (undefined, NaN) makes `>=` false, so this returns
+// 'requeue'. That is the literal rule, and it is safe only because the real caller always passes
+// Number(task.applyRetryCount) || 0 (see applyRetryCheck), so the count is always a number there.
+function decideApplyRetry({ blockedStage, applyRetryCount }) {
+  if (blockedStage !== 'apply') return 'skip';
+  if (applyRetryCount >= MAX_APPLY_RETRIES) return 'exhaust';
+  return 'requeue';
+}
+
 function isApplyFailure(task) {
-  return task.blockedStage === 'apply';
+  // The count is irrelevant to the boolean: 'exhaust' and 'requeue' both mean an apply failure.
+  return decideApplyRetry({ blockedStage: task.blockedStage, applyRetryCount: 0 }) !== 'skip';
 }
 
 // 2026-09-17 (decompose_design_question AC-60/AC-61, "apply-failed on diverged master,
@@ -532,7 +546,7 @@ function main() {
   process.stdout.write(JSON.stringify(summary));
 }
 
-module.exports = { applyRetryCheck, isDivergedHistoryFailure, isInfraApplyFailure, isGitTimeoutFailure, defaultIsApplyCloneClean };
+module.exports = { applyRetryCheck, decideApplyRetry, isDivergedHistoryFailure, isInfraApplyFailure, isGitTimeoutFailure, defaultIsApplyCloneClean };
 
 if (require.main === module) {
   main();
