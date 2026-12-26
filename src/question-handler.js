@@ -316,9 +316,9 @@ function triedText(attempts, stalled) {
   return lines.join('\n');
 }
 
-// FF-46: one entry per model read of a stalled critical question, saved on the record. usage is left out when the CLI gave none.
-function recordUsage(task, model, usage) {
-  const entry = { at: new Date().toISOString(), by: task.question.holder, model };
+// FF-46, FF-10: one entry per step of a stalled critical question, saved on the record: which step, on which model, and whether it gave a usable result. usage is left out when the model gave none.
+function recordUsage(task, step, model, usage, passed) {
+  const entry = { at: new Date().toISOString(), by: task.question.holder, step, model, passed };
   if (usage && typeof usage === 'object') entry.usage = usage;
   (task.question.usageLog = task.question.usageLog || []).push(entry);
 }
@@ -343,6 +343,7 @@ async function settleByRule(task, stalled, ctx, project) {
     return null;
   }
   if (!decision) return null;
+  recordUsage(task, 'rule', 'none', undefined, true);
   const ruleText = `rule ${decision.rule}: ${decision.reason}`;
   const reply = { kind: OTHER_KIND, action: 'answer', answer: ruleText, basis: ruleText, evidence: ruleText };
   const by = `${task.question.holder} (rule: ${decision.rule})`;
@@ -350,11 +351,23 @@ async function settleByRule(task, stalled, ctx, project) {
 }
 
 // FF-9: the three small steps (cause, action, text), run by the lane's own provider through src/stall-steps.js. Required here, not at the top: stall-steps.js requires this module.
-async function smallSteps(task, stalled, attempts, provider, queueDir) {
-  const { runSteps } = require('./stall-steps.js');
+async function smallSteps(task, stalled, attempts, provider, queueDir, label) {
+  const { runSteps, STEPS } = require('./stall-steps.js');
   const facts = { stalled: { id: stalled.id, stage: stalled.stage, reason: stalled.reason }, question: task.promptContext.rawText, tried: attempts.length ? triedText(attempts, stalled) : null };
-  const call = (prompt) => provider.call({ prompt, think: true, temperature: 0.2, source: questions.SOURCE }, 1);
-  return runSteps(facts, { queueDir }, call);
+  const usages = []; // one place per call made, in the order of STEPS
+  const call = async (prompt) => {
+    const at = usages.push(undefined) - 1;
+    const result = await provider.call({ prompt, think: true, temperature: 0.2, source: questions.SOURCE }, 1);
+    usages[at] = result && result.usage;
+    return result;
+  };
+  const outcome = await runSteps(facts, { queueDir }, call);
+  const names = STEPS.map((s) => s.name);
+  // Three good steps whose combined reply was refused name no step ('combine'): the last one did not give a usable text.
+  const failed = !outcome.escalate ? null : names.includes(outcome.step) ? outcome.step : names[names.length - 1];
+  // A step whose prompt was over the limit made no call, but it still gets its entry.
+  names.forEach((name, i) => { if (i < usages.length || name === failed) recordUsage(task, name, label, usages[i], name !== failed); });
+  return outcome;
 }
 
 async function readStalledQuestion(task, stalled, ctx, page, references) {
@@ -381,7 +394,7 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   if (q.holder === 'dev-manager') {
     const provider = ctx.provider || require('./model-provider.js').providerFor(task);
     const label = ctx.label || require('./model-provider.js').labelFor(task);
-    const small = await smallSteps(task, stalled, attempts, provider, queueDir);
+    const small = await smallSteps(task, stalled, attempts, provider, queueDir, label);
     if (!small.escalate) return outcomeOf(task, q.holder, record(task, small, `steps: ${label}`));
     findings = Object.keys(small.found || {}).length ? small.found : null;
   }
@@ -392,20 +405,23 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   const tried = attempts.length === 1 ? triedText(attempts, stalled) : null;
   const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir, tried, findings });
   let response;
+  let usage;
   try {
     const claude = ctx.claude || require('./claude-client.js');
     const result = await claude.callOnce({ prompt, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER, subscriptionLogin: true });
     response = result && result.response;
-    recordUsage(task, model, result && result.usage);
+    usage = result && result.usage;
   } catch (e) {
     const msg = (e && e.message) || String(e);
-    recordUsage(task, model, undefined);
+    recordUsage(task, 'bigger read', model, undefined, false);
     return stalledUp(task, by, `claude call failed: ${msg}`, msg);
   }
   let reply;
   try {
     reply = parseReply(response, asksCheck(q), true);
+    recordUsage(task, 'bigger read', model, usage, true);
   } catch (e) {
+    recordUsage(task, 'bigger read', model, usage, false);
     const msg = (e && e.message) || String(e);
     const reason = /"evidence"/.test(msg) ? `evidence missing: ${msg}` : `reply not one valid JSON object: ${msg}`;
     return stalledUp(task, by, reason, response);
