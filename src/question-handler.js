@@ -376,23 +376,46 @@ async function settleByRule(task, stalled, ctx, project) {
   return actOnStalled(task, stalled, reply, { action: decision.action, text: '', reason: decision.reason }, ctx, project, by);
 }
 
+// FF-13: the CEO's small steps get one more action, 'none'. It is asked for on the action step only.
+const NONE_LINE = 'For the CEO the action may also be "none": it closes the question with its reason and changes nothing on the task. Then reply ONE JSON object: {"action": "none", "reason": "..."}';
+
+// FF-13: the reason of a 'none' action in a step reply, or null when the reply is not one.
+function noneOf(response) {
+  const s = String(response || '');
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  let obj;
+  try { obj = JSON.parse(s.slice(start, end + 1)); } catch { return null; }
+  if (!obj || obj.action !== 'none' || typeof obj.reason !== 'string' || !obj.reason.trim()) return null;
+  return obj.reason.trim();
+}
+
 // FF-9: the three small steps (cause, action, text), run by the lane's own provider through src/stall-steps.js. Required here, not at the top: stall-steps.js requires this module.
-async function smallSteps(task, stalled, attempts, provider, queueDir, label) {
+async function smallSteps(task, stalled, attempts, provider, queueDir, label, ceo = false) {
   const { runSteps, STEPS } = require('./stall-steps.js');
   const facts = { stalled: { id: stalled.id, stage: stalled.stage, reason: stalled.reason }, question: task.promptContext.rawText, tried: attempts.length ? triedText(attempts, stalled) : null };
   const usages = []; // one place per call made, in the order of STEPS
+  let noneReason = null; // FF-13: the CEO's 'none' reason, when its action step chose none
   const call = async (prompt) => {
     const at = usages.push(undefined) - 1;
-    const result = await provider.call({ prompt, think: true, temperature: 0.2, source: questions.SOURCE }, 1);
+    const isAction = ceo && prompt.startsWith(STEPS[1].instruction);
+    const result = await provider.call({ prompt: isAction ? `${prompt}\n${NONE_LINE}` : prompt, think: true, temperature: 0.2, source: questions.SOURCE }, 1);
     usages[at] = result && result.usage;
+    if (isAction) {
+      const none = noneOf(result && result.response);
+      // FF-13: the throw ends the steps here; the none is read below, not taken as a failure.
+      if (none !== null) { noneReason = none; throw new Error('the ceo chose none'); }
+    }
     return result;
   };
   const outcome = await runSteps(facts, { queueDir }, call);
   const names = STEPS.map((s) => s.name);
   // Three good steps whose combined reply was refused name no step ('combine'): the last one did not give a usable text.
-  const failed = !outcome.escalate ? null : names.includes(outcome.step) ? outcome.step : names[names.length - 1];
+  const failed = noneReason !== null || !outcome.escalate ? null : names.includes(outcome.step) ? outcome.step : names[names.length - 1];
   // A step whose prompt was over the limit made no call, but it still gets its entry.
   names.forEach((name, i) => { if (i < usages.length || name === failed) recordUsage(task, name, label, usages[i], name !== failed); });
+  if (noneReason !== null) return { escalate: false, none: noneReason };
   return outcome;
 }
 
@@ -410,7 +433,12 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   }
   if (attempts.length >= 2) return stalledUp(task, `${q.holder} (${defaultModel})`, 'stalled again after two manager actions', triedText(attempts, stalled));
   // FF-3: the plain rules go first for a dev manager's stall; a null result (no rule fits, or a rule threw) takes the model read below.
-  if (q.holder === 'dev-manager') {
+  // FF-13: an owner-only kind held by the CEO goes to the owner before any rule or small step runs.
+  if (q.holder === 'ceo' && q.kind && isOwnerOnly(q.kind)) {
+    questions.decide(task, { action: 'up', reason: `only the owner decides this kind: ${q.kind}`, recommendation: '', kind: q.kind }, { by: q.holder });
+    return outcomeOf(task, task.question.holder, 'passed-up');
+  }
+  if (q.holder === 'dev-manager' || q.holder === 'ceo') {
     const ruled = await settleByRule(task, stalled, ctx, project);
     if (ruled !== null) return ruled;
   }
@@ -418,10 +446,16 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   // FF-9: no rule settled it; the lane's own provider runs the small steps first. An escalate goes to the present read below with the findings; a settled reply is recorded now, naming the lane's provider in the history.
   let findings = null;
   let missed = null; // the small step that failed, kept as a case once the bigger model settled it (FF-11)
-  if (q.holder === 'dev-manager') {
+  if (q.holder === 'dev-manager' || q.holder === 'ceo') {
     const provider = ctx.provider || require('./model-provider.js').providerFor(task);
     const label = ctx.label || require('./model-provider.js').labelFor(task);
-    const small = await smallSteps(task, stalled, attempts, provider, queueDir, label);
+    const small = await smallSteps(task, stalled, attempts, provider, queueDir, label, q.holder === 'ceo');
+    if (small.none) {
+      // FF-13: the CEO's 'none' closes the question with its reason and changes nothing on the task.
+      questions.decide(task, { action: 'answer', answer: JSON.stringify({ action: 'none', reason: text(small.none), evidence: `steps: ${label}` }) }, { by: `${q.holder} (steps: ${label})` });
+      appendHistoryEvent(task, 'question-basis', `steps: ${label} | none: ${small.none}`.slice(0, 200));
+      return outcomeOf(task, task.question.holder, 'answered');
+    }
     if (!small.escalate) return outcomeOf(task, q.holder, record(task, small, `steps: ${label}`));
     findings = Object.keys(small.found || {}).length ? small.found : null;
     missed = { taskId: stalled.id, step: small.step, model: label, reply: small.reply, reason: small.reason };
