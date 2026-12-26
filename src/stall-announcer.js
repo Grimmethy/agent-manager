@@ -31,7 +31,7 @@ function readRecord(fs, file) {
 }
 
 // blockedReason for a blocked record. For a needs-clarification record: needsClarification.reason, then ': ' and
-// needsClarification.openQuestions (either alone when only one is there); failing both, needsClarification.question or the plain
+// needsClarification.openQuestions (a list of strings is joined with '; '; either alone when only one is there); failing both, needsClarification.question or the plain
 // string needsClarification. Cut to MAX_REASON_CHARS. null when there is no usable text (announce then says so in words).
 function reasonOf(stage, rec) {
   if (stage === 'blocked') {
@@ -43,7 +43,8 @@ function reasonOf(stage, rec) {
   if (typeof q === 'string') {
     text = str(q);
   } else if (q && typeof q === 'object') {
-    const parts = [str(q.reason), str(q.openQuestions)].filter(Boolean);
+    const oq = Array.isArray(q.openQuestions) ? (q.openQuestions.map((x) => str(x)).filter(Boolean).join('; ') || null) : str(q.openQuestions);
+    const parts = [str(q.reason), oq].filter(Boolean);
     text = parts.length ? parts.join(': ') : str(q.question);
   }
   return text ? text.slice(0, MAX_REASON_CHARS) : null;

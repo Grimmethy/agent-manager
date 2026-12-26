@@ -65,6 +65,18 @@ test('needs-clarification: reason and openQuestions are cut to 1000 characters',
   assert.ok(r.startsWith('kind: qqq'));
 });
 
+test('needs-clarification: openQuestions as a list gives every string in the reason', () => {
+  const r = clarificationReason({ needsClarification: { reason: 'ambiguous-scope', openQuestions: ['Which branch should this land on?', 'Who signs off?'] } });
+  assert.equal(r, 'ambiguous-scope: Which branch should this land on?; Who signs off?');
+});
+
+test('needs-clarification: a list with no usable string behaves as if openQuestions were missing', () => {
+  assert.equal(
+    clarificationReason({ needsClarification: { reason: 'kind', openQuestions: ['', '   ', 3] } }),
+    clarificationReason({ needsClarification: { reason: 'kind' } }),
+  );
+});
+
 test('needs-clarification: only a question gives that text', () => {
   assert.equal(clarificationReason({ needsClarification: { question: 'Only the question?' } }), 'Only the question?');
 });
