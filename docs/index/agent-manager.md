@@ -67,7 +67,7 @@
 - [[doc/index/agent-manager-scripts-p40-vm-memory-guest|scripts/p40-vm-memory/guest/]] -- 1 file
 - [[doc/index/agent-manager-scripts-ssh|scripts/ssh/]] -- 1 file
 - [[doc/index/agent-manager-scripts-systemd|scripts/systemd/]] -- 7 files
-- [[doc/index/agent-manager-src|src/]] -- 1456 files
+- [[doc/index/agent-manager-src|src/]] -- 1460 files
 - [[doc/index/agent-manager-src-apply|src/apply/]] -- 1 file
 - [[doc/index/agent-manager-src-browser-service|src/browser-service/]] -- 6 files
 - [[doc/index/agent-manager-src-config|src/config/]] -- 2 files
@@ -84,7 +84,7 @@
 - [[doc/index/agent-manager-src-forges-world-forge|src/forges/world-forge/]] -- 2 files
 - [[doc/index/agent-manager-src-gates|src/gates/]] -- 1 file
 - [[doc/index/agent-manager-src-grill|src/grill/]] -- 13 files
-- [[doc/index/agent-manager-src-lib|src/lib/]] -- 195 files
+- [[doc/index/agent-manager-src-lib|src/lib/]] -- 197 files
 - [[doc/index/agent-manager-src-lib-tests|src/lib/__tests__/]] -- 1 file
 - [[doc/index/agent-manager-src-lib-fixtures|src/lib/fixtures/]] -- 1 file
 - [[doc/index/agent-manager-src-lib-poll-rules|src/lib/poll-rules/]] -- 20 files
