@@ -324,12 +324,13 @@ async function recheckFinalEdits(task, { maybeLocked, resolvedCallIsLocal, resol
     const first = problemsOf(items);
     if (first.none) { stamp(first.syntax); return false; }
     const repeat = task.findRecheckBlocked === first.sig;
-    if (first.mode === 'advisory' || repeat) {
-      appendHistoryEvent(task, 'advisory', `${first.kind === 'syntax' ? 'edit-set syntax' : 'find-string'} recheck (${repeat ? 'same failure blocked before, not blocking again' : 'advisory mode'}): ${first.feedback}`.slice(0, 600));
+    if (first.mode === 'advisory') {
+      appendHistoryEvent(task, 'advisory', `${first.kind === 'syntax' ? 'edit-set syntax' : 'find-string'} recheck (advisory mode): ${first.feedback}`.slice(0, 600));
       delete task.findRecheckBlocked;
       return false;
     }
-    if (typeof resolvedLocalCall === 'function') {
+    if (repeat) appendHistoryEvent(task, 'advisory', `${first.kind === 'syntax' ? 'edit-set syntax' : 'find-string'} recheck (same failure blocked before, blocking again -- no fix call): ${first.feedback}`.slice(0, 600));
+    if (!repeat && typeof resolvedLocalCall === 'function') {
       const prompt = [
         first.kind === 'syntax'
           ? 'The edit set below leaves a file that DOES NOT PARSE after it is applied, so it would break the module.'

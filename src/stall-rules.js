@@ -2,11 +2,11 @@
 
 // stall-rules.js -- the plain rules that settle a stalled task with no model call.
 // Pure: no fs, no timers, no processes, no network. Returns { action, reason, rule } or null.
-// Returning null means the model steps take the case; the stall path does not call this yet (a later item wires it in).
+// Returning null means the model steps take the case. readStalledQuestion in src/question-handler.js calls this first.
 
 const { ACTIONS } = require('./manager-action');
 
-// Facts the rules read. stallFacts() does not supply these yet; FF-1 is expected to.
+// Facts the rules read. These come from ruleFacts in src/stall-rule-facts.js.
 const REQUIRED_FACTS = [
   'stage',
   'claimed',

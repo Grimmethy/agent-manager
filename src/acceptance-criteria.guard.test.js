@@ -52,7 +52,7 @@ test('a plan with no steps (named-change skip: criteria, or principles and crite
   for (const head of [[], ['## Principles', 'P-4: every failure has a response', '']]) {
     const task = { planResponse: [...head, 'CRITERIA:', '- `zzApplyNavOrder` is called in src/a.js'].join(NL) };
     const r = resolveAcceptanceCriteria(task, { isInRepo: () => false });
-    assert.deepEqual(r, { criteria: ['`zzApplyNavOrder` is called in src/a.js'], source: 'plan-derived' });
+    assert.deepEqual(r, { criteria: ['`zzApplyNavOrder` is called in src/a.js'], source: 'plan-derived', afterMergeChecks: [] });
   }
 });
 
@@ -103,6 +103,12 @@ test('a section right after the criteria, with no blank line, and a plan with CR
   }
 });
 
+test('a name found as a whole word later in the request is known, and bare numeric literals are never names', () => {
+  const r = tagInventedIdentifiers(['`realFn` returns 1', 'returns `3.5` or `-3` or `-0.25`'], { requestText: 'realFnX then realFn', isInRepo: () => false });
+  assert.equal(r.invented.length, 0, JSON.stringify(r.invented));
+  assert.equal(r.criteria[0], '`realFn` returns 1');
+});
+
 // Runs the real draft step on a repo with a package.json and no node_modules, where criteria that need a JS toolchain are dropped.
 function draftStep(planLines, { git = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'invented-draft-'));
@@ -140,7 +146,7 @@ test('the draft step says in the history when the lookup could not run', () => {
 test('no repoRoot and no lookup: criteria are exactly as without the guard', () => {
   const task = { promptContext: { rawText: 'fix realFn' }, planResponse: PLAN };
   const r = resolveAcceptanceCriteria(task);
-  assert.deepEqual(r, { criteria: ['`realFn` returns 1', '`madeUpThing` exists'], source: 'plan-derived' });
+  assert.deepEqual(r, { criteria: ['`realFn` returns 1', '`madeUpThing` exists'], source: 'plan-derived', afterMergeChecks: [] });
 });
 
 test('a throwing lookup leaves criteria unchanged and reports the skip', () => {
@@ -154,7 +160,7 @@ test('a throwing lookup leaves criteria unchanged and reports the skip', () => {
 test('promptContext criteria are never tagged or dropped, even with an unknown name', () => {
   const task = { promptContext: { rawText: 'fix realFn', acceptanceCriteria: ['`madeUpThing` exists'] } };
   const r = resolveAcceptanceCriteria(task, { isInRepo: () => false });
-  assert.deepEqual(r, { criteria: ['`madeUpThing` exists'], source: 'promptContext' });
+  assert.deepEqual(r, { criteria: ['`madeUpThing` exists'], source: 'promptContext', afterMergeChecks: [] });
 });
 
 test('a name the plan steps introduce stays unmarked, a name only in the criteria is tagged', () => {

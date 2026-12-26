@@ -47,3 +47,24 @@ def lane_idle_rows():
     if error is not None:
         return jsonify({"error": error}), 502
     return jsonify(rows), 200
+
+
+_CASES_CLI = os.path.join(_REPO_ROOT, "src", "developer-case-log.js")
+
+
+def _pipeline_dirs():
+    from app import read_project_registry  # lazy: app imports this module
+    dirs = [e.get("pipelineDir") or e.get("repoRoot") for e in read_project_registry()]
+    return [d for d in dict.fromkeys(dirs) if d]
+
+
+@lane_idle_bp.route("/api/developer-cases")
+def developer_cases_line():
+    """How often each developer level solved a failed task, one line over every registered project (src/developer-case-log.js writes the line)."""
+    try:
+        proc = subprocess.run(["node", _CASES_CLI, "--line", *_pipeline_dirs()], capture_output=True, text=True, timeout=_TIMEOUT_S, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return jsonify({"error": str(exc)}), 502
+    if proc.returncode != 0:
+        return jsonify({"error": (proc.stderr or proc.stdout).strip() or f"developer case CLI exited {proc.returncode}"}), 502
+    return jsonify({"line": proc.stdout.strip()}), 200

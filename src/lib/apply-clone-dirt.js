@@ -33,7 +33,7 @@ function classifyDirtyPaths(porcelain, repoKey) {
   for (const line of String(porcelain || '').split('\n').filter(Boolean)) {
     const file = line.slice(3).replace(/^"|"$/g, '');
     const isKnown = KNOWN_RECOVERABLE_PREFIXES.some(
-      (prefix) => file === prefix || file.startsWith(prefix)
+      (prefix) => file === prefix || file.startsWith(prefix + '/')
     );
     if (isKnown) {
       recoverable.push(file);

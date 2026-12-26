@@ -641,3 +641,19 @@ test('task_stalled: an unreadable critical list leaves the claim unchanged and a
   assert.strictEqual(got.taskId, 'st-x-plain');
   assert.deepStrictEqual(sent, []);
 });
+
+test('urgentOnly: a pinned or critical entry is taken past an ordinary one; with none waiting nothing is claimed', () => {
+  const plain = entry(['ornith'], { taskId: 'plain' });
+  const pinned = entry(['ornith'], { taskId: 'pinned' });
+  const slot = entry(['ornith'], { taskId: 'slot', reason: 'score 1; critical slot' });
+  const o = { ...opts(), urgentOnly: true, criticalList: [], pins: [{ id: 'pinned' }], append: () => {} };
+  for (const w of ['w1', 'w2']) writeHeartbeat(w, fresh);   // live claimants: their entries are not taken over
+  writeQueue([plain, pinned, slot]);
+  assert.strictEqual(dispatchClaimNext('w1', 'ornith', o).taskId, 'pinned');
+  assert.strictEqual(dispatchClaimNext('w2', 'ornith', o).taskId, 'slot');
+  assert.strictEqual(dispatchClaimNext('w3', 'ornith', o), null);
+  assert.strictEqual(readQueue().find((e) => e.taskId === 'plain').claimedBy, undefined);
+  writeQueue([plain, pinned]);
+  assert.strictEqual(dispatchClaimNext('w4', 'ornith', { ...o, skipTaskIds: ['pinned'] }), null);
+  assert.strictEqual(dispatchClaimNext('w5', 'ornith', { ...o, urgentOnly: false }).taskId, 'plain');
+});

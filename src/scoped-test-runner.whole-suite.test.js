@@ -114,3 +114,38 @@ test('a named test file in the task text is not a whole-suite request', () => {
   const task = { promptContext: { acceptanceCriteria: ['npm test -- src/parser.test.js exits 0'] } };
   assert.equal(scoped.taskAsksWholeSuite(task), false);
 });
+
+// Wrapped, redirected and parenthesized whole-suite forms must still be flagged.
+const WRAPPED_WHOLE = [
+  'timeout 600 npm test',
+  'nice -n 5 npm test',
+  'FOO=1 npm test',
+  '(npm test)',
+  'bash -c "npm test"',
+  'nohup npm test',
+  'env -i FOO=1 npm test',
+  'npm test 2>&1',
+  'npm test &> out',
+  'npm test >& out',
+  'python3 -m unittest discover -s tests',
+];
+for (const cmd of WRAPPED_WHOLE) {
+  test(`isWholeSuiteCommand flags wrapped or redirected "${cmd}"`, () => {
+    assert.equal(scoped.isWholeSuiteCommand(cmd), true);
+  });
+}
+
+// Quote-blind text, named test files (quoted or wrapped) and discover with a single named -p file are not whole-suite.
+const NOT_WHOLE = [
+  'echo "npm test && x"',
+  'python3 -m unittest discover -s tests -p "test_x.py"',
+  'node --test "src/x.test.js"',
+  'python3 -m unittest "tests/test_x.py"',
+  'bash -c "npm test -- src/x.test.js"',
+  'timeout 600 node --test src/x.test.js',
+];
+for (const cmd of NOT_WHOLE) {
+  test(`isWholeSuiteCommand does not flag "${cmd}"`, () => {
+    assert.equal(scoped.isWholeSuiteCommand(cmd), false);
+  });
+}

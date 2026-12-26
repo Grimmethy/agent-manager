@@ -1398,6 +1398,9 @@ test('not-run widening: not run, not checked and unverified list lines are found
   assert.equal(couldNotCheckLines('Acceptance:\n1. x -- y -- not run\n2. x -- not checked yet\n3. unverified: parser\n').length, 3);
   assert.equal(couldNotCheckLines('Acceptance:\n1. not run: needs network\n').length, 0);
   assert.equal(couldNotCheckLines('Some text: not run here, no list marker\n').length, 0);
+assert.equal(couldNotCheckLines('Acceptance:\n1. the server list shows held rows -- node --test x.test.js -- could not check -- no time\n').length, 1);
+assert.equal(couldNotCheckLines('Acceptance:\n1. run the check -- node --test x.test.js -- could not check -- no network\n').length, 0);
+assert.equal(couldNotCheckLines('Acceptance:\n1. live dashboard row shows -- not run -- no time\n2. server list -- unverified\n').length, 2);
 });
 
 test('fails-before route: the follow-up note and the implement prompt name git show HEAD and never a git write', () => {
@@ -1619,4 +1622,39 @@ test('ask-back: a needs-human-decision tagged missing-prerequisite makes one mod
   const { calls, res } = await askBackRun([askAns(mp), askAns(ASK_IMPLEMENTED)]);
   assert.equal(calls.length, 1, 'exactly one model call');
   assert.ok(JSON.stringify(res).includes('from an earlier piece'), 'parked with the first question');
+});
+
+// --- mutant-check gap: pin the exact return value and the edit/run classification ---
+test('could-not-check: the returned line is trimmed and keeps its list marker', () => {
+  const { couldNotCheckLines } = freshModule();
+  const out = couldNotCheckLines('Acceptance:\n  1. the check -- node --test x.test.js -- could not check -- no time\n');
+  assert.equal(out.length, 1);
+  assert.equal(out[0], '1. the check -- node --test x.test.js -- could not check -- no time');
+});
+
+test('could-not-check: empty or missing text yields no lines', () => {
+  const { couldNotCheckLines } = freshModule();
+  assert.deepEqual(couldNotCheckLines(''), []);
+  assert.deepEqual(couldNotCheckLines(undefined), []);
+});
+
+test('editedAfterLastRun: write_file counts as an edit, and a write after the last run is seen', () => {
+  const { editedAfterLastRun } = freshModule();
+  assert.equal(editedAfterLastRun([{ tool: 'write_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'run_bash' }, { tool: 'write_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'write_file' }, { tool: 'run_bash' }]), false);
+});
+
+test('editedAfterLastRun: a read-only tool is neither an edit nor a run', () => {
+  const { editedAfterLastRun } = freshModule();
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'read_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'run_bash' }]), false);
+  assert.equal(editedAfterLastRun([]), false);
+  assert.equal(editedAfterLastRun(undefined), false);
+});
+
+test('editedAfterLastRun: null entries in the log are skipped', () => {
+  const { editedAfterLastRun } = freshModule();
+  assert.equal(editedAfterLastRun([null, { tool: 'edit_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, null, { tool: 'run_bash' }]), false);
 });

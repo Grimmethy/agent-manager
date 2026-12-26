@@ -37,16 +37,24 @@ function cutsIntoChain(task) {
 const KEPT = ['id', 'domain', 'source', 'title', 'promptContext', 'history', 'premiumPriority', 'featureSlug', 'humanQueued', 'createdAt', 'autoDecomposeCount'];
 
 // Turns the request's record into the last step. `piece` is the record queueSubTasks wrote for that step.
-function becomeLastStep(task, piece) {
-  const request = String((task.promptContext && task.promptContext.rawText) || task.title || '').trim();
+function becomeLastStep(task, piece, siblingIds = []) {
+  // The whole-feature criteria the request carried are kept aside for the record; the step gets only its own.
+  const oldCriteria = task.acceptanceCriteria;
+  const oldPromptCriteria = task.promptContext && task.promptContext.acceptanceCriteria;
   for (const key of Object.keys(task)) if (!KEPT.includes(key)) delete task[key];
+  const replaced = oldCriteria || oldPromptCriteria;
+  if (replaced) task.acceptanceCriteriaReplaced = replaced;
+  const ownCriteria = piece.promptContext.acceptanceCriteria;
+  const siblings = siblingIds.length ? siblingIds.join(', ') : 'none named';
+  const gap = ownCriteria ? '' : '\n\nPlan gap: the plan gives this step no acceptance lines of its own; judge it against its Files line and its own text.';
   task.promptContext = {
     ...task.promptContext,
-    rawText: `${piece.promptContext.rawText}\n\nThe whole request this chain delivers, for context only (the earlier steps are already merged; do what is left of it):\n${request}`,
+    // Before a closing `Files:` line, which stays the last line of the step's text.
+    rawText: piece.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${files || ''}`),
+    acceptanceCriteria: ownCriteria || [],
   };
-  if (piece.promptContext.acceptanceCriteria) task.promptContext.acceptanceCriteria = piece.promptContext.acceptanceCriteria; // the parent lines this step must meet
   if (piece.dependsOn) task.dependsOn = piece.dependsOn;
-  if (piece.acceptanceCriteria) task.acceptanceCriteria = piece.acceptanceCriteria;
+  task.acceptanceCriteria = piece.acceptanceCriteria || [];
   if (piece.prerequisiteHubs) task.prerequisiteHubs = piece.prerequisiteHubs;
   if (piece.autoDecomposeCount) task.autoDecomposeCount = piece.autoDecomposeCount; // one level deeper, so re-splits stay bounded
   task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
