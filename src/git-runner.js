@@ -940,4 +940,9 @@ function createFakeGitRunner(opts = {}) {
   };
 }
 
-module.exports = { createRealGitRunner, createFakeGitRunner, detectDefaultBranch, annotateGitTimeout, DIRTY_CLONE_ERROR_PREFIX, DivergedMainError, NO_ORIGIN };
+// Read-only: the full SHA a local branch points at (`git rev-parse refs/heads/<b>`), trimmed. Changes no ref and no history.
+function branchTip(b, repoRoot = process.cwd()) {
+  return String(execFileSync('git', ['rev-parse', `refs/heads/${b}`], { cwd: repoRoot, stdio: 'pipe', encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs() })).trim();
+}
+
+module.exports = { createRealGitRunner, createFakeGitRunner, detectDefaultBranch, annotateGitTimeout, DIRTY_CLONE_ERROR_PREFIX, DivergedMainError, NO_ORIGIN, branchTip };
