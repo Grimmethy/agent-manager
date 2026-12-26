@@ -16,7 +16,7 @@ function publishCodeFake(opts) {
   return { reason: 'published', sha: 'a'.repeat(40), bundle: 'fake.bundle', branch: 'master' };
 }
 require.cache[PUBLISH_PATH] = { id: PUBLISH_PATH, filename: PUBLISH_PATH, loaded: true, exports: { publishCode: publishCodeFake, readPublished: () => null } };
-const { syncLiveCheckout, onBranchMerged, mode, sendNotice } = require('./live-checkout-sync');
+const { syncLiveCheckout, onBranchMerged, mode, sendNotice, publishFromSweep } = require('./live-checkout-sync');
 const queueEvents = require('./queue-events');
 
 const CLI = path.join(__dirname, 'live-checkout-sync.js');
@@ -336,6 +336,79 @@ test('mode off skips everything', async (t) => {
   assert.equal(notify.calls.length, 0);
 });
 
+const PUB_SHA = 'b'.repeat(40);
+
+// Injected git, publishCode and notify only: no real git or network.
+function publishRig(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'live-sync-pub-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'checkout');
+  fs.mkdirSync(repo);
+  const pipelineDir = path.join(root, 'pipeline');
+  fs.mkdirSync(pipelineDir);
+  const env = { AGENT_MANAGER_LIVE_CHECKOUT_SYNC: 'on', AGENT_MANAGER_CODE_PUBLISH_HOLD: path.join(root, 'no-hold'), AGENT_MANAGER_CODE_PUBLISH_DIR: path.join(root, 'out') };
+  const rig = { repo, pipelineDir, env, fetchFail: false, pubFail: null, pubCalls: 0, notify: makeFakeNotify() };
+  rig.git = (dir, args) => {
+    if (args[0] === 'fetch') return rig.fetchFail ? { code: 1, out: '', err: 'ETIMEDOUT' } : { code: 0, out: '' };
+    if (args[0] === 'rev-parse') return { code: 0, out: PUB_SHA + '\n' };
+    return { code: 0, out: '' };
+  };
+  rig.publishCode = () => {
+    rig.pubCalls += 1;
+    if (rig.pubFail) throw new Error(rig.pubFail);
+    return { reason: 'published', sha: PUB_SHA };
+  };
+  rig.run = () => publishFromSweep(rig.repo, rig.pipelineDir, { env: rig.env, codeRoot: rig.repo, git: rig.git, notify: rig.notify, publishCode: rig.publishCode });
+  return rig;
+}
+
+test('publish retry: a timed-out fetch is tried again on the next pass with no ref change', async (t) => {
+  const rig = publishRig(t);
+  rig.fetchFail = true;
+  await rig.run();
+  assert.equal(rig.pubCalls, 0);
+  assert.equal(readAudit(rig.pipelineDir).filter((l) => l.action === 'publish-error').length, 1);
+  rig.fetchFail = false;
+  await rig.run();
+  assert.equal(rig.pubCalls, 1);
+  assert.equal(readAudit(rig.pipelineDir).filter((l) => l.action === 'published').length, 1);
+});
+
+test('publish retry: two consecutive failures send one notice that names the stuck sha', async (t) => {
+  const rig = publishRig(t);
+  rig.pubFail = 'boom';
+  await rig.run();
+  assert.equal(rig.notify.calls.length, 0);
+  await rig.run();
+  assert.equal(rig.notify.calls.length, 1);
+  assert.ok(rig.notify.calls[0].text.includes(PUB_SHA));
+  await rig.run();
+  assert.equal(rig.notify.calls.length, 1);
+});
+
+test('publish retry: fail, fail, then success sends the recovered notice', async (t) => {
+  const rig = publishRig(t);
+  rig.pubFail = 'boom';
+  await rig.run();
+  await rig.run();
+  rig.pubFail = null;
+  await rig.run();
+  assert.equal(rig.notify.calls.length, 2);
+  assert.equal(rig.notify.calls[1].key, 'live-checkout:recovered');
+});
+
+test('publish retry: a HOLD sets no marker and writes no publish-error', async (t) => {
+  const rig = publishRig(t);
+  fs.writeFileSync(rig.env.AGENT_MANAGER_CODE_PUBLISH_HOLD, 'hold');
+  await rig.run();
+  assert.equal(rig.pubCalls, 0);
+  const state = readState(rig.pipelineDir);
+  assert.ok(!state || !state.publishPending);
+  const auditFile = path.join(rig.pipelineDir, 'live-checkout-sync.audit.jsonl');
+  const audit = fs.existsSync(auditFile) ? readAudit(rig.pipelineDir) : [];
+  assert.equal(audit.filter((l) => l.action === 'publish-error').length, 0);
+});
+
 test('source does not contain forbidden git commands', () => {
   const src = fs.readFileSync(path.join(__dirname, 'live-checkout-sync.js'), 'utf8');
   const forbidden = ['git reset', 'checkout -f', 'git stash', 'git clean', 'git push', '--force'];
@@ -543,9 +616,10 @@ test('throwing publisher is audited and notified once without crashing', async (
   const last = audit[audit.length - 1];
   assert.equal(last.action, 'publish-error');
   assert.equal(last.error, 'boom');
-  assert.equal(notify.calls.filter((c) => c.key === 'code-publish:failed').length, 1);
+  // First failure: audited, no notice yet (the spec notifies on the second consecutive failure).
+  assert.equal(notify.calls.filter((c) => c.key === 'code-publish:failed').length, 0);
 
-  // Still failing on the next drain: no second notice.
+  // Second consecutive failure: the one notice.
   enqueueBranchMerged(pipelineDir, 1);
   await onBranchMerged(r.checkout, { env, pipelineDir, notify });
   assert.equal(notify.calls.filter((c) => c.key === 'code-publish:failed').length, 1);

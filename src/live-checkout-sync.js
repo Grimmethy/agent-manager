@@ -420,20 +420,27 @@ async function publishAfterFetch(repoDir, pipelineDir, options) {
     // The pending marker clears only when the published sha is the origin/master sha seen at the start of this run.
     const caughtUp = Boolean(headSha) && res.sha === headSha;
     const clear = {};
+    if (done && (state.publishPending || state.codePublishFailed)) {
+      try {
+        await notifyFn({ level: 'summary', key: 'live-checkout:recovered', title: 'code publish recovered', text: `Code bundle publish is current again at ${sha8}.` });
+      } catch (_) {
+        // a notify failure must not stop the drain
+      }
+    }
     if (state.codePublishFailed) clear.codePublishFailed = false;
     if (caughtUp && state.publishPending) { clear.publishPending = null; clear.publishStuckSha = ''; }
     if (Object.keys(clear).length) writeStateFields(statePath, clear);
     return { action: 'publish', mode: 'on', sha8, published: done };
   }
 
-  markPublishPending(statePath, auditPath, headSha, failure);
-  if (!state.codePublishFailed) {
+  const attempt = markPublishPending(statePath, auditPath, headSha, failure);
+  if (attempt >= 2 && !state.codePublishFailed) {
     try {
       await notifyFn({
         level: 'summary',
         key: PUBLISH_FAILED_KEY,
         title: 'code publish failed',
-        text: `Code bundle publish failed: ${failure}`,
+        text: `Code bundle publish failed twice; the node is stuck on ${headSha || 'unknown'}: ${failure}`,
       });
     } catch (_) {
       // a notify failure must not stop the drain
