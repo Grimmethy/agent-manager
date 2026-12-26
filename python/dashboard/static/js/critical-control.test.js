@@ -59,3 +59,26 @@ test('the modal draws the button, wires it to the three routes, and shows a refu
   assert.ok(index.indexOf('/static/js/critical-control.js') > 0);
   assert.ok(index.indexOf('/static/js/critical-control.js') < index.indexOf('/static/js/task-detail-modal.js'));
 });
+
+test('a rejected initial GET re-enables Set and shows the reason as visible text, not only as a tooltip', async () => {
+  const vm = require('node:vm');
+  const modal = fs.readFileSync(path.join(__dirname, 'task-detail-modal.js'), 'utf8');
+  const start = modal.indexOf('async function wireTaskCriticalControl(');
+  const end = modal.indexOf('function stopTaskDetailAutoRefresh()');
+  assert.ok(start > 0 && end > start, 'wireTaskCriticalControl is found in the modal source');
+  const helpers = fs.readFileSync(path.join(__dirname, 'critical-control.js'), 'utf8');
+  const btn = { disabled: true, title: '', className: '', dataset: {}, textContent: '', onclick: null };
+  const note = { textContent: '' };
+  const errorBox = { textContent: '', style: { display: 'none' } };
+  const els = { 'task-critical': btn, 'task-critical-note': note, 'task-critical-error': errorBox };
+  const ctx = { document: { getElementById: (id) => els[id] || null }, fetch: async () => { throw new Error('network down'); } };
+  vm.createContext(ctx);
+  vm.runInContext(helpers + '\n' + modal.slice(start, end), ctx);
+  await vm.runInContext('wireTaskCriticalControl({ id: "adhoc-a-1796000000001", featureSlug: "feature-a" })', ctx);
+  assert.equal(btn.disabled, false, 'the button is enabled after the failed read');
+  assert.equal(typeof btn.onclick, 'function', 'the button click is wired');
+  assert.equal(btn.textContent, '⚐ Set Critical');
+  assert.equal(errorBox.textContent, 'Could not read the critical slot: network down');
+  assert.notEqual(errorBox.style.display, 'none', 'the error line is shown');
+  assert.equal(btn.title, 'The critical slot could not be read: network down');
+});
