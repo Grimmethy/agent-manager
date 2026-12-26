@@ -317,9 +317,11 @@ while :; do
   # 30; done` loop has no equivalent fast-repeat path, so processing the whole snapshot
   # per tick is what keeps a backlog from taking N*30s longer than it needs to).
   # Critical-first order (HUB1117): review-picker.js reorders the mtime list above (critical task and its hub pieces first, then premium, then the rest).
-  # Skipped in the filter-only modes, which already narrow the list. The slot is read by node inside review-picker.js, not in bash.
+  # Skipped in the filter-only modes, which already narrow the list. The slot path is resolved by critical-state.js (_statePath) and read by review-picker.js.
   if ! { "$TICK_NODE_DRAFT_ONLY" || "$TICK_PREMIUM_ONLY"; } && (( ${#items[@]} > 1 )); then
-    picker_out="$(node "${PACKAGE_SRC_DIR}/review-picker.js" "$review_dir" "${INSTANCES_DIR}/critical-state.json" "$(basename "$PIPELINE_DIR")" 2>>"$LOG_FILE")" || picker_out=""
+    # The slot path comes from critical-state.js _statePath (the same resolver the writer uses), so the picker never reads a different folder than the one that is written.
+    critical_state_file="$(node -e 'process.stdout.write(require(process.argv[1] + "/critical-state.js")._statePath(process.argv[2]))' "${PACKAGE_SRC_DIR}" "$PIPELINE_DIR" 2>>"$LOG_FILE")" || critical_state_file=""
+    picker_out="$(node "${PACKAGE_SRC_DIR}/review-picker.js" "$review_dir" "$critical_state_file" "$(basename "$PIPELINE_DIR")" 2>>"$LOG_FILE")" || picker_out=""
     if [[ -n "$picker_out" ]]; then
       items=()
       while IFS=$'\t' read -r p_proj p_name p_id p_reason p_passed; do
