@@ -81,6 +81,31 @@ class BatchEndpoint(unittest.TestCase):
         self.assertEqual(bv.get_verdict(self.q, "agent/t1", "sha-A")["verdict"], "merge")
         self.assertEqual(bv.get_verdict(self.q, "agent/t3", "sha-C")["verdict"], "discard")
 
+    def test_batch_reads_the_last_good_list_once_and_never_rebuilds_it(self):
+        r = self.post_batch([
+            {"branch": "agent/t1", "verdict": "merge", "reasons": [], "source": "manual"},
+            {"branch": "agent/t2", "verdict": "discard", "reasons": [], "source": "manual"},
+            {"branch": "agent/t3", "verdict": "needs-work", "reasons": ["x"], "source": "manual"},
+        ])
+        self.assertEqual([x["succeeded"] for x in r.get_json()["results"]], [True, True, True])
+        self.assertEqual(app.list_unmerged_branches.call_count, 1)
+        self.assertEqual(app.list_unmerged_branches.call_args.kwargs, {"stale_ok": True})
+
+    def test_batch_a_push_newer_than_the_list_is_parked_on_origins_head(self):
+        with mock.patch.object(app, "_run_git", return_value="sha-NEW\n"):
+            r = self.post_batch([{"branch": "agent/t1", "verdict": "merge", "reasons": [], "source": "manual", "sha": "sha-NEW"}])
+        got = r.get_json()["results"][0]
+        self.assertEqual((got["succeeded"], got.get("pending"), got["headSha"]), (True, True, "sha-NEW"))
+
+    def test_batch_older_claimed_sha_gets_409_with_origins_head_and_records_nothing(self):
+        with mock.patch.object(app, "_run_git", return_value="sha-NEW\n"):
+            r = self.post_batch([{"branch": "agent/t1", "verdict": "merge", "reasons": [], "source": "manual", "sha": "sha-OLD"}])
+        got = r.get_json()["results"][0]
+        self.assertFalse(got["succeeded"])
+        self.assertIn("head has moved", got["reason"])
+        self.assertEqual(got["headSha"], "sha-NEW")
+        self.assertNotIn("sha-A", bv.load_verdicts(self.q).get("agent/t1", {}))
+
     def test_batch_409_for_moved_head_sha_per_item(self):
         r = self.post_batch([
             {"branch": "agent/t1", "verdict": "merge", "reasons": [], "source": "manual", "sha": "sha-OLD"},

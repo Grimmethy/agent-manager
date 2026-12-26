@@ -152,6 +152,7 @@ def api_git_record_branch_verdicts_batch():
         return jsonify({"results": []}), 200
 
     results = []
+    listed = None  # the last good list, read at most once per request
     touched_active = False  # an ACTIVE-project verdict was recorded or stored as pending: its cached cards must be dropped once, after the loop
     for item in items:
         if not isinstance(item, dict):
@@ -189,10 +190,17 @@ def api_git_record_branch_verdicts_batch():
             continue
 
         # Check if the branch exists in the cached list
+        listed_head = None  # the listed head a claimed sha did not match
         if scope:
             real, match = branch_projects.find_or_refresh_other_project_branch(scope, branch)
         else:
-            match = next((b for b in list_unmerged_branches(force=False) if b["branch"] == branch), None)
+            # The last good list, read once per request (as in the single route above): a merge drops the list, and rebuilding it here made one save wait for minutes.
+            if listed is None:
+                listed = list_unmerged_branches(stale_ok=True)
+            match = next((b for b in listed if b["branch"] == branch), None)
+            if match and claimed_sha and claimed_sha != match.get("headSha"):
+                listed_head = match.get("headSha")
+                match = None  # the list may be older than a fresh push: the pending path below answers from origin's real head
 
         if not match:
             # Check if the branch exists on origin
@@ -220,6 +228,9 @@ def api_git_record_branch_verdicts_batch():
                 results.append({"branch": branch, "succeeded": True, "pending": True, "headSha": head_sha})
                 continue
             except (RuntimeError, OSError):
+                if listed_head:
+                    results.append({"branch": branch, "succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": listed_head})
+                    continue
                 results.append({"branch": branch, "succeeded": False, "reason": f"'{branch}' is not a currently-listed, pushed-but-unmerged agent/* branch"})
                 continue
 
