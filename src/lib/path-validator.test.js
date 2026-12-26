@@ -125,3 +125,33 @@ test('missingBacktickPaths: a ../ path escaping repoRoot is flagged even when a 
   put(root, 'src/lib/file-resolver.js', 'module.exports = {};\n');
   assert.deepEqual(missingBacktickPaths('Touch `../outside.js`.', root), ['../outside.js']);
 });
+
+test('missingBacktickPaths: a diff-created file is a create target and is not flagged', () => {
+  const root = fixtureRepo();
+  const draft = 'Add `src/lib/new-thing.js`.\ndiff --git a/src/lib/new-thing.js b/src/lib/new-thing.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/lib/new-thing.js\n';
+  assert.deepEqual(missingBacktickPaths(draft, root), []);
+});
+
+test('missingBacktickPaths: a diff-modified missing file is still flagged', () => {
+  const root = fixtureRepo();
+  const draft = 'Edit `src/lib/ghost-module.js`.\ndiff --git a/src/lib/ghost-module.js b/src/lib/ghost-module.js\nindex 1111111..2222222 100644\n--- a/src/lib/ghost-module.js\n+++ b/src/lib/ghost-module.js\n';
+  assert.deepEqual(missingBacktickPaths(draft, root), ['src/lib/ghost-module.js']);
+});
+
+test('missingBacktickPaths: a secondBrainPath destination is a create target and is not flagged', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('{"secondBrainPath":"notes/inbox.md","body":"see `notes/inbox.md`"}', root), []);
+});
+
+test('missingBacktickPaths: each missing path is reported once, in first-seen order, and real paths are skipped', () => {
+  const root = fixtureRepo();
+  const draft = 'Touch `a/x.js`, `src/lib/file-resolver.js`, `b/y.ts`, and `a/x.js` again.';
+  assert.deepEqual(missingBacktickPaths(draft, root), ['a/x.js', 'b/y.ts']);
+});
+
+test('missingBacktickPaths: a non-string or empty draft returns an empty list', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('', root), []);
+  assert.deepEqual(missingBacktickPaths(null, root), []);
+  assert.deepEqual(missingBacktickPaths(42, root), []);
+});
