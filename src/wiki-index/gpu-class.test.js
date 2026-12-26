@@ -71,10 +71,24 @@ test('the local client hands the class of a call to the model request', async (t
     sent.push(opts);
     return { response: 'Does A.' };
   };
-  await localCall({ prompt: 'p', model: 'stand-in', gpuClass: 'review', allowSideFindings: false, post }, 0);
+  await localCall({ prompt: 'p', model: 'stand-in', gpuClass: 'review', allowSideFindings: false, post, timeoutMs: 5000 }, 0);
   assert.strictEqual(sent.length, 1);
   assert.strictEqual(sent[0].cls, 'review');
-  assert.ok(sent[0].deadlineMs > 0, 'the throughput-derived bound is sent as the whole-call deadline');
+  assert.strictEqual(sent[0].deadlineMs, 5000, 'the passed timeoutMs is sent as the whole-call deadline');
+});
+
+test('no whole-call deadline is sent for a timeoutMs that is not a positive finite number', async () => {
+  for (const timeoutMs of [0, -1, NaN, Infinity]) {
+    const sent = [];
+    const post = async (url, body, ms, headers, opts) => {
+      sent.push(opts);
+      return { response: 'ok' };
+    };
+    await postGenerate({ url: 'http://127.0.0.1:1', body: { model: 'stand-in' }, timeoutMs, headers: {}, post, gpuClass: 'review' });
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].cls, 'review');
+    assert.ok(!('deadlineMs' in sent[0]), `timeoutMs ${timeoutMs} must not send a deadline`);
+  }
 });
 
 test('a local description call asks as review and takes its turn', async (t) => {
