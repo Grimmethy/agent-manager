@@ -18,10 +18,58 @@ modelProvider.providerFor = () => ({
 });
 
 const questions = require('./question.js');
-const { handleQuestion, parseReply, rolePageOf, referencePages } = require('./question-handler.js');
+const { handleQuestion, parseReply, rolePageOf, referencePages, settleMovedOn, settleStalledByRule } = require('./question-handler.js');
 const { isValidConsumer } = require('./usage-headers.js');
 const { getScriptHandler } = require('./script-handler-registry.js');
 const { resolveSourceName, getRegisteredSource } = require('./task-source-registry.js');
+
+// settleMovedOn and settleStalledByRule, with doubles only: find stands in for the queue owner; no live queue, no model.
+function stalledQuestion(pipelineDir, holder = 'dev-manager') {
+  const task = claimed({ fromRole: 'developer' });
+  task.question.holder = holder;
+  task.question.stalledTask = { id: 'T-SETTLE', critical: true, project: pipelineDir, folder: 'implement', lastHistoryAt: null, stage: 'implement', reason: 'blocked' };
+  return task;
+}
+
+test('settleMovedOn closes a question whose stalled task moved on', async () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-settle-'));
+  const task = stalledQuestion(pipelineDir);
+  const find = async () => ({ state: 'done', data: { history: [{ stage: 'merged', at: '2026-01-01T00:00:00.000Z' }] } });
+  const out = {};
+  const result = await settleMovedOn(task.question, task, { find, projects: [{ pipelineDir, repoRoot: pipelineDir }] }, out);
+  assert.strictEqual(result, 'closed');
+  assert.strictEqual(task.question.state, 'closed');
+  assert.strictEqual(out.folder, 'done');
+});
+
+test('settleMovedOn returns pending and closes nothing when the stalled task has not moved on', async () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-settle-'));
+  const task = stalledQuestion(pipelineDir);
+  const find = async () => ({ state: 'implement', data: { history: [] } });
+  const result = await settleMovedOn(task.question, task, { find, projects: [{ pipelineDir, repoRoot: pipelineDir }] });
+  assert.strictEqual(result, 'pending');
+  assert.strictEqual(task.question.state, 'waiting');
+});
+
+test('settleMovedOn leaves an owner-held question untouched even when the task moved on', async () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-settle-'));
+  const task = stalledQuestion(pipelineDir, 'owner');
+  const find = async () => ({ state: 'done', data: { history: [{ stage: 'merged', at: '2026-01-01T00:00:00.000Z' }] } });
+  const result = await settleMovedOn(task.question, task, { find, projects: [{ pipelineDir, repoRoot: pipelineDir }] });
+  assert.strictEqual(result, 'pending');
+  assert.strictEqual(task.question.state, 'waiting');
+  assert.strictEqual(task.question.closed, undefined);
+});
+
+test('settleStalledByRule returns pending when the rule path gives no outcome', async () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-settle-'));
+  const task = stalledQuestion(pipelineDir);
+  const stalled = { id: 'T-SETTLE', stage: 'implement', reason: 'blocked', project: pipelineDir };
+  const ctx = { find: async () => { throw new Error('record store offline'); } };
+  const result = await settleStalledByRule(task, stalled, ctx, { pipelineDir, repoRoot: pipelineDir });
+  assert.strictEqual(result, 'pending');
+  assert.strictEqual(task.question.state, 'waiting');
+});
 
 const CEO_PAGE = '# CEO\n## Purpose\nCEOPURPOSE\n## Weights\nSECRETWEIGHT\n## How the owner decides\nfew questions\n';
 

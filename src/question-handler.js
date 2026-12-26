@@ -502,6 +502,23 @@ async function stalledTaskMovedOnNow(stalledTask, ctx) {
   return questions.stalledTaskMovedOn(stalledTask, loc);
 }
 
+// The moved-on settle for a question: closes it when its stalled task moved on (through questions.closeMovedOn), else leaves it. Returns 'closed' or 'pending'. out.folder gets the folder the task moved to.
+async function settleMovedOn(question, task, ctx = {}, out = {}) {
+  if (question.holder === OWNER || !question.stalledTask) return 'pending';
+  const movedOn = await stalledTaskMovedOnNow(question.stalledTask, ctx);
+  if (!movedOn || !movedOn.moved) return 'pending';
+  questions.closeMovedOn(task, { folder: movedOn.folder });
+  console.error(`question worker: ${task.id} closed at the claim: ${question.stalledTask.id} moved on to ${movedOn.folder}`);
+  out.folder = movedOn.folder;
+  return 'closed';
+}
+
+// The rule settle for a stalled dev-manager question: 'closed' when the plain rules gave an outcome, 'pending' when no rule settled it.
+async function settleStalledByRule(task, stalled, ctx, project) {
+  const ruled = await settleByRule(task, stalled, ctx, project);
+  return ruled === null ? 'pending' : 'closed';
+}
+
 async function handleQuestion(task, ctx = {}) {
   if (!questions.isQuestion(task)) throw new Error('question worker: not a question record');
   const q = task.question;
@@ -510,11 +527,9 @@ async function handleQuestion(task, ctx = {}) {
     return { outcome: 'nothing-to-do', summary: `${q.state}, held by ${q.holder}`, detail: { state: q.state, holder: q.holder } };
   }
   // A stalled-task question whose task moved on since it was asked is closed here, at the claim, before any model call (no timer, no sweep).
-  const movedOn = q.stalledTask ? await stalledTaskMovedOnNow(q.stalledTask, ctx) : null;
-  if (movedOn && movedOn.moved) {
-    questions.closeMovedOn(task, { folder: movedOn.folder });
-    console.error(`question worker: ${task.id} closed at the claim: ${q.stalledTask.id} moved on to ${movedOn.folder}`);
-    return { outcome: 'closed', summary: `closed, the task moved on: ${movedOn.folder}: ${task.title}`.slice(0, 300), detail: { state: q.state, holder: q.holder, folder: movedOn.folder } };
+  const movedOut = {};
+  if (await settleMovedOn(q, task, ctx, movedOut) === 'closed') {
+    return { outcome: 'closed', summary: `closed, the task moved on: ${movedOut.folder}: ${task.title}`.slice(0, 300), detail: { state: q.state, holder: q.holder, folder: movedOut.folder } };
   }
   const env = ctx.env || process.env;
   const page = readRolePage(q.holder, env);
@@ -549,4 +564,4 @@ async function handleQuestion(task, ctx = {}) {
 registerTaskSource(questions.SOURCE, { priority: 10, next: () => null, reportClass: 'benefit' });
 registerScriptHandler(questions.SOURCE, handleQuestion);
 
-module.exports = { handleQuestion, buildPrompt, fitChat, parseReply, rolePageOf, referencePages };
+module.exports = { handleQuestion, buildPrompt, fitChat, parseReply, rolePageOf, referencePages, settleMovedOn, settleStalledByRule };
