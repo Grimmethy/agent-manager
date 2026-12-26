@@ -502,7 +502,7 @@ function start(opts = {}) {
       title: `${top ? 'Stalled top-feature task' : 'Stalled critical task'}: ${record.title || taskId}`,
       body,
       stalledTask,
-    }, { pipelineDir: homeDir });
+    }, { pipelineDir: homeDir, stalledTask: { id: taskId, project: pipelineDir } });
     return true;
   }
 
@@ -542,7 +542,7 @@ function start(opts = {}) {
         fromRole: 'overseer',
         title: `Verdict on critical task: ${found.rec.title || taskId}`,
         body: [`Task: ${taskId}`, `Project folder: ${pipelineDir}`, 'Stage: merge', `Verdict: ${verdict} (${source || 'unknown source'})`, `Branch: ${ev.branch || ''}`, `Reason: ${reason}`, marker].join('\n'),
-      }, { pipelineDir: homeDir });
+      }, { pipelineDir: homeDir, stalledTask: { id: taskId, project: pipelineDir } });
       return true;
     } catch (e) {
       log(`stalled-task-question: verdict question for ${taskId} in ${pipelineDir} not filed: ${e.message}`);
