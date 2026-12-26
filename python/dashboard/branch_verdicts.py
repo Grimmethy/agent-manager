@@ -133,6 +133,11 @@ def _emit_verdict_event(queue_dir, branch, sha, verdict, source):
         logger.warning("queue-events: verdict_recorded not journaled for %s: %s", branch, exc)
 
 
+def _is_protected(rec):
+    # A person's verdict (chat/manual source) or an owner decision is never pruned by age, so it cannot silently vanish when newer heads are recorded.
+    return rec.get('owner_decision') is True or rec.get('source') in HUMAN_SOURCES
+
+
 def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
     # Persist a verdict for (branch, sha). Returns (record, written).
     # A standing verdict that refuses this one (a deterministic or worker verdict against a person's) comes back with written False: nothing is written and nothing is announced.
@@ -161,9 +166,10 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         owner_decision = verdict in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
         record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
         per_branch[sha] = record
-        if len(per_branch) > _KEEP_SHAS:
-            for old in sorted(per_branch, key=lambda s: per_branch[s].get('verifiedAt', ''))[:-_KEEP_SHAS]:
-                del per_branch[old]
+        # Only unprotected (non-human) records count toward _KEEP_SHAS and are pruned oldest-first. Human holds are kept regardless of count, so the store can grow past _KEEP_SHAS for human-owned heads (deliberate trade-off).
+        unprotected = sorted((s for s in per_branch if not _is_protected(per_branch[s])), key=lambda s: per_branch[s].get('verifiedAt', ''))
+        for old in unprotected[:max(0, len(unprotected) - _KEEP_SHAS)]:
+            del per_branch[old]
         out['record'], out['written'] = record, True
         return True
 
