@@ -264,6 +264,31 @@ test('asideOrder respects order array', () => {
   assert.deepEqual(result, ['A', 'C']);
 });
 
+test('mostRecentlyActivated returns the open tab with the highest lastActivatedAt when timestamps are out of order', () => {
+  const registry = { tabs: [
+    { id: 'A', name: 'A', open: true, width: 380, lastActivatedAt: 100 },
+    { id: 'B', name: 'B', open: true, width: 380, lastActivatedAt: 300 },
+    { id: 'C', name: 'C', open: true, width: 380, lastActivatedAt: 200 },
+  ], order: ['A', 'B', 'C'] };
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'B');
+});
+
+test('mostRecentlyActivated breaks ties by keeping the first open tab', () => {
+  const registry = { tabs: [
+    { id: 'A', name: 'A', open: true, width: 380, lastActivatedAt: 500 },
+    { id: 'B', name: 'B', open: true, width: 380, lastActivatedAt: 500 },
+  ], order: ['A', 'B'] };
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'A');
+});
+
+test('mostRecentlyActivated ignores closed tabs even when they were activated last', () => {
+  const registry = { tabs: [
+    { id: 'A', name: 'A', open: false, width: 380, lastActivatedAt: 900 },
+    { id: 'B', name: 'B', open: true, width: 380, lastActivatedAt: 100 },
+  ], order: ['A', 'B'] };
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'B');
+});
+
 test('pillColumns calculates correct columns', () => {
   const registry = emptyRegistry();
   // With asideWidth=400: Math.max(1, Math.floor((400 + 8) / (120 + 8))) = Math.max(1, Math.floor(408/128)) = Math.max(1, 3) = 3
