@@ -199,7 +199,7 @@ function actionRoutes({ text, project, pipelineDir, request = defaultRequest, fi
     rewrite: async (task, { reason, rawText, acceptanceCriteria } = {}) => {
       const folder = folderOf(task.id);
       if (folder === null) return { ok: false, reason: `no record for ${task.id}` };
-      return call(request, 'POST', `/api/task/${folder}/${enc(task.id)}/amend`, { project, reason, rawText, acceptanceCriteria, acceptanceReason: reason });
+      return call(request, 'POST', `/api/task/${folder}/${enc(task.id)}/amend`, { project, reason, rawText, acceptanceCriteria, acceptanceReason: reason, causeFixed: reason });
     },
     // Adds one entry to the record's history and keeps the old ones. false when the record is gone or cannot be written. Never throws.
     appendHistory(taskId, event, fields = {}) {

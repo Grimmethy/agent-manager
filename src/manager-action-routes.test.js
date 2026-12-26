@@ -176,8 +176,20 @@ test('rewrite posts once to the amend route with rawText and acceptanceCriteria,
     rawText: 'new text',
     acceptanceCriteria: ['a', 'b'],
     acceptanceReason: 'contradiction',
+    causeFixed: 'contradiction',
   });
   assert.ok(!('dropped' in request.calls[0].body));
+});
+
+test('a rewrite of a needs-clarification task sends causeFixed equal to the reason', async () => {
+  const request = fakeRequest();
+  const routes = routesWith(request, 'hello', fakeQueue({ 'T-1': { id: 'T-1', history: [] } }, 'needs-clarification'));
+  assert.deepStrictEqual(
+    await routes.rewrite({ id: 'T-1' }, { reason: 'why', rawText: 'new', acceptanceCriteria: [] }),
+    { ok: true },
+  );
+  assert.strictEqual(request.calls[0].path, '/api/task/needs-clarification/T-1/amend');
+  assert.strictEqual(request.calls[0].body.causeFixed, 'why');
 });
 
 test('a non-2xx amend response is a refusal carrying the server message', async () => {
