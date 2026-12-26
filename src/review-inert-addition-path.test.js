@@ -5,7 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
-const { inertAdditionsCheck } = require('./review-advisory-checks.js');
+const { inertAdditionsCheck, inertExemptionPhrase } = require('./review-advisory-checks.js');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const MODULE = 'server/core/license_overrides.py';
@@ -17,23 +17,23 @@ function newFile(file, lines) {
 
 const rawDiff = newFile(MODULE, ['def apply_override(x):', '    return x']) + newFile(TEST_FILE, ['def test_apply():', '    assert True']);
 
-function makeTask() {
-  return {
+function makeTask(overrides = {}) {
+  return Object.assign({
     id: 'adhoc-license-overrides-path-test',
     source: 'adhoc',
     adhocResolution: 'implemented',
     rawDiff,
     history: [],
     promptContext: { rawText: 'add a license override helper' },
-  };
+  }, overrides);
 }
 
 const noFindings = () => ({ inert: [], considered: 0, unknown: 0 });
 const noopOutcome = () => {};
 
-function runCheck(findCallers) {
+function runCheck(findCallers, task = makeTask()) {
   return inertAdditionsCheck({
-    task: makeTask(),
+    task,
     repoRoot: REPO_ROOT,
     factCheckVerdict: null,
     recordModelOutcome: noopOutcome,
@@ -50,10 +50,14 @@ function withEnv(name, value, fn) {
   }
 }
 
+function isReviewBlock(result) {
+  return !!(result && result.verdict === 'blocked' && result.blockedStage === 'review');
+}
+
 test('protected: a production importer of the new module is not blocked', () => {
   const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () =>
     runCheck(() => ['src/existing-consumer.js']));
-  assert.ok(!(result && result.verdict === 'blocked' && result.blockedStage === 'review'), 'expected no review block');
+  assert.ok(!isReviewBlock(result), 'expected no review block');
 });
 
 test('non-hub adhoc build adding a module with no caller is blocked at review', () => {
@@ -71,4 +75,48 @@ test('the block holds when AGENT_MANAGER_REVIEW_INERT_BLOCK is set to shadow', (
   assert.equal(result.verdict, 'blocked');
   assert.equal(result.blockedStage, 'review');
   assert.ok(result.blockedReason.includes(MODULE));
+});
+
+test('(1) task text saying "no caller yet" passes the caller-less check and writes an advisory event naming the file', () => {
+  const task = makeTask({ promptContext: { rawText: 'Feature Forge step 4: add the batch module, no caller yet' } });
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
+  assert.ok(!isReviewBlock(result), 'expected no review block');
+  const advisory = task.history.filter((e) => e && e.stage === 'advisory' && JSON.stringify(e).includes(MODULE));
+  assert.ok(advisory.length >= 1, 'expected an advisory history event naming ' + MODULE);
+  assert.ok(JSON.stringify(advisory).includes('no caller yet'), 'event names the matched phrase');
+});
+
+test('(2) the same diff with task text lacking the three phrases is blocked', () => {
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => []));
+  assert.ok(isReviewBlock(result), 'expected a review block');
+  assert.ok(result.blockedReason.includes(MODULE));
+});
+
+test('(3) the phrases only in the draft own response do not exempt the diff', () => {
+  const task = makeTask({
+    promptContext: { rawText: 'add a license override helper' },
+    implementResponse: 'This is foundation only; no caller yet; inert until wired.',
+  });
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
+  assert.ok(isReviewBlock(result), 'expected a review block');
+});
+
+test('(5) a task with no rawText is blocked as today', () => {
+  const task = makeTask({ promptContext: undefined });
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
+  assert.ok(isReviewBlock(result), 'expected a review block');
+});
+
+test('"inert until" in rawText exempts the caller-less check through the shared helper', () => {
+  const task = makeTask({ promptContext: { rawText: 'stage 2 helper, inert until the merge step lands' } });
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
+  assert.ok(!isReviewBlock(result), 'expected no review block');
+  assert.equal(inertExemptionPhrase(task), 'inert until');
+});
+
+test('inertExemptionPhrase reads only rawText and returns null when absent or empty', () => {
+  assert.equal(inertExemptionPhrase(makeTask({ promptContext: { rawText: 'Foundation Only piece' } })), 'Foundation Only');
+  assert.equal(inertExemptionPhrase(makeTask({ promptContext: { rawText: '   ' } })), null);
+  assert.equal(inertExemptionPhrase(makeTask({ promptContext: undefined })), null);
+  assert.equal(inertExemptionPhrase(makeTask({ promptContext: { rawText: 42 } })), null);
 });

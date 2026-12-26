@@ -96,6 +96,15 @@ function summariseSkipPaths(r) {
   };
 }
 
+// The one exemption both inert checks share: a phrase in the task's own text (promptContext.rawText), never the draft's own response. Returns the matched phrase or null.
+const INERT_EXEMPTION_RE = /foundation only|inert until|no caller yet/i;
+function inertExemptionPhrase(task) {
+  const text = task && task.promptContext && task.promptContext.rawText;
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const m = text.match(INERT_EXEMPTION_RE);
+  return m ? m[0] : null;
+}
+
 function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutcome, findInertFn, findCallers = (file) => require('./review-callers.js').findImporters(file, repoRoot) }) {
   // Inert additions (see formatInertAdditionsSection): a cheap diff + git-grep check, independent of the executed-verification switch.
   // AGENT_MANAGER_REVIEW_INERT_BLOCK: 'off' = advisory only (no history event change), 'shadow' (default) = append a 'would block (shadow):' line,
@@ -109,7 +118,10 @@ function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutc
       && typeof task.rawDiff === 'string' && task.rawDiff.trim()) {
     const addedFiles = parseDiffFiles(task.rawDiff).filter((f) => f.isNew).map((f) => f.file);
     const reason = inertAdditionBlock(task, { addedFiles, hubChild: isHubChildTask(task), findCallers, env: process.env });
-    if (reason) {
+    const exemptPhrase = reason ? inertExemptionPhrase(task) : null;
+    if (reason && exemptPhrase) {
+      appendHistoryEvent(task, 'advisory', `inert-addition check: exempt by task text ("${exemptPhrase}"); no caller for ${addedFiles.join(', ')}`);
+    } else if (reason) {
       task.reviewProvider = 'deterministic-inert-addition';
       task.blockedReason = reason;
       recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
@@ -133,7 +145,7 @@ function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutc
           if (r.inert.length) {
             const names = r.inert.slice(0, 4).map((i) => i.name).join(', ') + (r.inert.length > 4 ? ', ...' : '');
             const exempt = isHubChildTask(task)
-              || (typeof task.promptContext?.rawText === 'string' && /foundation only|inert until|no caller yet/i.test(task.promptContext.rawText));
+              || !!inertExemptionPhrase(task);
             if (inertBlockMode === 'off' || exempt) {
               // Exempt cases and off mode: behave exactly as today (advisory only).
               appendHistoryEvent(task, 'advisory', `inert-addition check: ${r.inert.length} unreferenced addition(s) (${names})${task.inertAdditions.hubChild ? ' -- hub slice, a sibling may wire it' : ''}`);
@@ -330,4 +342,4 @@ function runAdvisoryChecks(ctx) {
   return null;
 }
 
-module.exports = { INERT_MAX_ITEMS, SKIP_PATH_MAX_ITEMS, resolveInertBaseRef, editsOfImplementResponse, summariseUndefinedRemoval, undefinedRemovalWhere, undefinedRemovalBlockReason, summariseInertAdditions, summariseSkipPaths, inertAdditionsCheck, mockSeamCheck, contentOverlapCheck, undefinedRemovalCheck, skipPathCheck, policyChangeCheck, runAdvisoryChecks };
+module.exports = { INERT_MAX_ITEMS, SKIP_PATH_MAX_ITEMS, inertExemptionPhrase, resolveInertBaseRef, editsOfImplementResponse, summariseUndefinedRemoval, undefinedRemovalWhere, undefinedRemovalBlockReason, summariseInertAdditions, summariseSkipPaths, inertAdditionsCheck, mockSeamCheck, contentOverlapCheck, undefinedRemovalCheck, skipPathCheck, policyChangeCheck, runAdvisoryChecks };
