@@ -318,6 +318,10 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   if (Array.isArray(payload.blocked) && payload.blocked.every((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH)) {
     updated.blocked = payload.blocked.slice(0, MAX_HELD_ID_LENGTH);
   } else { delete updated.blocked; }
+  // Intake bind status (docs/agents/nodes.md): stored only when it is one of the two contract values; otherwise the record's previous intake is kept (the spread above).
+  if (payload.intake && typeof payload.intake === 'object' && ['listening', 'bind-failed'].includes(payload.intake.status)) {
+    updated.intake = { status: payload.intake.status };
+  }
   nodes[payload.id] = updated;
   saveNodes(nodes, env);
   return { ...updated, previousBehindSince: record.behindSince || null, previousSkillsBehindSince: record.skillsBehindSince || null };
