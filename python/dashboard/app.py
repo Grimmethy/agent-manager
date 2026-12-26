@@ -3721,7 +3721,7 @@ app.register_blueprint(stranded_sources_bp)
 app.register_blueprint(project_bp)
 app.register_blueprint(task_anywhere_1_more_bp)
 app.register_blueprint(task_anywhere_other_pipelines_bp)
-app.register_blueprint(pipeline_1_more_bp)
+app.register_blueprint(pipeline_1_more_bp); from routes.merge_batch import merge_batch_bp; app.register_blueprint(merge_batch_bp)  # noqa: E402
 app.register_blueprint(branch_verdicts_bp)
 app.register_blueprint(plugins_bp)
 app.register_blueprint(new_task_bp)
