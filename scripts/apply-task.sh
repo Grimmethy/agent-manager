@@ -48,6 +48,13 @@ if [[ -z "${AGENT_MANAGER_REPO_ROOT:-}" ]]; then
   exit 64
 fi
 
+# A stale AGENT_MANAGER_APPLY_REPO_ROOT (the apply clone was deleted but the env file still names it) must fail loudly here, not
+# silently route later into a confusing git apply error. No fallback to AGENT_MANAGER_REPO_ROOT: that would hide the bad value.
+if [[ -n "${AGENT_MANAGER_APPLY_REPO_ROOT:-}" && ! -d "$AGENT_MANAGER_APPLY_REPO_ROOT" ]]; then
+  printf '[apply-task] ERROR: AGENT_MANAGER_APPLY_REPO_ROOT=%s (from %s) is not a directory -- the apply clone may have been deleted; update the env file.\n' "$AGENT_MANAGER_APPLY_REPO_ROOT" "$ENV_FILE" >&2
+  exit 64
+fi
+
 # Dirty-clone quarantine (2026-11-25): the apply clone used to refuse outright when the
 # working tree had uncommitted changes, parking every approved task in queue/blocked/ with
 # no path back until a human noticed. Now we stash the dirty state under a recognisable
@@ -167,8 +174,10 @@ report_id_mismatch() {
 # ~/.local/state pidfile convention, not per-project state) makes a second concurrent run
 # exit immediately instead of fighting the first one for the same branch/index -- same
 # non-fatal-skip convention as everything else in this pipeline (this is a normal outcome
-# on a busy tick, not an error).
-LOCK_DIR="${HOME}/.local/state/agent-manager/locks"
+# on a busy tick, not an error). The directory is AGENT_MANAGER_LOCK_DIR when set (non-empty),
+# else ~/.local/state/agent-manager/locks -- the same variable and default the Python apply lock reads,
+# so both sides lock the same file.
+LOCK_DIR="${AGENT_MANAGER_LOCK_DIR:-${HOME}/.local/state/agent-manager/locks}"
 mkdir -p "$LOCK_DIR"
 exec 9>"${LOCK_DIR}/apply-task.lock"
 if ! flock -n 9; then
@@ -205,6 +214,15 @@ fi
 if [[ ${#files[@]} -eq 0 ]]; then
   printf '[apply-task] nothing to do: no approved tasks in %s.\n' "$APPROVED_DIR"
   exit 0
+fi
+
+# Critical-first (FF-19): critical records are applied before the rest; with nothing critical the order is unchanged.
+# src/apply-order.js reads the critical list through src/critical-state.js. If it fails, the filename order is kept.
+if [[ ${#files[@]} -gt 1 ]]; then
+  ordered_files="$(node "${REPO_DIR}/src/apply-order.js" --order "${files[@]}")" || ordered_files=""
+  if [[ -n "$ordered_files" ]]; then
+    mapfile -t files <<< "$ordered_files"
+  fi
 fi
 
 mkdir -p "$DONE_DIR" "$BLOCKED_DIR" "$AWAITING_CONFIRM_DIR" "$COORDINATING_DIR"

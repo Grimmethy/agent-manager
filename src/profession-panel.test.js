@@ -159,3 +159,30 @@ test('watcher error closes that watcher, logs, and keeps user refresh working', 
   assert.deepStrictEqual(writes, [2]);
   panel.close();
 });
+
+const BROWSER_PATH = path.join(__dirname, '..', 'python', 'dashboard', 'static', 'js', 'profession-panel.js');
+
+test('browser copy is byte-identical to the src module', () => {
+  const browserSrc = fs.readFileSync(BROWSER_PATH, 'utf8');
+  assert.strictEqual(browserSrc, SRC);
+});
+
+test('browser copy evaluates with no require or module and mounts', () => {
+  const vm = require('node:vm');
+  const code = fs.readFileSync(BROWSER_PATH, 'utf8');
+  const sandbox = {};
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox, { filename: 'profession-panel.js' });
+  assert.strictEqual(typeof sandbox.mountProfessionRows, 'function');
+  const container = fakeContainer();
+  const panel = sandbox.mountProfessionRows(container, {
+    registry: [{ profession: 'coder' }],
+    getState: () => ({ on: true, count: 1, lastGoodCount: 1 }),
+    setProfessionSwitch: () => ({ ok: true }),
+    setProfessionCount: () => ({ ok: true }),
+    laneStillOn: () => false,
+    watch: () => null,
+  });
+  assert.strictEqual(typeof panel.refresh, 'function');
+  panel.refresh();
+});

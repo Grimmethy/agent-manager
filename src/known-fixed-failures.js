@@ -159,7 +159,37 @@ function parkedOnEndpointOutageAndEndpointBack(task) {
   return !!m && endpointAnswersNow(m[1]);
 }
 
+// A build that a node drafted and that reached this queue before the node sent its work log (the node-package work log, 2026-12-26). It carries a
+// 'node-draft-received' history entry and no 'work log not stored' detail, and no work log file exists for it under queue/worklogs/.
+function arrivedFromNodeWithoutWorkLog(task) {
+  if (!task || typeof task.fromNode !== 'string' || !task.fromNode) return false;
+  const history = Array.isArray(task.history) ? task.history : [];
+  const received = history.filter((h) => h && h.stage === 'node-draft-received');
+  if (!received.length || received.some((h) => typeof h.detail === 'string' && /work log not stored/.test(h.detail))) return false;
+  try {
+    const path = require('path');
+    const fs = require('fs');
+    const { pipelineDir } = require('./config.js').getConfig();
+    return !fs.existsSync(path.join(pipelineDir, 'queue', 'worklogs', `${task.id}.json`));
+  } catch { return false; }
+}
+
+// Every non-empty failure line carries an ungrounded-field token somewhere in it (the block text puts the token mid-line), and there is at least one.
+function ungroundedFailureLinesOnly(task) {
+  const lines = failureText(task).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every((l) => /ungrounded-field: [A-Za-z_][A-Za-z0-9_]*/.test(l));
+}
+
 const KNOWN_FIXED = [
+  {
+    // 2026-12-26: a node-drafted build that arrived before the node sent its work log had no tool output for the gate to ground against, so the gate
+    // flagged names the run had really printed. Re-admits only those builds whose only failure is ungrounded-field; any other reason keeps them parked.
+    id: 'node-draft-ungrounded-field-before-work-log',
+    fixedIn: 'agent-manager (node packages carry the draft work log, 2026-12-26)',
+    description: 'an ungrounded-field block on a build a node drafted before it sent its work log, so the gate had no real printed output to ground the names against',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => ungroundedFailureLinesOnly(task) && arrivedFromNodeWithoutWorkLog(task),
+  },
   {
     id: 'wrong-block-whole-function-snippet',
     fixedIn: 'agent-manager #394',
@@ -478,6 +508,31 @@ const KNOWN_FIXED = [
     mislabeledAsDesign: true,
     applies: (task) => !!task
       && /Ungrounded draft: the draft cites `[^`\n]+`, but (?:that name does not appear anywhere|neither that path nor its final segment)/.test(failureText(task)),
+  },
+  {
+    // 2026-12-22: script lanes (worker-tuner / worker-uiconf, provider 'script') ran reviews against an OLLAMA_URL that is not a model server (GPU broker,
+    // dashboard): every vote failed 'Ollama HTTP 404' and the task was blocked as 'review call failed N times in a row' although the work was fine. Script
+    // lanes no longer review (lane_take_review / pickClaimableTasks) and such a 404 is held, not counted (src/review-call-failure.js). Re-admits only that
+    // block; a 404 that is Ollama saying the model is not pulled is a real failure and stays parked.
+    id: 'review-404-from-non-model-url',
+    fixedIn: 'agent-manager (script lanes never review; a review 404 from a non-model URL is held in review, 2026-12-22)',
+    description: 'a task blocked after its review calls failed with "Ollama HTTP 404" because the reviewer inherited a script lane OLLAMA_URL that is not a model server',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => {
+      const t = failureText(task);
+      if (!/review call failed \d+ times in a row/.test(t)) return false;
+      try { return require('./review-call-failure.js').classifyReviewFailure(t, '').counts === false; } catch { return false; }
+    },
+  },
+  {
+    // 2026-12-24: a draft call that hit an apparent infra outage and did not clear after its retries was parked in blocked/ or needs-clarification/ and never
+    // retried on its own. The sweep requeues it once to pending/ (the outage is gone), guarded by requeuedForFixes so it is never requeued twice for this entry.
+    id: 'draft-infra-outage-requeue-exhausted',
+    fixedIn: 'agent-manager (infra-outage draft failures are requeued once the lane is healthy again, 2026-12-24)',
+    description: 'a draft call failed on an apparent infra outage that did not clear after its retries, so the task was parked without a real drafting failure',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => !!task && typeof task.blockedReason === 'string'
+      && /^draft call failed on an apparent infra outage that did not clear even after/.test(task.blockedReason),
   },
 ];
 

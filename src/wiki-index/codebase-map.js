@@ -12,13 +12,18 @@
 const fs = require('fs');
 const path = require('path');
 const { generateRepoIndex, baseRef, committed } = require('./generate.js');
+const { resolveHead, hasFile } = require('./remote-head.js');
 const { oneLine } = require('./render.js');
 const { publishPages } = require('./publish.js');
 const { mapStatus } = require('./map-status.js');
 const state = require('./state.js');
 const { MAP_REL } = require('../codebase-map-check.js');
 
-const exists = (repoRoot) => fs.existsSync(path.join(repoRoot, MAP_REL)) || committed(repoRoot, baseRef(repoRoot), MAP_REL) !== '';
+// A repo with an origin has a map when origin's base head has one (its checkout may lag); a repo with no origin is read in place.
+function exists(repoRoot, head) {
+  if (head && head.kind === 'ref') return hasFile(repoRoot, head.ref, MAP_REL);
+  return fs.existsSync(path.join(repoRoot, MAP_REL)) || committed(repoRoot, baseRef(repoRoot), MAP_REL) !== '';
+}
 const cell = (text) => oneLine(text).replace(/\|/g, '/');
 // A pipe is escaped as markdown tables need it; a name with a backtick or a newline cannot stand in a code span.
 const fileCell = (file) => (/[`\r\n]/.test(file) ? cell(file) : `\`${file.replace(/\|/g, '\\|')}\``);
@@ -56,8 +61,10 @@ async function writeMapIfMissing(repoRoot, options = {}) {
   const env = options.env || process.env;
   const mode = state.indexMode(env);
   if (mode === 'off') return { ok: true, written: false, reason: 'WIKI_INDEX is off' };
-  if (exists(repoRoot)) return { ok: true, written: false, reason: 'a map already exists' };
-  const built = options.built || await generateRepoIndex(repoRoot, { env, call: options.call });
+  const head = (options.built && options.built.head) || options.head || resolveHead(repoRoot);
+  if (head.kind === 'unreadable') return { ok: false, written: false, reason: head.reason };
+  if (exists(repoRoot, head)) return { ok: true, written: false, reason: 'a map already exists' };
+  const built = options.built || await generateRepoIndex(repoRoot, { env, call: options.call, head });
   if (!built.plan) return { ok: false, written: false, reason: (built.failed && built.failed[0] && built.failed[0].reason) || 'no index was built' };
   const made = mapText(built.repoName, built.plan, built.lines);
   const page = { path: MAP_REL, text: made.text };

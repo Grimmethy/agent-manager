@@ -132,7 +132,21 @@ function buildTurnEndEntry(ctx, { message, usage, doneReason }, timing) {
 // flake and resampled inside chatTurnWithFlakeRecovery before turn-end is ever logged -- which is exactly what a thought cut
 // off at the token limit looks like, so the audit was blind to it. info: { attempt (1-based), message, usage, doneReason }.
 function buildEmptyAttemptEntry(ctx, { attempt, message, usage, doneReason }) {
-  return { ...buildTurnEndEntry(ctx, { message, usage, doneReason }), attempt: attempt == null ? null : attempt };
+  return { ...buildTurnEndEntry(ctx, { message, usage, doneReason }), attempt: attempt == null ? null : attempt, stopReason: attemptStopReason({ message, doneReason }) };
+}
+
+// stopReason (step 2 of 4): the specific reason this attempt ended, from src/attempt-stop-reason.js. Required lazily:
+// attempt-stop-reason.js requires this module, so a top-level require would read a half-built exports object. Any throw
+// or non-string result is recorded as 'unknown' so the attempt record is still written.
+function attemptStopReason({ message, doneReason }) {
+  try {
+    const { mapAttemptStopReason } = require('./attempt-stop-reason.js');
+    const content = message && typeof message.content === 'string' ? message.content : '';
+    const reason = mapAttemptStopReason({ doneReason, content });
+    return typeof reason === 'string' && reason ? reason : 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 // One entry per edit_file/write_file call in `calls` (a slice of runPlanWithTools'
@@ -158,6 +172,19 @@ function buildToolOutcomeEntries(ctx, calls) {
     out.push(entry);
   }
   return out;
+}
+
+// Worker-infra-fault tag (HUB1288 3/3). classify is injected (infra-fault-detector.js's classifySession) so this module needs no require of it.
+// A worker-infra-fault is a worker failure, not a task failure: the record is tagged BLOCKER-TYPE=worker-infra-fault, marked
+// countsAgainstRetryBudget=false, and carries a workerHealthAlert for the worker owner. Malformed telemetry throws from classify and is not swallowed.
+function tagWorkerInfraFault(record, classify) {
+  const classification = classify(record);
+  if (classification !== 'worker-infra-fault') return classification;
+  record.blockerType = 'worker-infra-fault';
+  record.blockerTag = 'BLOCKER-TYPE=worker-infra-fault';
+  record.countsAgainstRetryBudget = false;
+  record.workerHealthAlert = { kind: 'worker-infra-fault', toolFailureReason: record.toolSessionTelemetry.toolFailureReason };
+  return classification;
 }
 
 function readToolLoopAudit(pipelineDir, { since, type } = {}) {
@@ -224,7 +251,7 @@ function readSummary(pipelineDir, { windowDays = DEFAULT_WINDOW_DAYS, now = Date
 module.exports = {
   AUDIT_FILENAME, CUT_OFF_TOOL_CALL_RE, isAuditEnabled, auditPath, logToolLoopEvent,
   classifyTurnEnd, classifyToolOutcome, buildTurnEndEntry, buildEmptyAttemptEntry, buildToolOutcomeEntries,
-  readToolLoopAudit, buildSummary, readSummary,
+  readToolLoopAudit, buildSummary, readSummary, tagWorkerInfraFault,
 };
 
 if (require.main === module) {

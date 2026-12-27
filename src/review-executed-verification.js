@@ -88,6 +88,14 @@ function summariseUnpinned(u) {
   };
 }
 
+// The output tail of a failed run: from the first failure line ('not ok' or 'FAIL:') of the raw test output, so the reason names what failed; with no such line, the last 1200 characters.
+function rawOutputTail(raw) {
+  const m = /^not ok|FAIL:/m.exec(raw);
+  if (!m) return raw.slice(-1200);
+  const lineStart = raw.lastIndexOf('\n', m.index) + 1;
+  return raw.slice(lineStart, lineStart + 1200);
+}
+
 // The block reason doubles as the redraft feedback (reject-retry-check hands blockedReason back to the drafter), so it names what failed.
 function executedVerificationBlockReason(ev, options = {}) {
   const mode = options.mode || 'block';
@@ -114,7 +122,8 @@ function executedVerificationBlockReason(ev, options = {}) {
   if (ev.blockedTests && Array.isArray(ev.blockedTests) && ev.blockedTests.length) {
     bits.push(`test pinning failed: the covering tests pass on the base without the diff (${ev.blockedTests.length} test(s) unverified)`);
   }
-  const tail = (ev.tests && ev.tests.passed === false && ev.tests.raw)
+  // Only a 1200-character tail of the test output reaches the block reason (it is copied into the next draft's prompt).
+  const tail = (ev.tests && ev.tests.passed === false && ev.tests.raw ? rawOutputTail(String(ev.tests.raw)) : null)
     || ((ev.commands || []).find((c) => c.outcome === 'contradicted') || {}).detail
     || (ev.blockedTests && ev.blockedTests[0] ? String(ev.blockedTests[0]).slice(-700) : '');
   return `Deterministic gate: executed verification failed -- the diff was applied in a scratch worktree and ${bits.join('; ') || (ev.reasons || []).join('; ')}.${tail ? ` Output tail: ${tail}` : ''} No local-model review call spent on a draft whose own tests or claimed checks demonstrably fail.`;
@@ -189,21 +198,6 @@ function detectBaseRef(repoRoot, stackedBranch) {
   if (lines.includes('origin/main')) return 'origin/main';
   if (lines.includes('origin/master')) return 'origin/master';
   return null;
-}
-
-// Populate a scratch directory from a remote ref via git archive | tar. Returns the scratch dir path on success, null on failure.
-function populateBaseScratch(repoRoot, baseRef, pipelineDir) {
-  if (!repoRoot || !baseRef || !pipelineDir) return null;
-  const scratchDir = fs.mkdtempSync(path.join(pipelineDir, 'base-scratch-'));
-  try {
-    const archive = execFileSync('git', ['archive', baseRef], { cwd: repoRoot, encoding: null, timeout: 30000 });
-    const { execSync } = require('node:child_process');
-    execSync(`tar -x -f -`, { input: archive, cwd: scratchDir, timeout: 30000 });
-  } catch (e) {
-    try { fs.rmSync(scratchDir, { recursive: true, force: true }); } catch {}
-    return null;
-  }
-  return scratchDir;
 }
 
 const BASE_TEST_TIMEOUT_MS = 120000;
@@ -294,6 +288,9 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
       // so requeueing would just loop. Route to needs-clarification and record the cause so
       // the drafter sees why the task was not requeued.
       task.status = 'needs-clarification';
+      // Deterministic block: its reason is not a symbol claim, so checkBlockSymbols must not read it.
+      // Existing stored blocks of this form are not rewritten; re-review of those is a separate human decision.
+      task.reviewProvider = 'deterministic-empty-diff';
       task.verdictCause = 'empty-diff';
       task.blockedReason = 'the diff is empty';
       task.blockedStage = 'review';
@@ -310,6 +307,9 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
         // the cause so the drafter sees why the task was not requeued.
         const reason = `the diff does not apply to the scratch worktree: ${pre.detail || 'unknown'}`;
         task.status = 'needs-clarification';
+        // Deterministic block: git's apply error text (e.g. 'does not exist in index') must not reach the symbol verifier.
+        // Existing stored blocks of this form are not rewritten; re-review of those is a separate human decision.
+        task.reviewProvider = 'deterministic-patch-apply';
         task.verdictCause = 'diff-not-applied';
         task.blockedReason = reason;
         task.blockedStage = 'review';
@@ -329,9 +329,15 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
     } catch (e) {
       console.error(`[review] executed verification errored for ${task.id} (non-fatal, continuing to the vote): ${e && e.message}`);
     }
+    if (ev && !['passed', 'failed', 'inconclusive'].includes(ev.status)) {
+      // Never drop an answer silently: verifyDiff once answered with a shape that had no status and every run was thrown away.
+      console.error(`[review] executed verification answered without a known status for ${task.id} (recorded as inconclusive, continuing to the vote)`);
+      ev = { status: 'inconclusive', reasons: ['the check answered without a status'], apply: null, tests: null, commands: [] };
+    }
     if (ev && ev.status) {
       task.executedVerification = summariseExecutedVerification(ev);
       const reproLib = require('./review-repro.js');
+      // Live call: runs after every executed verification that returned a status (the 'Not reproduced' check, src/review-repro.js).
       reproLib.recordRepro(task, ev, appendHistoryEvent);
       const ranTests = ev.tests && ev.tests.ran ? ev.tests.ran.length : 0;
       const confirmed = (ev.commands || []).filter((c) => c.outcome === 'confirmed').length;
@@ -413,52 +419,7 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
           appendHistoryEvent(task, 'advisory', advisoryMsg);
         }
       }
-      // Base-vs-branch differential: when covering tests fail on the branch, also run them on the base ref.
-      // If all failures also fail on the base (advisory), pass the gate with an advisory line.
-      // Only block when there are failures that pass on the base (blocking).
-      if (ev.status === 'failed' && ev.tests && Array.isArray(ev.tests.failures) && ev.tests.failures.length) {
-        const branchFailures = ev.tests.failures;
-        const baseRef = detectBaseRef(repoRoot, groundingBranch);
-        let advisoryNames = [];
-        if (baseRef) {
-          const scratchDir = populateBaseScratch(repoRoot, baseRef, pipelineDir);
-          if (scratchDir) {
-            try {
-              const baseFailures = runTestsOnBase(scratchDir, branchFailures, pipelineDir);
-              const { blocking, advisory } = classifyCoveringFailures({ branchFailures, baseFailures });
-              if (blocking.length) {
-                // Blocking: some failures pass on the base, so the diff caused them.
-                // Fall through to the existing block path below.
-                const baseReason = `Deterministic gate: covering tests fail on branch but pass on base (${blocking.length} test(s) diff-caused)`;
-                task.reviewProvider = 'deterministic-base-differential';
-                recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: baseReason });
-                appendHistoryEvent(task, 'blocked', baseReason);
-                const newSignature = failureSignature(baseReason);
-                const previousSignature = task.lastVerdictSignature;
-                const routed = routeVerdict(baseReason, previousSignature);
-                if (routed.state === 'needs-fix') {
-                  task.status = 'needs-fix';
-                  task.blockedReason = `Repeated executed-verification failure: ${baseReason}`;
-                  task.blockedStage = 'review';
-                  appendHistoryEvent(task, 'advisory', `Executed verification failed again with the same signature (${newSignature.slice(0, 80)}...). Marked needs-fix instead of blocked to avoid retry loop.`);
-                }
-                task.lastVerdictSignature = routed.signature;
-                return { succeeded: true, verdict: routed.state === 'needs-fix' ? 'blocked' : 'blocked', blockedReason: task.blockedReason || baseReason, blockedStage: 'review', factCheckVerdict };
-              } else if (advisory.length) {
-                // Advisory only: all failures are pre-existing. Pass the gate with an advisory line.
-                advisoryNames = advisory.map(formatTestName);
-                const advisoryMsg = `Deterministic gate advisory: pre-existing covering test failures (also fail on base): ${advisoryNames.join('; ')}`;
-                task.executedVerification.advisoryTests = advisoryNames.slice(0, 10);
-                appendHistoryEvent(task, 'advisory', advisoryMsg);
-                return { succeeded: true, verdict: 'passed', blockedReason: null, blockedStage: null, factCheckVerdict, advisory: advisoryMsg };
-              }
-            } catch (e) {
-              appendHistoryEvent(task, 'advisory', `Base differential check not done: ${String((e && e.message) || e).slice(0, 300)}`);
-              console.error(`[review] base differential check errored for ${task.id} (non-fatal, continuing to vote): ${e && e.message}`);
-            }
-          }
-        }
-      }
+      // A failed status always blocks: verifyDiff has already compared the failures with the base, so there is no second base comparison here.
       if (ev.status === 'failed') {
         const reason = executedVerificationBlockReason(ev);
         task.reviewProvider = 'deterministic-executed-verification';

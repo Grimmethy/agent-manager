@@ -591,3 +591,29 @@ test('journal mode: a merge event calls the wiki index handler in its own proces
   assert.deepEqual(calls, [[w.repo, w.pipelineDir, true]]);
   assert.equal(out.observed.length, 1, 'the sweep went on');
 });
+
+test('indexDir: a second run reads only the record it acts on, gives the same result as without the index, and finds a record changed to the wanted state', async () => {
+  const w = makeWorld();
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO-branch\nthree\n');
+  w.commitOnBranch('agent/t2', 'a.txt', 'one\nTWO-t2\nthree\n');
+  putTask(w.pipelineDir, 't1', 'agent/t1');
+  for (let i = 0; i < 10; i += 1) putTask(w.pipelineDir, `filler-${i}`, 'agent/none', { terminalDisposition: 'merged' });
+  w.commitOnMain('a.txt', 'one\nTWO-main\nthree\n');
+  const indexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'conflict-readmit-index-'));
+  const env = { AGENT_MANAGER_QUEUE_EVENTS: 'off' };
+  const requeue = async () => ({ ok: true });
+  const t0 = Date.now();
+  await run(w, t0, { requeue, indexDir, env });
+  const reads = [];
+  const counting = { ...fs, readFileSync: (p, ...rest) => { reads.push(path.basename(String(p))); return fs.readFileSync(p, ...rest); } };
+  const s2 = await run(w, t0 + 60 * 1000, { requeue, indexDir, env, fsImpl: counting });
+  assert.equal(reads.filter((n) => n.startsWith('filler-')).length, 0);
+  assert.ok(reads.includes('t1.json'));
+  assert.deepEqual(s2.settling, [{ id: 't1', branch: 'agent/t1' }]);
+  const plain = await run(w, t0 + 120 * 1000, { requeue, env });
+  assert.deepEqual(plain.settling, s2.settling);
+  assert.equal(plain.errors, 0);
+  putTask(w.pipelineDir, 'filler-3', 'agent/t2');
+  const s3 = await run(w, t0 + 180 * 1000, { requeue, indexDir, env });
+  assert.ok(s3.observed.some((o) => o.id === 'filler-3' && o.branch === 'agent/t2'));
+});

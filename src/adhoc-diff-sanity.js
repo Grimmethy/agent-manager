@@ -405,18 +405,49 @@ function extractDeclaredTargets(task, planText = '', { includeCreated = true } =
     for (const p of createTargets(rawText)) add(p);
     for (const p of createTargets(plan)) add(p);
   }
+  // 8. Acceptance criteria (2026-12-24, research task refused 9x as docs-only): with NO Files: line, the document paths the CRITERIA section names are declared
+  // targets too, so a diff that creates exactly those documents is a documentation deliverable. Only when EVERY path the criteria name is a document: one code
+  // path in the criteria means the task asks for code, and no criteria target is added (see criteriaDocTargets).
+  if (includeCreated && (extractDeclaredFiles(rawText) || []).length === 0) {
+    for (const p of criteriaDocTargets(rawText, plan)) add(p);
+  }
   return [...out];
+}
+
+// Rule 8 of extractDeclaredTargets: the text under a `CRITERIA:` heading (up to the next markdown heading), in either the task text or its plan.
+function criteriaSection(text) {
+  const s = String(text || '');
+  const m = /^\s*(?:#+\s*)?(?:\*\*)?CRITERIA:?(?:\*\*)?\s*$/im.exec(s);
+  if (!m) return '';
+  const rest = s.slice(m.index + m[0].length);
+  const next = /^\s*#/m.exec(rest);
+  return next ? rest.slice(0, next.index) : rest;
+}
+
+// File-path-shaped tokens in the criteria that end in a doc or code extension. Returns the document paths only when every such path is a document; a code path
+// anywhere in the criteria returns [] so the task keeps being judged as asking for code.
+const CRITERIA_PATH_RE = /(?:[\w@-]+\/)*[\w@-]+\.[A-Za-z]{1,8}\b/g;
+const CRITERIA_PATH_EXT_RE = /\.(?:md|mdx|markdown|rst|txt|adoc|js|jsx|ts|tsx|py|sh|go|rb|rs|java|html|css|json|ya?ml)$/i;
+function criteriaDocTargets(rawText, planText) {
+  const body = `${criteriaSection(rawText)}\n${criteriaSection(planText)}`;
+  const paths = new Set();
+  for (const m of body.matchAll(CRITERIA_PATH_RE)) {
+    if (CRITERIA_PATH_EXT_RE.test(m[0])) paths.add(m[0]);
+  }
+  if (paths.size === 0) return [];
+  if ([...paths].some((p) => !isDocPath(p))) return [];
+  return [...paths];
 }
 
 // Rule 7 of extractDeclaredTargets: "create|write|generate [the|a ... file] [at] <path>" or "deliverable is ... <path>" in a sentence that is not itself a restriction.
 function createTargets(text) {
   const out = [];
-  const PATH = '`?([\w./@-]+\.\w+)`?(?!\\()';
+  const PATH = '`?([\\w./@-]+\\.\\w+)`?(?!\\()';
   for (const frag of String(text || '').split(/(?<=[.!?;])\s+|\n+/)) {
     if (RESTRICTION_SENTENCE_RE.test(frag) || IMPERATIVE_PROHIBITION_RE.test(frag)) continue;
-    const a = new RegExp(`^[\s\\d.)*>#-]*(?:create|write|generate|author)\s+(?:the\s+|a\s+|an\s+|new\s+|single\s+|plain-text\s+|deliverable\s+|as\s+)*(?:file\s+)?(?:at\s+|named\s+)?${PATH}`, 'i').exec(frag);
+    const a = new RegExp(`^[\\s\\d.)*>#-]*(?:create|write|generate|author)\\s+(?:the\\s+|a\\s+|an\\s+|new\\s+|single\\s+|plain-text\\s+|deliverable\\s+|as\\s+)*(?:file\\s+)?(?:at\\s+|named\\s+)?${PATH}`, 'i').exec(frag);
     if (a) out.push(a[1]);
-    const b = new RegExp(`\bdeliverable\s+is\s+(?:exactly\s+)?(?:the\s+|one\s+)?(?:\w+\s+){0,3}?(?:file\s+)?${PATH}`, 'i').exec(frag);
+    const b = new RegExp(`\\bdeliverable\\s+is\\s+(?:exactly\\s+)?(?:the\\s+|one\\s+)?(?:\\w+\\s+){0,3}?(?:file\\s+)?${PATH}`, 'i').exec(frag);
     if (b) out.push(b[1]);
   }
   return out;
@@ -525,6 +556,22 @@ const N_TESTS_CLAIM_RE = /\b(\d+)\s+tests?\s+(?:pass(?:es|ed|ing)?|added)\b/i;
 // added tests), so the check must skip -- comparing the status count to the diff's added
 // test defs would always fail spuriously.
 const WHOLE_SUITE_RUN_RE = /\b(?:test\/\*\.test\.js|npm test|full suite|whole suite|all tests|node --test|unittest discover|pytest)\b/i;
+
+// Test files a test command names in the task text or summary: `python3 -m unittest <module-or-path> ...` and `node --test <file> ...`.
+// A bare unittest module name ("test_x") is read as "test_x.py". Pure string parsing; returns [] when no test command is named.
+const NAMED_TEST_CMD_RE = /\b(?:python3?\s+-m\s+unittest|node\s+--test)\b([^\n`]*)/gi;
+const TEST_ARG_TOKEN_RE = /^[\w./-]+$/;
+function namedTestFiles(text) {
+  const out = [];
+  for (const m of String(text || '').matchAll(NAMED_TEST_CMD_RE)) {
+    for (const raw of m[1].trim().split(/\s+/)) {
+      const tok = raw.replace(/[.,;:]+$/, '');
+      if (!tok || !TEST_ARG_TOKEN_RE.test(tok) || !/test/i.test(tok)) break;
+      out.push(/[./]/.test(tok) ? tok : `${tok}.py`);
+    }
+  }
+  return out;
+}
 
 // `kind` separates a QUANTITY claim about the diff ("12 tests added") from a STATUS report
 // ("All 14 tests pass" -- the N tests in the file, which can far exceed what this diff adds
@@ -754,7 +801,12 @@ function adhocDiffSubstanceProblem(task, rawDiff, summary = '') {
   const statusIsWholeSuite = claimed && claimed.kind === 'status' && (
     WHOLE_SUITE_RUN_RE.test(summary) || WHOLE_SUITE_RUN_RE.test(rawText)
   );
-  const comparable = claimed !== null && !statusIsWholeSuite && (
+  // A status claim is also not comparable when the command it reports names a test file the diff does NOT create
+  // (e.g. `python3 -m unittest test_a test_b` with test_b already on master): its count covers that file too.
+  const namedTests = [...namedTestFiles(rawText), ...namedTestFiles(summary)];
+  const statusNamesUncreatedTest = claimed !== null && claimed.kind === 'status'
+    && namedTests.some((p) => !files.some((f) => f.kind === 'create' && pathsRefEqual(p, f.path)));
+  const comparable = claimed !== null && !statusIsWholeSuite && !statusNamesUncreatedTest && (
     claimed.kind === 'added' || files.every((f) => f.kind === 'create')
   );
   if (comparable) {

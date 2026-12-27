@@ -31,6 +31,93 @@ test.after(() => {
 });
 const path = require('path');
 const { EventEmitter } = require('events');
+
+// resolveShortNameFromPlan (local-draft.js): a short name with two tracked matches is
+// resolved only when exactly one full path is named as an edit target and the file list
+// agrees; otherwise the stage blocks as before. Each case runs runPlanPathStage on a real
+// temp git repo holding two same-named files in two folders.
+const PLAN_SHORT = ['gad', 'get', '.js'].join('');
+const PLAN_A = ['pkg', 'a'].join('-') + '/' + PLAN_SHORT;
+const PLAN_B = ['pkg', 'b'].join('-') + '/' + PLAN_SHORT;
+function planPathRepo() {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-draft-plan-path-'));
+  leakedDirs.add(dir);
+  for (const f of [PLAN_A, PLAN_B]) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), 'x\n');
+  }
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  return dir;
+}
+function runPlanPathCase(planText, fileList) {
+  // extractDeclaredTargets reads an explicit edit_file mention as an edit target, including for a
+  // bare file name; the 'Edit'/'Update' wording used in the cases is not read that way, so it is
+  // written as edit_file here. Negated 'Do not edit' lines are left unchanged.
+  const text = planText.replace(/\b(?:Edit|Update) `/g, 'edit_file `');
+  const repo = planPathRepo();
+  const prevRoot = process.env.AGENT_MANAGER_REPO_ROOT;
+  process.env.AGENT_MANAGER_REPO_ROOT = repo; // local-draft.js reads it at load time
+  try {
+    const { runPlanPathStage } = require('./local-draft.js');
+    const task = { id: 'plan-path-test', promptContext: fileList ? { files: fileList } : {} };
+    const result = runPlanPathStage(task, text, repo);
+    return { result, task };
+  } finally {
+    if (prevRoot === undefined) delete process.env.AGENT_MANAGER_REPO_ROOT; else process.env.AGENT_MANAGER_REPO_ROOT = prevRoot;
+  }
+}
+function assertPlanPathResolvesTo(out, full) {
+  assert.equal(out.result, null);
+  const hit = out.task.planPathResolutions.find((r) => r.action === 'corrected' && r.to === full);
+  assert.ok(hit, 'the short name must resolve to ' + full);
+}
+function assertPlanPathBlocks(out) {
+  assert.ok(out.result && out.result.blocked === true, 'the stage must block');
+}
+
+// Short-name cases for resolveShortNameFromPlan: a basename with two tracked matches resolves
+// only when exactly one full path is an edit target. A line such as "Do not edit" never counts as named.
+test('plan path: (a) plan and file list both name one full path -- resolves to it', () => {
+  const out = runPlanPathCase(`Edit \`${PLAN_A}\`.\nUpdate \`${PLAN_SHORT}\`.`, [PLAN_A]);
+  assertPlanPathResolvesTo(out, PLAN_A);
+});
+
+test('plan path: (b) both full paths named, no file list -- blocks', () => {
+  const out = runPlanPathCase(`Edit \`${PLAN_A}\`.\nEdit \`${PLAN_B}\`.\nUpdate \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathBlocks(out);
+});
+
+test('plan path: (c) no full path anywhere -- blocks', () => {
+  const out = runPlanPathCase(`Update \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathBlocks(out);
+});
+
+test('plan path: (d) one full path in the plan, no file list -- resolves to it', () => {
+  const out = runPlanPathCase(`Edit \`${PLAN_A}\`.\nUpdate \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathResolvesTo(out, PLAN_A);
+});
+
+test('plan path: (e) both full paths named as edit targets, file list names one -- blocks', () => {
+  const out = runPlanPathCase(`Edit \`${PLAN_A}\`.\nEdit \`${PLAN_B}\`.\nUpdate \`${PLAN_SHORT}\`.`, [PLAN_A]);
+  assertPlanPathBlocks(out);
+});
+
+test('plan path: (f) one named only as not touched, the other as changed, no file list -- blocks', () => {
+  const out = runPlanPathCase(`Do not edit \`${PLAN_A}\`.\nEdit \`${PLAN_B}\`.\nUpdate \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathBlocks(out);
+});
+
+test('plan path: (g) same as (f) with a file list naming the changed one -- resolves to that one', () => {
+  const out = runPlanPathCase(`Do not edit \`${PLAN_A}\`.\nEdit \`${PLAN_B}\`.\nUpdate \`${PLAN_SHORT}\`.`, [PLAN_B]);
+  assertPlanPathResolvesTo(out, PLAN_B);
+});
+
+test('plan path: (h) the only full path stands in a "do not edit" line, no file list -- blocks', () => {
+  const out = runPlanPathCase(`Do not edit \`${PLAN_A}\`.\nUpdate \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathBlocks(out);
+});
 const { isValidDuplicateMatch } = require('./apply-group-a-brain-dump.js');
 
 // The real decompose-pass primitive (prompt building + parsing) moved to the

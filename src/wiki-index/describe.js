@@ -12,6 +12,7 @@ const { isCloudEndpoint } = require('../lanes.js');
 const cloud = require('./cloud.js');
 const sfl = require('../single-flight-lock.js');
 const { sharedInstancesDir } = require('../instances-dir.js');
+const { OLLAMA_ERROR_CODES } = require('../ollama-http.js');
 
 // Owner 2026-12-19: this work comes first. A local call leases the model as 'review' (src/gpu-arbiter.js): ahead of the background
 // lanes' calls ('direct'), behind critical and interactive ones. It never cancels a running call.
@@ -42,6 +43,8 @@ const DEFAULT_URL = 'http://localhost:11434';
 const CLOUD_DOWN = /HTTP (429|502|503)|timed out|not Haiku|switched off/i;
 // The model cannot be reached at all (or a Forge run holds the GPU): the remaining files are not asked in this run.
 const UNREACHABLE = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|Forge|paused|model not found/i;
+// A batch that fails with one of these tagged errors (ollama-http.js) is not taken as the model being down: its files are asked one call each.
+const FALLBACK_CODES = new Set([OLLAMA_ERROR_CODES.STREAM_ERROR, OLLAMA_ERROR_CODES.CONNECTION_ERROR, OLLAMA_ERROR_CODES.TIMEOUT]);
 
 // Loopback, private ranges, the tailnet range, .local names and one-word host names.
 function isPrivateHost(url) {
@@ -167,7 +170,19 @@ function stubLine(file, text) {
 }
 
 // -> { line } for a file that needs no model, else { text } to ask about, else { reason }.
-function contentOf(repoRoot, file) {
+// ref: read the file from that commit (git), never from the working tree.
+function contentOf(repoRoot, file, ref) {
+  if (ref) {
+    const { spawnSync } = require('child_process');
+    const tree = spawnSync('git', ['-C', repoRoot, 'ls-tree', '-z', ref, '--', file], { encoding: 'utf8' });
+    if (tree.status !== 0 || !tree.stdout) return { reason: `the file cannot be read: not in ${ref}` };
+    if (tree.stdout.startsWith('120000')) return { line: 'a symbolic link' };
+    const shown = require('./remote-head.js').showFile(repoRoot, ref, file);
+    if (shown === null) return { reason: `the file cannot be read: not in ${ref}` };
+    if (!shown.trim()) return { line: 'an empty file' };
+    const stub = stubLine(file, shown);
+    return stub ? { line: stub } : { text: shown.slice(0, EXCERPT_CHARS) };
+  }
   const full = path.join(repoRoot, file);
   try {
     if (fs.lstatSync(full).isSymbolicLink()) return { line: 'a symbolic link' };
@@ -181,7 +196,7 @@ function contentOf(repoRoot, file) {
 }
 
 // files: [{ path, sha }]. previous: the lines of the last run, { path: { sha, line } | { sha, missingSince, reason } }.
-// options: { repoRoot, call?, env?, onProgress?(lines), now?, cloudPost?, cloudGet? }
+// options: { repoRoot, ref? (read the text from this commit), call?, env?, onProgress?(lines), now?, cloudPost?, cloudGet? }
 // -> { ok, lines, missing: [{ path, since, reason }], asked, reason? }
 async function describeFiles(files, previous = {}, options = {}) {
   const env = options.env || process.env;
@@ -201,12 +216,12 @@ async function describeFiles(files, previous = {}, options = {}) {
   const answer = (extra) => ({
     ok: true,
     lines,
-    missing: Object.entries(lines).filter(([, v]) => !v.line).map(([p, v]) => ({ path: p, since: v.missingSince, reason: v.reason })),
+    missing: Object.entries(lines).filter(([, v]) => !v.line).map(([p, v]) => ({ path: p, since: v.missingSince, reason: v.reason, status: v.status })),
     asked: 0,
     ...extra,
   });
   // Public repo (stated in local config): a file whose content the remote default branch holds goes to cloud Haiku.
-  const published = todo.length && cloud.statedPublic(options.repoRoot, env) ? cloud.publishedBlobs(options.repoRoot) : new Set();
+  const published = todo.length && !options.localOnly && cloud.statedPublic(options.repoRoot, env) ? cloud.publishedBlobs(options.repoRoot) : new Set();
   const isPublic = (file) => published.has(`${file.sha}\t${file.path}`);
   const gateway = todo.some(isPublic) ? await cloud.findGateway(env, options.cloudGet) : null;
   let refusal = null;
@@ -244,6 +259,7 @@ async function describeFiles(files, previous = {}, options = {}) {
     } catch (e) {
       const reason = failed(e);
       miss(file, reason);
+      lines[file.path].status = 'failed';
       unreachable(e, reason, where);
     }
     save();
@@ -263,7 +279,7 @@ async function describeFiles(files, previous = {}, options = {}) {
       });
     } catch (e) {
       const reason = failed(e);
-      unreachable(e, reason, 'local');
+      if (!FALLBACK_CODES.has(e && e.code)) unreachable(e, reason, 'local');
       if (down.local) items.forEach((i) => miss(i.file, down.local));
       if (down.local) outcome.missingIds.clear();
     }
@@ -279,7 +295,7 @@ async function describeFiles(files, previous = {}, options = {}) {
   for (const file of todo) {
     const where = isPublic(file) ? 'cloud' : 'local';
     if (where === 'local' && refusal) continue;
-    const content = contentOf(options.repoRoot, file.path);
+    const content = contentOf(options.repoRoot, file.path, options.ref);
     if (content.line) {
       lines[file.path] = { sha: file.sha, line: content.line };
     } else if (content.reason || down[where]) {

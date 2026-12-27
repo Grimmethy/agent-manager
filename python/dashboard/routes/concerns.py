@@ -11,26 +11,30 @@ accepted only from a page this dashboard served (the browser's Origin names this
 """
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from flask import Blueprint, abort, jsonify, render_template, request
+from werkzeug.exceptions import HTTPException
 
 concerns_bp = Blueprint("concerns-bp", __name__)
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[3]
 _CLI = _PACKAGE_ROOT / "src" / "concern.js"
 _QUESTION_CLI = _PACKAGE_ROOT / "src" / "question.js"
+_RESPONSE_QUEUE_CLI = _PACKAGE_ROOT / "src" / "response-queue-cli.js"
 _TIMEOUT_S = 25
 _OWNER = "owner"
 # A question in one of these states cannot be changed now; the page shows why.
-_CONFLICTS = ("question: not open to change", "question: already answered")
+_CONFLICTS = ("question: not open to change", "question: already answered", "question: already closed", "question: held by", "question: owner-only kind")
+_ROLE_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
-def _run(*args, cli=None, what="concern"):
+def _run(*args, cli=None, what="concern", pipeline_dir=None):
     env = dict(os.environ)
-    env["AGENT_MANAGER_PIPELINE_DIR"] = os.environ.get("AGENT_MANAGER_CONCERNS_DIR") or str(_PACKAGE_ROOT)
+    env["AGENT_MANAGER_PIPELINE_DIR"] = str(pipeline_dir or os.environ.get("AGENT_MANAGER_CONCERNS_DIR") or _PACKAGE_ROOT)
     try:
         done = subprocess.run(
             ["node", str(cli or _CLI), *args], capture_output=True, text=True,
@@ -57,6 +61,7 @@ def _body():
 @concerns_bp.errorhandler(400)
 @concerns_bp.errorhandler(403)
 @concerns_bp.errorhandler(409)
+@concerns_bp.errorhandler(502)
 @concerns_bp.errorhandler(500)
 def _json_error(error):
     return jsonify({"error": error.description}), error.code
@@ -91,8 +96,8 @@ def concerns_act(concern_id):
     return jsonify({"id": record["id"], "state": record["concern"]["state"], "role": record["concern"]["role"]})
 
 
-def _question(*args):
-    return _run(*args, cli=_QUESTION_CLI, what="question")
+def _question(*args, pipeline_dir=None):
+    return _run(*args, cli=_QUESTION_CLI, what="question", pipeline_dir=pipeline_dir)
 
 
 def _require_dashboard_page():
@@ -108,7 +113,22 @@ def questions_page():
 
 @concerns_bp.route("/api/questions", methods=["GET"])
 def questions_list():
-    return jsonify({"questions": _question("list")})
+    return jsonify({"questions": _question("list"), "cases": _question("cases")})
+
+
+def _response_queue():
+    """The waiting questions in handling order, from src/response-queue-cli.js. Any failure is a 502 with the reason."""
+    try:
+        return _run(cli=_RESPONSE_QUEUE_CLI, what="response queue")
+    except HTTPException as error:
+        abort(502, description=error.description)
+    except ValueError:
+        abort(502, description="response queue output was not JSON")
+
+
+@concerns_bp.route("/api/response-queue", methods=["GET"])
+def response_queue_list():
+    return jsonify({"queue": _response_queue()})
 
 
 @concerns_bp.route("/api/questions", methods=["POST"])
@@ -123,9 +143,9 @@ def questions_file():
     return jsonify({"id": record["id"], "holder": record["question"]["holder"]}), 201
 
 
-def _change(command, question_id, fields):
+def _change(command, question_id, fields, pipeline_dir=None):
     """One owner action. 'by' is set here and never read from the request."""
-    record = _question(command, json.dumps({**fields, "id": question_id, "by": _OWNER}))
+    record = _question(command, json.dumps({**fields, "id": question_id, "by": _OWNER}), pipeline_dir=pipeline_dir)
     return jsonify({"id": record["id"], "state": record["question"]["state"], "holder": record["question"]["holder"]})
 
 
@@ -140,3 +160,55 @@ def questions_up(question_id):
     _require_dashboard_page()
     data = _body()
     return _change("up", question_id, {"reason": data.get("reason"), "recommendation": data.get("recommendation")})
+
+
+def role_holder_from_body(profession, item_slug):
+    """The holder a chat's Developer answers as: (holder, None), or (None, (status, message)) when the body is refused.
+    Only profession 'developer' passes; an empty itemSlug is the general developer, a slug is developer:<slug>."""
+    if profession != "developer":
+        return None, (403, "only a developer may answer or pass up here")
+    if item_slug is None or item_slug == "":
+        return "developer", None
+    if not isinstance(item_slug, str) or not _ROLE_SLUG.match(item_slug):
+        return None, (400, "itemSlug is not a valid slug")
+    return f"developer:{item_slug}", None
+
+
+def _role_request(command, question_id, fields_from):
+    """A chat's Developer acts on a question it holds. Token first, then the body; 'by', 'role' and 'holder' from the body are never read."""
+    from routes.internal_chat import _require_internal_token
+    _require_internal_token()
+    data = _body()
+    holder, refusal = role_holder_from_body(data.get("profession"), data.get("itemSlug"))
+    if refusal:
+        abort(refusal[0], description=refusal[1])
+    chat_id = data.get("chatId")
+    if not isinstance(chat_id, str) or not chat_id.strip():
+        abort(400, description="chatId is required")
+    record = _question(command, json.dumps({**fields_from(data), "id": question_id, "holder": holder, "chatId": chat_id}))
+    return jsonify({"id": record["id"], "state": record["question"]["state"], "holder": record["question"]["holder"]})
+
+
+@concerns_bp.route("/api/questions/<question_id>/role-answer", methods=["POST"])
+def role_answer(question_id):
+    return _role_request("answer", question_id, lambda data: {"text": data.get("text")})
+
+
+@concerns_bp.route("/api/questions/<question_id>/role-pass-up", methods=["POST"])
+def role_pass_up(question_id):
+    return _role_request("up", question_id, lambda data: {})
+
+
+@concerns_bp.route("/api/questions/<question_id>/close", methods=["POST"])
+def questions_close(question_id):
+    _require_dashboard_page()
+    return _change("close", question_id, {"reason": _body().get("reason")})
+
+
+def close_held_question(question_id, reason, pipeline_dir):
+    """The task archive route on a question in queue/questions/: the same close as the button, with the same page check."""
+    try:
+        _require_dashboard_page()
+        return _change("close", question_id, {"reason": reason}, pipeline_dir)
+    except HTTPException as error:
+        return _json_error(error)

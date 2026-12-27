@@ -54,6 +54,7 @@ const path = require('path');
 const local = require('./local-client.js');
 const { NEVER_EXPIRE: KEEP_ALIVE } = require('./keep-alive.js');
 const { postJson } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const { CASES } = require('./reasoning-bench-cases.js');
 
 // No hardcoded model tags -- see local-client.js's own comment (2026-08-22, Grimmethy:
@@ -195,7 +196,7 @@ function extractMetrics(callResult) {
 async function measureLoad(model) {
   const t0 = Date.now();
   try {
-    const result = await postJson(`${OLLAMA_URL}/api/generate`, { model, prompt: 'hi', think: false, stream: false, keep_alive: KEEP_ALIVE, options: { num_predict: 1 } }, 120_000);
+    const result = await postJson(`${OLLAMA_URL}/api/generate`, { model, prompt: 'hi', think: false, stream: false, keep_alive: KEEP_ALIVE, options: { num_predict: 1 } }, 120_000, usageHeaders({ consumer: 'loop:reasoning-bench' }));
     return { loadDurationMs: result.load_duration != null ? result.load_duration / 1e6 : null, wallClockMs: Date.now() - t0, error: null };
   } catch (e) {
     return { loadDurationMs: null, wallClockMs: Date.now() - t0, error: e.message };

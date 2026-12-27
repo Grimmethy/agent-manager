@@ -251,6 +251,55 @@ test('a superseded tail is respected as terminal -- the sweep never re-opens it'
   assert.equal(resolveDisposition(r, { ctx: ctx() }), null, 'superseded must not be re-resolved back to abandoned');
 });
 
+// --- ls-remote check before 'abandoned' (2026-12-24) ---------------------------------
+// A fake injected git: answers ls-remote from a canned string (or throws), records every call,
+// and never touches a real remote.
+function fakeOrigin({ lines = '', throws = false } = {}) {
+  const calls = [];
+  const git = (repoRoot, args) => {
+    calls.push(args);
+    if (args[0] === 'ls-remote') {
+      if (throws) throw new Error('network down');
+      return lines;
+    }
+    return '';
+  };
+  return { git, calls };
+}
+const GONE = 'agent/observability-fix-ac-36';
+const goneRecord = () => ({ id: 'ac-36', ...applied(GONE) });
+
+test('ls-remote: branch missing locally but listed on origin -> pending-merge, not abandoned', () => {
+  const { git, calls } = fakeOrigin({ lines: `abc123\trefs/heads/${GONE}\n` });
+  const out = resolveDisposition(goneRecord(), { ctx: ctx(), repoRoot: '/fake/repo', git });
+  assert.equal(out.stage, 'pending-merge');
+  assert.deepEqual(calls.find((a) => a[0] === 'ls-remote'), ['ls-remote', '--heads', 'origin', GONE]);
+});
+
+test('ls-remote: branch missing locally AND missing on origin -> still abandoned', () => {
+  const { git, calls } = fakeOrigin({ lines: '' });
+  const out = resolveDisposition(goneRecord(), { ctx: ctx(), repoRoot: '/fake/repo', git });
+  assert.equal(out.stage, 'abandoned');
+  assert.match(out.detail, /work lost/);
+  assert.ok(calls.some((a) => a[0] === 'ls-remote'), 'the remote was asked before the verdict');
+});
+
+test('ls-remote: a failing call gives no terminal stage this pass, with one log line', () => {
+  const { git } = fakeOrigin({ throws: true });
+  const logs = [];
+  const orig = console.error;
+  console.error = (m) => logs.push(String(m));
+  let out;
+  try {
+    out = resolveDisposition(goneRecord(), { ctx: ctx(), repoRoot: '/fake/repo', git });
+  } finally {
+    console.error = orig;
+  }
+  assert.equal(out, null, 'no terminal stage when the remote check fails');
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /ls-remote origin agent\/observability-fix-ac-36 failed/);
+});
+
 test('TERMINAL_STAGES is the closed vocabulary', () => {
   // 'aged-out' (2026-09-24): a QUEUED task retired unworked by expiry-sweep.js -- deliberately not 'abandoned' ("work lost").
   assert.deepEqual([...TERMINAL_STAGES].sort(), ['abandoned', 'aged-out', 'applied-direct', 'dismissed', 'filed', 'merged', 'noop', 'pending-merge', 'recorded', 'superseded']);

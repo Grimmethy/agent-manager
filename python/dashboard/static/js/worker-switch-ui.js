@@ -177,6 +177,7 @@ function wireWorkerSwitchButtons(root) {
     inp.onclick = (e) => e.stopPropagation();
   });
   wireWorkerRestartButtons(root);
+  wireWorkerStopButtons(root);
   if (typeof renderMachinePauseBar === 'function') renderMachinePauseBar(root); // machine-pause-bar.js, when loaded
 }
 
@@ -235,6 +236,76 @@ function wireWorkerRestartButtons(root) {
       e.stopPropagation(); // the card itself expands on click
       btn.disabled = true;
       restartWorkerLane(btn.dataset.instanceId).then((ok) => { if (!ok) btn.disabled = false; });
+    };
+  });
+}
+
+// Stop button (2026-12-20, owner: "We need you to be able to kill a task in progress"): POST /api/instances/<id>/stop-task kills the lane's in-flight call and puts
+// the task back (optionally archives it). No native dialog: the first click opens an inline confirm row on the card, so it works at 375 px and survives the 5 s redraw.
+// workerStopUi[lane] = { confirm: bool, taskId, busy, msg, ok } is kept here because renderWorkers replaces the card HTML.
+const workerStopUi = {};
+
+function buildWorkerStopHtml(inst, ui) {
+  const st = ui === undefined ? workerStopUi : ui;
+  if (!inst) return '';
+  const lane = String(inst.instanceId || '');
+  if (!(lane.startsWith('worker-') || lane === 'reviewer')) return '';
+  const id = workerSwitchEsc(lane);
+  const cur = st && st[lane] ? st[lane] : {};
+  const running = !!inst.currentTaskId && (inst.status === 'working' || inst.status === 'queued');
+  const note = cur.msg ? '<span class="badge ' + (cur.ok ? 'ok' : 'warn') + ' worker-stop-note" style="white-space:normal">' + workerSwitchEsc(cur.msg) + '</span>' : '';
+  if (!running && !note) return '';
+  let body = '';
+  const wrap = 'style="display:inline-flex; flex-wrap:wrap; gap:4px; max-width:100%; margin-top:4px"';
+  if (running && cur.confirm) {
+    const dis = cur.busy ? ' disabled' : '';
+    body = '<span class="worker-stop-confirm" ' + wrap + '><span class="meta" style="white-space:normal">Stop ' + workerSwitchEsc(cur.taskId || inst.currentTaskId) + '? It goes back in the queue, no retry counted.</span>'
+      + '<button type="button" class="secondary worker-stop-go" data-instance-id="' + id + '" data-archive="false"' + dis + '>Stop task</button>'
+      + (lane === 'reviewer' ? '' : '<button type="button" class="secondary worker-stop-go" data-instance-id="' + id + '" data-archive="true"' + dis + '>Stop and archive</button>')
+      + '<button type="button" class="secondary worker-stop-cancel" data-instance-id="' + id + '"' + dis + '>Cancel</button></span>';
+  } else if (running) {
+    body = '<button type="button" class="secondary worker-stop-btn" data-instance-id="' + id + '" data-task-id="' + workerSwitchEsc(inst.currentTaskId)
+      + '" title="Kills the call in flight now and puts the task back in the queue (no retry counted)." style="margin-top:4px">■ Stop</button>';
+  }
+  return '<span class="worker-stop-box" data-instance-id="' + id + '" ' + wrap + '>' + body + note + '</span>';
+}
+
+async function stopWorkerLane(instanceId, archive) {
+  const cur = workerStopUi[instanceId] || (workerStopUi[instanceId] = {});
+  cur.busy = true;
+  let res;
+  let body = {};
+  try {
+    res = await fetch('/api/instances/' + encodeURIComponent(instanceId) + '/stop-task', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ taskId: cur.taskId, archive: !!archive }),
+    });
+    body = await res.json().catch(() => ({}));
+  } catch (e) {
+    workerStopUi[instanceId] = { confirm: false, busy: false, msg: 'Could not stop ' + instanceId + ': ' + e.message, ok: false };
+    await renderWorkers();
+    return false;
+  }
+  const ok = res.ok && body.killed === true;
+  const text = body.message || body.description || body.error || ('HTTP ' + res.status);
+  workerStopUi[instanceId] = { confirm: false, busy: false, msg: ok ? text : 'Not stopped: ' + text, ok };
+  showToast(ok ? text : 'Not stopped: ' + text, ok ? 'success' : undefined);
+  await renderWorkers();
+  return ok;
+}
+
+function wireWorkerStopButtons(root) {
+  const setUi = (id, patch) => { workerStopUi[id] = { ...(workerStopUi[id] || {}), ...patch }; return renderWorkers(); };
+  root.querySelectorAll('.worker-stop-btn').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); setUi(btn.dataset.instanceId, { confirm: true, taskId: btn.dataset.taskId, msg: '' }); };
+  });
+  root.querySelectorAll('.worker-stop-cancel').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); setUi(btn.dataset.instanceId, { confirm: false }); };
+  });
+  root.querySelectorAll('.worker-stop-go').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      btn.disabled = true;
+      stopWorkerLane(btn.dataset.instanceId, btn.dataset.archive === 'true');
     };
   });
 }

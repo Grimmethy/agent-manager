@@ -210,9 +210,9 @@ function rolesFileEnv(content) {
   return { file, env: { CEO_ROLES_PATH: file } };
 }
 
-test('the shipped registry has thirteen professions, each with a label, and every declared colour is hex and not reserved', () => {
+test('the shipped registry has sixteen professions, each with a label, and every declared colour is hex and not reserved', () => {
   const all = concerns.professions({});
-  assert.strictEqual(all.length, 13);
+  assert.strictEqual(all.length, 16);
   const reserved = ['#F28C28', '#E5383B', '#808080']; // critical orange, edits-on red, disconnected grey (chat plugin static/professions.json)
   for (const p of all) assert.ok(p.label, p.id);
   // student and teacher ship with no colour yet (the profession-registry entry sets colours later), so only the declared colours are checked
@@ -228,9 +228,32 @@ test('Conversational is the last entry, marked chats-only, and no list of roles 
   const all = concerns.professions({});
   const last = all[all.length - 1];
   assert.deepStrictEqual([last.id, last.label, last.chatsOnly], ['conversational', 'Conversational', true]);
-  assert.strictEqual(concerns.roles({}).length, 12);
+  assert.strictEqual(concerns.roles({}).length, 15);
   assert.ok(!concerns.roles({}).some((r) => r.id === 'conversational'));
   assert.ok(concerns.roles({}).every((r) => r.colour && r.chatsOnly === false));
+});
+
+test('the escalation handler and the Cletus handler are listed, and no id repeats', () => {
+  const all = concerns.professions({});
+  const byId = new Map(all.map((p) => [p.id, p]));
+  assert.strictEqual(byId.get('escalation-handler').label, 'Escalation Handler');
+  assert.strictEqual(byId.get('escalation-handler').colour, '#5B93F0');
+  assert.strictEqual(byId.get('cletus-handler').label, 'Cletus Handler');
+  assert.strictEqual(byId.get('cletus-handler').colour, '#B8962E');
+  assert.strictEqual(byId.size, all.length);
+  assert.ok(concerns.roles({}).some((r) => r.id === 'escalation-handler'));
+  assert.ok(concerns.roles({}).some((r) => r.id === 'cletus-handler'));
+});
+
+test('the feature request handler is listed with its label and a colour no other profession uses', () => {
+  const all = concerns.professions({});
+  const frh = all.find((p) => p.id === 'feature-request-handler');
+  assert.ok(frh, 'feature-request-handler is listed');
+  assert.strictEqual(frh.label, 'Feature Request Handler');
+  assert.strictEqual(frh.colour, '#FF7B39');
+  const others = all.filter((p) => p.id !== 'feature-request-handler' && p.colour);
+  assert.ok(others.every((p) => p.colour.toUpperCase() !== '#FF7B39'), 'colour is not shared');
+  assert.ok(concerns.roles({}).some((r) => r.id === 'feature-request-handler'));
 });
 
 test('a concern cannot be handed to Conversational', () => {

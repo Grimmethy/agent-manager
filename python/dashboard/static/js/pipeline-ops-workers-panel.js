@@ -41,8 +41,10 @@ const poWorkerInfo = {
   featuremanager: { label: '🧭 feature manager', does: 'built on src/worker-kit.js: decides the next step for each feature and records it in the ledger' },
   yield: { label: '🎯 first-pass report', does: 'reports how many builds pass on the first try, why the others fail, and which stopped records would pass now (no model call)' },
   deadend: { label: '🪦 dead-end register', does: 'lists every open stopped task and needs-work branch with its cause, age and responder (no model call)' },
+  shepherd: { label: '🐑 feature shepherd', does: 'does the mechanical feature-manager jobs (clear a dirty checkout, set premium, pin a piece to a lane, retire a superseded hub, recommend a project switch) with no model call' },
+  hubsplit: { label: '✂️ hub split', does: 'built on the pipeline-ops hub-split worker (src/hubsplit-worker.js, docs/failure-investigation.md): records its decisions in its ledger' },
 };
-const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'atomizer', 'featuremanager', 'yield', 'deadend'];
+const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'hubsplit', 'atomizer', 'featuremanager', 'shepherd', 'yield', 'deadend'];
 
 function poWorkerLabel(name) {
   return poWorkerInfo[name] ? poWorkerInfo[name].label : name;
@@ -132,6 +134,31 @@ function poWorkerRecentHtml(name, recent) {
     + poWorkerEsc(String(r.at || '').slice(11, 16)) + ' · ' + poWorkerEsc(r.outcome || 'no outcome') + ' · ' + poWorkerEsc(poWorkerCut(r.key, 60))
     + (r.mode === 'dry-run' ? ' · dry-run' : '') + (r.result ? ' · ' + poWorkerEsc(poWorkerCut(r.result, 40)) : '') + '</div>').join('');
   return '<div style="margin-top:8px"><strong>' + poWorkerEsc(poWorkerLabel(name)) + ' history</strong>' + rows + '</div>';
+}
+
+// The merger card's last batch block (payload.batch from routes/pipeline_ops_workers.py): three marker states --
+// 'none' (no ledger / empty), 'error' (ledger could not be read), 'ok' (the real data). One column at 375 px;
+// long branch names wrap instead of scrolling sideways. No timer, no sleep.
+function poWorkerBatchSection(batch) {
+  if (!batch || batch.state === 'none') {
+    return '<div class="meta" style="margin-top:6px"><span class="badge idle">batch</span> No batch yet</div>';
+  }
+  if (batch.state === 'error') {
+    return '<div class="meta" style="margin-top:6px"><span class="badge warn">batch</span> The ledger cannot be read.</div>';
+  }
+  // state === 'ok'
+  const outs = Array.isArray(batch.outs) ? batch.outs : [];
+  const lines = [];
+  lines.push('<div class="meta" style="margin-top:6px"><span class="badge idle">batch</span> in: ' + poWorkerInt(batch.inCount) + ' · out: ' + poWorkerInt(outs.length) + ' · ' + poWorkerEsc(batch.mode) + ' · ' + poWorkerEsc(batch.time) + '</div>');
+  if (Array.isArray(batch.titles) && batch.titles.length) {
+    lines.push('<div class="meta" style="margin-top:2px;overflow-wrap:anywhere;word-break:break-word">folded: ' + batch.titles.map(poWorkerEsc).join(' · ') + '</div>');
+  }
+  if (outs.length) {
+    const list = outs.map((o) => '<div class="meta" style="margin-top:2px;overflow-wrap:anywhere;word-break:break-word">' + poWorkerEsc(o.branch) + ' — ' + poWorkerEsc(o.reason) + '</div>').join('');
+    lines.push(list);
+  }
+  lines.push('<div class="meta" style="margin-top:2px">clean runs: ' + poWorkerInt(batch.cleanRuns) + '</div>');
+  return lines.join('');
 }
 
 // The first-pass card's figures (payload.report, routes/yield_report_card.py). Stacked lines that wrap, so it stays one column on a phone.
@@ -237,7 +264,9 @@ function buildPipelineOpsWorkerHtml(name, p) {
   const toggle = '<div class="meta" style="margin-top:4px">' + (open ? '▾ Hide history' : '▸ Show history') + (p.decisions !== undefined ? ' (' + poWorkerInt(p.decisions) + ' decisions)' : '') + '</div>';
   const detail = open ? '<div class="worker-recent-tasks"><div class="meta" style="margin-top:8px"><strong>Today</strong> ' + poWorkerTodayText(p) + '</div>'
     + poWorkerRecentHtml(name, p.recent) + '</div>' : '';
-  const report = poWorkerReportHtml(p.report) + poWorkerInvestigationHtml(p.investigation) + poWorkerRegisterHtml(p.register);
+  const batch = typeof poOwnerBatchHtml === 'function' ? poOwnerBatchHtml(p.ownerBatch) : '';
+  const mergerBatch = name === 'merger' && p.batch ? poWorkerBatchSection(p.batch) : '';
+  const report = poWorkerReportHtml(p.report) + poWorkerInvestigationHtml(p.investigation) + poWorkerRegisterHtml(p.register) + batch + mergerBatch;
   return '<div id="po-worker-panel-' + poWorkerEsc(name) + '" class="worker-card clickable' + (off ? ' worker-off' : '') + '" data-po-worker-expand="' + poWorkerEsc(name) + '" aria-expanded="' + open + '">'
     + head + report + meta + holds + toggle + detail
     // The atomizer has its own page; stopPropagation keeps the click from also opening the card.
@@ -318,6 +347,7 @@ function wirePipelineOpsWorkerSwitch(root) {
 
 // Click anywhere on a card (but its Turn on/off button, which stops propagation) opens or closes that card's history.
 function wirePipelineOpsWorkerExpand(root, redraw) {
+  if (typeof wirePoOwnerBatch === 'function') wirePoOwnerBatch(root);
   root.querySelectorAll('[data-po-worker-expand]').forEach((card) => {
     card.onclick = () => { const n = card.dataset.poWorkerExpand; poWorkerExpanded[n] = !poWorkerExpanded[n]; if (typeof redraw === 'function') redraw(); };
   });

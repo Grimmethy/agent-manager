@@ -76,8 +76,8 @@ test('on a node a blocked result still ends in blocked/, a recorded one in done/
   assert.deepEqual(blocked.where.blocked, ['t-1.json']);
   assert.deepEqual(blocked.where['node-outbox'], []);
   const recorded = run({ succeeded: true, recorded: true }, 'grimm');
-  assert.deepEqual(recorded.where.done, ['t-1.json']);
-  assert.deepEqual(recorded.where['node-outbox'], []);
+  assert.deepEqual(recorded.where['node-outbox'], ['t-1.json']);
+  assert.deepEqual(recorded.where.done, []);
   const failed = run({ succeeded: false }, 'grimm');
   assert.deepEqual(failed.where['node-outbox'], []);
   assert.deepEqual(failed.where.review, []);

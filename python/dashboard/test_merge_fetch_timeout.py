@@ -113,7 +113,9 @@ class TestSecondFetchIsSkippedWhenTheFirstWasRecent(unittest.TestCase):
 
 class TestValidateRecordsAHonestFetchTime(unittest.TestCase):
     def test_active_project_uses_the_time_a_fetch_last_finished(self):
-        with mock.patch.object(app, "list_unmerged_branches", return_value=[{"branch": BRANCH, "mainBranch": "main"}]):
+        # No active project: merge_gate_rows then answers from the full list, so this test never fetches, whatever project the runner has set.
+        with mock.patch.object(app, "get_active_repo_root", return_value=None), \
+                mock.patch.object(app, "list_unmerged_branches", return_value=[{"branch": BRANCH, "mainBranch": "main"}]):
             with app._branch_cache_lock:
                 old = app._branch_fetch_state["at"]
                 app._branch_fetch_state["at"] = 1234.5

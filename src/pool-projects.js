@@ -253,14 +253,27 @@ function premiumTaskClaimable(pipelineDir, task, cache) {   // cache: one Map pe
   return true;
 }
 
+// Reviewer only: a lazily built check that a queue/review/ draft has no LIVE claim. It reuses src/review-unclaimed.js (the one claim rule, the same one
+// critical-review-pick.js uses; claims live in the HOME instances dir). A failed read counts every draft as free, the pre-fix behaviour.
+function reviewerFreeCheck(pipelineDir, instancesDir) {
+  let free = null;
+  return (name) => {
+    if (free === null) {
+      try { free = new Set(require('./review-unclaimed.js').unclaimedReviews(pipelineDir, instancesDir || undefined)); } catch { free = true; }
+    }
+    return free === true || free.has(name);
+  };
+}
+
 // Is there a task in `dir` (one stage directory) with a top-level premiumPriority === true that a lane could claim? `names` are its .json files and `read`
 // turns a full path into { task }: the cached reader normally, a direct read when the cache layer itself broke.
-function stageHasPremium(pipelineDir, stage, dir, names, read) {
+function stageHasPremium(pipelineDir, stage, dir, names, read, open = null) {
   const cache = new Map();
   for (const name of names) {
     const { task } = read(path.join(dir, name));
     if (!task || task.premiumPriority !== true) continue;
-    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task, cache)) continue;   // gated premium work does not hold the tie
+    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task, cache)) continue;
+    if (open && !open(name)) continue;   // a reviewer does not take a draft another live reviewer has claimed   // gated premium work does not hold the tie
     return true;
   }
   return false;
@@ -272,19 +285,20 @@ function stageHasPremium(pipelineDir, stage, dir, names, read) {
 // (queue-cache.js): a tick that finds the directory unchanged reads no task file. Measured on wok 2026-10-28: pending/ held 3576 files / 58 MB and a
 // cold-cache pass over them took 44 s. A task edited in place (rather than added or removed) is noticed within the cache's REVALIDATE_MS. If the cache
 // layer itself throws, that stage is read directly, as it was before the cache existed.
-function hasPremium(pipelineDir, { role = 'worker', lane = null } = {}) {
+function hasPremium(pipelineDir, { role = 'worker', lane = null, instancesDir = null } = {}) {
+  const open = role === 'reviewer' ? reviewerFreeCheck(pipelineDir, instancesDir || process.env.AGENT_MANAGER_INSTANCES_DIR || null) : null;
   if (!pipelineDir) return false;
   for (const stage of premiumStageDirs(role, lane)) {
     const dir = path.join(pipelineDir, 'queue', stage);
     let found = false;
     try {
       const cache = openQueueCache(dir);
-      found = stageHasPremium(pipelineDir, stage, dir, cache.names(), (full) => readTaskCached(cache, full));
+      found = stageHasPremium(pipelineDir, stage, dir, cache.names(), (full) => readTaskCached(cache, full), open);
       cache.save();
     } catch {
       try {
         const names = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
-        found = stageHasPremium(pipelineDir, stage, dir, names, (full) => readTaskCached(null, full));
+        found = stageHasPremium(pipelineDir, stage, dir, names, (full) => readTaskCached(null, full), open);
       } catch { found = false; }   // an unreadable stage holds no premium work
     }
     if (found) return true;
@@ -298,13 +312,15 @@ function premiumRoleKey(role = 'worker', lane = null) {
 }
 
 // -> registered projects (active excluded) holding a premium task for `role` (and `lane`), least-recently-premium-borrowed first.
-function premiumProjects({ role = 'worker', lane = null, projectsPath = PROJECTS_PATH, active, stateFile = statePath(), now = new Date(), includeBackedOff = false } = {}) {
+function premiumProjects({ role = 'worker', lane = null, projectsPath = PROJECTS_PATH, active, stateFile = statePath(), now = new Date(), includeBackedOff = false, instancesDir = null } = {}) {
   if (!premiumReachEnabled()) return [];
   const state = readState(stateFile);
   const key = premiumRoleKey(role, lane);
+  // The claims are always in the HOME instances dir: an explicit option, else AGENT_MANAGER_INSTANCES_DIR, else <AGENT_MANAGER_PIPELINE_DIR>/instances (the scripts/orc-common.sh default). Never a per-project folder.
+  const claimsDir = instancesDir || process.env.AGENT_MANAGER_INSTANCES_DIR || (process.env.AGENT_MANAGER_PIPELINE_DIR ? path.join(process.env.AGENT_MANAGER_PIPELINE_DIR, 'instances') : null);
   const out = eligibleEntries({ projectsPath, active, requirePool: false })
     .filter((p) => includeBackedOff || !backedOff(state, key, p.pipe, now))
-    .filter((p) => hasPremium(p.pipelineDir, { role, lane }));
+    .filter((p) => hasPremium(p.pipelineDir, { role, lane, instancesDir: claimsDir }));
   return orderByLastBorrowed(out, state, key);
 }
 
@@ -328,11 +344,12 @@ function markPremiumEmpty(pipelineDir, { role = 'worker', lane = null, now = new
 
 // Borrow tasks from a specific project. `project` is one of the objects returned by poolProjects() / registeredProjects() / premiumProjects()
 // (shape: { label, repoRoot, pipelineDir, domainsPath, applyRepoRoot, grepDirs }). `opts` accepts:
-//   - onlyCritical: when true, only return tasks that cover the critical slot (task.id, hubIdForTask(task), or task.hubPieceOf matches the slot id).
-//     Requires criticalTaskId in opts.
-//   - criticalTaskId: the critical task id (used with onlyCritical to filter).
+//   - onlyCritical: when true, only return tasks covered by ANY item of the critical list (critical-state.js readCriticalList: a listed task, a piece
+//     of its hub, or a task of a listed feature), ordered by list position (item 1's rows first), then mtime/id.
+//   - criticalTaskId: optional extra task id, added to the list when it is not already listed.
+//   - criticalPipelineDir: optional dir the list is read from (default the HOME pipeline, AGENT_MANAGER_PIPELINE_DIR).
 // Returns an array of task objects read from the project's queue (pending, review, adhoc stages in that order). Empty array when the project has no
-// claimable work or when onlyCritical is true and no task matches the critical slot.
+// claimable work or when onlyCritical is true and no task is covered by a listed item (or nothing is listed).
 //
 // ---- stalled reviews (2026-11-10) ----
 // A record can sit in some project's queue/review/ with nobody reviewing it: 2026-11-10 a premium pf-backend record waited 22+ minutes because every reviewer
@@ -431,7 +448,7 @@ function premiumMayRunUnderPressure({ state, hasPremiumReview, env = process.env
 }
 
 // -> { set: {KEY: value}, unset: [KEY] } for running ONE invocation in `project`'s context from a lane whose home instances dir is
-// `homeInstancesDir`.
+// `homeInstancesDir`. AGENT_MANAGER_APPLY_MODE is set to 'dedicated' or 'in-place' only when project.applyMode is exactly that value; otherwise it is unset and the env default decides.
 function poolEnvFor(project, homeInstancesDir) {
   const set = {
     AGENT_MANAGER_REPO_ROOT: project.repoRoot,
@@ -442,6 +459,8 @@ function poolEnvFor(project, homeInstancesDir) {
   };
   const unset = [];
   if (project.applyRepoRoot) set.AGENT_MANAGER_APPLY_REPO_ROOT = project.applyRepoRoot; else unset.push('AGENT_MANAGER_APPLY_REPO_ROOT');
+  const applyMode = project.applyMode;
+  if (applyMode === 'dedicated' || applyMode === 'in-place') set.AGENT_MANAGER_APPLY_MODE = applyMode; else unset.push('AGENT_MANAGER_APPLY_MODE');   // exact match only: any other value (or none) is cleared so an inherited value cannot carry over; the env default decides
   if (project.grepDirs) set.AGENT_MANAGER_GREP_DIRS = project.grepDirs; else unset.push('AGENT_MANAGER_GREP_DIRS');
   return { set, unset };
 }
@@ -453,8 +472,8 @@ function poolEnvArgs(project, homeInstancesDir) {
 }
 
 // borrowFromProject(project, opts) -> [{ id, state: 'pending', path, project }] for one registered project's queue (pending, review, adhoc stages), oldest-first (file mtime,
-// then id). `project` is either a repo root string (looked up via registeredProjects) or a project object with pipelineDir. opts.onlyCritical keeps only the task that isCritical() covers for opts.criticalTaskId (the task itself, or a
-// piece of its hub). opts.projectsPath overrides projects.json. An unknown or unregistered project, or an unreadable queue, returns [] and never throws.
+// then id). `project` is either a repo root string (looked up via registeredProjects) or a project object with pipelineDir. opts.onlyCritical keeps only the tasks isCritical() covers for EVERY item of
+// readCriticalList() (plus opts.criticalTaskId when given), sorted by criticalRank so the first-listed item is borrowed first. opts.projectsPath overrides projects.json. An unknown or unregistered project, or an unreadable queue, returns [] and never throws.
 //
 // When onlyCritical is true and the borrow fails to find any matching task, a 'critical-borrow-failed' history event is written to the HOME project's
 // pipeline history (the project the lane is running under, not the project it tried to borrow from). The event carries criticalTaskId, criticalProject,
@@ -490,14 +509,27 @@ function borrowFromProject(project, opts = {}) {
     }
     rows.sort((a, b) => a.mtime - b.mtime || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     let picked = rows;
+    let criticalList = [];
     if (onlyCritical) {
-      if (!criticalTaskId) return [];
-      const { isCritical } = require('./critical-state.js');
-      const slot = { type: 'task', id: String(criticalTaskId) };
-      picked = rows.filter((r) => isCritical({ ...r.rec, id: r.id }, slot, { pipelineDir: entry.pipelineDir }));
+      const { readCriticalList, criticalRank, compareCriticalRank } = require('./critical-state.js');
+      // The critical list is global (one file for the machine, or the HOME pipeline's instances dir), never the borrowed project's own.
+      const listDir = opts.criticalPipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT;
+      criticalList = readCriticalList(listDir);
+      if (criticalTaskId && !criticalList.some((item) => item.type === 'task' && item.id === String(criticalTaskId))) {
+        criticalList = [...criticalList, { type: 'task', id: String(criticalTaskId) }];
+      }
+      if (!criticalList.length) return [];
+      const ctx = { pipelineDir: entry.pipelineDir, cache: new Map() };
+      // Rank each row by the first listed item isCritical() says covers it (Infinity = not covered, dropped); Array#sort is stable, so equal ranks keep
+      // the mtime-then-id order.
+      picked = rows
+        .map((r) => ({ r, rank: criticalRank({ ...r.rec, id: r.id }, criticalList, ctx) }))
+        .filter((x) => x.rank !== Infinity)
+        .sort((a, b) => compareCriticalRank(a.rank, b.rank))
+        .map((x) => x.r);
     }
     const tasks = picked.map((r) => ({ id: r.id, state: 'pending', path: r.file, project: entry.repoRoot }));
-    if (onlyCritical && tasks.length === 0 && criticalTaskId) {
+    if (onlyCritical && tasks.length === 0 && criticalList.length) {
       // Borrow failed: could not find any task matching the critical slot in this project.
       // Write a history event to the home project so the failure is visible alongside other audit trails.
       try {
@@ -505,7 +537,8 @@ function borrowFromProject(project, opts = {}) {
         if (homePipelineDir) {
           const homeProject = readProjects().find((e) => e && e.pipelineDir && real(e.pipelineDir) === real(homePipelineDir));
           require('./history.js').logHistoryEvent(homePipelineDir, 'critical-borrow-failed', {
-            criticalTaskId,
+            criticalTaskId: criticalTaskId || criticalList[0].id,
+            criticalIds: criticalList.map((item) => item.id),
             criticalProject: entry.label || path.basename(entry.pipelineDir),
             homeProject: (homeProject && (homeProject.label || path.basename(homePipelineDir))) || path.basename(homePipelineDir),
             timestamp: new Date().toISOString(),
@@ -517,8 +550,90 @@ function borrowFromProject(project, opts = {}) {
   } catch { return []; }
 }
 
+// Pure ordering for the housekeeping pass and --next: groups pipes into critical, premium, changed, rest (first group that applies wins) and sorts
+// each group by facts[key].lastPass ascending, then by original index. facts is a Map or plain object keyed by pipe.pipe || pipe.pipelineDir || pipe.
+// A pipe with no facts entry lands in rest. A missing or non-numeric lastPass sorts after every present one (ties keep index order).
+// Does not mutate pipes or facts; returns a new array.
+function orderPoolPipes(pipes, facts) {
+  if (!Array.isArray(pipes)) throw new TypeError('orderPoolPipes: pipes must be an array');
+  const lookup = (key) => {
+    if (facts instanceof Map) return facts.get(key);
+    return facts && typeof facts === 'object' ? facts[key] : undefined;
+  };
+  const groups = { critical: [], premium: [], changed: [], rest: [] };
+  pipes.forEach((pipe, index) => {
+    const key = pipe && typeof pipe === 'object' ? (pipe.pipe || pipe.pipelineDir || pipe.id) : pipe;
+    const fact = lookup(key) || {};   // no facts entry: rest
+    let group = 'rest';
+    if (fact.critical) group = 'critical';
+    else if (fact.premium) group = 'premium';
+    else if (fact.changed) group = 'changed';
+    const raw = fact.lastPass;
+    const last = Number.isFinite(raw) ? raw : (typeof raw === 'string' && Number.isFinite(Date.parse(raw)) ? Date.parse(raw) : Infinity);
+    groups[group].push({ pipe, index, last });
+  });
+  const byLastPass = (a, b) => (a.last === b.last ? a.index - b.index : (a.last < b.last ? -1 : 1));
+  return [
+    ...groups.critical.sort(byLastPass),
+    ...groups.premium.sort(byLastPass),
+    ...groups.changed.sort(byLastPass),
+    ...groups.rest.sort(byLastPass),
+  ].map((x) => x.pipe);
+}
+
+// Facts for one pipe entry, read by the housekeeping pass. Impure: reads critical-state.json (through readCriticalList), the queue/blocked folder and the
+// pass stamp. Never throws.
+//   critical: the critical list names an item for this pipeline.
+//   premium:  queue/blocked holds a task with premiumPriority === true.
+//   changed:  queue/ was modified after the stamp's time. The stamp is line 1 of <pipelineDir>/pool-pass-stamp (an ISO time of the last visit). A missing or
+//             unreadable stamp counts as changed, so a new pipe is never starved.
+//   lastPass: the stamp time in ms, or null when there is no usable stamp.
+function readPoolPassFacts(entry) {
+  const facts = { critical: false, premium: false, changed: true, lastPass: null };
+  try {
+    const pipelineDir = entry && entry.pipelineDir;
+    if (!pipelineDir) return facts;
+    try {
+      const { readCriticalList } = require('./critical-state.js');
+      facts.critical = readCriticalList(pipelineDir).length > 0;
+    } catch (e) { facts.factsError = `critical: ${e && e.message}`; }
+    try {
+      const dir = path.join(pipelineDir, 'queue', 'blocked');
+      facts.premium = fs.readdirSync(dir).some((n) => {
+        if (!n.endsWith('.json')) return false;
+        try { const t = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')); return !!t && t.premiumPriority === true; } catch { return false; }
+      });
+    } catch { /* no blocked folder: no premium work held there */ }
+    try {
+      const line1 = fs.readFileSync(path.join(pipelineDir, 'pool-pass-stamp'), 'utf8').split('\n')[0].trim();
+      const at = Date.parse(line1);
+      if (Number.isFinite(at)) {
+        facts.lastPass = at;
+        facts.changed = fs.statSync(path.join(pipelineDir, 'queue')).mtimeMs > at;
+      }
+    } catch { /* no stamp: changed stays true */ }
+    return facts;
+  } catch (e) {
+    return { ...facts, factsError: String(e && e.message) };
+  }
+}
+
+// Ordering for one visit of the housekeeping pass. Keeps only the entries whose key is in `visited` (an array or Set of pipe keys, the same key
+// orderPoolPipes uses), builds facts with readFacts(entry) once per kept entry, and returns orderPoolPipes(kept, facts). The caller calls it again with the
+// grown `visited` set, so the order can change mid-pass. readFacts is injected so tests never touch live files. Does not mutate its arguments.
+function poolPassOrder(entries, visited, readFacts) {
+  if (!Array.isArray(entries)) throw new TypeError('poolPassOrder: entries must be an array');
+  if (typeof readFacts !== 'function') throw new TypeError('poolPassOrder: readFacts must be a function');
+  const seen = visited instanceof Set ? visited : new Set(visited || []);
+  const keyOf = (e) => (e && typeof e === 'object' ? (e.pipe || e.pipelineDir || e.id) : e);
+  const kept = entries.filter((e) => seen.has(keyOf(e)));
+  const facts = new Map();
+  for (const e of kept) facts.set(keyOf(e), readFacts(e));
+  return orderPoolPipes(kept, facts);
+}
+
 module.exports = {
-  enabled, poolProjects, poolEnvFor, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
+  enabled, poolProjects, poolEnvFor, orderPoolPipes, readPoolPassFacts, poolPassOrder, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
   registeredProjects, premiumReachEnabled, premiumStageDirs, hasPremium, premiumTaskClaimable, dependencyReleased, premiumProjects, markPremiumBorrowed, markPremiumEmpty,
   stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
 };

@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { listFiles } = require('./files.js');
+const { resolveHead, showFile } = require('./remote-head.js');
 const { INDEX_DIR, namePart, pageSlug } = require('./plan.js');
 const { listedPaths } = require('./render.js');
 const { writeSystemIndex, systemIndexPath } = require('./system.js');
@@ -41,7 +42,7 @@ function wikilink(bin, args) {
 
 // The folder the walk runs over: the system index, this repo's index pages, and an empty file for each other page under docs/ (so
 // a hand-written link to one resolves and no other text is read). Built fresh each time.
-function walkFolder(repoRoot, files, systemIndex, env) {
+function walkFolder(repoRoot, files, systemIndex, env, ref) {
   fs.mkdirSync(state.stateDir(env), { recursive: true });
   const root = fs.mkdtempSync(path.join(state.stateDir(env), 'walk-'));
   const docs = path.join(root, 'docs');
@@ -52,7 +53,10 @@ function walkFolder(repoRoot, files, systemIndex, env) {
     const to = path.join(root, file.path);
     fs.mkdirSync(path.dirname(to), { recursive: true });
     let text = '';
-    if (file.folder === INDEX_DIR) { try { text = fs.readFileSync(path.join(repoRoot, file.path), 'utf8'); } catch { /* gone from the checkout: an empty page */ } }
+    if (file.folder === INDEX_DIR) {
+      if (ref) text = showFile(repoRoot, ref, file.path) || '';
+      else { try { text = fs.readFileSync(path.join(repoRoot, file.path), 'utf8'); } catch { /* gone from the checkout: an empty page */ } }
+    }
     fs.writeFileSync(to, text);
   }
   // The feature status pages are local to the machine and linked from the system index: walked with it, never counted as repo files.
@@ -132,13 +136,17 @@ function measureReach(repoRoot, options = {}) {
   try {
     const bin = state.wikilinkBin(env);
     if (!bin) throw new Error('the wikilink command is not set up: WIKILINK_BIN is not set');
-    const listed = listFiles(repoRoot);
+    // The files and index pages are those of the remote's merged head of the base branch; a repo with no origin is read in place.
+    const head = resolveHead(repoRoot, { fetch: options.fetch });
+    if (head.kind === 'unreadable') throw new Error(head.reason);
+    const ref = head.kind === 'ref' ? head.ref : '';
+    const listed = listFiles(repoRoot, ref ? { ref } : {});
     if (!listed.ok) throw new Error(listed.reason);
     if (!fs.existsSync(systemIndexPath(env))) {
-      const written = writeSystemIndex(undefined, { env });
+      const written = writeSystemIndex(undefined, { env, fetch: options.fetch });
       if (!written.ok) throw new Error(written.reason);
     }
-    const made = walkFolder(repoRoot, listed.files, systemIndexPath(env), env);
+    const made = walkFolder(repoRoot, listed.files, systemIndexPath(env), env, ref);
     root = made.root;
     const found = walk(bin, made.root, made.docs, pageSlug(repoName));
     record = { state: 'checked', ...count(listed.files, found), brokenLinks: found.broken, missingDescriptions: missingCount(repoName, env), checkedAt: now };

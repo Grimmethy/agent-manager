@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { checkCodebaseMap } = require('./codebase-map-check.js');
@@ -61,6 +62,84 @@ test('a repo without a map is answered as missing; the command prints the answer
   assert.deepStrictEqual([answer.ok, answer.map], [false, 'missing']);
   const done = spawnSync(process.execPath, [path.join(__dirname, 'codebase-map-check.js'), repo], { encoding: 'utf8' });
   assert.deepStrictEqual([done.status, JSON.parse(done.stdout).map], [1, 'missing']);
+});
+
+// A fake wikilink command that counts its starts in a file. registry-build writes one registry line per doc page, plus the extra raw
+// lines (nothing at all when writeRegistry is false). resolve asks the doc page itself, as the real command answers a slug.
+function countingWikilink(dir, options = {}) {
+  const count = path.join(dir, 'starts.txt');
+  const bin = path.join(dir, 'counting-wikilink');
+  const source = [
+    '#!/usr/bin/env node',
+    `const fs = require('fs');`,
+    `const path = require('path');`,
+    `const COUNT = ${JSON.stringify(count)};`,
+    `const EXTRA = ${JSON.stringify(options.extra || [])};`,
+    `const WRITE = ${options.writeRegistry !== false};`,
+    `const TAB = String.fromCharCode(9);`,
+    `const args = process.argv.slice(2);`,
+    `fs.appendFileSync(COUNT, 'start' + String.fromCharCode(10));`,
+    `const value = (flag) => args[args.indexOf(flag) + 1];`,
+    `const docs = value('--root').replace('doc=', '');`,
+    `if (args.includes('registry-build')) {`,
+    `  if (WRITE) {`,
+    `    const lines = fs.readdirSync(docs).filter((f) => f.endsWith('.md')).map((f) => 'S' + TAB + 'doc/' + f.slice(0, -3) + TAB + f);`,
+    `    fs.writeFileSync(value('--out'), [...lines, ...EXTRA].map((l) => l + String.fromCharCode(10)).join(''));`,
+    `  }`,
+    `  console.log(JSON.stringify({ ok: true }));`,
+    `} else {`,
+    `  const page = args[args.indexOf('resolve') + 1].slice(4) + '.md';`,
+    `  const ok = fs.existsSync(path.join(docs, page));`,
+    `  console.log(JSON.stringify(ok ? { ok: true, page: 'doc/' + page } : { ok: false, error: 'unknown-slug' }));`,
+    `  process.exit(ok ? 0 : 1);`,
+    `}`,
+  ].join('\n') + '\n';
+  fs.writeFileSync(bin, source, { mode: 0o755 });
+  return { bin, count };
+}
+
+const starts = (count) => (fs.existsSync(count) ? fs.readFileSync(count, 'utf8').split('\n').filter(Boolean).length : 0);
+const pages = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`docs/p${i}.md`, '# p\n']));
+const goodRows = (n) => Array.from({ length: n }, (_, i) => `| r${i} | [[doc/p${i}]] |`);
+function countedRepo(t, files, fake = {}) {
+  const dir = tempDir(t, 'mapcheck-count');
+  const repo = makeRepo(path.join(dir, 'sample'), files);
+  const w = countingWikilink(dir, fake);
+  const answer = checkCodebaseMap(repo, { env: {}, wikilinkBin: w.bin, skillsDir: '' });
+  return { answer, starts: starts(w.count) };
+}
+
+test('a map of 50 good links starts the wikilink command once: its registry answers them', (t) => {
+  const r = countedRepo(t, { [MAP]: table(goodRows(50).join('\n')), ...pages(50) });
+  assert.strictEqual(r.answer.links.checked, true);
+  assert.deepStrictEqual(r.answer.links.unresolved, []);
+  assert.strictEqual(r.starts, 1);
+});
+
+test('one wrong link among 50 is asked of the command: one more start, and the unresolved text is unchanged', (t) => {
+  const rows = [...goodRows(50), '| bad | [[doc/nope]] |'];
+  const r = countedRepo(t, { [MAP]: table(rows.join('\n')), ...pages(50) });
+  assert.deepStrictEqual(r.answer.links.unresolved, ['row "bad": [[doc/nope]] does not resolve (unknown-slug)']);
+  assert.strictEqual(r.starts, 2);
+});
+
+test('a listed page whose file is missing is asked of the command: one start more', (t) => {
+  const rows = [...goodRows(1), '| g | [[doc/ghost]] |'];
+  const r = countedRepo(t, { [MAP]: table(rows.join('\n')), ...pages(1) }, { extra: ['S\tdoc/ghost\tghost.md'] });
+  assert.deepStrictEqual(r.answer.links.unresolved, ['row "g": [[doc/ghost]] does not resolve (unknown-slug)']);
+  assert.strictEqual(r.starts, 2);
+});
+
+test('an unreadable registry falls back to one start per link, plus registry-build', (t) => {
+  const r = countedRepo(t, { [MAP]: table(goodRows(50).join('\n')), ...pages(50) }, { writeRegistry: false });
+  assert.deepStrictEqual(r.answer.links.unresolved, []);
+  assert.strictEqual(r.starts, 51);
+});
+
+test('a registry line of an unknown shape falls back to one start per link, plus registry-build', (t) => {
+  const r = countedRepo(t, { [MAP]: table(goodRows(50).join('\n')), ...pages(50) }, { extra: ['garbage line'] });
+  assert.deepStrictEqual(r.answer.links.unresolved, []);
+  assert.strictEqual(r.starts, 51);
 });
 
 test('one fault of one kind is enough to make a map not fresh', (t) => {

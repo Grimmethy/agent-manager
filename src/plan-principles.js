@@ -10,9 +10,11 @@ const path = require('path');
 const { loadPrinciples } = require('./principles.js');
 const { detectInPlan, checkP5 } = require('./visible-state-detector.js');
 const { parseCriteriaBlock } = require('./acceptance-criteria.js');
+const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 
 const MISSING_REASON = 'missing Principles section';
 const P5_REASON = 'missing P-5 visibility answer';
+const P4_REASON = 'missing P-4 failure-state answer';
 const SKILL_REL = path.join('skills', 'principles', 'SKILL.md');
 
 // A heading, bold or bare line that opens one principle: '## P-1 Title', '**P-2: Title**'.
@@ -90,6 +92,9 @@ function buildPrinciplesPromptBlock({ principles, draftNote }) {
     ...(principles.some((p) => p.id === 'P-2')
       ? ["If the plan creates a new module in a language other than Rust (a new .js, .py or .sh file), the P-2 line must name the language and why, drawn from the repo: for example 'P-2: JavaScript, because this repo is JavaScript'."]
       : []),
+    ...(principles.some((p) => p.id === 'P-4')
+      ? [`If the plan adds a failure state (something that can go wrong in the new code), the P-4 line must read '${P4_FORMAT}', with one part for each failure state, or 'P-4: no new failure state: <reason>'.`]
+      : []),
     'Name only the principles above. Do not copy their text into the plan, however large the plan is.',
   ].join('\n');
 }
@@ -133,7 +138,14 @@ function stripPrinciplesSection(planText) {
 // P-2 (2026-12-13): a plan that creates a new higher-level-language module always carries the P-2 line, whether or not
 // the planner wrote it. The review fails a diff that adds such a module when the plan did not cite P-2.
 const P2_SOURCE_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash)$/i;
-const P2_TEST_RE = /(?:^|\/)(?:tests?|__tests__|test-fixtures?)\/|\.(?:test|spec)\.[a-z]+$|(?:^|\/)test_[^/]*$|_test\.[a-z]+$/i;
+// The shared test-file rule: *.test.<ext>, a test/ or tests/ path segment, basenames test_* and *_test.<ext>.
+// Basename patterns are anchored at the start of the basename, so testing.py and contest_x.py do not match.
+function isTestFile(file) {
+  return /(?:^|\/)[^/]*\.test\.[a-z]+$/i.test(file)
+    || /(?:^|\/)tests?\//i.test(file)
+    || /(?:^|\/)test_[^/]*\.(?:py|sh|gd)$/i.test(file)
+    || /(?:^|\/)[^/]*_test\.[a-z]+$/i.test(file);
+}
 const P2_PATH_RE = /[A-Za-z0-9_.][A-Za-z0-9_./-]*\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash)\b/g;
 
 // The language of the repo the plan is for, from its manifest; null when it cannot be told.
@@ -167,18 +179,40 @@ function plannedNewNonRustModules(planText, repoRoot) {
       if (!absolute.startsWith(root)) continue;
       file = absolute.slice(root.length);
     }
-    if (!file.includes('/') || P2_TEST_RE.test(file) || found.includes(file)) continue;
+    if (!file.includes('/') || isTestFile(file) || found.includes(file)) continue;
     if (!fs.existsSync(path.join(repoRoot, file))) found.push(file);
   }
   return found;
 }
 
+// The new non-test, non-Rust source files the task itself names: its Files: line and task.files when present.
+// Read the same way as plannedNewNonRustModules: a path must be in the repo and must not exist in the checkout.
+function taskNamedNewModules(task, repoRoot) {
+  if (!repoRoot || !task) return [];
+  const named = [];
+  if (Array.isArray(task.files)) named.push(...task.files.filter((f) => typeof f === 'string'));
+  const m = String((task.promptContext && task.promptContext.rawText) || '').match(/^\s*Files:\s*(.+)$/im);
+  if (m) named.push(...m[1].split(','));
+  const root = path.resolve(repoRoot);
+  const found = [];
+  for (const raw of named) {
+    const token = String(raw).replace(/[`*]/g, '').trim().split(/\s+/)[0] || '';
+    const file = token.replace(/^\.\//, '');
+    if (!file || file.startsWith('/') || !file.includes('/') || !P2_SOURCE_RE.test(file)) continue;
+    if (isTestFile(file) || found.includes(file)) continue;
+    if (!fs.existsSync(path.join(root, file))) found.push(file);
+  }
+  return found;
+}
+
 // The plan with a P-2 answer added once, or the plan unchanged. Returns { text, added }.
-function ensureP2Line(planText, { repoRoot, knownIds }) {
+// taskFiles: new modules the task names (see taskNamedNewModules); they count like modules named in the plan.
+function ensureP2Line(planText, { repoRoot, knownIds, taskFiles = [] }) {
   if (!knownIds.includes('P-2')) return { text: planText, added: false };
   const parsed = parsePrinciplesSection(planText, knownIds);
   if (!parsed.found || parsed.principles.some((p) => p.id === 'P-2')) return { text: planText, added: false };
   const modules = plannedNewNonRustModules(planText, repoRoot);
+  for (const f of taskFiles) if (!modules.includes(f)) modules.push(f);
   if (!modules.length) return { text: planText, added: false };
   const repoLang = repoLanguage(repoRoot) || languageOfFile(modules[0]);
   const lang = languageOfFile(modules[0]);
@@ -196,11 +230,20 @@ function ensureP2Line(planText, { repoRoot, knownIds }) {
   return { text: lines.join('\n'), added: true };
 }
 
+// The plan text with the P-2 line added when a new non-Rust module is created. Errors propagate to the caller.
+function withP2Line(planText, { repoRoot, knownIds }) {
+  return ensureP2Line(planText, { repoRoot, knownIds }).text;
+}
+
+// problem.unfinished: the first reply was not a plan (a stub, or no CRITERIA: block), so say so and why instead of only naming the missing section.
 // problem.planText: the first plan was finished and only lacks the section, so ask for the section alone. Rewriting the whole plan is what
 // came back as a stub with no section; enforcePrinciples appends a section-only answer to the plan.
 function sendBackPrompt(planPrompt, problem) {
   if (problem && problem.reason === MISSING_REASON && problem.planText) {
     return `${planPrompt}\n\nThis is your plan for this task:\n\n${problem.planText}\n\nIt was sent back: ${MISSING_REASON}. Do not write the plan again. Answer with ONLY the '## Principles' section described above, starting with the line '## Principles'.`;
+  }
+  if (problem && problem.reason === MISSING_REASON && problem.unfinished) {
+    return `${planPrompt}\n\nYour previous plan was sent back: ${MISSING_REASON}. ${NOT_A_PLAN_NOTE} Write the whole plan again, with the '## Principles' section described above before the CRITERIA: block.`;
   }
   if (problem && problem.reason !== MISSING_REASON) {
     return `${planPrompt}\n\nYour previous plan was sent back: ${problem.reason}. ${problem.detail} Write the whole plan again, including the '## Principles' section described above.`;
@@ -208,16 +251,50 @@ function sendBackPrompt(planPrompt, problem) {
   return `${planPrompt}\n\nYour previous plan was sent back: ${MISSING_REASON}. Write the whole plan again, including the '## Principles' section described above.`;
 }
 
-// null, or { reason, detail } when the plan's Principles section is missing or its P-5 answer fails.
+// The P-4 line's form: one ';' part per failure state, each naming the event that catches it and the role it goes to.
+const P4_FORMAT = 'P-4: <failure> -> caught by <event>, goes to <role>; <failure> -> caught by <event>, goes to <role>';
+
+// { ok, reason }. No P-4 line, or 'no new failure state: <reason>', passes. Otherwise every ';' part needs text after 'caught by' and after 'goes to'.
+function checkP4(planText) {
+  const p4 = parsePrinciplesSection(planText).principles.find((p) => p.id === 'P-4');
+  if (!p4 || /^no new failure state\s*:/i.test(p4.answer)) return { ok: true, reason: null };
+  for (const part of p4.answer.split(';')) {
+    if (!part.trim()) continue;
+    const m = part.match(/caught by\s*(.*?)\s*goes to\s*(.*)$/i);
+    if (!m || !m[1].replace(/[,\s]/g, '') || !m[2].trim()) return { ok: false, reason: P4_REASON };
+  }
+  return { ok: true, reason: null };
+}
+
+// null, or { reason, detail } when the plan's Principles section is missing or its P-5 or P-4 answer fails.
 // The P-5 check runs only when the loaded skill file has a P-5 entry.
-function planProblem(planText, ids, parsed) {
-  if (!parsed.found) return { reason: MISSING_REASON, detail: MISSING_REASON };
+// Every problem of the plan, as [{ reason, detail }]: the section check alone, or the P-5 and P-4 checks, each reported.
+// [] when the plan passes.
+function planProblems(planText, ids, parsed) {
+  if (!parsed.found) return [{ reason: MISSING_REASON, detail: MISSING_REASON }];
+  const problems = [];
   if (ids.includes('P-5')) {
     const p5 = parsed.principles.find((p) => p.id === 'P-5');
     const r = checkP5(detectInPlan(stripPrinciplesSection(planText)), p5 && p5.answer);
-    if (!r.ok) return { reason: P5_REASON, detail: r.message };
+    if (!r.ok) problems.push({ reason: P5_REASON, detail: r.message });
   }
-  return null;
+  if (ids.includes('P-4')) {
+    const r4 = checkP4(planText);
+    if (!r4.ok) problems.push({ reason: P4_REASON, detail: `The P-4 line must name, for each failure state this change adds, the event that catches it and the role it goes to, in the form ${P4_FORMAT}, or 'P-4: no new failure state: <reason>' when nothing new can fail.` });
+  }
+  return problems;
+}
+
+// One problem for all of a plan's problems: reasons and details joined, so one send-back names every one. null when none.
+function combineProblems(problems) {
+  if (!problems.length) return null;
+  if (problems.length === 1) return problems[0];
+  return { reason: problems.map((p) => p.reason).join('; '), detail: problems.map((p) => p.detail).join(' ') };
+}
+
+// null, or { reason, detail } when the plan's Principles section is missing or its P-5 or P-4 answer fails.
+function planProblem(planText, ids, parsed) {
+  return combineProblems(planProblems(planText, ids, parsed));
 }
 
 // Would the gate accept this plan as it stands? True when the check is off or has no principles to hold a plan to.
@@ -232,8 +309,35 @@ function passesGate(planText, { repoRoot } = {}) {
 function preparePlanPrompt(task, planPrompt, { applies, repoRoot, appendHistoryEvent }) {
   const read = applies ? readPrinciples({ repoRoot }) : null;
   if (read && read.problem) appendHistoryEvent(task, 'advisory', `principles not checked: ${read.problem}`.slice(0, 400));
-  if (!read || !read.principles.length) return { loaded: null, prompt: planPrompt };
+  if (!read) return { loaded: null, prompt: planPrompt };
+  // An unreadable page is returned as loaded, so enforcePrinciples can hold the plan instead of passing it.
+  if (!read.principles.length) return { loaded: read, prompt: planPrompt };
   return { loaded: read, prompt: `${planPrompt}\n\n${buildPrinciplesPromptBlock(read)}` };
+}
+
+// The task's own P-4 line: the first line of its rawText that starts with 'P-4:', when checkP4 passes it. Else null.
+function taskP4Line(task) {
+  const raw = String((task && task.promptContext && task.promptContext.rawText) || '');
+  const line = raw.split('\n').map((l) => l.trim()).find((l) => /^P-4:/.test(l));
+  if (!line) return null;
+  const parsed = parsePrinciplesSection(`## Principles\n${line}`);
+  if (!parsed.principles.some((p) => p.id === 'P-4') || !checkP4(`## Principles\n${line}`).ok) return null;
+  return line;
+}
+
+// The plan with its P-4 line replaced by newLine, or null when the Principles section has no P-4 line.
+function replaceP4Line(planText, newLine) {
+  const lines = String(planText).split('\n');
+  const range = sectionRange(lines);
+  if (!range) return null;
+  for (let i = range[0] + 1; i < range[1]; i += 1) {
+    const line = lines[i].replace(/\*\*|`/g, '').replace(/^\s*[-*]\s+/, '').trim();
+    if (/^P-4\s*:/.test(line)) {
+      lines[i] = newLine;
+      return lines.join('\n');
+    }
+  }
+  return null;
 }
 
 // The gate on an accepted plan roll. `replan()` is the one send-back: it returns the second
@@ -241,15 +345,21 @@ function preparePlanPrompt(task, planPrompt, { applies, repoRoot, appendHistoryE
 // stamps task.needsClarification and returns { needsClarification: true }.
 // task.principlesSendBack survives a killed worker, so a restart cannot grant a second send-back.
 async function enforcePrinciples(task, { loaded, planText, replan, appendHistoryEvent, isThin = () => false, repoRoot }) {
+  if (loaded.problem) {
+    // The page could not be read, so the plan cannot be checked: hold it without a send-back.
+    task.needsClarification = { reason: 'principles page unreadable', openQuestions: loaded.problem };
+    appendHistoryEvent(task, 'needs-clarification', 'principles page unreadable');
+    return { needsClarification: true };
+  }
   const ids = loaded.principles.map((p) => p.id);
   let parsed = parsePrinciplesSection(planText, ids);
-  let problem = planProblem(planText, ids, parsed);
+  let problem = combineProblems(planProblems(planText, ids, parsed));
   let replacement = null;
   if (problem && !task.principlesSendBack) {
     task.principlesSendBack = true;
     appendHistoryEvent(task, 'plan-rejected', problem.reason);
     const finished = problem.reason === MISSING_REASON && !isThin(planText) && parseCriteriaBlock(planText).length > 0;
-    const second = await replan(finished ? { ...problem, planText } : problem);
+    const second = await replan(finished ? { ...problem, planText } : { ...problem, unfinished: true });
     if (second && !second.degenerate) {
       const text = second.response;
       const secondParsed = parsePrinciplesSection(text, ids);
@@ -260,13 +370,21 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
         candidate = `${stripPrinciplesSection(planText)}\n\n${lines.slice(...sectionRange(lines)).join('\n')}`;
       }
       const candidateParsed = parsePrinciplesSection(candidate, ids);
-      const candidateProblem = planProblem(candidate, ids, candidateParsed);
-      if (!candidateProblem) {
+      const candidateProblems = planProblems(candidate, ids, candidateParsed);
+      // When only a bad P-4 line is left and the task's own P-4 line passes checkP4, that line replaces the plan's word for word.
+      const taskLine = candidateProblems.length === 1 && candidateProblems[0].reason === P4_REASON ? taskP4Line(task) : null;
+      const swapped = taskLine ? replaceP4Line(candidate, taskLine) : null;
+      if (!candidateProblems.length) {
         parsed = candidateParsed;
         problem = null;
         replacement = candidate;
+      } else if (swapped && !planProblems(swapped, ids, parsePrinciplesSection(swapped, ids)).length) {
+        parsed = parsePrinciplesSection(swapped, ids);
+        problem = null;
+        replacement = swapped;
+        appendHistoryEvent(task, 'advisory', "plan P-4 line replaced with the task text's P-4 line after the send-back");
       } else if (candidateParsed.found || problem.reason === MISSING_REASON) {
-        problem = candidateProblem;
+        problem = combineProblems(candidateProblems);
       }
     }
   }
@@ -280,7 +398,7 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
     return { needsClarification: true };
   }
   // One deterministic fix before the review: add the P-2 line a new non-Rust module needs.
-  const p2 = ensureP2Line(replacement || planText, { repoRoot, knownIds: ids });
+  const p2 = ensureP2Line(replacement || planText, { repoRoot, knownIds: ids, taskFiles: taskNamedNewModules(task, repoRoot) });
   if (p2.added) {
     replacement = p2.text;
     parsed = parsePrinciplesSection(replacement, ids);
@@ -291,6 +409,6 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 }
 
 module.exports = {
-  MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate,
+  MISSING_REASON, P4_REASON, checkP4, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
+  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate, isTestFile, taskNamedNewModules,
 };

@@ -172,6 +172,9 @@ function recordResolutionVerdict({ entries, entryId, verdict, evidence, masterSh
   return stampVerdict(entry, { verdict, evidence, masterSha, citedShas, now });
 }
 
+// The verdict tokens the prompt asks for (src/lib/prompt-resolution-check.js). Anything else is not a verdict and is not passed through.
+const ALLOWED_VERDICT_TOKENS = new Set(['yes', 'no', 'unclear']);
+
 // The model's answer is the first JSON object in its text. Anything unparsable is an 'unclear' verdict (recorded, so the entry is not retried in a loop).
 function parseVerdictResponse(text) {
   const src = String(text || '');
@@ -188,7 +191,11 @@ function parseVerdictResponse(text) {
       else if (ch === '}' && --depth === 0) {
         try {
           const obj = JSON.parse(src.slice(start, k + 1));
-          if (obj && typeof obj === 'object') return { resolved: obj.resolved, evidence: typeof obj.evidence === 'string' ? obj.evidence : '' };
+          if (obj && typeof obj === 'object') {
+            const evidence = typeof obj.evidence === 'string' ? obj.evidence : '';
+            if (!ALLOWED_VERDICT_TOKENS.has(obj.resolved)) return { resolved: 'unclear', evidence: 'invalid verdict token: ' + String(obj.resolved) };
+            return { resolved: obj.resolved, evidence };
+          }
         } catch { /* not JSON: try the next brace */ }
         break;
       }

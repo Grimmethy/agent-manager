@@ -23,6 +23,7 @@ const { resolvePeer } = require('./peer-resolve.js');
 const DEFAULT_PORT = 11436;
 const DEFAULT_UPSTREAM = 'http://127.0.0.1:11434';
 const AUDIT_FILE = 'direct-ollama-audit.log';
+const HEARTBEAT_FILE = 'ollama-proxy.json';
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer']);
 
 function settingsFrom(env = process.env) {
@@ -68,6 +69,19 @@ function appendAudit(instancesDir, row, fsImpl = fs) {
   }
 }
 
+// Write the heartbeat file atomically. The record is overwritten (not appended) so the
+// watchdog can always read a single consistent snapshot. Failures are silent -- the audit
+// log is the source of truth; the heartbeat is a convenience for watchdog/watchers.
+function writeHeartbeat(instancesDir, state, fsImpl = fs) {
+  try {
+    fsImpl.mkdirSync(instancesDir, { recursive: true });
+    const record = { ts: new Date().toISOString(), mode: state.mode, port: state.port, status: state.status || 'ok' };
+    fsImpl.writeFileSync(path.join(instancesDir, HEARTBEAT_FILE), JSON.stringify(record, null, 2) + '\n');
+  } catch {
+    // the heartbeat must never break a model call
+  }
+}
+
 function forwardHeaders(headers, upstreamUrl, bodyLength) {
   const out = {};
   for (const [k, v] of Object.entries(headers || {})) {
@@ -78,6 +92,69 @@ function forwardHeaders(headers, upstreamUrl, bodyLength) {
   return out;
 }
 
+// Health routes under a reserved prefix. These are NOT forwarded -- they report
+// the proxy's own state (/__proxy/health) or probe the upstream (/__proxy/upstream-health).
+// A caller that hits the proxy port with GET /__proxy/upstream-health gets the upstream's
+// true state (reachable, latency, loaded model count) without having to know the proxy is in front.
+function handleProxyHealth(req, res, settings, now, inFlight) {
+  if (req.method !== 'GET') {
+    res.writeHead(405, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'method not allowed' }));
+    return;
+  }
+  if (req.url === '/__proxy/health') {
+    const uptime = Math.round((now() - settings.startedAt) / 1000);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      mode: settings.mode,
+      uptime,
+      inFlight: inFlight.count,
+      helperCount: inFlight.helperCount,
+    }));
+  } else if (req.url === '/__proxy/upstream-health') {
+    const reqStartTime = now();
+    inFlight.helperCount++;
+    // Forward GET /api/tags to the upstream and report what we get.
+    const upstreamReq = http.request({
+      protocol: upstreamUrl.protocol, hostname: upstreamUrl.hostname, port: upstreamUrl.port || 80,
+      method: 'GET', path: '/api/tags', headers: { host: upstreamUrl.host },
+    }, (upRes) => {
+      const chunks = [];
+      upRes.on('data', (c) => chunks.push(c));
+      upRes.on('end', () => {
+        inFlight.helperCount--;
+        const body = Buffer.concat(chunks);
+        let models = [];
+        try {
+          const parsed = JSON.parse(body.toString('utf8'));
+          models = Array.isArray(parsed?.models) ? parsed.models : [];
+        } catch { /* ignore parse errors */ }
+        res.writeHead(upRes.statusCode, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          reachable: upRes.statusCode === 200,
+          latencyMs: Math.round(now() - reqStartTime),
+          modelCount: models.length,
+          models: models.map((m) => m.name || m.model).filter(Boolean),
+        }));
+      });
+    });
+    upstreamReq.on('error', (err) => {
+      inFlight.helperCount--;
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        reachable: false,
+        latencyMs: Math.round(now() - reqStartTime),
+        modelCount: 0,
+        error: err.code || err.message,
+      }));
+    });
+    upstreamReq.end();
+  } else {
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  }
+}
+
 // createProxy(settings, { now, fsImpl, peerResolver }) -> http.Server (not listening yet).
 // The calling process is looked up at arrival (its /proc socket row exists only while the connection is open); the result is awaited before the upstream timer starts.
 function createProxy(settings, deps = {}) {
@@ -85,12 +162,19 @@ function createProxy(settings, deps = {}) {
   const fsImpl = deps.fsImpl || fs;
   const peerResolver = deps.peerResolver || resolvePeer;
   const upstreamUrl = new URL(settings.upstream);
+  const inFlight = { count: 0, helperCount: 0, startedAt: now() };
   return http.createServer((req, res) => {
+    // Route /__proxy/* before forwarding -- these are health introspection, not model calls.
+    if (req.url && req.url.startsWith('/__proxy/')) {
+      handleProxyHealth(req, res, settings, now, inFlight);
+      return;
+    }
     const peerLookup = (async () => peerResolver({ clientPort: req.socket.remotePort, proxyPort: req.socket.localPort }))()
       .catch((err) => ({ peerPid: null, resolveError: `resolver-threw: ${err.message}` }));
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', async () => {
+      inFlight.count++;
       const body = Buffer.concat(chunks);
       const peer = await peerLookup;
       const started = now();
@@ -99,6 +183,7 @@ function createProxy(settings, deps = {}) {
       const finish = (status) => {
         if (logged) return;
         logged = true;
+        inFlight.count--;
         appendAudit(settings.instancesDir, {
           ts: new Date(started).toISOString(), path: req.url, model: modelOf(body), class: classOf(req.headers),
           status, waitMs: 0, holdMs: Math.max(0, now() - started), bytes,
@@ -139,6 +224,7 @@ function createProxy(settings, deps = {}) {
 function main(env = process.env) {
   const settings = settingsFrom(env);
   if (settings.mode !== 'observe') process.stderr.write(`ollama-proxy: mode '${settings.mode}' is not built yet (FF-3/3b); running in observe mode\n`);
+  writeHeartbeat(settings.instancesDir, { mode: settings.mode, port: settings.port, status: 'ok' });
   const server = createProxy({ ...settings, mode: 'observe' });
   server.listen(settings.port, '127.0.0.1', () => {
     process.stdout.write(`ollama-proxy: observe mode on 127.0.0.1:${settings.port} -> ${settings.upstream}; audit ${path.join(settings.instancesDir, AUDIT_FILE)}\n`);
@@ -146,6 +232,6 @@ function main(env = process.env) {
   return server;
 }
 
-module.exports = { createProxy, settingsFrom, modelOf, classOf, forwardHeaders, appendAudit, AUDIT_FILE, DEFAULT_PORT, DEFAULT_UPSTREAM, main };
+module.exports = { createProxy, settingsFrom, modelOf, classOf, forwardHeaders, appendAudit, writeHeartbeat, AUDIT_FILE, HEARTBEAT_FILE, DEFAULT_PORT, DEFAULT_UPSTREAM, main };
 
 if (require.main === module) main();

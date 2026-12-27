@@ -8,6 +8,12 @@ function stepNote(step, total) {
   return `\n\nStep ${step} of ${total} of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last.`;
 }
 
+// Reads a `Step N of M` note from a piece's text: {n, m}, or null when the text carries none.
+function parseStepNote(text) {
+  const m = /Step (\d+) of (\d+)/.exec(String(text || ''));
+  return m ? { n: Number(m[1]), m: Number(m[2]) } : null;
+}
+
 // Links one piece record. `prevId` is the step before it (null for the first). Returns true when the piece is a separate step.
 function linkPiece(record, { nested, branch, seq, total, step, steps, prevId }) {
   if (prevId) record.dependsOn = [prevId];
@@ -16,6 +22,8 @@ function linkPiece(record, { nested, branch, seq, total, step, steps, prevId }) 
     return false;
   }
   // Before a closing `Files:` line, which stays the last line of the step's text.
+  const note = parseStepNote(record.promptContext.rawText);
+  if (note && note.n > 1 && !prevId) throw new Error(`linkPiece: step ${note.n} of ${note.m} has no previous step to link to (prevId is ${prevId})`);
   record.promptContext.rawText = record.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => stepNote(step, steps) + (files || ''));
   return true;
 }
@@ -37,16 +45,27 @@ function cutsIntoChain(task) {
 const KEPT = ['id', 'domain', 'source', 'title', 'promptContext', 'history', 'premiumPriority', 'featureSlug', 'humanQueued', 'createdAt', 'autoDecomposeCount'];
 
 // Turns the request's record into the last step. `piece` is the record queueSubTasks wrote for that step.
-function becomeLastStep(task, piece) {
-  const request = String((task.promptContext && task.promptContext.rawText) || task.title || '').trim();
+function becomeLastStep(task, piece, siblingIds = []) {
+  // The whole-feature criteria the request carried are kept aside for the record; the step gets only its own.
+  const oldCriteria = task.acceptanceCriteria;
+  const oldPromptCriteria = task.promptContext && task.promptContext.acceptanceCriteria;
   for (const key of Object.keys(task)) if (!KEPT.includes(key)) delete task[key];
+  const replaced = oldCriteria || oldPromptCriteria;
+  if (replaced) task.acceptanceCriteriaReplaced = replaced;
+  const ownCriteria = piece.promptContext.acceptanceCriteria;
+  const siblings = siblingIds.length ? siblingIds.join(', ') : 'none named';
+  // With no sibling to link to, the step note must not reach the task: strip it from the piece text.
+  const pieceText = siblingIds.length ? piece.promptContext.rawText : piece.promptContext.rawText.replace(/\n\nStep \d+ of \d+ of a chain\.[^\n]*/, '');
+  const gap = ownCriteria ? '' : '\n\nPlan gap: the plan gives this step no acceptance lines of its own; judge it against its Files line and its own text.';
   task.promptContext = {
     ...task.promptContext,
-    rawText: `${piece.promptContext.rawText}\n\nThe whole request this chain delivers, for context only (the earlier steps are already merged; do what is left of it):\n${request}`,
+    // Before a closing `Files:` line, which stays the last line of the step's text.
+    rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}\n\nIn this chain, every file the earlier steps added has a caller after this step.${files || ''}`),
+    acceptanceCriteria: ownCriteria || [],
   };
-  if (piece.promptContext.acceptanceCriteria) task.promptContext.acceptanceCriteria = piece.promptContext.acceptanceCriteria; // the parent lines this step must meet
   if (piece.dependsOn) task.dependsOn = piece.dependsOn;
-  if (piece.acceptanceCriteria) task.acceptanceCriteria = piece.acceptanceCriteria;
+  else if (parseStepNote(piece.promptContext.rawText) && siblingIds.length) task.dependsOn = [siblingIds[siblingIds.length - 1]];
+  task.acceptanceCriteria = piece.acceptanceCriteria || [];
   if (piece.prerequisiteHubs) task.prerequisiteHubs = piece.prerequisiteHubs;
   if (piece.autoDecomposeCount) task.autoDecomposeCount = piece.autoDecomposeCount; // one level deeper, so re-splits stay bounded
   task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)

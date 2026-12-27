@@ -16,6 +16,7 @@ const { describeFiles } = require('./describe.js');
 const { renderPage, oneLine } = require('./render.js');
 const { privacyHits } = require('./privacy.js');
 const state = require('./state.js');
+const { resolveHead } = require('./remote-head.js');
 
 const git = (repoRoot, args) => spawnSync('git', ['-C', repoRoot, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 
@@ -37,7 +38,7 @@ const filesOf = (page) => (page.kind === 'map' ? page.files : page.sections.flat
 // Stands in for a description that fails the privacy check.
 const WITHHELD = 'description withheld by the privacy check';
 
-// options: { env?, repoName?, call? }
+// options: { env?, repoName?, call?, head? (a resolveHead answer), fetch? (false: no git fetch) }
 // -> { ok, mode, repoName, pages: [paths], changed: [{ path, text }], failed: [{ path, reason }], missing: [...],
 //      neutralized: [{ path, categories }] }
 async function generateRepoIndex(repoRoot, options = {}) {
@@ -48,7 +49,13 @@ async function generateRepoIndex(repoRoot, options = {}) {
   if (mode === 'off') return out;
   const fail = (page, reason) => { out.ok = false; out.failed.push({ path: page, reason }); return out; };
 
-  const listed = listFiles(repoRoot);
+  // The files and their text come from the remote's base head, never from the working tree (a checkout can lag, be dirty, on an old
+  // branch). A repo with no origin is read in place; an origin that cannot be read is named and nothing is built.
+  const head = options.head || resolveHead(repoRoot, { fetch: options.fetch });
+  if (head.kind === 'unreadable') return fail(null, head.reason);
+  const ref = head.kind === 'ref' ? head.ref : null;
+  out.head = head.kind === 'ref' ? { kind: 'ref', ref: head.ref, ...(head.stale ? { stale: head.stale } : {}) } : { kind: head.kind };
+  const listed = listFiles(repoRoot, ref ? { ref } : {});
   if (!listed.ok) return fail(null, listed.reason);
   const plan = planPages(repoName, listed.files);
   const home = path.join(state.stateDir(env), repoName);
@@ -58,7 +65,7 @@ async function generateRepoIndex(repoRoot, options = {}) {
   const bySha = new Map(listed.files.map((f) => [f.path, f.sha]));
   const wanted = plan.pages.flatMap(filesOf).map((file) => ({ path: file, sha: bySha.get(file) }));
   const save = (lines) => state.writeJson(linesFile, lines);
-  const described = await describeFiles(wanted, previous, { repoRoot, env, call: options.call, onProgress: save });
+  const described = await describeFiles(wanted, previous, { repoRoot, ref, env, call: options.call, onProgress: save });
   save(described.lines);
   out.missing = described.missing;
   if (!described.ok) out.refused = described.reason;
@@ -76,11 +83,11 @@ async function generateRepoIndex(repoRoot, options = {}) {
 
   out.plan = plan.pages;
   out.lines = lines;
-  const ref = baseRef(repoRoot);
+  const oldRef = ref || baseRef(repoRoot);
   for (const page of plan.pages) {
     out.pages.push(page.path);
     try {
-      const old = committed(repoRoot, ref, page.path);
+      const old = committed(repoRoot, oldRef, page.path);
       const rendered = renderPage(page, lines, old);
       if (!rendered.ok) { fail(page.path, rendered.reason); continue; }
       state.writeText(path.join(home, 'pages', page.path), rendered.text);
