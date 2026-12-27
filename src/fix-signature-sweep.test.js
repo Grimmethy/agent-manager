@@ -322,6 +322,19 @@ test('stale-snippet-partial-anchor matches only a task whose declared file now a
   }
 });
 
+test('stale-snippet-partial-anchor: a task with no Snippet whose title names a function of the file still matches', () => {
+  const { root } = anchorRepo();
+  const saved = { r: process.env.AGENT_MANAGER_REPO_ROOT, p: process.env.AGENT_MANAGER_PIPELINE_DIR };
+  process.env.AGENT_MANAGER_REPO_ROOT = root; process.env.AGENT_MANAGER_PIPELINE_DIR = root;
+  try {
+    const e = byId['stale-snippet-partial-anchor'];
+    const t = anchorTask('no-snippet', '### AC-11 · Decompose bigBody\nFiles: src/big.js\nThe bigBody function must stop swallowing errors.\n');
+    assert.equal(e.applies(t), true, 'a function named in the title places a window, and with no Snippet there is nothing to be missing');
+  } finally {
+    for (const [k, v] of [['AGENT_MANAGER_REPO_ROOT', saved.r], ['AGENT_MANAGER_PIPELINE_DIR', saved.p]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
 test('stale-snippet-partial-anchor also matches a task whose cited code MOVED to a sibling file (the registry precondition follows the relocation)', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'anchor-moved-'));
   fs.mkdirSync(path.join(root, 'src'));

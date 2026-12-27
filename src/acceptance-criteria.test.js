@@ -26,6 +26,25 @@ test('applyWholeSuiteFilter: a criterion naming a test file is kept in both case
   assert.deepEqual(applyWholeSuiteFilter(c, { rawText: 'Run the whole suite.' }).criteria, c);
 });
 
+test('resolveAcceptanceCriteria: a whole-suite plan criterion is kept when the task text itself asks for the whole suite (the task promptContext is what gets read)', () => {
+  const task = {
+    promptContext: { rawText: 'Edit src/x.js, then run the whole suite before merging.' },
+    planResponse: '1. edit\n\nCRITERIA:\n- The full existing test suite passes after the change.',
+  };
+  const r = resolveAcceptanceCriteria(task);
+  assert.deepEqual(r.criteria, ['The full existing test suite passes after the change.']);
+  assert.equal(r.scopeDropped, undefined);
+});
+
+test('resolveAcceptanceCriteria: the same whole-suite plan criterion is swapped for the covering-tests criterion when the task text does not ask for the whole suite', () => {
+  const task = {
+    promptContext: { rawText: 'Edit src/x.js.' },
+    planResponse: '1. edit\n\nCRITERIA:\n- The full existing test suite passes after the change.',
+  };
+  const r = resolveAcceptanceCriteria(task);
+  assert.deepEqual(r.criteria, [COVERING_TESTS_CRITERION]);
+});
+
 test('resolveAcceptanceCriteria: a plan criterion naming a file outside a "Change nothing else" closed list is dropped and recorded', () => {
   const task = {
     promptContext: { rawText: 'Change nothing else. Edit src/x.js and run `node --test src/x.test.js`.' },

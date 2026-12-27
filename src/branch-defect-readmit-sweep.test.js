@@ -776,3 +776,43 @@ test('a record changed between the pre-pass and the requeue is skipped as change
   assert.equal(s.skipped.changed, 1); assert.equal(s.requeued.length, 0); assert.equal(calls.length, 0);
   assert.equal(fs.readFileSync(file, 'utf8'), after, 'the changed record is left as it was');
 });
+
+test('a needs-work original linked to an open repair is held: no requeue, branch kept, one row naming the repair', async () => {
+  for (const status of ['pending', 'coordinating']) {
+    const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+    fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'pending'), { recursive: true });
+    fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'pending', 'R1.json'), JSON.stringify({ id: 'R1', status }));
+    const { calls, requeue } = recorder();
+    const t0 = Date.now();
+    await run(w, t0, { requeue });
+    const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+    await run(w, t0 + 2 * SETTLE_MS + 2000, { requeue });
+    assert.equal(calls.length, 0, status);
+    assert.equal(s.held.length, 1, status);
+    assert.ok(w.head('agent/t1'), 'branch still on origin');
+    const rows = readTask(w.pipelineDir, 't1').history.filter((e) => e.stage === 'defect-readmit-held');
+    assert.equal(rows.length, 1, status);
+    assert.match(rows[0].detail, /R1/);
+  }
+});
+
+test('a repair that is archived does not hold: the original is requeued as before', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+  fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'done', '_archived', '2026-01'), { recursive: true });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'done', '_archived', '2026-01', 'R1.json'), JSON.stringify({ id: 'R1', status: 'archived' }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(s.held.length, 0);
+  assert.equal(calls.length, 1);
+});
+
+test('no repaired-by link: the original is requeued as before', async () => {
+  const w = defectWorld();
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(calls.length, 1);
+});

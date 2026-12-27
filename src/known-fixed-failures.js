@@ -44,10 +44,13 @@ function groundingNowReliable(task) {
     const fs = require('fs');
     const root = path.resolve(require('./config.js').getConfig().repoRoot);
     const { windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
+    const { snippetMissingFrom } = require('./sdk/lib/file-grounding.js');
     return bad.every((f) => {
       const full = path.resolve(root, f.path);
       if (full !== root && !full.startsWith(root + path.sep)) return false;
-      if (windowFetchedFileContent(fs.readFileSync(full, 'utf8'), pc.body || '').confidence === 'strong') return true;
+      const text = fs.readFileSync(full, 'utf8');
+      // A function named in the title places a window, but it is no proof that the quoted code is in the file.
+      if (!snippetMissingFrom(text, pc.body || '') && windowFetchedFileContent(text, pc.body || '').confidence === 'strong') return true;
       // the cited code may have moved to a sibling file (what refreshCandidateFetchedFiles now follows)
       const hit = require('./sdk/lib/file-grounding.js').relocateStaleAnchor(root, f.path, pc.body || '');
       return !!hit && windowFetchedFileContent(hit.content, pc.body || '').confidence === 'strong';
