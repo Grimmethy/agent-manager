@@ -334,7 +334,7 @@ The pipeline gives a card up while a fresh **lease** covers it. The file is
 PromptForge's ComfyUI was the first holder):
 
 ```json
-{ "holder": "kaggleforge", "family": "forge", "owner": "KAG-gemma-dev-0009", "endpoints": ["http://192.168.122.29:11434"],
+{ "holder": "kaggleforge", "family": "forge", "owner": "KAG-gemma-dev-0009", "endpoints": ["http://192.0.2.20:11434"],
   "acquiredAt": "2026-10-18T09:00:00Z", "refreshedAt": "2026-10-18T09:00:20Z" }
 ```
 

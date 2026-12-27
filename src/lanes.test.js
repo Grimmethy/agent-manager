@@ -368,6 +368,14 @@ test('isCloudEndpoint: true only for an enabled cloud lane endpoint (trailing sl
   assert.equal(isCloudEndpoint('http://127.0.0.1:7450', noRegistry), false);
 });
 
+test('example files ship no private-network address (100.64.0.0/10 or 192.168.0.0/16)', () => {
+  const privateAddr = /\b(100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/;
+  for (const f of ['lanes.example.json', 'agent-manager.env.example']) {
+    const text = fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+    assert.equal(privateAddr.test(text), false, `${f} must use a 192.0.2.0/24 documentation address`);
+  }
+});
+
 // ---- provider: 'script' lanes (a script handler, no model; 2026-11-02) ----
 const SCRIPT = { gpu: 'tuner', provider: 'script', ollamaUrl: 'http://127.0.0.1:7449', taskClasses: ['tuning_experiment'] };
 
