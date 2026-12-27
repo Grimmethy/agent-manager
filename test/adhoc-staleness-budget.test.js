@@ -89,3 +89,18 @@ test('C: a timed-out fetch defers its records, logs, and does not throw', async 
   assert.equal(flaggedIds(pipe).length, 0);
   assert.ok(logged.some((l) => /fetch of agent\/branch-\d+ failed or timed out/.test(l)), 'failure must be logged');
 });
+
+// Test D: budget already spent before the prefetch -> no fetch call at all, every record is deferred.
+test('D: a spent budget skips the prefetch and defers every record', async () => {
+  const pipe = makePipeline(5);
+  const runner = fakeRunner();
+  let n = 0;
+  const clock = () => (n++ === 0 ? 0 : 1000);   // start at 0, every later read is past the 100 ms budget
+  const s = await sweep({
+    pipelineDir: pipe.root, repoRoot: pipe.root, gitRunner: runner, now: Date.now(),
+    budgetMs: 100, clock,
+  });
+  assert.equal(runner.calls.length, 0, 'no fetch may run once the budget is spent');
+  assert.equal(s.deferred, 5);
+  assert.equal(flaggedIds(pipe).length, 0);
+});
