@@ -160,7 +160,7 @@ const PRODUCED_COMPARED_AFTER_RE = /^\s*(?:===|!==|==|!=)/;
 const PRODUCED_BEFORE_RE = /(?:\breturn|(?<![=!<>])=|=>|:)\s*$|[\w$]\s*\((?:[^()]*,)?\s*$/;
 
 // A name passed to a lookup or query call (cfg.get('X'), db.find({ code: 'X' })) is read, not written: a label nobody writes is not produced by a read.
-const PRODUCED_LOOKUP_BEFORE_RE = /\b(?:get|find|findOne|lookup|has|fetch|load|read|query|select|where|search)\s*\([^()]*$/;
+const PRODUCED_LOOKUP_BEFORE_RE = /(?:\b(?:get|find|lookup|has|is|fetch|load|read|query|select|where|search|require|need|expect|assert|equal|strictEqual|deepEqual|notEqual|deepStrictEqual|match|test|check|compare)(?![a-z])[\w$]*|[eE][nN][vV][\w$]*)\s*\([^()]*$/;
 
 function producedOccurrence(before, after) {
   if (PRODUCED_COMPARED_BEFORE_RE.test(before) || PRODUCED_COMPARED_AFTER_RE.test(after) || PRODUCED_LOOKUP_BEFORE_RE.test(before)) return false;

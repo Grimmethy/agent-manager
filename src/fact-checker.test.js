@@ -141,6 +141,35 @@ test('a name only in prose, or only in a comment, stays flagged; the new rule ne
   assert.equal(isProducedByAddedLine('TEST_ONLY_W', testOnly), false);
 });
 
+test('a made-up name in a read or test call stays flagged: getenv, getEnv, requireEnv, readSetting, isStatus, hasOwnProperty, assert.equal', () => {
+  const draft = labelDiffFor('src/status.js',
+    `const a = os.getenv('RD_ONE');`,
+    `const b = getEnv('RD_TWO');`,
+    `const c = requireEnv('RD_THREE');`,
+    `const d = readSetting('RD_FOUR');`,
+    `if (isStatus(x, 'RD_FIVE')) return 1;`,
+    `if (row.hasOwnProperty('RD_SIX')) return 2;`,
+    `assert.equal(x, 'RD_SEVEN');`);
+  const flags = producedLabelFlags(draft);
+  // RD_ONE (os.getenv) is not listed: an existing env-read exemption (envReads) frees it before this rule runs.
+  for (const n of ['RD_TWO', 'RD_THREE', 'RD_FOUR', 'RD_FIVE', 'RD_SIX', 'RD_SEVEN']) assert.ok(flags.includes(n), n);
+  // The new rule itself must not produce RD_ONE from a read, whatever the env-read exemption does later.
+  const { isProducedByAddedLine: producedRule } = require('./fact-check-exemptions.js');
+  assert.equal(producedRule('RD_ONE', [{ file: 'src/status.js', lines: ["+const a = os.getenv('RD_ONE');"] }]), false);
+});
+
+test('a label passed to a write call, returned, or put in an object is not flagged: remember, record, issue, writeRow, rows.push, return', () => {
+  const draft = labelDiffFor('src/status.js',
+    `remember('WR_ONE', null);`,
+    `record('WR_TWO');`,
+    `issue('WR_THREE');`,
+    `writeRow(k, 'WR_FOUR');`,
+    `rows.push({ s: 'WR_FIVE' });`,
+    `function f() { return 'WR_SIX'; }`);
+  const flags = producedLabelFlags(draft);
+  for (const n of ['WR_ONE', 'WR_TWO', 'WR_THREE', 'WR_FOUR', 'WR_FIVE', 'WR_SIX']) assert.ok(!flags.includes(n), n);
+});
+
 // Real git repo fixture with exactly one real commit -- needed to test checkCommitClaims
 // against a hash that genuinely exists, not just one that doesn't.
 function makeGitRepo() {
