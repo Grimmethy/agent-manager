@@ -284,6 +284,20 @@ function refreshOneAtATime(env, options) {
   return out;
 }
 
+// A merge's feature status refresh. A feature that reaches complete during that refresh gets its post-op run; the runs are awaited before this returns, so the subscription is removed after them. options.refresh replaces the default refreshFeatureStatus.
+async function refreshWithPostOp(env, options = {}) {
+  const pending = [];
+  const unsubscribe = subscribeFeatureCompleted((featureId) => {
+    pending.push(handleCompletion(env, options, featureId));
+  });
+  try {
+    refreshOneAtATime(env, options);
+    await Promise.all(pending);
+  } finally {
+    unsubscribe();
+  }
+}
+
 // The merge event's entry. options: { env?, pipelineDir, detach? } -> { action: 'skipped' | 'started' | 'ran' | 'queued', ... }
 async function onBranchMerged(repoRoot, options = {}) {
   const env = options.env || process.env;
@@ -300,23 +314,13 @@ async function onBranchMerged(repoRoot, options = {}) {
     return { action: 'started' };
   }
   // A merge is also when a checklist line is ticked: the feature status page is read again, whichever repo merged.
-  // A feature that reaches complete during that refresh gets its post-op run; the runs are awaited before this returns, so the subscription is removed after them.
-  const pending = [];
-  const unsubscribe = subscribeFeatureCompleted((featureId) => {
-    pending.push(handleCompletion(env, options, featureId));
-  });
-  try {
-    refreshOneAtATime(env, options);
-    await Promise.all(pending);
-  } finally {
-    unsubscribe();
-  }
+  await refreshWithPostOp(env, options);
   // The roll-out indexes a repo for the first time, so it asks past this.
   if (!options.force && !inScope(repoRoot)) return { action: 'skipped', reason: 'the repo has no index pages yet' };
   return runLocked(repoRoot, options);
 }
 
-module.exports = { refreshFeatureStatus, refreshOneAtATime, onBranchMerged, runOnMerge, fileFriction, inScope };
+module.exports = { refreshFeatureStatus, refreshOneAtATime, refreshWithPostOp, onBranchMerged, runOnMerge, fileFriction, inScope };
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
