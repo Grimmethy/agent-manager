@@ -3,8 +3,28 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions } = require('./acceptance-criteria.js');
+const { resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, applyWholeSuiteFilter } = require('./acceptance-criteria.js');
+const { COVERING_TESTS_CRITERION } = require('./lib/whole-suite-criteria.js');
 const { runAcceptanceCommand } = require('./acceptance-command-gate.js');
+
+test('applyWholeSuiteFilter: a whole-suite criterion in a task that does not ask for the whole suite is replaced', () => {
+  const r = applyWholeSuiteFilter(['The full existing test suite passes after the change.'], { rawText: 'Edit src/x.js.' });
+  assert.deepEqual(r.criteria, [COVERING_TESTS_CRITERION]);
+  assert.equal(r.replaced.length, 1);
+});
+
+test('applyWholeSuiteFilter: the same criterion is kept when the task asks for the whole suite', () => {
+  const c = ['The full existing test suite passes after the change.'];
+  const r = applyWholeSuiteFilter(c, { rawText: 'Edit src/x.js, then run the whole suite before merging.' });
+  assert.deepEqual(r.criteria, c);
+  assert.deepEqual(r.replaced, []);
+});
+
+test('applyWholeSuiteFilter: a criterion naming a test file is kept in both cases', () => {
+  const c = ['`node --test src/x.test.js` passes'];
+  assert.deepEqual(applyWholeSuiteFilter(c, { rawText: 'Edit src/x.js.' }).criteria, c);
+  assert.deepEqual(applyWholeSuiteFilter(c, { rawText: 'Run the whole suite.' }).criteria, c);
+});
 
 test('resolveAcceptanceCriteria: a plan criterion naming a file outside a "Change nothing else" closed list is dropped and recorded', () => {
   const task = {

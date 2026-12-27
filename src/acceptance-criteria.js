@@ -3,6 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const { dropGitWriteCriteria } = require('./lib/git-ownership.js');
+const { replaceWholeSuiteCriteria } = require('./lib/whole-suite-criteria.js');
+const { taskAsksWholeSuite } = require('./scoped-test-runner.js');
 const { frameworkAvailability } = require('./lib/test-framework.js');
 
 // Per-task acceptance criteria for adhoc tasks (2026-09-04) -- component 2 of the "plan
@@ -312,6 +314,13 @@ function dropPlanScopeContradictions(task, criteria, opts) {
   return { criteria: kept, dropped, skipped };
 }
 
+// Whole-suite filter for the criteria path: a whole-suite criterion is swapped for the covering-tests criterion unless the task's own text asks for the whole suite.
+// promptContext: the task's promptContext object. Returns { criteria, replaced } (replaced lists { old, new } for each swap).
+function applyWholeSuiteFilter(criteria, promptContext) {
+  const asksWholeSuite = taskAsksWholeSuite({ promptContext: promptContext || {} });
+  return replaceWholeSuiteCriteria(criteria, asksWholeSuite);
+}
+
 // task -> { criteria: string[], source: 'promptContext' | 'plan-derived' | null, invented?: string[], inventedSkipped?: string }.
 // opts.repoRoot (optional) enables the Python test-command rewrite and the invented-identifier
 // check (read-only git); opts.isInRepo (optional) replaces that git lookup. invented lists the
@@ -325,7 +334,7 @@ function resolveAcceptanceCriteria(task, opts = {}) {
 
 function resolveAcceptanceCriteriaCore(task, opts = {}) {
   const repoRoot = opts && opts.repoRoot;
-  const fix = (criteria) => rewritePythonTestCriteria(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), repoRoot);
+  const fix = (criteria) => rewritePythonTestCriteria(applyWholeSuiteFilter(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), (task && task.promptContext) || {}).criteria, repoRoot);
   const pc = (task && task.promptContext) || {};
   if (pc.acceptanceCriteria != null) {
     const criteria = normalizeList(pc.acceptanceCriteria);
@@ -464,4 +473,4 @@ function detectContradictoryLiteralAcceptance(task) {
   };
 }
 
-module.exports = { tagInventedIdentifiers, resolveAcceptanceCriteria, parseAfterMergeChecks, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria, ZERO_FAIL_RE };
+module.exports = { tagInventedIdentifiers, resolveAcceptanceCriteria, parseAfterMergeChecks, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria, ZERO_FAIL_RE, applyWholeSuiteFilter };
