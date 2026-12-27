@@ -152,6 +152,13 @@ function laneDraftBusy(pipelineDir, laneId, drafts) {
   }
 }
 
+// Does this node really run the lane? A heartbeat record under instances/ (an unreadable one counts: its status is null) or a task in its drafting folder.
+// A lane with neither is not running here (for example worker-local on a node that runs cloud lanes only): it is skipped, not waited for.
+function laneRunsHere(pipelineDir, laneId, statusOf, drafts) {
+  if (statusOf.has(laneId) && statusOf.get(laneId) !== undefined) return true;
+  return laneDraftBusy(pipelineDir, laneId, drafts);
+}
+
 // The lanes switched on in src/lanes.js (injectable as laneIds()).
 function switchedOnLaneIds(env, laneIds) {
   if (laneIds) return laneIds();
@@ -195,13 +202,20 @@ function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = wo
     return 'blocked';
   }
 
-  const ids = switchedOnLaneIds(env, laneIds);
+  const allIds = switchedOnLaneIds(env, laneIds);
   const statusList = normalizeLanes(lanes ? lanes() : readLanes(pipelineDir, procReader));
   const statusOf = new Map(statusList.map((lane) => [lane.laneId, lane.status]));
+  // Lanes this node does not run are not waited for (and never restarted). They are named once in the record as skipped; the record is removed when the update ends.
+  const runsHere = (id) => laneRunsHere(pipelineDir, id, statusOf, drafts);
+  const ids = allIds.filter(runsHere);
   // record.lanesLeft is the list the marker still holds; null on the first step, before this drain has written one.
-  const previous = Array.isArray(record.lanesLeft) ? record.lanesLeft : null;
+  // A marker already on disk may name a lane this node does not run: that lane is dropped from the list so the drain can finish.
+  const onDisk = Array.isArray(record.lanesLeft) ? record.lanesLeft : null;
+  const previous = onDisk === null ? null : onDisk.filter(runsHere);
   const held = previous || [];
   const seen = Array.isArray(record.lanesSeen) ? record.lanesSeen : [];
+  const skippedNow = [...allIds, ...(onDisk || [])].filter((id) => !runsHere(id));
+  const lanesSkipped = [...new Set([...(Array.isArray(record.lanesSkipped) ? record.lanesSkipped : []), ...skippedNow])];
   const laneFree = (id) => {
     const status = statusOf.get(id);
     return (status === 'idle' || status === 'disabled') && !laneDraftBusy(pipelineDir, id, drafts);
@@ -231,7 +245,7 @@ function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = wo
   const left = [...held.filter((id) => !restarted.includes(id)), ...firstSeen];
   const lanesSeen = [...new Set([...seen, ...ids, ...restarted])];
   const done = left.length === 0;
-  writeRecord(file, { ...record, lanesLeft: left, lanesSeen, ...(done ? { restartAttempted: true, restartAt: new Date(nowMs).toISOString() } : {}) });
+  writeRecord(file, { ...record, lanesLeft: left, lanesSeen, lanesSkipped, ...(done ? { restartAttempted: true, restartAt: new Date(nowMs).toISOString() } : {}) });
   if (done) {
     if (current && current.source === OWN_SOURCE) pauses.clearPause('node', env);
     return 'ready';
