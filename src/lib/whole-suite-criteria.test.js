@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { WHOLE_SUITE_RULE, COVERING_TESTS_CRITERION, replaceWholeSuiteCriteria } = require('./whole-suite-criteria.js');
+const { buildPlanPrompt } = require('../prompts.js');
 
 const WHOLE = 'The full existing test suite passes after the change.';
 const NAMED = 'node --test src/x.test.js passes';
@@ -41,4 +42,15 @@ test('non-boolean asksWholeSuite or non-array criteria returns the input unchang
 test('WHOLE_SUITE_RULE is a non-empty string', () => {
   assert.equal(typeof WHOLE_SUITE_RULE, 'string');
   assert.ok(WHOLE_SUITE_RULE.length > 0);
+});
+
+test('the plan prompt contains WHOLE_SUITE_RULE', () => {
+  const prompt = buildPlanPrompt({
+    id: 'whole-suite-prompt-check',
+    source: 'adhoc',
+    domain: 'adhoc',
+    title: 'Whole-suite prompt check',
+    promptContext: { rawText: 'Check the plan prompt.' },
+  });
+  assert.ok(prompt.includes(WHOLE_SUITE_RULE));
 });
