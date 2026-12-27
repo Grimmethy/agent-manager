@@ -316,9 +316,11 @@ function premiumProjects({ role = 'worker', lane = null, projectsPath = PROJECTS
   if (!premiumReachEnabled()) return [];
   const state = readState(stateFile);
   const key = premiumRoleKey(role, lane);
+  // The claims are always in the HOME instances dir: an explicit option, else AGENT_MANAGER_INSTANCES_DIR, else <AGENT_MANAGER_PIPELINE_DIR>/instances (the scripts/orc-common.sh default). Never a per-project folder.
+  const claimsDir = instancesDir || process.env.AGENT_MANAGER_INSTANCES_DIR || (process.env.AGENT_MANAGER_PIPELINE_DIR ? path.join(process.env.AGENT_MANAGER_PIPELINE_DIR, 'instances') : null);
   const out = eligibleEntries({ projectsPath, active, requirePool: false })
     .filter((p) => includeBackedOff || !backedOff(state, key, p.pipe, now))
-    .filter((p) => hasPremium(p.pipelineDir, { role, lane, instancesDir }));
+    .filter((p) => hasPremium(p.pipelineDir, { role, lane, instancesDir: claimsDir }));
   return orderByLastBorrowed(out, state, key);
 }
 
