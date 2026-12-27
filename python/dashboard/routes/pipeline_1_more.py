@@ -803,6 +803,20 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
             '{"force": true} only if you have verified the branch is actually complete.'
         )
 
+    # A chat or manual hold recorded on this branch's CURRENT head blocks the merge, even when forced.
+    # The store is {branch: {sha: record}}, so only the record for match's headSha can match; a hold
+    # on an older sha does not.
+    head_sha = match.get("headSha")
+    if head_sha:
+        from verdict_store import _read_verdicts_strict
+        qdir = (scope or {}).get("qdir") or queue_dir()
+        hold = (_read_verdicts_strict(qdir).get(branch) or {}).get(head_sha)
+        if isinstance(hold, dict) and hold.get("source") in ("chat", "manual"):
+            raise PermissionError(
+                f"'{branch}' carries a {hold['source']} hold on its current head {head_sha}, so it "
+                "cannot be merged. Clear the hold first."
+            )
+
     return {"match": match, "main_branch": match["mainBranch"], "repo_root": repo_root, "scope": scope, "fetchedAt": fetched_at, "skippedWaivedPieces": skipped_waived}
 
 
