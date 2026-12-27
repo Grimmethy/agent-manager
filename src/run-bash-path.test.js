@@ -9,11 +9,10 @@ const assert = require('node:assert/strict');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { execFileSync } = require('child_process');
 const { runBashTool, rustToolchainBin, sandboxShellEnv } = require('./local-tool-fs-tools.js');
+const { bwrapPath } = require('./sandbox.js');
 
-let hasBwrap = false;
-try { execFileSync('which', ['bwrap'], { stdio: 'pipe' }); hasBwrap = true; } catch (e) { /* skip below */ }
+let hasBwrap = Boolean(bwrapPath());
 
 // A folder runBashTool can work in. The sandbox mounts its own /dev over the host's, so a folder under /dev (TMPDIR in /dev/shm) is not
 // there inside it: use /tmp in that case.

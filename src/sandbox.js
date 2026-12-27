@@ -32,21 +32,35 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { execFileSync } = require('child_process');
 
 let cachedBwrapPath;
+
+// Returns the first executable regular file named `name` in the folders of PATH, in order, or null.
+// No process is started. Empty PATH segments are skipped (never the current directory). A folder that
+// cannot be read, or a file that is not executable, is passed over.
+function findExecutableOnPath(name) {
+  const dirs = (process.env.PATH || '').split(path.delimiter);
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, name);
+    try {
+      if (!fs.statSync(candidate).isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch (e) {
+      // not there, or not executable: try the next folder
+    }
+  }
+  return null;
+}
 // One-shot check, cached at first call -- mirrors git-runner.js's own detectDefaultBranch()
 // style for a similarly cheap, rarely-changing environment fact. clearBwrapPathCache is
-// test-only (sandbox.test.js), so a test can force a fresh `which` lookup against a
+// test-only (sandbox.test.js), so a test can force a fresh PATH lookup against a
 // deliberately bwrap-less PATH to exercise the available:false branch without depending
 // on whether the real test-runner host happens to have bwrap installed.
 function bwrapPath() {
   if (cachedBwrapPath !== undefined) return cachedBwrapPath;
-  try {
-    cachedBwrapPath = execFileSync('which', ['bwrap'], { encoding: 'utf8' }).trim() || null;
-  } catch (e) {
-    cachedBwrapPath = null;
-  }
+  cachedBwrapPath = findExecutableOnPath('bwrap');
   return cachedBwrapPath;
 }
 function clearBwrapPathCache() {
@@ -190,4 +204,4 @@ function wrapWithSandbox(bin, binArgs, opts) {
   return { available: true, command: bwrap, args: [...sandboxArgs, '--', bin, ...binArgs] };
 }
 
-module.exports = { wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, sandboxUserFiles };
+module.exports = { bwrapPath, wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, sandboxUserFiles };
