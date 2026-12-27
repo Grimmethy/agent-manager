@@ -20,19 +20,20 @@ function spy(replies) {
 const GOOD = [
   '{"kind":"other","basis":"the lane sat idle with no owner"}',
   '{"action":"answer","reason":"the owner settles it here"}',
-  '{"answer":"Restart the lane.","evidence":"log line 4 shows the stall"}',
+  '{"answer":"Restart the lane.","evidence":"log line 4 shows the lane idle"}',
 ];
 
 test('three good replies give one reply the handler parser accepts', async () => {
   const { call, calls } = spy(GOOD);
-  const reply = await runSteps({ task: 'HUB0001' }, 'function x() {}', call);
+  const reply = await runSteps({ task: 'HUB0001', history: 'x\nLog line 4 shows  the lane "idle"' }, 'function x() {}', call);
   assert.strictEqual(calls.length, 3);
   assert.strictEqual(reply.escalate, undefined);
   assert.strictEqual(reply.kind, 'other');
   assert.strictEqual(reply.action, 'answer');
   assert.strictEqual(reply.answer, 'Restart the lane.');
   assert.strictEqual(reply.basis, 'the lane sat idle with no owner');
-  assert.strictEqual(reply.evidence, 'log line 4 shows the stall');
+  assert.strictEqual(reply.evidence, 'log line 4 shows the lane idle');
+  assert.deepStrictEqual(reply.do, { action: 'answer', text: 'Restart the lane.', reason: 'the owner settles it here' });
 });
 
 test('a failed cause step makes no further call', async () => {
@@ -69,4 +70,40 @@ test('FF-11: the escalate answer has the raw reply of the failed step, and none 
   assert.strictEqual((await go({}, {}, async () => ({ response: 'words only' }))).reply, 'words only');
   assert.ok(!('reply' in await go({}, {}, async () => { throw new Error('down'); })));
   assert.ok(!('reply' in await go('x'.repeat(limit * 5), {}, async () => 'never asked')));
+});
+
+test('each prompt shows the closed list the reply must choose from', async () => {
+  const { replyKinds } = require('./question-handler.js');
+  const { call, calls } = spy(GOOD);
+  await runSteps({ history: 'log line 4 shows the lane idle' }, '', call, { stage: 'unclaimed' });
+  const kinds = replyKinds();
+  for (const k of [...kinds.ownerOnly, ...kinds.settled, kinds.other]) assert.ok(calls[0].includes(k), `the cause prompt lists ${k}`);
+  for (const a of ['answer', 'correction', 'leave', 'up', 'bigger']) assert.ok(calls[1].includes(`- ${a}: `), `the action prompt lists ${a}`);
+  assert.match(calls[2], /The chosen action is "answer"/);
+});
+
+test('a kind off the list stops at the cause step, which names it', async () => {
+  const { call, calls } = spy(['{"kind":"design-decision","basis":"b"}']);
+  const r = await runSteps({}, '', call);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(r.step, 'cause');
+  assert.strictEqual(r.reason, 'unknown kind "design-decision"');
+});
+
+test('a stopped task is never left alone, a tried action is not offered again, and an action off the list escalates', async () => {
+  const at = async (action, about) => (await runSteps({}, '', spy([GOOD[0], JSON.stringify({ action, reason: 'r' })]).call, about));
+  for (const stage of ['blocked', 'needs-clarification']) assert.match((await at('leave', { stage })).reason, /unknown action "leave"/);
+  assert.match((await at('correction', { stage: 'blocked', earlier: [{ action: 'correction', text: 't' }] })).reason, /unknown action "correction"/);
+  assert.match((await at('correction', { stage: 'blocked', stop: 'Deterministic gate: executed verification failed -- tests FAIL: one' })).reason, /unknown action "correction"/);
+  assert.match((await at('rewrite', { stage: 'blocked' })).reason, /unknown action "rewrite"/);
+  assert.match((await at('bigger', { stage: 'blocked' })).reason, /asked for the bigger read: r/);
+});
+
+test('a text with invented evidence, an unknown file or a dropped test escalates', async () => {
+  const facts = { stopText: 'src/a.js: load() is missing' };
+  const say = async (answer, evidence) => (await runSteps(facts, '', spy([GOOD[0], '{"action":"correction","reason":"r"}', JSON.stringify({ answer, evidence })]).call, { stage: 'blocked' }));
+  assert.match((await say('Add load() to src/a.js.', 'src/b.js:9 throws')).reason, /evidence is not in the text/);
+  assert.match((await say('Add load() to src/zzz.js.', 'load() is missing')).reason, /unknown name: src\/zzz.js/);
+  assert.match((await say('Skip the test in src/a.js.', 'load() is missing')).reason, /forbidden phrase/);
+  assert.strictEqual((await say('Add load() to src/a.js.', 'load() is missing')).do.action, 'correction');
 });

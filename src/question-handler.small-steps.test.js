@@ -12,7 +12,7 @@ const { handleQuestion } = require('./question-handler.js');
 
 const STEP_CAUSE = JSON.stringify({ kind: 'other', basis: 'the page says so' });
 const STEP_ACTION = JSON.stringify({ action: 'answer', reason: 'it can be settled here' });
-const STEP_TEXT = JSON.stringify({ answer: 'Use 7420.', evidence: 'src/q.js:1' });
+const STEP_TEXT = JSON.stringify({ answer: 'Use 7420.', evidence: 'The stalled task text' });
 const BAD_REPLY = 'not json at all';
 
 function scratch(prefix) {
@@ -50,6 +50,7 @@ function setup(replies, history = []) {
       return { response: r };
     },
   };
+  const taken = [];
   const claudeSeen = [];
   const claude = {
     callOnce: async (opts) => {
@@ -66,17 +67,22 @@ function setup(replies, history = []) {
     find,
     projects: [{ pipelineDir, repoRoot: pipelineDir }],
     ruleFacts: () => ({}),
+    takeAction: async (opts) => { taken.push(opts); return { ok: true, action: opts.action }; },
+    actionRoutes: () => ({}),
   };
-  return { task, ctx, seen, claudeSeen };
+  return { task, ctx, seen, claudeSeen, taken };
 }
 
 test('a stall no rule settles is settled by the lane provider through the small steps, with no claude call', async () => {
-  const { task, ctx, seen, claudeSeen } = setup([STEP_CAUSE, STEP_ACTION, STEP_TEXT]);
+  const { task, ctx, seen, claudeSeen, taken } = setup([STEP_CAUSE, STEP_ACTION, STEP_TEXT]);
   assert.strictEqual(task.question.holder, 'dev-manager');
-  await handleQuestion(task, ctx);
+  const out = await handleQuestion(task, ctx);
   assert.strictEqual(seen.length, 3, 'the three steps run on the lane provider');
   assert.strictEqual(claudeSeen.length, 0, 'no claude call for a stall the steps settle');
-  assert.match(task.question.passes.at(-1).by, /dev-manager \(steps: local-model\)/);
+  assert.strictEqual(out.outcome, 'acted', 'the action is carried out, not passed to the CEO as a suggestion');
+  assert.deepStrictEqual(taken.map((t) => [t.task.id, t.action, t.reason, t.by]), [['T-STALL', 'answer', 'it can be settled here', 'dev-manager (steps: local-model)']]);
+  assert.strictEqual(JSON.parse(task.question.answer.text || task.question.answer.answer).text, 'Use 7420.');
+  assert.match(seen[0].prompt, /The stalled task text/, 'the steps see the stalled task itself');
 });
 
 test('escalate makes the present read on the bigger model, with the step findings in the prompt', async () => {
@@ -175,4 +181,33 @@ test('FF-11: a case that cannot be kept changes nothing for the question', async
   fs.writeFileSync(file, '');
   const out = await handleQuestion(task, { ...ctx, pipelineDir: file });
   assert.strictEqual(out.outcome, 'passed-up');
+});
+
+test('an owner-only kind from the small steps is never acted on: it goes up', async () => {
+  const { task, ctx, taken } = setup([JSON.stringify({ kind: 'loosening-a-check', basis: 'b' }), STEP_ACTION, STEP_TEXT]);
+  const out = await handleQuestion(task, ctx);
+  assert.strictEqual(out.outcome, 'passed-up');
+  assert.strictEqual(taken.length, 0);
+});
+
+test('a small step that asks for the bigger read, or repeats an action already tried, goes to the bigger model with nothing done', async () => {
+  const bigger = setup([STEP_CAUSE, JSON.stringify({ action: 'bigger', reason: 'the task text must be rewritten' })]);
+  await handleQuestion(bigger.task, bigger.ctx);
+  assert.strictEqual(bigger.claudeSeen.length, 1);
+  assert.strictEqual(bigger.taken.length, 0);
+  const again = setup([STEP_CAUSE, STEP_ACTION, STEP_TEXT], [{ stage: 'manager-action', detail: 'dev-manager (steps: local-model): answer: it can be settled here' }]);
+  await handleQuestion(again.task, again.ctx);
+  assert.strictEqual(again.claudeSeen.length, 1, 'answer was tried once, so it is not on offer');
+  assert.strictEqual(again.taken.length, 0);
+});
+
+test('a leave and a correction chosen by the small steps are carried out through the same gate', async () => {
+  const cases = [['leave', 'It would stall again if no lane takes it.'], ['correction', 'Use the port the task text names.']];
+  for (const [action, answer] of cases) {
+    const { task, ctx, claudeSeen, taken } = setup([STEP_CAUSE, JSON.stringify({ action, reason: 'because' }), JSON.stringify({ answer, evidence: 'The stalled task text' })]);
+    const out = await handleQuestion(task, ctx);
+    assert.strictEqual(out.outcome, 'acted', action);
+    assert.deepStrictEqual(taken.map((t) => [t.task.id, t.action, t.reason]), [['T-STALL', action, 'because']]);
+    assert.strictEqual(claudeSeen.length, 0);
+  }
 });
