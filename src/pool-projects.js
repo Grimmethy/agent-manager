@@ -253,14 +253,27 @@ function premiumTaskClaimable(pipelineDir, task, cache) {   // cache: one Map pe
   return true;
 }
 
+// Reviewer only: a lazily built check that a queue/review/ draft has no LIVE claim. It reuses src/review-unclaimed.js (the one claim rule, the same one
+// critical-review-pick.js uses; claims live in the HOME instances dir). A failed read counts every draft as free, the pre-fix behaviour.
+function reviewerFreeCheck(pipelineDir, instancesDir) {
+  let free = null;
+  return (name) => {
+    if (free === null) {
+      try { free = new Set(require('./review-unclaimed.js').unclaimedReviews(pipelineDir, instancesDir || undefined)); } catch { free = true; }
+    }
+    return free === true || free.has(name);
+  };
+}
+
 // Is there a task in `dir` (one stage directory) with a top-level premiumPriority === true that a lane could claim? `names` are its .json files and `read`
 // turns a full path into { task }: the cached reader normally, a direct read when the cache layer itself broke.
-function stageHasPremium(pipelineDir, stage, dir, names, read) {
+function stageHasPremium(pipelineDir, stage, dir, names, read, open = null) {
   const cache = new Map();
   for (const name of names) {
     const { task } = read(path.join(dir, name));
     if (!task || task.premiumPriority !== true) continue;
-    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task, cache)) continue;   // gated premium work does not hold the tie
+    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task, cache)) continue;
+    if (open && !open(name)) continue;   // a reviewer does not take a draft another live reviewer has claimed   // gated premium work does not hold the tie
     return true;
   }
   return false;
@@ -272,19 +285,20 @@ function stageHasPremium(pipelineDir, stage, dir, names, read) {
 // (queue-cache.js): a tick that finds the directory unchanged reads no task file. Measured on wok 2026-10-28: pending/ held 3576 files / 58 MB and a
 // cold-cache pass over them took 44 s. A task edited in place (rather than added or removed) is noticed within the cache's REVALIDATE_MS. If the cache
 // layer itself throws, that stage is read directly, as it was before the cache existed.
-function hasPremium(pipelineDir, { role = 'worker', lane = null } = {}) {
+function hasPremium(pipelineDir, { role = 'worker', lane = null, instancesDir = null } = {}) {
+  const open = role === 'reviewer' ? reviewerFreeCheck(pipelineDir, instancesDir || process.env.AGENT_MANAGER_INSTANCES_DIR || null) : null;
   if (!pipelineDir) return false;
   for (const stage of premiumStageDirs(role, lane)) {
     const dir = path.join(pipelineDir, 'queue', stage);
     let found = false;
     try {
       const cache = openQueueCache(dir);
-      found = stageHasPremium(pipelineDir, stage, dir, cache.names(), (full) => readTaskCached(cache, full));
+      found = stageHasPremium(pipelineDir, stage, dir, cache.names(), (full) => readTaskCached(cache, full), open);
       cache.save();
     } catch {
       try {
         const names = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
-        found = stageHasPremium(pipelineDir, stage, dir, names, (full) => readTaskCached(null, full));
+        found = stageHasPremium(pipelineDir, stage, dir, names, (full) => readTaskCached(null, full), open);
       } catch { found = false; }   // an unreadable stage holds no premium work
     }
     if (found) return true;
@@ -298,13 +312,13 @@ function premiumRoleKey(role = 'worker', lane = null) {
 }
 
 // -> registered projects (active excluded) holding a premium task for `role` (and `lane`), least-recently-premium-borrowed first.
-function premiumProjects({ role = 'worker', lane = null, projectsPath = PROJECTS_PATH, active, stateFile = statePath(), now = new Date(), includeBackedOff = false } = {}) {
+function premiumProjects({ role = 'worker', lane = null, projectsPath = PROJECTS_PATH, active, stateFile = statePath(), now = new Date(), includeBackedOff = false, instancesDir = null } = {}) {
   if (!premiumReachEnabled()) return [];
   const state = readState(stateFile);
   const key = premiumRoleKey(role, lane);
   const out = eligibleEntries({ projectsPath, active, requirePool: false })
     .filter((p) => includeBackedOff || !backedOff(state, key, p.pipe, now))
-    .filter((p) => hasPremium(p.pipelineDir, { role, lane }));
+    .filter((p) => hasPremium(p.pipelineDir, { role, lane, instancesDir }));
   return orderByLastBorrowed(out, state, key);
 }
 
