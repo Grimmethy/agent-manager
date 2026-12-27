@@ -91,7 +91,12 @@ async function takeAction({ task, action, reason, by, text, acceptanceCriteria, 
     for (const raw of oldText.split('\n')) {
       const line = raw.trim();
       if (!line || !(OWNER.test(line) || CHECK_WORDS.test(line))) continue;
-      if (!newLines.includes(line)) return refuse('text-drop', `text-drop: ${JSON.stringify(line)}`);
+      if (newLines.includes(line)) continue;
+      // A text line may go when dropped names it word for word with a path:number, the same rule as an acceptance line. A line about the owner never goes.
+      const entry = drops.find((d) => d && d.line === line);
+      if (OWNER.test(line) || !entry || typeof entry.shownBy !== 'string' || !SHOWN_BY.test(entry.shownBy)) {
+        return refuse('text-drop', `text-drop: ${JSON.stringify(line)}`);
+      }
     }
     const missing = oldList.filter((line) => !acceptanceCriteria.includes(line));
     // An owner acceptance line is never dropped or reworded, even when a replacement names the same file.
