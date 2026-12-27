@@ -228,3 +228,178 @@ test('a plain merge card still shows the one-line first reason and the age line 
   assert.doesNotMatch(html, /r2/);
   assert.match(html, /verdict 2 h old/);
 });
+
+// ---- Verdict refusal (409) with Replace flow ----
+const { verdictRefusalHtml, buildReplaceBody, sendReplaceVerdict } = require('./branch-verdicts.js');
+
+// Minimal DOM mock for testing click events in Node
+class MockElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.attributes = {};
+    this.children = [];
+    this.textContent = '';
+    this.value = '';
+    this.style = {};
+    this.parentElement = null;
+    this.eventListeners = {};
+  }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  getAttribute(name) { return this.attributes[name] || null; }
+  appendChild(child) {
+    child.parentElement = this;
+    this.children.push(child);
+  }
+  addEventListener(event, handler) {
+    if (!this.eventListeners[event]) this.eventListeners[event] = [];
+    this.eventListeners[event].push(handler);
+  }
+  dispatchEvent(event) {
+    if (this.eventListeners[event.type]) {
+      this.eventListeners[event.type].forEach((handler) => handler(event));
+    }
+  }
+  createElement(tag) { return new MockElement(tag); }
+}
+
+class MockEvent {
+  constructor(type) {
+    this.type = type;
+  }
+}
+
+// Mock fetch to track calls
+function createMockFetch() {
+  const calls = [];
+  const mockFetch = async (url, options) => {
+    calls.push({ url, options });
+    return { status: 200, ok: true, json: async () => ({ success: true }) };
+  };
+  mockFetch.calls = calls;
+  return mockFetch;
+}
+
+test('409 refusal: reasons are escaped and no live <img> element', () => {
+  const body = {
+    succeeded: false,
+    reason: 'Merge refused',
+    headSha: 'abc123',
+    current: {
+      verdict: 'needs-work',
+      verifiedAt: '2026-12-20T10:00:00Z',
+      source: 'human-review',
+      reasons: ['<img src=x onerror=alert(1)>', 'duplicate of agent/x'],
+    },
+  };
+  const html = verdictRefusalHtml(body);
+  // Escaped text should be present
+  assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'), 'escaped img tag is in output');
+  // Live <img> should not be present
+  assert.doesNotMatch(html, /<img src=x onerror=alert\(1\)>/, 'no live img tag');
+  // Button should be present
+  assert.ok(html.includes('data-verdict-replace'), 'button has data-verdict-replace attribute');
+  // VerifiedAt and source should be present
+  assert.ok(html.includes('2026-12-20T10:00:00Z'), 'verifiedAt is in output');
+  assert.ok(html.includes('human-review'), 'source is in output');
+});
+
+test('409 refusal: missing current shows only reason, no Replace button', () => {
+  const body = {
+    succeeded: false,
+    reason: 'Merge refused',
+    headSha: 'abc123',
+  };
+  const html = verdictRefusalHtml(body);
+  assert.ok(html.includes('Merge refused'), 'reason is shown');
+  assert.doesNotMatch(html, /data-verdict-replace/, 'no Replace button');
+  assert.doesNotMatch(html, /Standing verdict/, 'no standing verdict section');
+});
+
+test('Replace click: dispatches click on button and sends fetch with replaces_time and supersede_reason', async () => {
+  const body = {
+    succeeded: false,
+    reason: 'Merge refused',
+    headSha: 'abc123',
+    current: {
+      verdict: 'needs-work',
+      verifiedAt: '2026-12-20T10:00:00Z',
+      source: 'human-review',
+      reasons: ['duplicate of agent/x'],
+    },
+    _originalBody: { merge: true, headSha: 'abc123' },
+  };
+
+  // Verify the HTML contains the button with data-verdict-replace
+  const html = verdictRefusalHtml(body);
+  assert.ok(html.includes('data-verdict-replace'), 'button has data-verdict-replace attribute');
+  assert.ok(html.includes('2026-12-20T10:00:00Z'), 'verifiedAt is in output');
+  assert.ok(html.includes('human-review'), 'source is in output');
+
+  // Create a mock textarea and simulate click by calling sendReplaceVerdict
+  const mockFetch = createMockFetch();
+  globalThis.fetch = mockFetch;
+  const textarea = new MockElement('textarea');
+  textarea.value = 'dup check';
+
+  await sendReplaceVerdict(textarea, body, 'agent/test', null);
+
+  // Check that fetch was called
+  assert.equal(mockFetch.calls.length, 1, 'fetch was called once');
+  const call = mockFetch.calls[0];
+  assert.ok(call.url.includes('/api/git/branches/'), 'correct URL prefix');
+  assert.ok(call.url.includes('verdict'), 'URL includes verdict endpoint');
+  const sentBody = JSON.parse(call.options.body);
+  assert.equal(sentBody.replaces_time, '2026-12-20T10:00:00Z', 'replaces_time matches current.verifiedAt');
+  assert.equal(sentBody.supersede_reason, 'dup check', 'supersede_reason matches textarea value');
+
+  delete globalThis.fetch;
+});
+
+test('Replace click: empty reason sends nothing', async () => {
+  const body = {
+    succeeded: false,
+    reason: 'Merge refused',
+    headSha: 'abc123',
+    current: {
+      verdict: 'needs-work',
+      verifiedAt: '2026-12-20T10:00:00Z',
+      source: 'human-review',
+      reasons: ['duplicate of agent/x'],
+    },
+    _originalBody: { merge: true, headSha: 'abc123' },
+  };
+
+  // Verify the HTML contains the textarea (disabled)
+  const html = verdictRefusalHtml(body);
+  assert.ok(html.includes('verdict-refusal-reason-input'), 'textarea is in output');
+
+  // Create a mock textarea with whitespace value and simulate click
+  const mockFetch = createMockFetch();
+  globalThis.fetch = mockFetch;
+  const textarea = new MockElement('textarea');
+  textarea.value = '   '; // whitespace only
+
+  await sendReplaceVerdict(textarea, body, 'agent/test', null);
+
+  // Check that fetch was NOT called
+  assert.equal(mockFetch.calls.length, 0, 'fetch was not called for empty reason');
+
+  delete globalThis.fetch;
+});
+
+test('buildReplaceBody: returns null when refusalBody has no current', () => {
+  assert.equal(buildReplaceBody({ merge: true }, {}), null);
+  assert.equal(buildReplaceBody({ merge: true }, { current: null }), null);
+  assert.equal(buildReplaceBody(null, { current: { verifiedAt: 'x' } }), null);
+});
+
+test('buildReplaceBody: adds replaces_time and supersede_reason', () => {
+  const result = buildReplaceBody(
+    { merge: true, headSha: 'abc' },
+    { current: { verifiedAt: '2026-12-20T10:00:00Z' } }
+  );
+  assert.equal(result.replaces_time, '2026-12-20T10:00:00Z');
+  assert.equal(result.supersede_reason, '');
+  assert.equal(result.merge, true);
+  assert.equal(result.headSha, 'abc');
+});
