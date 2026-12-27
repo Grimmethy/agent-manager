@@ -179,6 +179,23 @@ class RequeueFeatureSlugTest(AnswerClarificationTest):
         pending = json.loads((self.queue / "pending" / "t2.json").read_text())
         self.assertNotIn("featureSlug", pending)
 
+    def test_blocked_requeue_keeps_kind_blocks_and_severity_on_the_new_pending_record(self):
+        self._blocked("t3", {"kind": "repair", "blocks": ["t9"], "severity": "high"})
+        resp = self.client.post("/api/task/blocked/t3/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        pending = json.loads((self.queue / "pending" / "t3.json").read_text())
+        self.assertEqual(pending["kind"], "repair")
+        self.assertEqual(pending["blocks"], ["t9"])
+        self.assertEqual(pending["severity"], "high")
+
+    def test_blocked_requeue_without_kind_blocks_or_severity_writes_none_of_those_keys(self):
+        self._blocked("t4")
+        resp = self.client.post("/api/task/blocked/t4/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        pending = json.loads((self.queue / "pending" / "t4.json").read_text())
+        for key in ("kind", "blocks", "severity"):
+            self.assertNotIn(key, pending)
+
 
 class RequeueCauseFixedTest(AnswerClarificationTest):
     """POST /api/task/needs-clarification/<id>/requeue with {"causeFixed": ...} for an adhoc-shaped task."""
