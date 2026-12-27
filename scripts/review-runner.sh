@@ -145,7 +145,7 @@ borrow_review_from_pool() {
     (( ${#env_args[@]} > 0 )) || continue
     printf '[review-%s] home project has nothing to review -- borrowing a tick from %s\n' "$INSTANCE_ID" "$pipe"
     rc=0
-    env "${env_args[@]}" bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
+    env "${env_args[@]}" AGENT_MANAGER_BORROWED_TICK=true bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
     if (( rc == 10 )); then
       node "${PACKAGE_SRC_DIR}/pool-projects.js" --mark "$pipe" reviewer >>"$LOG_FILE" 2>&1 || true
       did_work=true
@@ -193,7 +193,7 @@ borrow_critical_review_from_projects() {
   (( ${#env_args[@]} > 0 )) || return 1
   printf '[review-%s] home has no critical review -- borrowing a CRITICAL review tick from %s\n' "$INSTANCE_ID" "$project"
   local rc=0
-  env "${env_args[@]}" bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
+  env "${env_args[@]}" AGENT_MANAGER_BORROWED_TICK=true bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
   if (( rc == 10 )); then
     did_work=true
     return 0
@@ -236,7 +236,7 @@ borrow_premium_review_from_projects() {
     (( ${#env_args[@]} > 0 )) || continue
     printf '[review-%s] home has no premium review -- borrowing a PREMIUM review tick from %s\n' "$INSTANCE_ID" "$pipe"
     rc=0
-    env "${env_args[@]}" AGENT_MANAGER_PREMIUM_ONLY_TICK=true bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
+    env "${env_args[@]}" AGENT_MANAGER_PREMIUM_ONLY_TICK=true AGENT_MANAGER_BORROWED_TICK=true bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
     if (( rc == 10 )); then
       node "${PACKAGE_SRC_DIR}/pool-projects.js" --mark-premium "$pipe" reviewer "$PIPELINE_DIR" >>"$LOG_FILE" 2>&1 || true
       did_work=true
@@ -619,6 +619,13 @@ while :; do
   # under 50% uptime on a real backlog whose individual reviews finish well under 30s).
   # A borrowed tick reports to the daemon that ran it and ends; otherwise an idle reviewer works another suite project now.
   if "$ONCE"; then
+    # Empty home review/ on a --once tick: borrow the same way the daemon does (critical first, then premium, then the pool walk). A borrowed child
+    # runs with AGENT_MANAGER_BORROWED_TICK=true and never borrows again, so a chain of projects cannot form.
+    if ! "$did_work" && [[ "${AGENT_MANAGER_BORROWED_TICK:-}" != "true" ]]; then
+      borrow_critical_review_from_projects || true
+      if ! "$did_work"; then borrow_premium_review_from_projects || true; fi
+      if ! "$did_work"; then borrow_review_from_pool; fi
+    fi
     if "$did_work"; then exit 10; fi
     exit 0
   fi
