@@ -172,6 +172,15 @@ class RequeueFeatureSlugTest(AnswerClarificationTest):
         pending = json.loads((self.queue / "pending" / "t1.json").read_text())
         self.assertEqual(pending["featureSlug"], "my-feature")
 
+    def test_blocked_requeue_carries_the_tasks_own_featureSlug_not_a_default_or_the_label(self):
+        self._blocked("t5", {"featureSlug": "feat-alpha-7", "domain": "adhoc", "source": "manual"})
+        resp = self.client.post("/api/task/blocked/t5/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        pending = json.loads((self.queue / "pending" / "t5.json").read_text())
+        self.assertEqual(pending["featureSlug"], "feat-alpha-7")
+        self.assertNotEqual(pending["featureSlug"], pending["domain"])
+        self.assertNotEqual(pending["featureSlug"], "adhoc")
+
     def test_blocked_requeue_without_feature_slug_writes_no_featureSlug_key(self):
         self._blocked("t2")
         resp = self.client.post("/api/task/blocked/t2/requeue", json={})
