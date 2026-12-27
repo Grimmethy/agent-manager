@@ -150,12 +150,21 @@ async function cliMain(argv) {
     projects.unshift({ name: path.basename(pipelineDir), pipelineDir, repoRoot: process.env.AGENT_MANAGER_REPO_ROOT || process.cwd() });
   }
 
+  // The main project inherits this watcher's environment: no settings lookup. Any other project whose lookup fails is logged and dropped.
   const envs = new Map();
-  try {
-    for (const p of projects) envs.set(p.name, envTokensFor(p.pipelineDir, instancesDir));
-  } catch (err) {
-    console.error(`blocked-retry-trigger: ${errText(err)}`);
-    return 1;
+  const mainDir = realOr(pipelineDir);
+  const dropped = new Set();
+  for (const p of projects) {
+    if (realOr(p.pipelineDir) === mainDir) { envs.set(p.name, []); continue; }
+    try {
+      envs.set(p.name, envTokensFor(p.pipelineDir, instancesDir));
+    } catch (err) {
+      console.error(`blocked-retry: ${p.name} is not watched: ${errText(err)}`);
+      dropped.add(p.name);
+    }
+  }
+  for (let i = projects.length - 1; i >= 0; i--) {
+    if (dropped.has(projects[i].name)) projects.splice(i, 1);
   }
 
   const runFn = (name, env) => new Promise((resolve, reject) => {

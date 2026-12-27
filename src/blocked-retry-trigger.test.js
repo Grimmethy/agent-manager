@@ -206,3 +206,93 @@ test('waitForChangeFn is called before the first start run', async () => {
   });
   assert.deepEqual(order, ['watch', 'run:alpha']);
 });
+
+// CLI: starts the real CLI as a child process. Temp dirs only; the child is ended by its own pid.
+const { spawn } = require('child_process');
+const CLI = path.join(__dirname, 'blocked-retry-trigger.js');
+
+async function waitFor(pred, ms) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('timed out waiting for the CLI');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+test('cliMain: main and one other project each get one run, the main run inherits the watcher env, and the child stays alive', async () => {
+  const { spawn } = require('child_process');
+  const root = newRoot();
+  const main = makeProject(root, 'main');
+  const other = makeProject(root, 'other');
+  addBlocked(main, 1);
+  addBlocked(other, 1);
+  const repo = path.join(root, 'other-repo');
+  fs.mkdirSync(repo);
+  const projectsPath = path.join(root, 'projects.json');
+  fs.writeFileSync(projectsPath, JSON.stringify([{ label: 'other', repoRoot: repo, pipelineDir: other.pipelineDir }]));
+  const runLog = path.join(root, 'runs.log');
+  const runCmd = "printf '%s %s\\n' \"$AGENT_MANAGER_PIPELINE_DIR\" \"$(pwd)\" >> '" + runLog + "'";
+  const child = spawn(process.execPath, [path.join(__dirname, 'blocked-retry-trigger.js'), '--drain', main.pipelineDir, path.join(root, 'instances')], {
+    env: { ...process.env, AGENT_MANAGER_PROJECTS_PATH: projectsPath, AGENT_MANAGER_PIPELINE_DIR: main.pipelineDir, AGENT_MANAGER_BLOCKED_RETRY_CMD: runCmd },
+    stdio: 'inherit',
+  });
+  try {
+    const deadline = Date.now() + 20000;
+    let lines = [];
+    while (Date.now() < deadline) {
+      lines = fs.existsSync(runLog) ? fs.readFileSync(runLog, 'utf8').split('\n').filter(Boolean) : [];
+      if (lines.length >= 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(lines.length, 2, `expected 2 runs, got ${JSON.stringify(lines)}`);
+    assert.equal(child.exitCode, null, 'child exited after the start runs');
+    assert.ok(lines.some((l) => l.startsWith(main.pipelineDir + ' ')), `no main run: ${JSON.stringify(lines)}`);
+    assert.ok(lines.some((l) => l.startsWith(other.pipelineDir + ' ')), `no other run: ${JSON.stringify(lines)}`);
+  } finally {
+    process.kill(child.pid, 'SIGTERM');
+  }
+});
+
+test('cliMain: a third project whose lookup is refused is named in the log and the other two still run', async () => {
+  const root = newRoot();
+  const main = makeProject(root, 'main');
+  const other = makeProject(root, 'other');
+  const stuck = makeProject(root, 'stuck');
+  addBlocked(main, 1);
+  addBlocked(other, 1);
+  addBlocked(stuck, 1);
+  const mainRepo = path.join(root, 'main-repo');
+  const otherRepo = path.join(root, 'other-repo');
+  fs.mkdirSync(mainRepo);
+  fs.mkdirSync(otherRepo);
+  const projectsPath = path.join(root, 'projects.json');
+  // stuck shares the main repo: the watcher lists it (no active project), but --env-args excludes the repo of the active project, so its lookup is refused.
+  fs.writeFileSync(projectsPath, JSON.stringify([
+    { label: 'other', repoRoot: otherRepo, pipelineDir: other.pipelineDir },
+    { label: 'stuck', repoRoot: mainRepo, pipelineDir: stuck.pipelineDir },
+  ]));
+  const runLog = path.join(root, 'runs.log');
+  const runCmd = "printf '%s\\n' \"$AGENT_MANAGER_PIPELINE_DIR\" >> '" + runLog + "'";
+  const child = spawn(process.execPath, [CLI, '--drain', main.pipelineDir, path.join(root, 'instances')], {
+    env: { ...process.env, AGENT_MANAGER_PROJECTS_PATH: projectsPath, AGENT_MANAGER_PIPELINE_DIR: main.pipelineDir, AGENT_MANAGER_REPO_ROOT: mainRepo, AGENT_MANAGER_BLOCKED_RETRY_CMD: runCmd },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', (d) => { stderr += d; });
+  try {
+    const deadline = Date.now() + 20000;
+    let lines = [];
+    while (Date.now() < deadline) {
+      lines = fs.existsSync(runLog) ? fs.readFileSync(runLog, 'utf8').split('\n').filter(Boolean) : [];
+      if (lines.length >= 2 && stderr.includes('blocked-retry: stuck is not watched:')) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(stderr.includes('blocked-retry: stuck is not watched:'), `no refusal log: ${stderr}`);
+    assert.equal(lines.length, 2, `expected 2 runs, got ${JSON.stringify(lines)}`);
+    assert.ok(lines.some((l) => l === fs.realpathSync(main.pipelineDir)), `no main run: ${JSON.stringify(lines)}`);
+    assert.ok(lines.some((l) => l === fs.realpathSync(other.pipelineDir)), `no other run: ${JSON.stringify(lines)}`);
+    assert.equal(child.exitCode, null, `child exited: ${stderr}`);
+  } finally {
+    try { process.kill(child.pid, 'SIGTERM'); } catch { /* already gone */ }
+  }
+});
