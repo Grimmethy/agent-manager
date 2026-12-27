@@ -423,6 +423,29 @@ test('premiumProjects: premium-holding registered projects only, least-recently-
   } finally { delete process.env.AGENT_MANAGER_PREMIUM_REACH; }
 });
 
+test('CLI --premium-projects reviewer: with only AGENT_MANAGER_PIPELINE_DIR set, a draft claimed by a live owner in the HOME instances dir is not free; a dead owner leaves it free', () => {
+  const fx = fixture([{ name: 'active' }, { name: 'plain', grepDirs: 'src' }]);
+  const [act, plain] = fx.list;
+  writeTask(plain.pipelineDir, 'review', 'r1', { id: 'r1', premiumPriority: true });
+  const claim = path.join(act.pipelineDir, 'instances', 'review-claims', 'r1.json.d');
+  fs.mkdirSync(claim, { recursive: true });
+  const env = { ...process.env, AGENT_MANAGER_REPO_ROOT: act.repoRoot, AGENT_MANAGER_PIPELINE_DIR: act.pipelineDir, AGENT_MANAGER_POOL_STATE_PATH: fx.stateFile };
+  delete env.AGENT_MANAGER_INSTANCES_DIR;
+  delete env.AGENT_MANAGER_PREMIUM_REACH;
+  const dir = path.join(fx.root, 'pkg');
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  for (const f of ['pool-projects.js', 'pipeline-history.js', 'hub-prerequisites.js', 'queue-cache.js', 'dependency-release.js', 'silent-noop.js', 'review-unclaimed.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));
+  copyLib(dir);
+  fs.copyFileSync(fx.projectsPath, path.join(dir, 'projects.json'));
+  const cli = path.join(dir, 'src', 'pool-projects.js');
+  const premium = () => execFileSync('node', [cli, '--premium-projects', 'reviewer'], { env, encoding: 'utf8' }).trim();
+  const deadPid = require('child_process').spawnSync('node', ['-e', ''], { encoding: 'utf8' }).pid;
+  fs.writeFileSync(path.join(claim, 'owner'), `${process.pid} live\n`);
+  assert.equal(premium(), '', 'a live claim in the home instances dir takes the only premium draft');
+  fs.writeFileSync(path.join(claim, 'owner'), `${deadPid} dead\n`);
+  assert.equal(premium(), plain.pipelineDir, 'a dead owner leaves the draft free');
+});
+
 test('CLI: --env-args resolves a non-pool project, --has-premium exits 0/1, --premium-projects lists, --mark-premium writes one home history event', () => {
   const fx = fixture([{ name: 'active' }, { name: 'plain', grepDirs: 'src' }]);
   const [act, plain] = fx.list;
