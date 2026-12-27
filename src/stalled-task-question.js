@@ -626,5 +626,6 @@ module.exports = { start, stallKey, pass, lastHistoryAt };
 
 if (require.main === module) {
   const s = start({});
+  require('./exit-on-new-code.js').exitOnNewCode({ name: 'stalled-task-question' });
   console.error(`stalled-task-question: watching ${s.folders.length} folder(s)`);
 }
