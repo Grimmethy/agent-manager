@@ -119,6 +119,77 @@ test('a lane switched on later is restarted without being named in AGENT_MANAGER
   }
 });
 
+// Lanes this node does not run (no heartbeat, no drafting task) are skipped, not waited for; an unreadable heartbeat and a drafting task still hold.
+function skipSetup(recordExtra = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-code-drain-lanes-'));
+  const pipelineDir = path.join(root, 'pipeline');
+  fs.mkdirSync(path.join(pipelineDir, 'instances'), { recursive: true });
+  fs.writeFileSync(path.join(pipelineDir, 'instances', PENDING_FILE), JSON.stringify({ newSha: 'a'.repeat(40), since: new Date(NOW).toISOString(), units: false, pipeline: false, ...recordExtra }));
+  const env = { AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(root, 'switch') };
+  const runs = [];
+  const run = (cmd, args) => { runs.push(args[2]); return ''; };
+  const notify = () => ({ sent: true });
+  return { root, pipelineDir, env, runs, run, notify, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+test('a switched-on lane with no heartbeat and no drafting task is skipped: the drain reaches ready and its unit is not restarted', () => {
+  const s = skipSetup();
+  try {
+    const ids = ['worker-local', 'worker-cloud2'];
+    const statuses = { 'worker-cloud2': 'idle' };
+    const step = () => drainStep({ pipelineDir: s.pipelineDir, env: s.env, now: NOW, drafts: () => false, lanes: () => ids.map((id) => ({ laneId: id, status: statuses[id] })), laneIds: () => ids, run: s.run, notify: s.notify });
+    assert.equal(step(), 'waiting');
+    assert.equal(step(), 'ready');
+    assert.ok(!s.runs.includes('am-node-worker-local.service'));
+    assert.ok(s.runs.includes('am-node-worker-cloud2.service'));
+    const rec = JSON.parse(fs.readFileSync(path.join(s.pipelineDir, 'instances', PENDING_FILE), 'utf8'));
+    assert.deepEqual(rec.lanesSkipped, ['worker-local']);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('a marker on disk that holds a lane with no heartbeat finishes: ready, and its own pause is cleared', () => {
+  const s = skipSetup({ lanesLeft: ['worker-local'] });
+  try {
+    workerSwitch.setPause('node', { source: 'code-sync', reason: 'test', ttlMin: 10, lanes: ['worker-local'] }, s.env, NOW);
+    const result = drainStep({ pipelineDir: s.pipelineDir, env: s.env, now: NOW, drafts: () => false, lanes: () => [], laneIds: () => ['worker-local'], run: s.run, notify: s.notify });
+    assert.equal(result, 'ready');
+    assert.equal(workerSwitch.nodePauseHolds('worker-local', s.env, NOW), false);
+    assert.ok(!s.runs.includes('am-node-worker-local.service'));
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('a lane whose heartbeat file cannot be read still holds the drain', () => {
+  const s = skipSetup();
+  try {
+    const step = () => drainStep({ pipelineDir: s.pipelineDir, env: s.env, now: NOW, drafts: () => false, lanes: () => [{ laneId: 'worker-x', status: null }], laneIds: () => ['worker-x'], run: s.run, notify: s.notify });
+    assert.equal(step(), 'waiting');
+    assert.equal(step(), 'waiting');
+    assert.ok(!s.runs.includes('am-node-worker-x.service'));
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('a lane with no heartbeat but a task in its drafting folder still holds the drain', () => {
+  const s = skipSetup();
+  try {
+    fs.mkdirSync(path.join(s.pipelineDir, 'queue', 'drafting', 'worker-x'), { recursive: true });
+    fs.writeFileSync(path.join(s.pipelineDir, 'queue', 'drafting', 'worker-x', 'task.md'), 'draft');
+    const step = () => drainStep({ pipelineDir: s.pipelineDir, env: s.env, now: NOW, lanes: () => [], laneIds: () => ['worker-x'], run: s.run, notify: s.notify });
+    assert.equal(step(), 'waiting');
+    assert.equal(step(), 'waiting');
+    assert.ok(!s.runs.includes('am-node-worker-x.service'));
+    const rec = JSON.parse(fs.readFileSync(path.join(s.pipelineDir, 'instances', PENDING_FILE), 'utf8'));
+    assert.deepEqual(rec.lanesLeft, ['worker-x']);
+  } finally {
+    s.cleanup();
+  }
+});
+
 test('a pause of another source still answers blocked and nothing is restarted', () => {
   const s = setup();
   try {

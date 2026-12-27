@@ -106,7 +106,7 @@ test('busy lane waits and the own pause is set with newSha8 in the reason', () =
   withDir((dir) => {
     writeRecord(dir);
     const f = fakes({ lanes: ['busy'] });
-    assert.strictEqual(drainStep({ pipelineDir: dir, env: {}, now: NOW, ...f }), 'waiting');
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: {}, now: NOW, ...f, lanes: () => [{ laneId: 'worker-busy', status: 'working' }], laneIds: () => ['worker-busy'] }), 'waiting');
     assert.strictEqual(f.calls.setPause.length, 1);
     assert.strictEqual(f.calls.setPause[0].scope, 'node');
     assert.strictEqual(f.calls.setPause[0].source, 'code-sync');
@@ -141,7 +141,7 @@ test('own pause is refreshed on every non-foreign call', () => {
   withDir((dir) => {
     writeRecord(dir);
     const f = fakes({ lanes: ['busy'] });
-    for (let i = 0; i < 3; i += 1) drainStep({ pipelineDir: dir, env: {}, now: NOW, ...f });
+    for (let i = 0; i < 3; i += 1) drainStep({ pipelineDir: dir, env: {}, now: NOW, ...f, lanes: () => [{ laneId: 'worker-busy', status: 'working' }], laneIds: () => ['worker-busy'] });
     assert.strictEqual(f.calls.setPause.length, 3);
   });
 });
@@ -167,7 +167,7 @@ test('custom AGENT_MANAGER_CODE_DRAIN_MAX_MIN is honoured', () => {
     const f = fakes({ lanes: ['busy'] });
     assert.strictEqual(drainStep({ pipelineDir: dir, env: { AGENT_MANAGER_CODE_DRAIN_MAX_MIN: '10' }, now: NOW, ...f }), 'stuck');
     const g = fakes({ lanes: ['busy'] });
-    assert.strictEqual(drainStep({ pipelineDir: dir, env: { AGENT_MANAGER_CODE_DRAIN_MAX_MIN: '20' }, now: NOW, ...g }), 'waiting');
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: { AGENT_MANAGER_CODE_DRAIN_MAX_MIN: '20' }, now: NOW, ...g, lanes: () => [{ laneId: 'worker-busy', status: 'working' }], laneIds: () => ['worker-busy'] }), 'waiting');
   });
 });
 
@@ -598,7 +598,7 @@ test('a live lane whose process started before its heartbeat holds the drain at 
     const proc = procTable({ 4242: { startMs: NOW - 3600000 } });
     assert.deepStrictEqual(readLaneStatuses(dir, proc), ['working']);
     const f = fakes({ draft: false });
-    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc }), 'waiting');
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc, laneIds: () => ['worker-live'] }), 'waiting');
   });
 });
 
