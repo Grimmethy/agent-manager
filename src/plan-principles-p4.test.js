@@ -6,6 +6,11 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { checkP4, P4_REASON, readPrinciples, enforcePrinciples } = require('./plan-principles.js');
+// review-task.js reads AGENT_MANAGER_REPO_ROOT when it loads; point it at a throwaway folder for this fixture-only test.
+const { planP4Gate } = (() => {
+  if (!process.env.AGENT_MANAGER_REPO_ROOT) process.env.AGENT_MANAGER_REPO_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'p4-review-root-'));
+  return require('./review-task.js');
+})();
 
 const FIXTURE = '## P-4 Failure states\nPlan question: list the failure states this change adds and the response to each.\n';
 const PLAN_OK = '## Principles\nP-4: disk full -> caught by writeQueue error event, goes to the task owner; bad hub label -> caught by read_task lookup, goes to the planner\n\nCRITERIA:\n- x\n';
@@ -109,5 +114,16 @@ test('an unreadable principles page holds the plan without a replan', async () =
     assert.equal(task.needsClarification.reason, 'principles page unreadable');
     assert.equal(task.needsClarification.openQuestions, loaded.problem);
     assert.deepEqual(events, [['needs-clarification', 'principles page unreadable']]);
+  });
+});
+
+test('the review gate rejects the same plans the plan check sends back', async () => {
+  await withDir(async (dir) => {
+    const file = path.join(dir, 'SKILL.md');
+    fs.writeFileSync(file, FIXTURE);
+    const env = { AGENT_MANAGER_PRINCIPLES_PATH: file };
+    assert.deepEqual(planP4Gate({ planResponse: PLAN_NO_EVENT }, { repoRoot: dir, env }), { ok: false, reason: P4_REASON });
+    assert.deepEqual(planP4Gate({ planResponse: PLAN_NO_ROLE }, { repoRoot: dir, env }), { ok: false, reason: P4_REASON });
+    assert.equal(planP4Gate({ planResponse: PLAN_OK }, { repoRoot: dir, env }), null);
   });
 });

@@ -64,6 +64,7 @@ const { EXECUTED_VERIFY_BUDGET_MS, EV_MAX_ITEMS, summariseSyntax, extractTaskDif
 const { INERT_MAX_ITEMS, editsOfImplementResponse, summariseUndefinedRemoval, undefinedRemovalWhere, undefinedRemovalBlockReason, summariseInertAdditions, summariseSkipPaths } = require('./review-advisory-checks.js');
 const { runEarlyGates } = require('./review-early-gates.js');
 const { getDomainConfig, prepareFactCheck } = require('./review-grounding.js');
+const { checkP4, readPrinciples } = require('./plan-principles.js');
 const { verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, namesExtractedPieces } = require('./review-gate-helpers.js');
 const { runDeterministicGates } = require('./review-deterministic-gates.js');
 const { runPreVoteChecks } = require('./review-prevote-checks.js');
@@ -578,6 +579,17 @@ function emptyAdhocDraftReason(task) {
   return null;
 }
 
+// The review step's plan gate: the same checkP4 the plan check runs (src/plan-principles.js), applied only when the
+// loaded principles page has a P-4 entry, so the review rejects the plans the plan check sends back. Returns null or { ok:false, reason }.
+function planP4Gate(task, { repoRoot, env = process.env } = {}) {
+  const plan = String((task && task.planResponse) || '');
+  if (!plan) return null;
+  const read = readPrinciples({ repoRoot, env });
+  if (!read || !read.principles.some((p) => p.id === 'P-4')) return null;
+  const r = checkP4(plan);
+  return r.ok ? null : r;
+}
+
 async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsPath, instancesDir, deepDiveCoveragePath, localMajorityVote = null, recordModelOutcome = defaultRecordModelOutcome, verifyDiffFn = null, findInertFn = null, findSkipPathsFn = null, findUndefinedFn = null, findOverlapFn = null } = {}) {
   // Resolved here rather than as a static default param, same reasoning as
   // local-draft.js's draftTask() -- the right backend depends on the task's reasoning
@@ -626,6 +638,9 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
     appendHistoryEvent(task, 'needs-work', emptyReason);
     return { succeeded: true, verdict: 'needs-work', blockedReason: emptyReason, blockedStage: 'review', reasons: [emptyReason] };
   }
+
+  const planGate = planP4Gate(task, { repoRoot });
+  if (planGate) return { succeeded: true, verdict: 'blocked', blockedReason: planGate.reason, blockedStage: 'review', reasons: [planGate.reason] };
 
   const earlyResult = runEarlyGates({ task, recordModelOutcome, secondBrainDir, repoRoot });
   if (earlyResult) return earlyResult;
@@ -794,7 +809,7 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+module.exports = { planP4Gate, checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();
