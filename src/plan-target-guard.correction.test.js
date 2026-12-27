@@ -99,3 +99,44 @@ test('case D: ambiguous match lists candidates and records ambiguous correction'
   assert.ok(entry, JSON.stringify(r.attempted));
   assert.match(entry.correction, /^ambiguous:/);
 });
+
+// Case E: a create verb more than 80 chars before a nonexistent path does not exempt it.
+test('case E: create verb more than 80 chars before a nonexistent path does not exempt it', () => {
+  const repo = makeRepo({ 'src/existing.js': 'module.exports = {};\n' });
+  const task = { title: 'Edit loader helpers', revisionCount: 1 };
+  const plan = 'Create the loader. ' + 'word '.repeat(30) + 'edit `src/lib/far.js`.';
+  const r = planTargetGuard(task, plan, repo, ['src']);
+  assert.equal(r.blocked, true, JSON.stringify(r));
+  assert.deepEqual(r.attempted.map((a) => a.path), ['src/lib/far.js'], r.reason);
+});
+
+// Case F: an existing planned target is not flagged and produces no attempted entry.
+test('case F: an existing planned target is not flagged and has no attempted entry', () => {
+  const repo = makeRepo({ 'src/existing.js': 'module.exports = {};\n' });
+  const task = { title: 'Edit existing helper', revisionCount: 1 };
+  const plan = 'Edit `src/existing.js` to add a helper.';
+  const r = planTargetGuard(task, plan, repo, ['src']);
+  assert.equal(r.blocked, false, JSON.stringify(r));
+  assert.deepEqual((r.attempted || []).filter((a) => a.path === 'src/existing.js'), []);
+});
+
+// Case G: a first attempt (revisionCount 0) on a missing target hands back revise and does not block.
+test('case G: first attempt with a missing target returns revise and does not block', () => {
+  const repo = makeRepo({ 'src/existing.js': 'module.exports = {};\n' });
+  const task = { title: 'Edit ghost guard', revisionCount: 0 };
+  const plan = 'Edit `src/lib/ghost.js` to add the guard.';
+  const r = planTargetGuard(task, plan, repo, ['src']);
+  assert.equal(r.blocked, false, JSON.stringify(r));
+  assert.equal(r.revise.revisionCount, 1, JSON.stringify(r));
+  assert.equal(r.revise.feedback.includes('src/lib/ghost.js'), true, r.revise.feedback);
+});
+
+// Case H: an ambiguous bare name records the exact candidate count in its correction field.
+test('case H: ambiguous bare name records correction ambiguous:2', () => {
+  const repo = makeRepo({ 'src/a/util.js': '1\n', 'src/b/util.js': '2\n' });
+  const task = { title: 'Edit util', revisionCount: 1 };
+  const plan = 'Edit `util.js` to add the helper.';
+  const r = planTargetGuard(task, plan, repo, ['src']);
+  assert.equal(r.blocked, true, JSON.stringify(r));
+  assert.deepEqual(r.attempted.map((a) => a.correction), ['ambiguous:2'], JSON.stringify(r.attempted));
+});
