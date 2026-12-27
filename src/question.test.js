@@ -294,7 +294,7 @@ test('a background task has no chat and is filed with an empty chat id', () => {
 
 test('a current holder answers under its own name and chat id, and a second answer leaves the record unchanged', () => {
   const box = sandbox();
-  const r = ask(box, { fromRole: 'reviewer' });
+  const r = ask(box, { fromRole: 'reviewer', kind: 'naming' });
   assert.strictEqual(r.question.holder, 'developer');
   questions.answerQuestion(r.id, { holder: 'developer', chatId: 'chat-9', text: 'Use 7420.' }, box.opts);
   const file = path.join(box.dir, 'queue', 'done', `${r.id}.json`);
@@ -305,6 +305,39 @@ test('a current holder answers under its own name and chat id, and a second answ
   const before = fs.readFileSync(file, 'utf8');
   assert.throws(() => questions.answerQuestion(r.id, { holder: 'developer', chatId: 'chat-9', text: 'second' }, box.opts), /already answered/);
   assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+});
+
+test('a question marked money stays owner-only after a pass-up, so a role answer is refused', () => {
+  const box = sandbox();
+  const r = ask(box, { kind: 'money' });
+  questions.passUp(r.id, { holder: 'dev-manager', chatId: 'chat-7' }, box.opts);
+  assert.strictEqual(box.read('pending', r.id).question.holder, 'ceo');
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'ceo', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind \(money\)/);
+  assert.strictEqual(box.read('pending', r.id).question.state, 'waiting');
+});
+
+test('a question with no kind is refused for a role answer, and a role may still pass it up', () => {
+  const box = sandbox();
+  const r = ask(box);
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'dev-manager', chatId: 'c', text: 'yes' }, box.opts), /no kind given, pass it up or have it filed with one/);
+  const passed = questions.passUp(r.id, { holder: 'dev-manager', chatId: 'c' }, box.opts);
+  assert.strictEqual(passed.question.holder, 'ceo');
+});
+
+test('a question filed with a kind a role may settle records the holder answer', () => {
+  const box = sandbox();
+  const r = ask(box, { kind: 'naming' });
+  const done = questions.answerQuestion(r.id, { holder: 'dev-manager', chatId: 'chat-9', text: 'Call it page-port.' }, box.opts);
+  assert.strictEqual(done.question.state, 'answered');
+  assert.strictEqual(done.question.answer.by, 'dev-manager');
+  assert.strictEqual(done.question.answer.text, 'Call it page-port.');
+});
+
+test('filing with an unknown kind is refused, and filing without one keeps the record as before', () => {
+  const box = sandbox();
+  assert.throws(() => ask(box, { kind: 'nonsense' }), /unknown kind "nonsense".*known kinds: .*money/);
+  const plain = ask(box);
+  assert.strictEqual('kind' in box.read('pending', plain.id).question, false);
 });
 
 test('a wrong holder is refused, the current holder is named, and the owner is not a holder', () => {

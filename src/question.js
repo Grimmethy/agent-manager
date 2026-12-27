@@ -37,6 +37,7 @@ const path = require('path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { nextHolder, holderFor, hasManagerLine, isOwnerOnly, readChain, roleOf } = require('./chain.js');
+const { KINDS: KNOWN_KINDS } = require('./grill/question-kinds.js');
 const concerns = require('./concern.js');
 const notify = require('./question-notify.js');
 const manager = require('./manager-report.js');
@@ -220,10 +221,12 @@ function place(pipelineDir, record, fromFile, opts = {}) {
 }
 
 // entry: the slug of the Feature Forge entry the question belongs to. A handler's question then starts with that entry's own developer.
-function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry } = {}, opts = {}) {
+function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry, kind } = {}, opts = {}) {
   const pipelineDir = opts.pipelineDir || defaultPipelineDir();
   const now = new Date().toISOString();
   const from = need(fromRole, 'fromRole');
+  const filedKind = kind === undefined || kind === null ? '' : text(kind);
+  if (filedKind && !KNOWN_KINDS.includes(filedKind)) throw new Error(`question: unknown kind "${filedKind}"; known kinds: ${KNOWN_KINDS.join(', ')}`);
   const given = entry === undefined || entry === null ? '' : String(entry).trim();
   // No entry given: resolve it from the task the question is about (opts.taskId), or from opts.stalledTask.
   let resolution = null;
@@ -260,6 +263,7 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry } = {}
   appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
   // A role with no line in src/chain.json falls back to the ceo silently; the gap is recorded on this same write.
   if (!hasManagerLine(from)) appendHistoryEvent(record, 'chain-gap', `no manager line for ${from}; routed to ${holder}`);
+  if (filedKind) record.question.kind = filedKind;
   if (slugOk) record.question.entry = asked;
   // Filed anyway with no entry; the history says why the entry was not found.
   if (resolution && !resolution.entry) appendHistoryEvent(record, 'entry-not-resolved', `entry: not resolved (${resolution.reason})`.slice(0, 200));
@@ -301,10 +305,14 @@ function holderName(holder) {
   return who;
 }
 
-// The kind a question was passed up with, from its last pass ('' when there is none).
+// The kind of a question: the newest non-empty kind over its passes, else the kind it was filed with ('' when there is none).
 function kindOf(question) {
-  const last = question.passes && question.passes.length ? question.passes[question.passes.length - 1] : null;
-  return last ? text(last.kind) : '';
+  const passes = Array.isArray(question.passes) ? question.passes : [];
+  for (let i = passes.length - 1; i >= 0; i -= 1) {
+    const k = passes[i] ? text(passes[i].kind) : '';
+    if (k) return k;
+  }
+  return text(question.kind);
 }
 
 // A holder answers the question it holds, recorded under the holder's own name and its chat id. Owner-only kinds are the owner's.
@@ -317,7 +325,8 @@ function roleAnswer(id, { holder, chatId, text: answerText } = {}, opts = {}) {
       if (q.state !== 'waiting') return;
       if (q.holder !== who) throw new Error(`question: held by ${q.holder}`);
       const kind = kindOf(q);
-      if (kind && isOwnerOnly(kind)) throw new Error(`question: owner-only kind (${kind}), only the owner answers it`);
+      if (!kind) throw new Error('question: no kind given, pass it up or have it filed with one');
+      if (isOwnerOnly(kind)) throw new Error(`question: owner-only kind (${kind}), only the owner answers it`);
     },
     after(record) {
       record.question.answer.chatId = chat;
