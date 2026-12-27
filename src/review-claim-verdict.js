@@ -9,6 +9,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { categoryOfResponse } = require('./review-reject-category.js');
+const { deriveVerdict } = require('./review-verify.js');
 
 const CLAIM_CATEGORY = 'claim-contradicts-output';
 
@@ -151,9 +152,13 @@ function finishedDiffLines(ev, verdictIn) {
     const v = verdictIn || verdictOf(ev);
     lines.push(`result: ${ev.result}`);
     lines.push(`files: ${files.length ? files.join(', ') : 'none'}`);
-    if (v.verdict === 'inconclusive') lines.push(`tests passed: not known (${inconclusiveReasonText(v)})`);
+    const verdict = deriveVerdict(v);
+    if (verdict.startsWith('inconclusive')) {
+      const why = Array.isArray(ev.reasons) && ev.reasons.length ? String(ev.reasons[0]).slice(0, 200) : inconclusiveReasonText(v);
+      lines.push(`tests passed: not known (${why})`);
+    }
     else if (v.basis === 'command') lines.push('basis: passed from a confirmed command (exit 0)');
-    else lines.push(`tests passed: ${v.verdict === 'passed' ? 'yes' : 'no'}; passed file(s): ${passedFiles}; failed test(s): ${failed}`);
+    else lines.push(`tests passed: ${verdict === 'passed' ? 'yes' : 'no'}; passed file(s): ${passedFiles}; failed test(s): ${failed}`);
     const pre = Array.isArray(tests.preexisting) ? tests.preexisting.map(String) : [];
     if (pre.length) lines.push(`${pre.join(', ')} also fail on the base branch, not caused by this diff`);
   }
