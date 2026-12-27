@@ -323,6 +323,93 @@ class SavedAcrossAReload(unittest.TestCase):
         self.assertEqual(fx.checks, 1)
 
 
+class SquashedCarry(unittest.TestCase):
+    """squashed_answer: the squash answer is carried while main's move touches none of the branch's files, and a None is never kept."""
+
+    def setUp(self):
+        cc.Carry.reset()
+        self.dir = tempfile.mkdtemp(prefix="squash-carry-")
+        self.file = str(Path(self.dir) / "carry.json")
+        self.addCleanup(cc.Store.disable)
+        self.addCleanup(cc.Carry.reset)
+
+    @staticmethod
+    def counting(values):
+        calls = []
+        def compute():
+            calls.append(1)
+            return values[min(len(calls), len(values)) - 1]
+        return compute, calls
+
+    @staticmethod
+    def ask(fx, compute, base, head="h1", branch="agent/x"):
+        return cc.squashed_answer("/r", branch, base, head, compute, fx.run_git)
+
+    def test_same_head_and_base_compute_runs_once(self):
+        fx = Fx(files={"h1": ["src/a.js"]})
+        compute, calls = self.counting([True])
+        self.assertTrue(self.ask(fx, compute, "b1"))
+        self.assertTrue(self.ask(fx, compute, "b1"))
+        self.assertEqual(len(calls), 1)
+
+    def test_main_moves_on_a_file_the_branch_does_not_change_keeps_the_answer(self):
+        fx = Fx(moves={("b1", "b2"): ["docs/x.md"]}, files={"h1": ["src/a.js"]})
+        compute, calls = self.counting([True, False])
+        self.assertTrue(self.ask(fx, compute, "b1"))
+        self.assertTrue(self.ask(fx, compute, "b2"))
+        self.assertEqual(len(calls), 1)
+
+    def test_main_moves_on_a_file_the_branch_changes_compute_runs_again(self):
+        fx = Fx(moves={("b1", "b2"): ["src/a.js"]}, files={"h1": ["src/a.js"]})
+        compute, calls = self.counting([True, False])
+        self.assertTrue(self.ask(fx, compute, "b1"))
+        self.assertFalse(self.ask(fx, compute, "b2"))
+        self.assertEqual(len(calls), 2)
+
+    def test_a_new_head_runs_compute_again(self):
+        fx = Fx(files={"h1": ["src/a.js"], "h2": ["src/b.js"]})
+        compute, calls = self.counting([True, False])
+        self.assertTrue(self.ask(fx, compute, "b1", "h1"))
+        self.assertFalse(self.ask(fx, compute, "b1", "h2"))
+        self.assertEqual(len(calls), 2)
+
+    def test_none_is_never_kept(self):
+        fx = Fx(files={"h1": ["src/a.js"]})
+        compute, calls = self.counting([None, True])
+        self.assertIsNone(self.ask(fx, compute, "b1"))
+        self.assertTrue(self.ask(fx, compute, "b1"))
+        self.assertEqual(len(calls), 2)
+
+    def test_when_git_fails_compute_runs(self):
+        def boom(args, cwd):
+            raise RuntimeError("git failed")
+        fx = Fx(files={"h1": ["src/a.js"]})
+        compute, calls = self.counting([True, False])
+        self.assertTrue(cc.squashed_answer("/r", "agent/x", "b1", "h1", compute, fx.run_git))
+        self.assertFalse(cc.squashed_answer("/r", "agent/x", "b2", "h1", compute, boom))
+        self.assertEqual(len(calls), 2)
+
+    def test_the_answer_and_its_files_survive_a_write_and_a_reload(self):
+        self.assertEqual(cc.Store.enable(self.file), 0)
+        fx = Fx(moves={("b1", "b2"): ["docs/x.md"], ("b2", "b3"): ["docs/y.md"]}, files={"h1": ["src/a.js"]})
+        compute, calls = self.counting([True])
+        self.assertTrue(self.ask(fx, compute, "b1"))
+        self.assertTrue(self.ask(fx, compute, "b2"))      # carried; reads the branch's files and keeps them
+        cc.Store.flush()
+        saved = json.loads(Path(self.file).read_text())
+        self.assertEqual(saved["squashed"][0]["files"], ["src/a.js"])
+        cc.Carry.reset()
+        self.assertEqual(cc.Store.enable(self.file), 0)
+        self.assertEqual(cc.Carry.squashed[("/r", "agent/x")]["files"], ["src/a.js"])
+        self.assertTrue(self.ask(fx, compute, "b3"))
+        self.assertEqual(len(calls), 1)
+
+    def test_a_file_without_squashed_loads_as_before(self):
+        Path(self.file).write_text(json.dumps({"version": 1, "answers": []}))
+        self.assertEqual(cc.Store.enable(self.file), 0)
+        self.assertEqual(cc.Carry.squashed, {})
+
+
 class RealGit(unittest.TestCase):
     """The same rules against a real repository: main and branch commits, the real diff commands, and a real merge as the check."""
 
