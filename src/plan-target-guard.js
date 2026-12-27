@@ -319,6 +319,14 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
 
   targets = [...new Set(targets.map((t) => correctedPath(task, t, repoRoot) || t))];
   const checked = checkFilePaths(targets.join(', '), repoRoot, extraRoots);
+  // checkFilePaths only reports names its PATH_EXT_RE whitelist matches, so a declared target with another extension (or a dotfile such as
+  // src/.no-such-rc.yml) was dropped silently and never reached targetSummary or the block/revise decision. Reconcile: every file-shaped
+  // declared target it did not return gets an entry here, checked on disk directly.
+  const returnedPaths = new Set(checked.map((entry) => entry.claimedPath));
+  for (const t of targets) {
+    if (returnedPaths.has(t) || !isFileShapedTarget(t)) continue;
+    checked.push({ claimedPath: t, exists: fs.existsSync(path.join(repoRoot, t)) });
+  }
   
   // 2026-11-08: categorize targets by type, using resolvedPath when available
   const createPaths = [];
@@ -430,6 +438,13 @@ function isNotARepoFileName(entry) {
   const name = String((entry && entry.claimedPath) || '');
   if (name.includes('/') || entry.resolvedPath || (Array.isArray(entry.candidates) && entry.candidates.length > 0)) return false;
   return PRODUCT_NAME_RE.test(name) || (/^[\w-]+(\.[\w-]+)*\.json$/.test(name) && !REPO_JSON_RE.test(name));
+}
+
+// A declared target that names a file: its last segment carries an extension, or it is a dotfile name (.env, .no-such-rc.yml). Folder
+// references (src/lib, src/checks/) and bare words are not checked as files.
+function isFileShapedTarget(t) {
+  const base = String(t).split('/').pop();
+  return /\.[A-Za-z0-9]+$/.test(base) || /^\.[\w@-][\w.@-]*$/.test(base);
 }
 
 const taskTextOf = (task) => `${(task && task.title) || ''}\n${(task && task.promptContext && task.promptContext.rawText) || ''}`;
