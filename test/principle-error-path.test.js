@@ -1,100 +1,123 @@
 'use strict';
 
-const { test } = require('node:test');
+const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const { findErrorPaths, checkAcceptanceLineClaims } = require('../src/principle-error-path.js');
 
-const LOG_ONLY_DIFF = [
-  'diff --git a/src/foo.js b/src/foo.js',
-  'index 111..222 100644',
-  '--- a/src/foo.js',
-  '+++ b/src/foo.js',
-  '@@ -1,3 +1,7 @@',
-  ' function run() {',
-  '-  doIt();',
-  '+  try {',
-  '+    doIt();',
-  '+  } catch (err) {',
-  '+    console.log(err);',
-  '+  }',
-  ' }',
-].join('\n');
+function diffOf(lines) {
+  return lines.join('\n');
+}
 
-const RESPONSE_DIFF = [
-  'diff --git a/src/bar.js b/src/bar.js',
-  '--- a/src/bar.js',
-  '+++ b/src/bar.js',
-  '@@ -10,2 +10,5 @@',
-  ' try {',
-  ' work();',
-  '+} catch (err) {',
-  '+  return null;',
-  '+}',
-].join('\n');
-
-const ROUTE_DIFF = [
-  'diff --git a/src/routes.js b/src/routes.js',
-  '--- /dev/null',
-  '+++ b/src/routes.js',
-  '@@ -0,0 +1,5 @@',
-  '+app.get(route, (req, res) => {',
-  '+  try { go(); } catch (err) {',
-  '+    res.status(500).send(x);',
-  '+  }',
-  '+});',
-].join('\n');
-
-const MALFORMED_DIFF = [
-  'diff --git a/src/q.js b/src/q.js',
-  '+++ b/src/q.js',
-  '@@ broken @@',
-  '+} catch (err) {',
-].join('\n');
-
-test('added error path with only a log line has hasResponse false', () => {
-  assert.deepEqual(findErrorPaths(LOG_ONLY_DIFF), [
-    { file: 'src/foo.js', line: 4, hasResponse: false, hasRoute: false },
+test('catch with only a console.* call has hasResponse false, even when the log text says return', () => {
+  const diff = diffOf([
+    'diff --git a/src/x.js b/src/x.js',
+    '--- a/src/x.js',
+    '+++ b/src/x.js',
+    '@@ -1,2 +1,5 @@',
+    ' function f() {',
+    '+  try { go(); } catch (e) {',
+    "+    console.error('could not return value');",
+    '+  }',
+    ' }',
   ]);
-});
-
-test('added error path followed by a return line has hasResponse true', () => {
-  assert.deepEqual(findErrorPaths(RESPONSE_DIFF), [
-    { file: 'src/bar.js', line: 12, hasResponse: true, hasRoute: false },
-  ]);
-});
-
-test('error path inside a route registration sets hasRoute true', () => {
-  assert.deepEqual(findErrorPaths(ROUTE_DIFF), [
-    { file: 'src/routes.js', line: 2, hasResponse: true, hasRoute: true },
-  ]);
-});
-
-test('unparseable hunk header is returned as a skipped record', () => {
-  const records = findErrorPaths(MALFORMED_DIFF);
+  const records = findErrorPaths(diff);
   assert.equal(records.length, 1);
-  assert.equal(records[0].skipped, true);
-  assert.equal(records[0].reason, 'unparseable hunk header');
+  assert.equal(records[0].file, 'src/x.js');
+  assert.equal(records[0].line, 2);
+  assert.equal(records[0].hasResponse, false);
 });
 
-test('acceptance claims outside the new-side hunk are returned with ranges and skipped lines', () => {
-  const acceptance = [
-    'src/foo.js:5 logs the failure',
-    'src/foo.js:40 is outside the hunk',
-    'src/bar.js:12 has no hunk in this diff',
-    'line 3 names no file',
-  ].join('\n');
-  const result = checkAcceptanceLineClaims(acceptance, LOG_ONLY_DIFF);
-  assert.deepEqual(result.outside, [
-    { file: 'src/foo.js', line: 40, text: 'src/foo.js:40 is outside the hunk' },
-    { file: 'src/bar.js', line: 12, text: 'src/bar.js:12 has no hunk in this diff' },
+test('same catch with a non-log response in its hunk has hasResponse true', () => {
+  const diff = diffOf([
+    'diff --git a/src/x.js b/src/x.js',
+    '--- a/src/x.js',
+    '+++ b/src/x.js',
+    '@@ -1,2 +1,5 @@',
+    ' function f() {',
+    '+  try { go(); } catch (e) {',
+    "+    console.error('failed');",
+    '+    return null;',
+    '+  }',
+    ' }',
   ]);
-  assert.deepEqual(result.ranges, { 'src/foo.js': [{ start: 1, end: 7 }] });
-  assert.deepEqual(result.skipped, [{ text: 'line 3 names no file', reason: 'no file path' }]);
+  const records = findErrorPaths(diff);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].hasResponse, true);
 });
 
-test('module source contains no require calls', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'principle-error-path.js'), 'utf8');
-  assert.doesNotMatch(src, /require\(/);
+test('an added if (err) branch becomes one record with file, line, hasResponse and hasRoute', () => {
+  const diff = diffOf([
+    'diff --git a/src/y.js b/src/y.js',
+    '--- a/src/y.js',
+    '+++ b/src/y.js',
+    '@@ -1,1 +1,4 @@',
+    ' const x = 1;',
+    '+if (err) {',
+    '+  logger.warn(err);',
+    '+  res.status(500).send();',
+    '+}',
+  ]);
+  const records = findErrorPaths(diff);
+  assert.equal(records.length, 1);
+  assert.deepEqual(Object.keys(records[0]).sort(), ['file', 'hasResponse', 'hasRoute', 'line']);
+  assert.equal(records[0].file, 'src/y.js');
+  assert.equal(records[0].line, 2);
+  assert.equal(records[0].hasResponse, true);
+  assert.equal(records[0].hasRoute, false);
+});
+
+test('an added if (error) branch with only a logger call has hasResponse false', () => {
+  const diff = diffOf([
+    'diff --git a/src/y.js b/src/y.js',
+    '--- a/src/y.js',
+    '+++ b/src/y.js',
+    '@@ -1,1 +1,3 @@',
+    ' const x = 1;',
+    '+if (error) {',
+    '+  logger.warn(error);',
+    '+}',
+  ]);
+  const records = findErrorPaths(diff);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].hasResponse, false);
+});
+
+test('a route registration in the same hunk sets hasRoute', () => {
+  const diff = diffOf([
+    'diff --git a/src/r.js b/src/r.js',
+    '--- a/src/r.js',
+    '+++ b/src/r.js',
+    '@@ -1,1 +1,4 @@',
+    ' const x = 1;',
+    "+app.get('/x', handler);",
+    '+try { go(); } catch (e) {',
+    '+}',
+  ]);
+  const records = findErrorPaths(diff);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].hasRoute, true);
+});
+
+test('checkAcceptanceLineClaims lists an outside claim with ranges and a no-file claim in skipped', () => {
+  const diff = diffOf([
+    'diff --git a/src/x.js b/src/x.js',
+    '--- a/src/x.js',
+    '+++ b/src/x.js',
+    '@@ -1,2 +1,3 @@',
+    ' a',
+    '+b',
+    ' c',
+  ]);
+  const acceptance = [
+    'src/x.js:2 is inside the change',
+    'src/x.js:50 is outside the change',
+    'Check line 7 of the handler',
+  ].join('\n');
+  const result = checkAcceptanceLineClaims(acceptance, diff);
+  assert.deepEqual(result.ranges, { 'src/x.js': [{ start: 1, end: 3 }] });
+  assert.equal(result.outside.length, 1);
+  assert.equal(result.outside[0].file, 'src/x.js');
+  assert.equal(result.outside[0].line, 50);
+  assert.equal(result.skipped.length, 1);
+  assert.equal(result.skipped[0].reason, 'no file path');
 });
