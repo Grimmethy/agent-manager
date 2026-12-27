@@ -334,11 +334,20 @@ function resolveAcceptanceCriteria(task, opts = {}) {
 
 function resolveAcceptanceCriteriaCore(task, opts = {}) {
   const repoRoot = opts && opts.repoRoot;
-  const fix = (criteria) => rewritePythonTestCriteria(applyWholeSuiteFilter(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), (task && task.promptContext) || {}).criteria, repoRoot);
+  let replaced = [];
+  const fix = (criteria) => {
+    const { criteria: filtered, replaced: r } = applyWholeSuiteFilter(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), (task && task.promptContext) || {});
+    replaced = r;
+    return rewritePythonTestCriteria(filtered, repoRoot);
+  };
   const pc = (task && task.promptContext) || {};
   if (pc.acceptanceCriteria != null) {
     const criteria = normalizeList(pc.acceptanceCriteria);
-    if (criteria.length) return { criteria: fix(criteria), source: 'promptContext' };
+    if (criteria.length) {
+      const out = { criteria: fix(criteria), source: 'promptContext' };
+      if (replaced.length) out.replaced = replaced;
+      return out;
+    }
   }
   const planText = String((task && (task.planResponse || task.lastGoodPlan)) || '');
   const fromPlan = parseCriteriaBullets(planText);
@@ -358,12 +367,17 @@ function resolveAcceptanceCriteriaCore(task, opts = {}) {
   const planOther = planTextOutsideCriteria(planText);
   // A plan without steps (the named-change plan skip writes its CRITERIA block alone, with the
   // principles) has nothing to check a name against: a name an earlier plan introduced would look invented.
-  if (!hasPlanSteps(planOther)) return { criteria, source: 'plan-derived', ...scopeExtra };
+  if (!hasPlanSteps(planOther)) {
+    const out = { criteria, source: 'plan-derived', ...scopeExtra };
+    if (replaced.length) out.replaced = replaced;
+    return out;
+  }
   const requestText = [(task && task.title) || '', pc.rawText || '', planOther].map(String).join('\n');
   const guard = tagInventedIdentifiers(criteria, { requestText, isInRepo: opts && opts.isInRepo, repoRoot });
   const out = { criteria: guard.criteria, source: 'plan-derived', ...scopeExtra };
   if (guard.invented.length) out.invented = guard.invented;
   if (guard.skipped) out.inventedSkipped = guard.skipped;
+  if (replaced.length) out.replaced = replaced;
   return out;
 }
 
