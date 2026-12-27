@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { pullOnce, pullTaskOnce, makeState, startDaemon } = require('./node-pull.js');
+const { pullOnce, pullTaskOnce, makeState, startDaemon, stateFileFrom, writePullState } = require('./node-pull.js');
 
 // The documented values, written out so a changed constant in node-pull.js fails the tests: 30 s backoff doubling, 2 s debounce.
 const BACKOFF_FIRST_MS = 30000;
@@ -383,6 +383,79 @@ test('pull.giveUpAfterFailures = 3 in the nodes config gives up on the third con
   assert.equal(calls, 3);
   assert.ok(!Number.isNaN(Date.parse(state.gaveUpSince)), 'gaveUpSince is an ISO timestamp');
   assert.match(state.lastFailureReason, /HTTP 503/);
+});
+
+// --- give-up boundary, the config readers and the pull state file (pull.giveUpAfterFailures, pull.stateFile) ---
+
+// Runs n consecutive failing pulls against a nodes config whose pull section is `pull` (undefined: no pull key); returns the state.
+async function runFailures(t, pull, n) {
+  const body = pull === undefined ? { nodes: {} } : { nodes: {}, pull };
+  const cfg = nodesConfigWith(t, body);
+  const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim', AGENT_MANAGER_NODES_CONFIG: cfg });
+  const c = clock();
+  const state = makeState();
+  const deps = { now: c.now, log: noLog, fetch: async () => ({ ok: false, status: 503 }) };
+  for (let i = 0; i < n; i += 1) await pullOnce({ env, deps, state });
+  return state;
+}
+
+test('the default give-up bound is 20: 19 consecutive failures do not give up and the 20th does', async (t) => {
+  assert.equal((await runFailures(t, undefined, 19)).gaveUp, false, 'not given up after 19');
+  assert.equal((await runFailures(t, undefined, 20)).gaveUp, true, 'given up after 20');
+});
+
+test('the config give-up bound is exact: N consecutive failures give up and N-1 do not', async (t) => {
+  for (const n of [1, 5]) {
+    assert.equal((await runFailures(t, { giveUpAfterFailures: n }, n - 1)).gaveUp, false, `not given up after ${n - 1}`);
+    assert.equal((await runFailures(t, { giveUpAfterFailures: n }, n)).gaveUp, true, `given up after ${n}`);
+  }
+});
+
+test('a pull.giveUpAfterFailures that is not a positive integer, or a pull section without the key, falls back to the default 20', async (t) => {
+  for (const bad of [0, -2, 2.5, '3', null]) {
+    assert.equal((await runFailures(t, { giveUpAfterFailures: bad }, 19)).gaveUp, false, `${JSON.stringify(bad)}: not given up after 19`);
+    assert.equal((await runFailures(t, { giveUpAfterFailures: bad }, 20)).gaveUp, true, `${JSON.stringify(bad)}: given up after 20`);
+  }
+  assert.equal((await runFailures(t, {}, 19)).gaveUp, false, 'no key: not given up after 19');
+  assert.equal((await runFailures(t, {}, 20)).gaveUp, true, 'no key: given up after 20');
+});
+
+test('giving up writes the gave-up record to pull.stateFile', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-state-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'pull-state.json');
+  const state = await runFailures(t, { giveUpAfterFailures: 2, stateFile }, 2);
+  assert.equal(state.gaveUp, true);
+  const record = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(record.state, 'gave-up');
+  assert.equal(record.failures, 2);
+  assert.equal(record.since, state.gaveUpSince);
+  assert.match(record.lastFailureReason, /HTTP 503/);
+});
+
+test('stateFileFrom reads pull.stateFile from the nodes config, trimmed, and gives null when unset, blank, absent or unreadable', (t) => {
+  const file = nodesConfigWith(t, { pull: { stateFile: '  /var/lib/x/pull.json  ' } });
+  assert.equal(stateFileFrom({ AGENT_MANAGER_NODES_CONFIG: file }), '/var/lib/x/pull.json');
+  assert.equal(stateFileFrom({}), null, 'no config env var');
+  assert.equal(stateFileFrom({ AGENT_MANAGER_NODES_CONFIG: nodesConfigWith(t, { pull: { stateFile: '   ' } }) }), null, 'blank');
+  assert.equal(stateFileFrom({ AGENT_MANAGER_NODES_CONFIG: nodesConfigWith(t, { pull: {} }) }), null, 'no key');
+  assert.equal(stateFileFrom({ AGENT_MANAGER_NODES_CONFIG: path.join(os.tmpdir(), 'node-pull-no-such-nodes.json') }), null, 'unreadable');
+});
+
+test('writePullState does nothing without a state file, and logs rather than throws on a write error', (t) => {
+  const writes = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { writes.push(String(chunk)); return true; };
+  t.after(() => { process.stderr.write = realWrite; });
+  assert.doesNotThrow(() => writePullState(null, { state: 'gave-up' }));
+  assert.deepEqual(writes, [], 'no state file: nothing written or logged');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-wps-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const blocker = path.join(dir, 'blocker');
+  fs.writeFileSync(blocker, 'x');
+  assert.doesNotThrow(() => writePullState(path.join(blocker, 'state.json'), { state: 'gave-up' }));
+  assert.equal(writes.length, 1, 'a write error is logged once');
+  assert.match(writes[0], /could not write pull state/);
 });
 
 // --- the request body never carries an empty classes list (HUB0416 corrective) ---
