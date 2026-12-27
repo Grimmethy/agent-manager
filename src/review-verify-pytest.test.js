@@ -84,3 +84,24 @@ test('a unittest TestCase file keeps the unittest args', () => {
   assert.deepEqual(run.args, ['-m', 'unittest', 'tests.test_x']);
   assert.ok(!calls.some((c) => c.args[1] === 'pytest'), 'pytest was not used');
 });
+
+test('a file that does not load with the diff but passes on the base is failed, not blamed on the base', () => {
+  const out = '==== short test summary info ====\nERROR tests/test_x.py - ImportError: cannot import name\n1 error in 0.05s';
+  const { result } = verify({ fileText: PYTEST_FILE, pytest: (reversed) => (reversed ? ok('1 passed') : bad(out, 2)) });
+  assert.equal(result.status, 'failed');
+  assert.match(JSON.stringify(result), /tests\/test_x\.py/);
+});
+
+test('a failed subtest is failed and named', () => {
+  const out = 'SUBFAILED(i=2) tests/test_x.py::test_a - assert 2 == 3\n1 failed, 1 passed';
+  const { result } = verify({ fileText: PYTEST_FILE, pytest: (reversed) => (reversed ? ok('1 passed') : bad(out)) });
+  assert.equal(result.status, 'failed');
+  assert.match(JSON.stringify(result), /test_a/);
+});
+
+test('a TestCase file that also imports pytest runs under unittest, so a python without pytest does not stop it', () => {
+  const fileText = `try:\n    import pytest\nexcept ImportError:\n    pytest = None\n${TESTCASE_FILE}`;
+  const { result, calls } = verify({ fileText, pytest: () => bad('No module named pytest') });
+  assert.ok(!calls.some((c) => c.args[1] === 'pytest'), 'pytest was not used');
+  assert.equal(result.tests.passed, true);
+});

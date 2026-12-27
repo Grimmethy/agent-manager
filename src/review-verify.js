@@ -481,8 +481,8 @@ function parseModifiedHunks(diff) {
 // otherwise 'unittest'. Pure: no file or process access.
 function classifyPyTestFile(text) {
   const src = String(text || '');
-  if (/^\s*(?:import\s+pytest\b|from\s+pytest\b)/m.test(src)) return 'pytest';
   if (/^\s*class\s+\w+\s*\([^)]*\bTestCase\b/m.test(src)) return 'unittest';
+  if (/^\s*(?:import\s+pytest\b|from\s+pytest\b)/m.test(src)) return 'pytest';
   if (/^def\s+test_\w*\s*\(/m.test(src)) return 'pytest';
   return 'unittest';
 }
@@ -492,7 +492,7 @@ function classifyPyTestFile(text) {
 function parsePythonFailures(output) {
   const text = String(output || '');
   const out = [];
-  const re = /^(?:FAILED|ERROR) ([^\s:]+::[^\s]+)/gm;
+  const re = /^(?:FAILED|ERROR|SUBFAILED\b.*?) ([^\s:]+(?:::\S+|\.py(?=\s|$)))/gm;
   let m;
   while ((m = re.exec(text))) out.push(m[1]);
   if (!out.length && /No module named pytest\b/.test(text)) return ['pytest is not installed for this python'];
