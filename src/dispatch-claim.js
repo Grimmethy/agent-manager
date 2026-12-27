@@ -197,11 +197,31 @@ function isQuestionEntry(entry) {
   } catch (_) { return false; }
 }
 
-// The same lane checks the claim applies (laneTypes and scope). The skip list is not checked here: a skipped task is reported, not hidden.
-function laneCouldRun(entry, laneType, lane, instanceId, opts) {
+// The same lane checks the claim applies (laneTypes and scope). A skipped entry whose owner is still working on it is not stalled: the owner will take it. 'held' is the claimant itself (live while it calls); 'pinned' and 'leased' are judged by the owner on the record (node-claim findDispatchRecord). Any failure answers false, so the entry is announced as before.
+function isOwnerLive(id, ctx) {
+  return !heartbeatIsStale(ctx.instancesDir, id, ctx.nowMs, ctx.opts);
+}
+function ownerStillWorking(entry, ctx) {
+  try {
+    const why = ctx.reasons.get(entry.taskId);
+    if (why === undefined) return false;
+    if (why === 'held') return isOwnerLive(ctx.instanceId, ctx);
+    let owner = why === 'pinned' ? entry.pinnedWorker : entry.leasedTo;
+    if (typeof owner !== 'string' || !owner) {
+      const found = require('./node-claim.js').findDispatchRecord(entry.taskId, { project: entry.project, pipelineDirs: ctx.pipelineDirs });
+      if (!found) return false;
+      owner = why === 'pinned' ? found.record.pinnedWorker : found.record.leasedTo;
+    }
+    if (typeof owner !== 'string' || !owner) return false;
+    return isOwnerLive(owner, ctx);
+  } catch (_) { return false; }
+}
+
+function laneCouldRun(entry, laneType, lane, instanceId, opts, skipCtx) {
   if (!Array.isArray(entry.laneTypes)) return false;
   if (!(entry.laneTypes.includes(laneType) || entry.laneTypes.includes('all'))) return false;
-  return taskMatchesScope({ scopeLane: lane, task: entry, instanceId, raisedFromPrefix: opts.raisedFromPrefix, project: entry.project });
+  if (!taskMatchesScope({ scopeLane: lane, task: entry, instanceId, raisedFromPrefix: opts.raisedFromPrefix, project: entry.project })) return false;
+  return !ownerStillWorking(entry, skipCtx);
 }
 
 // Unclaimed urgent entries this lane could have run, in a pass that took a non-urgent entry or nothing. -> [{ taskId, project, stage, reason }]. Never throws.
@@ -323,8 +343,10 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
     // A pass that takes a question announces nothing, the same as one that takes an urgent entry (a person is already waiting on the question).
     const tookQuestion = idx !== -1 && isQuestionEntry(entries[idx]);
     const announceNothing = tookUrgent || tookQuestion;
+    const pipelineDirs = [opts.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR].filter(Boolean);
+    const skipCtx = { reasons: opts.skipTaskReasons instanceof Map ? opts.skipTaskReasons : new Map(), instanceId, instancesDir, nowMs, opts, pipelineDirs };
     stall = {
-      leftBehind: announceNothing || restricted ? [] : leftBehindUrgent(entries, (entry) => laneCouldRun(entry, laneType, lane, instanceId, opts), urgent, skip),
+      leftBehind: announceNothing || restricted ? [] : leftBehindUrgent(entries, (entry) => laneCouldRun(entry, laneType, lane, instanceId, opts, skipCtx), urgent, skip),
       record: readStallRecord(stateDir),
       unclaimed: null,
     };

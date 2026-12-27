@@ -657,3 +657,53 @@ test('urgentOnly: a pinned or critical entry is taken past an ordinary one; with
   assert.strictEqual(dispatchClaimNext('w4', 'ornith', { ...o, skipTaskIds: ['pinned'] }), null);
   assert.strictEqual(dispatchClaimNext('w5', 'ornith', { ...o, urgentOnly: false }).taskId, 'plain');
 });
+
+// Skip reasons: a node claim passes over a task on purpose (pinned, leased or held); the owner decides whether it is stalled. Injected append, temp folders only.
+function writeStallRecordFor(taskId, fields) {
+  fs.mkdirSync(path.join(stallPipe, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(stallPipe, 'queue', 'pending', `${taskId}.json`), JSON.stringify(Object.assign({ taskId }, fields)));
+}
+
+test('task_stalled: a node claim passing over an urgent task pinned to another live worker announces nothing', () => {
+  resetStall();
+  writeHeartbeat('worker-1', fresh);
+  writeHeartbeat('worker-cloud4', fresh);
+  writeStallRecordFor('st-pin-a', { pinnedWorker: 'worker-cloud4' });
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'st-pin-a', project: stallPipe }), entry(['node'], { taskId: 'st-pin-plain', project: stallPipe })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: [{ type: 'task', id: 'st-pin-a' }], skipTaskIds: ['st-pin-a'], skipTaskReasons: new Map([['st-pin-a', 'pinned']]) }));
+  assert.strictEqual(got.taskId, 'st-pin-plain');
+  assert.deepStrictEqual(sent, []);
+});
+
+test('task_stalled: an urgent task held by a node that is still working on it announces nothing', () => {
+  resetStall();
+  writeHeartbeat('worker-1', fresh);
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'st-held-a', project: stallPipe }), entry(['node'], { taskId: 'st-held-plain', project: stallPipe })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: [{ type: 'task', id: 'st-held-a' }], skipTaskIds: ['st-held-a'], skipTaskReasons: new Map([['st-held-a', 'held']]) }));
+  assert.strictEqual(got.taskId, 'st-held-plain');
+  assert.deepStrictEqual(sent, []);
+});
+
+test('task_stalled: an urgent task no live lane or node can take is still announced with the skip-list reason', () => {
+  resetStall();
+  writeStallRecordFor('st-gone-a', { pinnedWorker: 'worker-gone' });
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'st-gone-a', project: stallPipe })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: [{ type: 'task', id: 'st-gone-a' }], skipTaskIds: ['st-gone-a'], skipTaskReasons: new Map([['st-gone-a', 'pinned']]) }));
+  assert.strictEqual(got, null);
+  assert.deepStrictEqual(sent, [{ type: 'task_stalled', taskId: 'st-gone-a', stage: 'unclaimed', reason: SKIPPED }]);
+});
+
+// Skip-reason stall handling: a task skipped as pinned, leased or held is not announced while its owner is live.
+test('task_stalled: an urgent task held by a node that is still working on it announces nothing', () => {
+  resetStall();
+  writeHeartbeat('worker-1', fresh);
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'st-held-plain' }), entry(['node'], { taskId: 'st-held' })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: [{ type: 'task', id: 'st-held' }], skipTaskIds: ['st-held'], skipTaskReasons: new Map([['st-held', 'held']]) }));
+  assert.strictEqual(got.taskId, 'st-held-plain');
+  assert.deepStrictEqual(sent, []);
+});
+
