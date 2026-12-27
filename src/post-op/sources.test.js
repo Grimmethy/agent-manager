@@ -21,6 +21,21 @@ async function withPipeline(run) {
   }
 }
 
+// Several pipeline folders, each with an empty queue/done and instances, removed after the run.
+async function withPipelines(count, run) {
+  const dirs = Array.from({ length: count }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'post-op-sources-'));
+    fs.mkdirSync(path.join(dir, 'queue', 'done'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'instances'), { recursive: true });
+    return dir;
+  });
+  try {
+    return await run(...dirs);
+  } finally {
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 const writeDone = (dir, name, body) =>
   fs.writeFileSync(path.join(dir, 'queue', 'done', name), typeof body === 'string' ? body : JSON.stringify(body));
 
@@ -107,3 +122,36 @@ test('a broken record and a broken log line are skipped; a missing queue folder 
     (err) => err.message.includes(path.join(missing, 'queue', 'done')),
   );
 });
+
+test('the one-folder call gives the same counts and names no folder as unread', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't1.json', { id: 'T1', featureSlug: 'alpha', mergedAt: at(5), draftAttempts: [{}] });
+    writeDone(dir, 't9.json', { id: 'T9', featureSlug: 'beta', draftAttempts: [{}] });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.triesPerPiece('alpha'), { T1: 1 });
+    assert.equal(src.firstTryPasses('alpha'), 1);
+    assert.deepEqual(src.unreadFolders, []);
+  }));
+
+test('a task with the feature in two queues, and a chain step with no field whose hub has it, all count', () =>
+  withPipelines(2, async (a, b) => {
+    writeDone(a, 't1.json', { id: 'T1', featureSlug: 'alpha', mergedAt: at(5), draftAttempts: [{}] });
+    writeDone(a, 'step.json', { id: 'T3', parentHub: 'HUB1', mergedAt: at(6), draftAttempts: [{}] });
+    fs.mkdirSync(path.join(a, 'queue', 'coordinating'), { recursive: true });
+    fs.writeFileSync(path.join(a, 'queue', 'coordinating', 'HUB1.json'), JSON.stringify({ id: 'HUB1', featureSlug: 'alpha' }));
+    writeDone(b, 't2.json', { id: 'T2', featureSlug: 'alpha', mergedAt: at(9), draftAttempts: [{}, {}] });
+    writeDone(b, 't9.json', { id: 'T9', featureSlug: 'beta', draftAttempts: [{}] });
+    const src = await postOpSources({ pipelineDirs: [a, b], featureSlug: 'alpha' });
+    assert.deepEqual(src.triesPerPiece('alpha'), { T1: 1, T3: 1, T2: 2 });
+    assert.equal(src.firstTryPasses('alpha'), 2);
+    assert.deepEqual(src.unreadFolders, []);
+  }));
+
+test('an unreadable folder is named and the readable folders still count', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't1.json', { id: 'T1', featureSlug: 'alpha', draftAttempts: [{}] });
+    const missing = path.join(dir, 'no-such-pipeline');
+    const src = await postOpSources({ pipelineDirs: [missing, dir], featureSlug: 'alpha' });
+    assert.deepEqual(src.unreadFolders, [missing]);
+    assert.deepEqual(src.triesPerPiece('alpha'), { T1: 1 });
+  }));

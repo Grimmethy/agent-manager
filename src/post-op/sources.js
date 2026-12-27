@@ -7,6 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
+const { resolveFeatureSlug } = require('../feature-rank.js');
 
 const STALL_OPENERS = new Set(['blocked', 'needs-clarification']);
 const STALL_ENDS = new Set(['requeued', 'amended', 'merged']);
@@ -87,9 +88,35 @@ async function attemptTokens(pipelineDir, ids) {
   return totals;
 }
 
-async function postOpSources({ pipelineDir, featureSlug } = {}) {
-  const records = await readDoneRecords(pipelineDir);
-  const feature = records.filter((r) => r.featureSlug === featureSlug);
+// pipelineDirs (optional): the pipeline folders of every registered project. A feature's records are found in each folder with resolveFeatureSlug,
+// so a piece or chain step with no featureSlug of its own counts through its hub. A folder that cannot be read is named in unreadFolders and the rest
+// still count. Without pipelineDirs the one pipelineDir is read exactly as before (a folder that cannot be read still throws).
+async function postOpSources({ pipelineDir, pipelineDirs, featureSlug } = {}) {
+  const multi = Array.isArray(pipelineDirs);
+  const folders = multi ? [...new Set(pipelineDirs)] : [pipelineDir];
+  const unreadFolders = [];
+  const allRecords = [];
+  const feature = [];
+  const folderOf = new Map();
+  for (const folder of folders) {
+    let records;
+    try {
+      records = await readDoneRecords(folder);
+    } catch (err) {
+      if (!multi) throw err;
+      unreadFolders.push(folder);
+      continue;
+    }
+    const cache = new Map();
+    for (const r of records) {
+      allRecords.push(r);
+      const slug = multi ? resolveFeatureSlug(folder, r, cache) : r.featureSlug;
+      if (slug === featureSlug) {
+        feature.push(r);
+        folderOf.set(r, folder);
+      }
+    }
+  }
 
   const triesPerPiece = {};
   let firstTryPasses = 0;
@@ -100,10 +127,26 @@ async function postOpSources({ pipelineDir, featureSlug } = {}) {
   }
 
   const stalls = feature.flatMap((r) => stallsOf(r));
-  const ids = new Set(feature.map((r) => r.id));
-  const tokensByModel = await attemptTokens(pipelineDir, ids);
+  const idsByFolder = new Map();
+  for (const r of feature) {
+    const folder = folderOf.get(r);
+    if (!idsByFolder.has(folder)) idsByFolder.set(folder, new Set());
+    idsByFolder.get(folder).add(r.id);
+  }
+  const tokensByModel = {};
+  for (const [folder, folderIds] of idsByFolder) {
+    let totals;
+    try {
+      totals = await attemptTokens(folder, folderIds);
+    } catch (err) {
+      if (!multi) throw err;
+      unreadFolders.push(folder);
+      continue;
+    }
+    for (const [model, n] of Object.entries(totals)) tokensByModel[model] = (tokensByModel[model] || 0) + n;
+  }
 
-  const earlierFixes = records
+  const earlierFixes = allRecords
     .filter((r) => r.kind === 'friction' && r.mergedAt && Array.isArray(r.blocks) && r.blocks.includes(featureSlug))
     .map((r) => ({ id: r.id, count: attemptsOf(r).length }));
 
@@ -115,6 +158,7 @@ async function postOpSources({ pipelineDir, featureSlug } = {}) {
     stalls: getter('stalls'),
     tokensByModel: getter('tokensByModel'),
     earlierFixes: getter('earlierFixes'),
+    unreadFolders,
   };
 }
 
