@@ -67,6 +67,7 @@ const { getConfig, ensureRegistered } = require('./config.js');
 const { missingFileCheck } = require('./draft-file-guard.js');
 const { planImportBindingProblem, extractDeclaredTargets } = require('./adhoc-diff-sanity.js');
 const { planTargetGuard } = require('./plan-target-guard.js');
+const { missingBacktickPaths } = require('./lib/path-validator.js');
 const { resolvePlanPaths, formatPlanPathLines } = require('./plan-path-resolver.js');
 const { withLock: defaultWithLock } = require('./single-flight-lock.js');
 const gpuArbiter = require('./gpu-arbiter.js');
@@ -2511,6 +2512,19 @@ async function runDraftPasses(task, attempt, {
             blockedReason: preImplementGuard.reason,
             blockedStage: 'pre-implement',
           };
+        }
+      }
+
+      // Pre-implement path-existence gate for pipeline_debrief (the same exists:false logic the
+      // review-vote uses, run BEFORE the slow implement call so a fabricated path is never
+      // spent on). Reject-only: the blocked shape matches the planTargetGuard block above.
+      if (resolveSourceName(task) === 'pipeline_debrief' && typeof task.planResponse === 'string' && task.planResponse) {
+        const { repoRoot: debriefRepoRoot } = getConfig();
+        const debriefMissing = missingBacktickPaths(stripPrinciplesSection(task.planResponse), debriefRepoRoot);
+        if (debriefMissing.length) {
+          const reason = `Pre-implement path check: plan names file(s) that do not exist in the repo: ${debriefMissing.join(', ')}`;
+          appendHistoryEvent(task, 'blocked', reason);
+          return { succeeded: true, blocked: true, blockedReason: reason, blockedStage: 'pre-implement' };
         }
       }
 
