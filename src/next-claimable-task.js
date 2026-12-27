@@ -129,6 +129,20 @@ function recordHubTierAudit(rankable, instancesDir) {
   } catch (_) { /* audit is best-effort */ }
 }
 
+// Stack gate (HUB0797): a stacked task (stacked.seq > 1) is held while any lower-seq sibling on the same
+// stacked.branch has no applied record. A missing record fails closed. Pure: the lookup is injected, no I/O.
+function isStackGated(task, siblings, appliedLookup) {
+  if (!task || !task.stacked) return false;
+  const seq = Number(task.stacked.seq);
+  if (!(seq > 1)) return false;
+  for (const s of siblings || []) {
+    if (!s || s === task || !s.stacked || s.stacked.branch !== task.stacked.branch) continue;
+    if (!(Number(s.stacked.seq) < seq)) continue;
+    if (!appliedLookup(s)) return true;
+  }
+  return false;
+}
+
 // Returns every filename in pendingDir this instance may claim, in claim-attempt order:
 // tasks pinned to this instance first (oldest first), then everything else ranked by
 // resolved source priority ascending, then mtime ascending. The caller
@@ -192,12 +206,20 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const nodeId = opts.nodeId !== undefined ? opts.nodeId : process.env.AGENT_MANAGER_NODE_ID;
   const pinned = [];
   const rankable = [];
+  // Stack-gate siblings: every pending task that carries a stacked field, read once so the filter below can compare seq on a branch.
+  const stackSiblings = [];
+  for (const name of names) {
+    const { task: sib } = readTaskCached(cache, path.join(pendingDir, name));
+    if (sib && sib.stacked) stackSiblings.push(sib);
+  }
+  const hasAppliedRecord = (t) => !!(t && (t.appliedAt || (Array.isArray(t.history) && t.history.some((h) => h && h.stage === 'applied'))));
   for (const name of names) {
     const { task, mtimeMs } = readTaskCached(cache, path.join(pendingDir, name));
     const premium = !!(task && task.premiumPriority === true); // same test the shell side used to re-read every file for
     const pinnedWorker = task && task.pinnedWorker;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
+    if (isStackGated(task, stackSiblings, hasAppliedRecord)) continue; // HUB0797: a stacked piece waits for its lower-seq predecessors on the branch
     if (pinnedWorker === instanceId) {
       pinned.push({ name, mtimeMs, premium });
       continue;
@@ -441,6 +463,7 @@ function listAssignableTasks(queueDir, instanceId) {
 }
 
 module.exports = { pickClaimableTasks, pickNextPendingTask, preferredLaneIsIdle, lanePreferenceGraceMs, listAssignableTasks, effectivePriority, rankPriorityOfTask, BOT_ADHOC_PRIORITY_PENALTY };
+module.exports.isStackGated = isStackGated;
 
 // --- CLI --------------------------------------------------------------------------
 // Two modes:
