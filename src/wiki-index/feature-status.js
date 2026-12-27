@@ -10,7 +10,7 @@
 // A row names the request page as a path in a code span (nothing resolves it); the pages themselves are walked as part of the system index:
 // system index -> this page (1 step) -> a section page (2 steps).
 //
-// Refreshed by the merge event (src/wiki-index/on-merge.js). Feature Forge's sync ticks the checklist lines, and the post-op runs when a sync completes a feature. No timer.
+// Refreshed by the merge event (src/wiki-index/on-merge.js). Merge does not tick checklist lines: Feature Forge ticks them in status.sync when an entry is opened, a board view loads, or the server starts. The post-op runs when an entry is opened or when a sync is posted. No timer.
 //
 //   node src/wiki-index/feature-status.js     writes the pages and prints the answer
 
