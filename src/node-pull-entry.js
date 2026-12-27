@@ -292,6 +292,41 @@ function inFlightTaskIds(pipelineDir, limit = MAX_INFLIGHT_IDS) {
   return ids;
 }
 
+// The ids this node is busy with: records in queue/drafting/<worker> leased to nodeId (the node has no worker name here, so the lease is what scopes it to this node) and every record in queue/node-outbox (this pipeline's own outbox). Each id once. A missing folder counts as empty; a folder that cannot be read is logged as one line and skipped. With no nodeId the list is empty. Never throws. Not wired into the claim payload yet.
+function busyTaskIds(pipelineDir, nodeId, log = noop) {
+  const ids = [];
+  const node = String(nodeId || '').trim();
+  if (!node) return ids;
+  const queue = path.join(String(pipelineDir || ''), 'queue');
+  const seen = new Set();
+  const take = (dir, leasedOnly) => {
+    let names;
+    try { names = fs.readdirSync(dir); } catch (e) { if (e.code !== 'ENOENT') log(`busy ids: cannot read ${dir}: ${e.code || e.message}`); return; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      if (leasedOnly) {
+        let record;
+        try { record = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch (e) { continue; }
+        if (!record || record.leasedTo !== node) continue;
+      }
+      const id = name.slice(0, -5);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+  };
+  const drafting = path.join(queue, 'drafting');
+  let workers = [];
+  try {
+    workers = fs.readdirSync(drafting, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+  } catch (e) {
+    if (e.code !== 'ENOENT') log(`busy ids: cannot read ${drafting}: ${e.code || e.message}`);
+  }
+  for (const worker of workers) take(path.join(drafting, worker), true);
+  take(path.join(queue, 'node-outbox'), false);
+  return ids;
+}
+
 // The ids of the records in queue/blocked, newest first, at most `limit` (the registry reads it as `blocked`): the tasks the node ended as blocked or refused. Never throws.
 const MAX_BLOCKED_IDS = 200;
 function blockedTaskIds(pipelineDir, limit = MAX_BLOCKED_IDS) {
@@ -410,6 +445,7 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
     isPaused: () => fs.existsSync(path.join(stateDir(env), PAUSE_MARKER)),
     heldIds: (log, limit) => heldTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim(), limit, log),
     inFlightIds: () => inFlightTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
+    busyIds: (log) => busyTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim(), String(env.AGENT_MANAGER_NODE_ID || '').trim(), log),
     blockedIds: () => blockedTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
     classes: parseClasses(env.AGENT_MANAGER_NODE_CLASSES),
     codeSha: env.AGENT_MANAGER_NODE_CODE_SHA || null,
@@ -418,4 +454,4 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
   };
 }
 
-module.exports = { heldTaskIds, MAX_HELD_IDS, REGISTRY_MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, blockedTaskDetails, planBlockedDetails, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
+module.exports = { heldTaskIds, busyTaskIds, MAX_HELD_IDS, REGISTRY_MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, blockedTaskDetails, planBlockedDetails, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };

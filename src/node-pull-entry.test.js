@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER } = require('./node-pull-entry.js');
-const { maxTasks, countHeldTasks, heldTaskIds, REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
+const { maxTasks, countHeldTasks, heldTaskIds, REGISTRY_MAX_HELD_IDS, busyTaskIds } = require('./node-pull-entry.js');
 
 test('held list: finished ids come newest file first, and a limit keeps the newest', (t) => {
   const { pipelineDir } = setup(t);
@@ -129,6 +129,27 @@ test('a detail from blockedTaskDetails carries the field the registry heartbeat 
   const detailEntry = payload.blockedDetails.find((d) => d && d.id === 'reg1');
   const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
   assert.equal(reason, 'the node analysis');
+});
+
+test('busyTaskIds lists the drafting ids leased to this node and every node-outbox id, each once', (t) => {
+  const { env, pipelineDir } = setup(t);
+  put(pipelineDir, path.join('drafting', 'worker-x'), 'd1', { leasedTo: NODE });
+  put(pipelineDir, path.join('drafting', 'worker-x'), 'dOther', { leasedTo: 'someone-else' });
+  put(pipelineDir, path.join('drafting', 'worker-y'), 'd2', { leasedTo: 'someone-else' });
+  put(pipelineDir, 'node-outbox', 'o1', {});
+  put(pipelineDir, 'node-outbox', 'd1', {});
+  assert.deepEqual(busyTaskIds(pipelineDir, NODE), ['d1', 'o1']);
+  assert.deepEqual(buildDaemonDeps(env).busyIds(), ['d1', 'o1']);
+});
+
+test('busyTaskIds: missing folders are empty; an unreadable drafting folder logs one line and node-outbox ids still come back', (t) => {
+  const { pipelineDir } = setup(t);
+  assert.deepEqual(busyTaskIds(pipelineDir, NODE), []);
+  put(pipelineDir, 'node-outbox', 'o2', {});
+  fs.writeFileSync(path.join(pipelineDir, 'queue', 'drafting'), 'a file where a directory should be');
+  const lines = [];
+  assert.deepEqual(busyTaskIds(pipelineDir, NODE, (line) => lines.push(line)), ['o2']);
+  assert.equal(lines.length, 1);
 });
 
 test('REGISTRY_MAX_HELD_IDS is exported and equals 5000', () => {
