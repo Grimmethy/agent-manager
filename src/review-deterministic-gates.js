@@ -13,10 +13,11 @@ const { decideEmptyApprovalOutcome } = require('./empty-approval-decision.js');
 const { decidePremiseRecheckOutcome } = require('./premise-recheck-decision.js');
 const { isStructuredGroupBChange, looksLikeReadToolCall } = require('./lib/structured-change.js');
 const { logFactCheckAudit } = require('./review-grounding.js');
+const { checkDraftGrounding } = require('./file-path-grounding.js');
 const { uncoveredBlockReason } = require('./split-covers.js');
 const {
   isEmptyApprovalSource, isAdvisoryProseSource, isEffectivelyEmpty, validateRelocatedDraftSymbols, verifyDeterministicScriptExtractDraft,
-  verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, decodeGroupBContent, namesExtractedPieces,
+  verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, decodeGroupBContent, namesExtractedPieces, isDesignDescription,
 } = require('./review-gate-helpers.js');
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
@@ -102,6 +103,31 @@ function ungroundedValueGate(ctx) {
     appendHistoryEvent(task, 'blocked', reason);
     return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
   }
+  // HUB1328 · 3/3: grounding check on the cited file paths against the harness search results (promptContext.searchResults).
+  // A design description (prose-only, no implementation signals) skips it entirely. Only when the harness search actually ran: zero hits with an
+  // unfound cited path stays blocked. Otherwise an unfound path is UNVERIFIED, not blocked: the cited paths and search results go into the review
+  // prompt as an advisory grounding warning (buildVerdictPrompt renders task.groundingWarnings), so the reviewer model decides.
+  const groundingDraft = trimmedImplResponse || '';
+  if (isDesignDescription(groundingDraft)) {
+    const designHits = task.promptContext && Array.isArray(task.promptContext.searchResults) ? task.promptContext.searchResults.length : 0;
+    if (designHits > 0) appendHistoryEvent(task, 'grounding-skipped', `HUB1328: design description, grounding check skipped (harness hits: ${designHits})`);
+    return null;
+  }
+  if (!task.promptContext || !Array.isArray(task.promptContext.searchResults)) return null;
+  const searchResults = task.promptContext.searchResults;
+  const unfoundPaths = checkDraftGrounding(groundingDraft, searchResults);
+  if (unfoundPaths.length === 0) return null;
+  if (searchResults.length === 0) {
+    const reason = `Deterministic gate: draft cites file path(s) the harness never found -- ${unfoundPaths.join(', ')}. The harness returned zero search results, so nothing in this draft is grounded. No local-model review call spent on it.`;
+    task.reviewProvider = 'deterministic-ungrounded-paths';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+    appendHistoryEvent(task, 'blocked', reason);
+    return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+  }
+  const note = `Unverified cited path(s), not found in the harness search results: ${unfoundPaths.join(', ')}. Harness search results: ${searchResults.join(', ')}. Check each cited path against the real grounding source before accepting it.`;
+  task.groundingUnverified = { paths: unfoundPaths, searchResults: searchResults.slice() };
+  task.groundingWarnings = (Array.isArray(task.groundingWarnings) ? task.groundingWarnings : []).concat(note);
+  appendHistoryEvent(task, 'unverified', note);
   return null;
 }
 
