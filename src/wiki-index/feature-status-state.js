@@ -44,6 +44,10 @@ function planTransitions(previous, current, hasListener) {
   const stored = {};
   const announce = [];
   for (const [slug, next] of Object.entries(current || {})) {
+    if (next === null) { // unknown: no status could be read, so keep what was stored and never store 'open' for it
+      if (Object.prototype.hasOwnProperty.call(prev, slug)) stored[slug] = prev[slug];
+      continue;
+    }
     if (!Object.prototype.hasOwnProperty.call(prev, slug)) {
       stored[slug] = next; // a new slug is stored and not announced
       continue;

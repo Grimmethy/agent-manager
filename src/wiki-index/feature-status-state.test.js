@@ -101,6 +101,30 @@ test('planTransitions follows the transition rules', () => {
       stored: { alpha: 'open' },
       announce: [],
     },
+    {
+      name: 'complete with an unknown current status stays complete with a listener',
+      previous: { alpha: 'complete' },
+      current: { alpha: null },
+      hasListener: true,
+      stored: { alpha: 'complete' },
+      announce: [],
+    },
+    {
+      name: 'complete with an unknown current status stays complete without a listener',
+      previous: { alpha: 'complete' },
+      current: { alpha: null },
+      hasListener: false,
+      stored: { alpha: 'complete' },
+      announce: [],
+    },
+    {
+      name: 'a missing previous status with an unknown current status stores nothing',
+      previous: {},
+      current: { alpha: null },
+      hasListener: true,
+      stored: {},
+      announce: [],
+    },
   ];
   for (const c of cases) {
     const out = planTransitions(c.previous, c.current, c.hasListener);
