@@ -10,6 +10,7 @@ const { getRegisteredSource, resolveSourceName } = require('./task-source-regist
 const { appendHistoryEvent } = require('./task-history.js');
 const { changedFilesOfDiff } = require('./lib/draft-side-effects.js');
 const { decideEmptyApprovalOutcome } = require('./empty-approval-decision.js');
+const { NEEDS_REGROUNDING, STRATEGY_INITIAL, buildZeroHitRecord, buildBlockedReason } = require('./empty-grounding.js');
 const { decidePremiseRecheckOutcome } = require('./premise-recheck-decision.js');
 const { isStructuredGroupBChange, looksLikeReadToolCall } = require('./lib/structured-change.js');
 const { logFactCheckAudit } = require('./review-grounding.js');
@@ -238,7 +239,12 @@ function emptyOutcomeGate(ctx) {
     task.reviewProvider = 'deterministic-empty-fail';
     recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
     appendHistoryEvent(task, 'blocked', reason);
-    return { succeeded: true, verdict: 'blocked', blockedReason: 'empty-payload-no-grounding', blockedStage: 'review', factCheckVerdict };
+    const firstZeroHit = !task.emptyGrounding;
+    if (firstZeroHit) {
+      task.emptyGrounding = buildZeroHitRecord({ attemptCount: 1, zeroHitQuery: (task.promptContext && task.promptContext.harnessQuery) || null, strategy: STRATEGY_INITIAL });
+      task.nextState = NEEDS_REGROUNDING;
+    }
+    return { succeeded: true, verdict: 'blocked', blockedReason: firstZeroHit ? reason : buildBlockedReason(reason), blockedStage: 'review', factCheckVerdict };
   }
   if (emptyOutcome === 'approve') {
     task.reviewedAt = new Date().toISOString();
