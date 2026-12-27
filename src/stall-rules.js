@@ -47,6 +47,13 @@ const RULES = [
     match: (f) => f.stage === 'unclaimed' && f.premiumPriority === false,
     reason: () => 'unclaimed and not premium',
   },
+  {
+    // A lane keeps a task on its skip list for a short time and then tries it again by itself. Left alone once; when the same notice comes back, the model steps take it.
+    id: 'lane-skip-list',
+    action: 'leave',
+    match: (f) => f.stage === 'unclaimed' && f.premiumPriority === true && f.onSkipList === true && f.skipListLeftBefore === false,
+    reason: () => 'on one lane\'s skip list, which ends by itself; it stalls again if no lane has taken it by the next notice',
+  },
 ];
 
 function decideByRule(facts, rules = RULES) {

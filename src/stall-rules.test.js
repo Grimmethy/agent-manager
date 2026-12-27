@@ -129,3 +129,15 @@ test('every non-null action from the real fixtures is in ACTIONS', () => {
   }
   for (const rule of RULES) assert.ok(ACTIONS.includes(rule.action));
 });
+
+test('a premium task on one lane\'s skip list is left alone once; the second time the model steps take it', () => {
+  const facts = { ...MOVED, movedSinceStall: false, premiumPriority: true, onSkipList: true, skipListLeftBefore: false };
+  const got = decideByRule(facts);
+  assert.equal(got.rule, 'lane-skip-list');
+  assert.equal(got.action, 'leave');
+  assert.equal(decideByRule({ ...facts, skipListLeftBefore: true }), null);
+  assert.equal(decideByRule({ ...facts, skipListLeftBefore: undefined }), null);
+  assert.equal(decideByRule({ ...facts, onSkipList: false }), null);
+  assert.equal(decideByRule({ ...facts, stage: 'blocked' }), null);
+  assert.equal(decideByRule({ ...facts, waitsOnUnmerged: true }).rule, 'waits-on-unmerged');
+});
