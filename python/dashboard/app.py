@@ -2562,7 +2562,7 @@ def _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo
         # Already fully merged (e.g. landed by hand, or a stale ref pending prune on
         # the remote) -- nothing for a human to act on, would just be clutter here.
         return None
-    if memo(repo_root, base_sha, head_sha, "squashed", lambda: _branch_content_state(repo_root, main_branch, full_ref), final=lambda v: v is not None) is True:
+    if branch_conflict_carry.squashed_answer(repo_root, branch, base_sha, head_sha, lambda: _branch_content_state(repo_root, main_branch, full_ref), _run_git) is True:
         # Landed by SQUASH (or an identical hand-applied change): the commits are "ahead" by ancestry but there is nothing left to merge.
         return None
 
