@@ -142,6 +142,25 @@ test('emptyOutcomeGate: approve, block and block-no-context for an empty-approva
   clearRegistry();
 });
 
+test('emptyOutcomeGate: a first zero-hit empty response sets needs-regrounding and a record; a second one blocks with an empty-grounding reason', () => {
+  clearRegistry();
+  registerTaskSource('dg_empty3', { priority: 5, next: () => null, emptyApproval: true });
+  const mk = () => { const task = Fx.task({ source: 'dg_empty3', implementResponse: '', promptContext: { harnessHits: 0 } }); return Fx.ctx({ task, trimmedImplResponse: '', effectivelyEmpty: true }); };
+  const first = mk();
+  const r1 = gates.emptyOutcomeGate(first);
+  assert.equal(r1.verdict, 'blocked');
+  assert.equal(first.task.nextState, 'needs-regrounding');
+  assert.equal(first.task.emptyGrounding.attemptCount, 1);
+  assert.equal(first.task.emptyGrounding.strategy, 'initial');
+  const second = mk();
+  second.task.emptyGrounding = first.task.emptyGrounding;
+  const r2 = gates.emptyOutcomeGate(second);
+  assert.equal(r2.verdict, 'blocked');
+  assert.match(r2.blockedReason, /^empty-grounding:/);
+  assert.equal(second.task.nextState, undefined);
+  clearRegistry();
+});
+
 test('premiseRecheckGate approves a FALSE POSITIVE refusal when the re-scan finds nothing, using the fact-check root and extra roots', () => {
   const f = Fx.fixture();
   fs.writeFileSync(path.join(f.repoRoot, 'cited.js'), 'const fine = 1;\n');
