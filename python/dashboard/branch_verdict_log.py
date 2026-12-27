@@ -1,7 +1,7 @@
 """Task-side logging for branch verdicts: stamps a recorded verdict onto the owning TASK and hub records.
 
-Split out of branch_verdicts.py. Standalone on purpose: this module never imports branch_verdicts (that would be a
-circular import). The few helpers it needs are copied here verbatim.
+Split out of branch_verdicts.py. Standalone on purpose: this module imports branch_verdicts only lazily, inside write_task_log (a top-level import would be circular).
+The few helpers it needs are copied here verbatim.
 """
 import json
 import logging
@@ -93,6 +93,10 @@ def write_task_log(queue_dir, task_ids, hub_id, branch, verdict, reasons, source
     On OSError or ValueError during write, appends the task_id to `failed` (if provided) and logs a warning."""
     if not queue_dir:
         return 0
+    # Imported here, not at module top: branch_verdicts imports this module, so a top-level import would be circular.
+    from branch_verdicts import normalize_reasons
+    # Stored reasons lose the counts that change on every merge (commits behind, verified age), so the history line and priorVerdict never carry them.
+    reasons = normalize_reasons(reasons)
     if isinstance(task_ids, str):
         task_ids = [task_ids]
     detail = f"branch verdict: {verdict} ({source}) -- " + "; ".join(reasons)[:400]
