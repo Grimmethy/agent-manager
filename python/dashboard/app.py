@@ -2468,14 +2468,14 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
 _TRIAGE_SUBJECT_RE = re.compile(r"^Triage batch: \d+ candidate-doc update\(s\)$")
 
 
-def _triage_candidate_count(repo_root, main_branch, full_ref, subject, label):
+def _triage_candidate_count(repo_root, main_branch, full_ref, subject, label, remember=lambda compute: compute()):
     if os.environ.get("AGENT_MANAGER_BRANCH_TITLE_COUNT", "").strip().lower() == "false":
         return None
     if label.get("matchedTaskState") is not None or not _TRIAGE_SUBJECT_RE.match((subject or "").strip()):
         return None
     try:
         import branch_removals  # lazy: keeps app.py's import block untouched
-        n = branch_removals.count_added_candidates(_run_git, repo_root, main_branch, full_ref)
+        n = remember(lambda: branch_removals.count_added_candidates(_run_git, repo_root, main_branch, full_ref))
     except Exception:  # noqa: BLE001 -- a title decoration must never break the listing
         return None
     return n if isinstance(n, int) and n >= 1 else None
@@ -2579,7 +2579,7 @@ def _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo
 
     try:
         label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
-        candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label)
+        candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label, remember=lambda compute: memo(repo_root, base_sha, head_sha, "candidates", compute, final=lambda v: v is not None))
         try:
             trailers = memo(repo_root, base_sha, head_sha, "trailers", lambda: branch_trailer_ids(_run_git, repo_root, main_branch, full_ref))
         except (RuntimeError, subprocess.SubprocessError, OSError):
