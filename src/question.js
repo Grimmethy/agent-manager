@@ -36,7 +36,7 @@ const fs = require('fs');
 const path = require('path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
-const { nextHolder, holderFor, hasManagerLine } = require('./chain.js');
+const { nextHolder, holderFor, hasManagerLine, isOwnerOnly, readChain, roleOf } = require('./chain.js');
 const concerns = require('./concern.js');
 const notify = require('./question-notify.js');
 const manager = require('./manager-report.js');
@@ -269,7 +269,7 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry } = {}
 }
 
 // A change from a person or a chat. Refused while a lane holds the question (it is then in drafting/, which is not searched).
-function change(id, decision, by, opts) {
+function change(id, decision, by, opts, hooks = {}) {
   if (typeof id !== 'string' || !/^question-[a-z0-9-]+$/.test(id)) throw new Error('question: bad id');
   const pipelineDir = opts.pipelineDir || defaultPipelineDir();
   for (const dir of PERSON_MOVABLE) {
@@ -277,7 +277,9 @@ function change(id, decision, by, opts) {
     const { record, error } = readRecord(file);
     if (error) throw new Error(`question: cannot read ${file}: ${error}`);
     if (!record) continue;
+    if (hooks.before) hooks.before(record);
     decide(record, decision, { by });
+    if (hooks.after) hooks.after(record);
     delete record.blockedReason;
     delete record.blockedStage;
     delete record.terminalDisposition;
@@ -287,11 +289,69 @@ function change(id, decision, by, opts) {
   throw new Error('question: not open to change right now (a lane may have it, or there is no such question)');
 }
 
-function answerQuestion(id, { by, answer } = {}, opts = {}) {
+function isRoleCall(args) {
+  return Boolean(args) && 'holder' in args;
+}
+
+// The holder of a role call: a developer or developer:<slug>. The owner is never a holder here.
+function holderName(holder) {
+  const who = text(holder);
+  if (!who) throw new Error('question: holder is required');
+  if (roleOf(who) === OWNER) throw new Error('question: the owner is not a holder here');
+  return who;
+}
+
+// The kind a question was passed up with, from its last pass ('' when there is none).
+function kindOf(question) {
+  const last = question.passes && question.passes.length ? question.passes[question.passes.length - 1] : null;
+  return last ? text(last.kind) : '';
+}
+
+// A holder answers the question it holds, recorded under the holder's own name and its chat id. Owner-only kinds are the owner's.
+function roleAnswer(id, { holder, chatId, text: answerText } = {}, opts = {}) {
+  const who = holderName(holder);
+  const chat = text(chatId);
+  return change(id, { action: 'answer', answer: answerText }, who, opts, {
+    before(record) {
+      const q = record.question;
+      if (q.state !== 'waiting') return;
+      if (q.holder !== who) throw new Error(`question: held by ${q.holder}`);
+      const kind = kindOf(q);
+      if (kind && isOwnerOnly(kind)) throw new Error(`question: owner-only kind (${kind}), only the owner answers it`);
+    },
+    after(record) {
+      record.question.answer.chatId = chat;
+    },
+  });
+}
+
+// A holder passes the question it holds up the chain (a developer's goes to dev-manager). The chat id is kept on the pass.
+function rolePassUp(id, { holder, chatId } = {}, opts = {}) {
+  const who = holderName(holder);
+  const chat = text(chatId);
+  return change(id, { action: 'up', reason: `passed up by ${who}`, recommendation: '' }, who, opts, {
+    before(record) {
+      const q = record.question;
+      if (q.state === 'waiting' && q.holder !== who) throw new Error(`question: held by ${q.holder}`);
+    },
+    after(record) {
+      const passes = record.question.passes;
+      passes[passes.length - 1].chatId = chat;
+    },
+  });
+}
+
+// Role call when given { holder, chatId, text } (answer); the owner's call { by, answer } is unchanged until the callers move.
+function answerQuestion(id, args = {}, opts = {}) {
+  if (isRoleCall(args)) return roleAnswer(id, args, opts);
+  const { by, answer } = args;
   return change(id, { action: 'answer', answer }, by, opts);
 }
 
-function passUp(id, { by, reason, recommendation } = {}, opts = {}) {
+// Role call when given { holder, chatId } (pass up); the owner's call { by, reason, recommendation } is unchanged until the callers move.
+function passUp(id, args = {}, opts = {}) {
+  if (isRoleCall(args)) return rolePassUp(id, args, opts);
+  const { by, reason, recommendation } = args;
   return change(id, { action: 'up', reason, recommendation }, by, opts);
 }
 
