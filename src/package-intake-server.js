@@ -48,6 +48,7 @@ const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
 const { storeNodeReview, onPrimaryVerdict } = require('./node-review-ledger.js');
 const { duplicateGate } = require('./local-tool-task-tools.js');
 const { queueAdhocTask } = require('./queue-adhoc-task.js');
+const { mergeNodeWorkLog } = require('./work-log.js');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -172,14 +173,29 @@ function replaceWithDraft(pipelineDir, originalFile, pkg, atMs) {
   const draft = stop ? { ...pkg.record, fromNode: pkg.nodeId } : { ...pkg.record, fromNode: pkg.nodeId, status: 'needs-review' };
   delete draft.leasedTo;
   const at = new Date(atMs).toISOString();
+  // A draft's work log is merged BEFORE the review write, so the reviewer never sees a draft without its log. A failure leaves the draft stored and says why in its history line.
+  const logFailure = !stop && pkg.workLog !== undefined ? storeDraftWorkLog(pipelineDir, pkg, at) : '';
   const entry = stop
     ? { stage: 'node-stop-received', at, detail: `stopped on ${pkg.nodeId}: ${pkg.record.needsClarification.reason}` }
-    : { stage: 'node-draft-received', at, detail: `drafted on ${pkg.nodeId}` };
+    : { stage: 'node-draft-received', at, detail: `drafted on ${pkg.nodeId}${logFailure ? `; work log not stored: ${logFailure}` : ''}` };
   draft.history = [...(Array.isArray(draft.history) ? draft.history : []), entry];
   const dir = path.join(pipelineDir, 'queue', stop ? 'needs-clarification' : 'review');
   fs.mkdirSync(dir, { recursive: true });
   writeJsonAtomicSync(path.join(dir, path.basename(originalFile)), draft);
   fs.unlinkSync(originalFile);
+}
+
+// Merges a draft's work log into the pipeline under the task's id, tagged with the node and the draft's receive time (so it counts as the current attempt).
+// Returns '' when it is stored, or the reason it is not: a log for another task, a refusal from mergeNodeWorkLog, or a throw.
+function storeDraftWorkLog(pipelineDir, pkg, at) {
+  const log = pkg.workLog;
+  if (log && typeof log === 'object' && log.taskId !== undefined && log.taskId !== pkg.taskId) return 'it is for another task';
+  try {
+    const result = mergeNodeWorkLog(pkg.taskId, scrub(log), pkg.nodeId, at, pipelineDir);
+    return result && result.ok === true ? '' : String((result && result.reason) || 'not merged');
+  } catch (e) {
+    return String((e && e.message) || e);
+  }
 }
 
 // Compute sha256 of a string or buffer, returning the hex digest.
