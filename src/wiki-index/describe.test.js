@@ -120,6 +120,54 @@ test('private addresses are this machine and its network only', () => {
   for (const url of ['https://api.example.com', 'http://8.8.8.8', 'http://172.32.0.1', 'http://100.128.0.1', 'not a url']) assert.strictEqual(isPrivateHost(url), false, url);
 });
 
+test('private-address ranges have exact edges at 172.16-31 and 100.64-127', () => {
+  for (const url of ['http://172.15.0.1', 'http://172.32.0.1', 'http://100.63.0.1', 'http://100.128.0.1', 'http://8.8.8.8', 'http://example.com']) {
+    assert.strictEqual(isPrivateHost(url), false, url);
+  }
+  for (const url of ['http://172.16.0.1', 'http://172.31.0.1', 'http://100.64.0.1', 'http://100.127.0.1', 'http://127.0.0.1', 'http://10.0.0.1', 'http://192.168.1.1', 'http://localhost', 'http://box.local']) {
+    assert.strictEqual(isPrivateHost(url), true, url);
+  }
+});
+
+test('a turn is yielded after every tenth call, right after that call, and still when a call throws', async (t) => {
+  const lc = require('../local-client.js');
+  const real = lc.call;
+  const realSetTimeout = globalThis.setTimeout;
+  t.after(() => { lc.call = real; });
+  const events = [];
+  // Only the one-second yield is faked (run at once, and recorded); every other timer is the real one.
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+    if (ms !== 1000) return realSetTimeout(fn, ms, ...rest);
+    events.push('sleep');
+    setImmediate(fn, ...rest);
+    return 0;
+  });
+  const files = Object.fromEntries(Array.from({ length: 11 }, (_, n) => [`f${n}.js`, 'x'.repeat(EXCERPT_CHARS + 5)]));
+  const dir = world(t, files);
+  for (const failTenth of [false, true]) {
+    events.length = 0;
+    let n = 0;
+    lc.call = async () => {
+      n += 1;
+      events.push('call');
+      if (failTenth && n === 10) throw new Error('boom');
+      return { response: `Line ${n}.` };
+    };
+    await describeFiles(list(...Object.keys(files)), {}, { repoRoot: dir, env: { AGENT_MANAGER_PIPELINE_DIR: dir } });
+    assert.deepStrictEqual(events, [...Array(10).fill('call'), 'sleep', 'call'], failTenth ? 'a throwing call still yields' : 'yield right after the tenth call');
+  }
+});
+
+test('every unreachable-model signal stops the run after one model call', async (t) => {
+  for (const token of ['ENOTFOUND', 'EHOSTUNREACH', 'model not found']) {
+    const dir = world(t, { 'a.js': 'a', 'b.js': 'b' });
+    const model = fake([Object.assign(new Error(`connect ${token}`), { nodeCode: token.split(' ')[0] }), 'never']);
+    const out = await describeFiles(list('a.js', 'b.js'), {}, { repoRoot: dir, env, call: model.call });
+    assert.strictEqual(model.asked.length, 1, token);
+    assert.strictEqual(out.missing.length, 2, token);
+  }
+});
+
 // ---- batches: several small files in one model call ----
 const jsonLines = (...items) => items.map(([id, d]) => JSON.stringify({ id, d })).join('\n');
 
