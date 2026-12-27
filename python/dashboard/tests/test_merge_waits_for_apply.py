@@ -5,6 +5,7 @@ Every git call is a counting stub; a real subprocess call fails the test.
 Run: python3 -m unittest python/dashboard/tests/test_merge_waits_for_apply.py  (or from python/dashboard: python3 -m unittest tests.test_merge_waits_for_apply)
 """
 import fcntl
+import json
 import os
 import sys
 import tempfile
@@ -61,7 +62,7 @@ class MergeWaitsForApply(unittest.TestCase):
             mock.patch("subprocess.run", side_effect=no_real_subprocess),
             mock.patch.object(app, "get_active_repo_root", return_value=str(self.tmp)),
             mock.patch.object(app, "_run_git", side_effect=fake_git),
-            mock.patch.object(app, "queue_dir", return_value=str(self.tmp)),
+            mock.patch.object(app, "queue_dir", return_value=self.tmp),
             mock.patch.object(branch_projects, "resolve_scope", return_value=None),
             mock.patch.object(branch_removals, "snapshot_branch", return_value={}),
             mock.patch.object(branch_removals, "record_branch_removal", return_value=None),
@@ -111,6 +112,37 @@ class MergeWaitsForApply(unittest.TestCase):
         self.assertEqual(self.merge_calls, 1)
         self.assertEqual(sum(1 for c in self.git_calls if c[0] == "checkout"), 1)
         self.assertEqual(sum(1 for c in self.git_calls if c[:2] == ["push", "origin"] and "--delete" not in c), 1)
+
+    def _record(self):
+        path = self.tmp / "done" / f"{BRANCH.removeprefix('agent/')}.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"id": path.stem, "history": []}))
+        return path
+
+    def _queued_merge(self):
+        fd = self._hold_lock()
+        try:
+            res = self.client.post(URL, json={})
+            self.assertEqual(res.status_code, 202, res.get_data(as_text=True))
+            self._wait_status(res.get_json()["merge_id"], "waiting-for-apply")
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            fd.close()
+        return self._wait_status(res.get_json()["merge_id"], "done")
+
+    def test_a_queued_merge_marks_the_task_record_as_merged(self):
+        path = self._record()
+        self._queued_merge()
+        record = json.loads(path.read_text())
+        self.assertTrue(record.get("mergedAt"))
+        self.assertEqual(record["terminalDisposition"], "merged")
+        self.assertEqual([h["stage"] for h in record["history"]], ["merged"])
+
+    def test_a_failing_checkout_sync_does_not_stop_the_mark(self):
+        path = self._record()
+        with mock.patch.object(pm, "_apply_post_merge_side_effects", side_effect=ValueError("sync broke")):
+            self._queued_merge()
+        self.assertTrue(json.loads(path.read_text()).get("mergedAt"))
 
     def test_free_lock_merges_synchronously_not_202(self):
         res = self.client.post(URL, json={})
