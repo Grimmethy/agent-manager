@@ -13,7 +13,7 @@ const { spawnSync } = require('child_process');
 const SRC = fs.readFileSync(path.join(__dirname, 'review-runner.sh'), 'utf8');
 const cut = (from, to) => { const a = SRC.indexOf(from); const b = SRC.indexOf(to, a); assert.ok(a > 0 && b > a, from); return SRC.slice(a, b + to.length); };
 const FN = cut('urgent_review_elsewhere() {', '\n}\n');
-const GUARD = cut('    if "$did_work" && ! "$ONCE" && [[ "${item_reason', '\n    fi\n');
+const GUARD = cut("    urgent_scope=''", '\n    fi\n');
 
 // critical: what critical-review-pick.js prints ('' = exit 1); premium: what --premium-projects prints. Returns the home items reviewed before the list was left.
 function run({ critical = '', premium = '', reasons = {}, once = false, env = {} }) {
@@ -45,8 +45,11 @@ test('a critical or premium draft in another project: the list is left after one
   assert.strictEqual(run({ premium: '/other-pipe\n' }), 'a');
 });
 
-test('critical and premium home items are reviewed before the list is left', () => {
-  assert.strictEqual(run({ critical: '/other-pipe\tx.json\n', reasons: { a: 'critical', b: 'premium', c: 'rest' } }), 'ab');
+test('a premium home item waits for a critical draft elsewhere, never for a premium one; a critical home item waits for neither', () => {
+  assert.strictEqual(run({ critical: '/other-pipe\tx.json\n', reasons: { a: 'premium', b: 'premium', c: 'premium' } }), 'a');
+  assert.strictEqual(run({ critical: '/other-pipe\tx.json\n', reasons: { a: 'critical', b: 'critical', c: 'premium' } }), 'ab');
+  assert.strictEqual(run({ premium: '/other-pipe\n', reasons: { a: 'premium', b: 'premium', c: 'rest' } }), 'ab');
+  assert.strictEqual(run({ critical: '/home-pipe\tx.json\n', reasons: { a: 'premium', b: 'premium', c: 'premium' } }), 'abc');
 });
 
 test('a borrowed one-item tick never looks elsewhere, and each switch turns its own lookup off', () => {
@@ -57,5 +60,5 @@ test('a borrowed one-item tick never looks elsewhere, and each switch turns its 
 
 test('the reviewer asks before it claims the next item', () => {
   const loop = SRC.indexOf('for name in "${items[@]}"; do');
-  assert.ok(SRC.indexOf('urgent_review_elsewhere; then', loop) < SRC.indexOf('claim_review_item "$name"', loop));
+  assert.ok(SRC.indexOf('urgent_review_elsewhere "$urgent_scope"; then', loop) < SRC.indexOf('claim_review_item "$name"', loop));
 });

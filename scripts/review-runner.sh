@@ -205,13 +205,14 @@ borrow_critical_review_from_projects() {
 # urgent_review_elsewhere -> 0 when another registered project holds a critical or premium draft no live reviewer has claimed. Asked between two items of the home list,
 # before an ordinary one: the borrow calls run only at the start of a tick, and a tick drains the whole home list (seen 2026-12-26: a critical draft waited 40+ minutes behind
 # ordinary home drafts). Leaving the list is enough: the next tick starts at once and its borrow calls take the draft. A failed lookup is 1: the home list goes on.
+# With the word `critical` only a critical draft counts: asked that way before a PREMIUM home item, so a critical draft elsewhere does not wait behind a long premium list.
 urgent_review_elsewhere() {
   local pick=''
   if [[ "${AGENT_MANAGER_CRITICAL_REACH:-true}" != "false" ]]; then
     pick="$(node "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")" || pick=''
     if [[ "$pick" == *$'\t'* && "${pick%%$'\t'*}" != "$PIPELINE_DIR" ]]; then return 0; fi
   fi
-  if [[ "${AGENT_MANAGER_PREMIUM_REACH:-true}" != "false" ]]; then
+  if [[ "${1:-}" != critical && "${AGENT_MANAGER_PREMIUM_REACH:-true}" != "false" ]]; then
     [[ -n "$(node "${PACKAGE_SRC_DIR}/pool-projects.js" --premium-projects reviewer 2>>"$LOG_FILE")" ]] && return 0
   fi
   return 1
@@ -363,7 +364,8 @@ while :; do
   fi
   for name in "${items[@]}"; do
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
-    if "$did_work" && ! "$ONCE" && [[ "${item_reason[$name]:-rest}" == rest ]] && urgent_review_elsewhere; then
+    urgent_scope=''; [[ "${item_reason[$name]:-rest}" == premium ]] && urgent_scope=critical
+    if "$did_work" && ! "$ONCE" && [[ "${item_reason[$name]:-rest}" != critical ]] && urgent_review_elsewhere "$urgent_scope"; then
       printf '[review-%s] another project holds a critical or premium review -- leaving the home list, the next tick takes it\n' "$INSTANCE_ID"
       break
     fi
