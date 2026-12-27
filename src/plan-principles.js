@@ -93,7 +93,7 @@ function buildPrinciplesPromptBlock({ principles, draftNote }) {
       ? ["If the plan creates a new module in a language other than Rust (a new .js, .py or .sh file), the P-2 line must name the language and why, drawn from the repo: for example 'P-2: JavaScript, because this repo is JavaScript'."]
       : []),
     ...(principles.some((p) => p.id === 'P-4')
-      ? [`If the plan adds a failure state (something that can go wrong in the new code), the P-4 line must read '${P4_FORMAT}', with one part for each failure state, or 'P-4: no new failure state: <reason>'.`]
+      ? [`If the plan adds a failure state (something that can go wrong in the new code), the P-4 line must read '${P4_FORMAT}', with one part for each failure state, or 'P-4: no new failure state: <reason>'.`, P4_WRITING_RULES]
       : []),
     'Name only the principles above. Do not copy their text into the plan, however large the plan is.',
   ].join('\n');
@@ -253,17 +253,47 @@ function sendBackPrompt(planPrompt, problem) {
 
 // The P-4 line's form: one ';' part per failure state, each naming the event that catches it and the role it goes to.
 const P4_FORMAT = 'P-4: <failure> -> caught by <event>, goes to <role>; <failure> -> caught by <event>, goes to <role>';
+// One right P-4 line with two parts, for the prompt and the tests; checkP4 passes it.
+const P4_EXAMPLE = 'P-4: a retry fails -> caught by the claim check, goes to the lane owner; a lock is held too long -> caught by the lock timeout, goes to the dev manager';
+const P4_WRITING_RULES = `For the P-4 line: write one part per real failure and nothing else; leave out anything that is not a failure; put no ';' inside a part; when nothing new can fail, begin the line with exactly 'no new failure state:'. Right example: ${P4_EXAMPLE}`;
 
 // { ok, reason }. No P-4 line, or 'no new failure state: <reason>', passes. Otherwise every ';' part needs text after 'caught by' and after 'goes to'.
 function checkP4(planText) {
   const p4 = parsePrinciplesSection(planText).principles.find((p) => p.id === 'P-4');
   if (!p4 || /^no new failure state\s*:/i.test(p4.answer)) return { ok: true, reason: null };
-  for (const part of p4.answer.split(';')) {
+  if (p4RefusedParts(p4.answer).length) return { ok: false, reason: P4_REASON };
+  return { ok: true, reason: null };
+}
+
+// The parts of a P-4 answer that lack 'caught by <event>' or 'goes to <role>', word for word (trimmed).
+function p4RefusedParts(answer) {
+  const refused = [];
+  for (const part of String(answer).split(';')) {
     if (!part.trim()) continue;
     const m = part.match(/caught by\s*(.*?)\s*goes to\s*(.*)$/i);
-    if (!m || !m[1].replace(/[,\s]/g, '') || !m[2].trim()) return { ok: false, reason: P4_REASON };
+    if (!m || !m[1].replace(/[,\s]/g, '') || !m[2].trim()) refused.push(part.trim());
   }
-  return { ok: true, reason: null };
+  return refused;
+}
+
+// What a refused part lacks, as the send-back words it: 'caught by <event>', 'goes to <role>' or both. '' when neither.
+function p4PartGap(part) {
+  const caught = part.match(/caught by\s*(.*?)\s*(?:goes to|$)/i);
+  const goes = part.match(/goes to\s*(.*)$/i);
+  const gaps = [];
+  if (!caught || !caught[1].replace(/[,\s]/g, '')) gaps.push("'caught by <event>'");
+  if (!goes || !goes[1].trim()) gaps.push("'goes to <role>'");
+  return gaps.join(' and ');
+}
+
+// The detail that names each refused P-4 part, quoted, with what it lacks. '' when none.
+function p4RefusalDetail(refused) {
+  if (!refused.length) return '';
+  const named = refused.map((part) => {
+    const gap = p4PartGap(part);
+    return `"${part}" ${gap ? `lacks ${gap}` : 'is not in the form'}`;
+  });
+  return ` Refused ${refused.length > 1 ? 'parts' : 'part'}: ${named.join('; ')}.`;
 }
 
 // null, or { reason, detail } when the plan's Principles section is missing or its P-5 or P-4 answer fails.
@@ -280,7 +310,8 @@ function planProblems(planText, ids, parsed) {
   }
   if (ids.includes('P-4')) {
     const r4 = checkP4(planText);
-    if (!r4.ok) problems.push({ reason: P4_REASON, detail: `The P-4 line must name, for each failure state this change adds, the event that catches it and the role it goes to, in the form ${P4_FORMAT}, or 'P-4: no new failure state: <reason>' when nothing new can fail.` });
+    const p4 = parsed.principles.find((p) => p.id === 'P-4');
+    if (!r4.ok) problems.push({ reason: P4_REASON, detail: `The P-4 line must name, for each failure state this change adds, the event that catches it and the role it goes to, in the form ${P4_FORMAT}, or 'P-4: no new failure state: <reason>' when nothing new can fail.${p4RefusalDetail(p4 ? p4RefusedParts(p4.answer) : [])}` });
   }
   return problems;
 }
@@ -409,6 +440,6 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 }
 
 module.exports = {
-  MISSING_REASON, P4_REASON, checkP4, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
+  MISSING_REASON, P4_REASON, P4_EXAMPLE, checkP4, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
   parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate, isTestFile, taskNamedNewModules,
 };
