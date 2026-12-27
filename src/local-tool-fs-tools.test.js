@@ -144,6 +144,64 @@ test('an unreadable registered list waits', async () => {
   await assertWaits({ root: worktree, home, lockPath, registered: 'unreadable' });
 });
 
+// Starts a lane while another process holds the lock. Returns whether the lane finished before the holder was released (early), plus its result.
+async function laneWhileHeld(opts, waitMs) {
+  const holder = await holdLock(opts.lockPath);
+  const lane = startLane(opts);
+  let finishedEarly = false;
+  lane.done.then(() => { finishedEarly = true; });
+  await sleep(waitMs);
+  const early = finishedEarly;
+  holder.kill('SIGKILL');
+  const { result, err } = await lane.done;
+  return { early, result, err };
+}
+
+test('branch linked worktree: the lane finishes while the lock is held', async () => {
+  const { home, lockPath } = fixture();
+  const { worktree } = repoWithWorktree();
+  const { early, result, err } = await laneWhileHeld({ root: worktree, home, lockPath }, 3000);
+  assert.equal(early, true, 'a linked worktree command must not wait for the lock');
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+});
+
+test('branch main checkout: the lane waits while the lock is held', async () => {
+  const { home, lockPath } = fixture();
+  const { main } = repoWithWorktree();
+  const { early, result, err } = await laneWhileHeld({ root: main, home, lockPath }, 800);
+  assert.equal(early, false, 'a main checkout command must wait for the lock');
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+});
+
+test('branch unclear root (no .git): the lane waits while the lock is held', async () => {
+  const { home, lockPath } = fixture();
+  const { early, result, err } = await laneWhileHeld({ root: tmp('fs-tools-plain-'), home, lockPath }, 800);
+  assert.equal(early, false, 'a root with no .git must wait for the lock');
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+});
+
+test('branch registered root: a linked worktree listed as a live checkout waits while the lock is held', async () => {
+  const { home, lockPath } = fixture();
+  const { worktree } = repoWithWorktree();
+  const { early, result, err } = await laneWhileHeld({ root: worktree, home, lockPath, registered: [worktree] }, 800);
+  assert.equal(early, false, 'a registered root must wait for the lock');
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+});
+
+test('branch unreadable registry: the lane waits and the registry log line reaches its stderr', async () => {
+  const { home, lockPath } = fixture();
+  const { worktree } = repoWithWorktree();
+  const { early, result, err } = await laneWhileHeld({ root: worktree, home, lockPath, registered: 'unreadable' }, 800);
+  assert.equal(early, false, 'an unreadable registry must make the lane wait for the lock');
+  assert.match(err, /projects registry unreadable at/, 'the log line must reach the lane stderr');
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+});
+
 test('while a long command runs in a worktree, another process can take the lock', async () => {
   const { home, lockPath } = fixture();
   const { worktree } = repoWithWorktree();
