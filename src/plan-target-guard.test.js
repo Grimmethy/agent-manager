@@ -50,6 +50,66 @@ test('nearMatches entries appear in the revise feedback', () => {
 });
 const { PLAN_TARGET_REASON_RE } = require('./lib/gate-readmit.js');
 
+// 2026-12-27: a shell pattern (star in a file name) in a task command is not a missing file target.
+test('shell pattern in rawText (test command, star in the file name) is not a missing target', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Edit src/real.js to add a guard', promptContext: { rawText: 'Files: src/drain*.test.js\n\nFiles: src/drain*.test.js' } };
+  const r = planTargetGuard(task, 'Edit `src/real.js` to add a guard.', repo, ['src']);
+  assert.equal(r.blocked, false);
+  assert.equal(r.revise, undefined);
+});
+
+test('shell pattern in the task title (star in the file name) is not a missing target', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Run node --test src/*.drain.test.js and edit src/real.js' };
+  const r = planTargetGuard(task, 'Edit `src/real.js` to add a guard.', repo, ['src']);
+  assert.equal(r.blocked, false);
+  assert.equal(r.revise, undefined);
+});
+
+test('shell pattern in the task plus a real missing file in the plan: blocked, and missing names only that file', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Run node --test src/*.drain.test.js and edit src/no-such-file.js', promptContext: { rawText: 'Run node --test src/*.drain.test.js.' } };
+  const r = planTargetGuard(task, 'EDIT `src/no-such-file.js` to add the guard.', repo, ['src']);
+  assert.equal(r.blocked, true);
+  assert.deepEqual(r.missing, ['src/no-such-file.js']);
+});
+
+test('a missing dot-file (.no-such-rc.json) is still blocked at revisionCount 1', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Edit .no-such-rc.json' }, 'EDIT `.no-such-rc.json` to add the guard.', repo, ['src']);
+  assert.equal(r.blocked, true);
+});
+
+test('a missing file named inside a pattern and once on its own in the task text is still a target', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Edit src/no-such-x.js and run node --test src/no-such-x.*.js' };
+  const r = planTargetGuard(task, 'EDIT `src/no-such-x.js`.', repo, ['src']);
+  assert.equal(r.blocked, true);
+  assert.deepEqual(r.missing, ['src/no-such-x.js']);
+});
+
+test('a missing file in Markdown bold is still blocked at revisionCount 1', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Edit src/no-such-file-x.js' };
+  const r = planTargetGuard(task, 'FILES: **src/no-such-file-x.js**', repo, ['src']);
+  assert.equal(r.blocked, true);
+});
+
+test('a missing file at the end of a question is still blocked at revisionCount 1', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Does src/no-such-q.js exist?' };
+  const r = planTargetGuard(task, 'EDIT `src/no-such-q.js`.', repo, ['src']);
+  assert.equal(r.blocked, true);
+});
+
+test('a name with a star in the middle, appearing in the plan text, is dropped (not blocked)', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Edit src/real.js' };
+  const r = planTargetGuard(task, 'Edit `src/real.js` and run node --test src/*.test.js.', repo, ['src']);
+  assert.equal(r.blocked, false);
+});
+
 test('isRuntimePath: a .local/state mention without ~/ does not count as a repo hit', () => {
   const repo = tmpRepo();
   assert.equal(isRuntimePath('q.json', '~/.local/state/x/q.json and .local/state/x/q.json', repo), true);

@@ -287,6 +287,27 @@ function isRuntimePath(target, text, repoRoot = '') {
   return runtimeHits > 0 && repoHits === 0;
 }
 
+// 2026-12-27: a shell pattern (a star or question mark inside a word, or letters in square brackets) in a command is not a file the plan edits.
+const SHELL_WORD_BOUNDARY_RE = /[\s'"`]/;
+const SHELL_EDGE_RE = /^[*_?]+|[*_?]+$/g;
+const SHELL_PATTERN_CHAR_RE = /[*?]|\[[^\]\s]*[A-Za-z][^\]\s]*\]/;
+function shellWordAt(text, i) {
+  let s = i;
+  while (s > 0 && !SHELL_WORD_BOUNDARY_RE.test(text[s - 1])) s -= 1;
+  let e = i;
+  while (e < text.length && !SHELL_WORD_BOUNDARY_RE.test(text[e])) e += 1;
+  return text.slice(s, e);
+}
+// A target is a shell pattern when every mention of it sits in a word that still has a pattern character after the word's leading and trailing stars, underscores and question marks are removed (so bold markers and a question's end do not count). No mention at all -> false.
+function isShellPatternTarget(target, text) {
+  const t = String(target || '');
+  if (!t) return false;
+  const txt = String(text || '');
+  const hits = mentionIndexes(txt, t);
+  if (!hits.length) return false;
+  return hits.every((i) => SHELL_PATTERN_CHAR_RE.test(shellWordAt(txt, i).replace(SHELL_EDGE_RE, '')));
+}
+
 // A short name the plan path stage (local-draft.js runPlanPathStage) already resolved to one tracked file: that answer stands here too. The newest entry
 // for the name counts; anything but a correction to a file that exists leaves the name unresolved.
 function correctedPath(task, claimedPath, repoRoot) {
@@ -312,6 +333,8 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   targets = targets.filter((t) => !isUrlRoute(t, routeText));
   // 2026-12-04: a runtime file named by its home path (e.g. ~/.local/state/... for the overseer output) is not a repo file.
   targets = targets.filter((t) => !isRuntimePath(t, routeText, repoRoot));
+  // 2026-12-27: a target whose every mention sits inside a shell pattern (star, question mark, or bracketed letters in one word) is not a file the plan edits.
+  targets = targets.filter((t) => !isShellPatternTarget(t, routeText));
   // 2026-12-10 (HUB1194): a read-only data path written by another item is not a repo target the plan is fabricating -- it is a side-input.
   targets = targets.filter((t) => !isReadOnlyDataPath(t, planText, taskTextOf(task)));
 
