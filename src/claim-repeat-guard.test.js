@@ -374,3 +374,26 @@ test('endedInReviewedDraft: guard entries, earlier claims, empty history and non
   assert.equal(endedInReviewedDraft({}, stamp), false);
   assert.equal(endedInReviewedDraft({ history: [{ stage: 'draft-done', at: '2026-12-05T08:11:00Z' }] }, stamp), false);
 });
+
+// Mutant guards for the stop-reset block in finishedStamps: a missing word is never new, a verdict needs an open review, and a new word only resets after a stop.
+test('a blocked stop with no requeue word does not finish the claims before it', (t) => {
+  const r = claimRun(t, 'T-50', [['draft-started', 'blocked'], [], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('an approved verdict with no review started in its claim does not finish the claim', (t) => {
+  const r = claimRun(t, 'T-51', [['draft-started', 'approved'], [], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a new requeue word with no stop before it does not finish earlier claims', (t) => {
+  const fresh = { stage: 'requeued', note: 'manually requeued from blocked/', requeueFeedback: 'brand new words' };
+  const r = claimRun(t, 'T-52', [['draft-started', fresh], [], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a repeated requeue word after a stop does not finish earlier claims', (t) => {
+  const fresh = { stage: 'requeued', note: 'manually requeued from blocked/', requeueFeedback: 'brand new words' };
+  const r = claimRun(t, 'T-53', [['draft-started', fresh], ['draft-started', 'blocked', fresh], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
