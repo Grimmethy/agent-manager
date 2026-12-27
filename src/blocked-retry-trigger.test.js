@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { drain } = require('./blocked-retry-trigger.js');
+const { drain, fsWatchWaiter } = require('./blocked-retry-trigger.js');
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -128,4 +128,81 @@ test('an empty blocked/ is not run at start', async () => {
     envFor: (name) => envs[name],
   });
   assert.equal(rec.calls.length, 0);
+});
+
+test('fsWatchWaiter: only a rename of an existing .json file starts a run', async () => {
+  const root = newRoot();
+  const A = makeProject(root, 'alpha');
+  const dir = path.join(A.pipelineDir, 'queue', 'blocked');
+  const watched = [];
+  const fakeWatch = (d, listener) => { watched.push({ d, listener }); return { on() {} }; };
+  const present = new Set(['task-1.json']);
+  const exists = (f) => present.has(path.basename(f));
+  const events = [];
+  fsWatchWaiter([A], { watch: fakeWatch, exists })((name) => events.push(name));
+  assert.equal(watched.length, 1);
+  assert.equal(watched[0].d, dir);
+  const fire = watched[0].listener;
+  fire('change', 'task-1.json');
+  fire('rename', 'gone.json');
+  fire('rename', 'notes.txt');
+  fire('rename', null);
+  assert.deepEqual(events, []);
+  fire('rename', 'task-1.json');
+  assert.deepEqual(events, ['alpha']);
+});
+
+test('start runs go one after another in projects-list order, and a failed one does not stop the next', async () => {
+  const root = newRoot();
+  const A = makeProject(root, 'alpha');
+  const B = makeProject(root, 'beta');
+  const C = makeProject(root, 'gamma');
+  addBlocked(A, 1);
+  addBlocked(B, 1);
+  addBlocked(C, 1);
+  const rec = recorder('beta');
+  const logs = [];
+  await drain({
+    waitForChangeFn: scriptedWatch([]),
+    runFn: rec.runFn,
+    logFn: (m) => logs.push(m),
+    projects: [A, B, C],
+    envFor: (name) => [`${name.toUpperCase()}=1`],
+  });
+  assert.deepEqual(rec.calls.map((c) => c.name), ['alpha', 'beta', 'gamma']);
+  assert.equal(rec.maxActive(), 1);
+  assert.ok(logs.some((m) => m.includes('beta')), `no log names beta: ${JSON.stringify(logs)}`);
+});
+
+test('a project whose event arrives during the start runs at once and is not started again by the start list', async () => {
+  const root = newRoot();
+  const A = makeProject(root, 'alpha');
+  const B = makeProject(root, 'beta');
+  addBlocked(A, 1);
+  addBlocked(B, 1);
+  const rec = recorder(null);
+  await drain({
+    waitForChangeFn: scriptedWatch([{ names: ['beta'] }]),
+    runFn: rec.runFn,
+    logFn: () => {},
+    projects: [A, B],
+    envFor: (name) => [name],
+  });
+  assert.equal(rec.calls.filter((c) => c.name === 'beta').length, 1);
+  assert.equal(rec.calls.filter((c) => c.name === 'alpha').length, 1);
+});
+
+test('waitForChangeFn is called before the first start run', async () => {
+  const root = newRoot();
+  const A = makeProject(root, 'alpha');
+  addBlocked(A, 1);
+  const order = [];
+  await drain({
+    waitForChangeFn: async () => { order.push('watch'); },
+    runFn: async (name) => { order.push(`run:${name}`); },
+    logFn: () => {},
+    projects: [A],
+    envFor: () => [],
+  });
+  assert.deepEqual(order, ['watch', 'run:alpha']);
 });
