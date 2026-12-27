@@ -23,6 +23,13 @@ const MAX_IO_SOME10 = 50;
 const MAX_AGE_MIN = 360;
 const VM_WAIT_S = 180;
 
+// Per-request limits for the PromptForge calls (realIo). SHORT_LIMIT_MS: ordinary calls (status, release, off).
+// ACQUIRE_LIMIT_MS: POST /api/gpu/acquire, which waits while ComfyUI starts. The acquire limit must stay above 900 s.
+// Sources: PromptForge start limit 300 s (promptforge repo); window run ENTER_WAIT 900 s (promptforge scripts/jobs/window_run.py);
+// GPU_ON_LIMIT_S 1080 s in python/dashboard/forge_mode.py. Required ordering: 900 s < ACQUIRE_LIMIT_MS/1000 < GPU_ON_LIMIT_S.
+const SHORT_LIMIT_MS = 60000;
+const ACQUIRE_LIMIT_MS = 1020000;
+
 const stateDir = (env) => path.join((env && env.HOME) || os.homedir(), '.local', 'state', 'agent-manager');
 const markerPath = (env) => path.join(stateDir(env), 'pipeline-paused');
 
@@ -97,12 +104,12 @@ function preflight({ availMB, io, plannedFreeMB = 0, minAvailMB = MIN_AVAIL_MB, 
 }
 
 // ---- real io (replaced in tests) ----
-function realIo(env = process.env) {
+function realIo(env = process.env, limits = { short: SHORT_LIMIT_MS, acquire: ACQUIRE_LIMIT_MS }) {
   const pf = (env.FORGE_MODE_PF_URL || 'http://localhost:7430').replace(/\/$/, '');
-  const request = (method, p, body) => new Promise((resolve) => {
+  const request = (method, p, body, limit = limits.short) => new Promise((resolve) => {
     const u = new URL(pf + p);
     const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
-    const req = http.request({ method, hostname: u.hostname, port: u.port, path: u.pathname, headers: data ? { 'Content-Type': 'application/json', 'Content-Length': data.length } : {}, timeout: 60000 }, (res) => {
+    const req = http.request({ method, hostname: u.hostname, port: u.port, path: u.pathname, headers: data ? { 'Content-Type': 'application/json', 'Content-Length': data.length } : {}, timeout: limit }, (res) => {
       const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => { let j = null; try { j = JSON.parse(Buffer.concat(chunks).toString() || '{}'); } catch { /* not json */ } resolve({ status: res.statusCode, json: j }); });
     });
     req.on('error', (e) => resolve({ status: 0, error: e.message })); req.on('timeout', () => { req.destroy(); resolve({ status: 0, error: 'timeout' }); });
@@ -110,10 +117,11 @@ function realIo(env = process.env) {
   });
   return {
     env,
+    limits,
     now: () => Date.now(),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     log: (line) => process.stdout.write(`[forge-mode] ${line}\n`),
-    exec: (cmd, args) => { const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 60000 }); return { status: r.status === null ? 1 : r.status, stdout: r.stdout || '', stderr: r.stderr || '' }; },
+    exec: (cmd, args) => { const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: SHORT_LIMIT_MS }); return { status: r.status === null ? 1 : r.status, stdout: r.stdout || '', stderr: r.stderr || '' }; },
     pf: request,
     // Resident Ollama models (/api/ps size, MiB). REJECTS with a readable message when Ollama cannot be asked, so a failed reading is never mistaken for 'no model resident'.
     modelsMB: () => new Promise((resolve, reject) => {
@@ -182,7 +190,8 @@ async function on({ vm = 'keep' } = {}, io = realIo()) {
   undo.push(async () => { try { fs.unlinkSync(markerPath(env)); io.log('rolled back: marker removed'); } catch { /* gone */ } });
   io.log('step 1: pipeline-paused marker created (drains finish their tick and exit; no trigger starts one)');
   try {
-  const acq = await io.pf('POST', '/api/gpu/acquire', { owner: 'forge-mode' });
+  const acquireLimit = (io.limits && io.limits.acquire) || ACQUIRE_LIMIT_MS;
+  const acq = await io.pf('POST', '/api/gpu/acquire', { owner: 'forge-mode' }, acquireLimit);
   if (acq.status !== 200) return fail(`GPU session refused (${acq.status || acq.error})`);
   state.gpu = true;
   undo.push(async () => { await io.pf('POST', '/api/gpu/release', {}); io.log('rolled back: GPU session released'); });
@@ -256,4 +265,4 @@ async function main(argv, io = realIo()) {
 
 if (require.main === module) main(process.argv.slice(2)).then((c) => process.exit(c)).catch((e) => { process.stderr.write(`[forge-mode] failed: ${e && e.message ? e.message : e}\n`); process.exit(1); });
 
-module.exports = { MIN_AVAIL_MB, MAX_IO_SOME10, MAX_AGE_MIN, VM_WAIT_S, markerPath, readMarker, readings, preflight, on, off, status, expire, main, realIo };
+module.exports = { SHORT_LIMIT_MS, ACQUIRE_LIMIT_MS, MIN_AVAIL_MB, MAX_IO_SOME10, MAX_AGE_MIN, VM_WAIT_S, markerPath, readMarker, readings, preflight, on, off, status, expire, main, realIo };
