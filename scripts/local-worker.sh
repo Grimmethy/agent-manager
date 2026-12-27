@@ -850,6 +850,40 @@ borrow_from_pool() {
 
 source "${SCRIPT_DIR}/wake-common.sh"                                        # wait_for_queue_change (the idle wait; ADR-0024 S3), shared with review-runner.sh and apply-loop.sh
 
+# Idle wait with the doorbell (HUB1330 3/4): when the doorbell written by scripts/queue-watch.js is fresh (mtime within 2 x REVALIDATE_MS),
+# the idle lane runs the waiter with --file <doorbell> added and ORC_TICK_SECS as the timeout. A missing or stale doorbell, a failed probe,
+# or lane wake off / ONCE falls back to wait_for_queue_change unchanged. A failing fresh-path waiter sleeps ORC_TICK_SECS.
+doorbell_probe() {
+  node -e '
+    const path = require("path");
+    const q = require(path.join(process.argv[1], "src", "queue-cache.js"));
+    console.log(path.join(q.cacheRoot(), "doorbell-" + q.cacheIdFor(path.join(process.argv[2], "queue", "pending"))));
+    console.log(q.REVALIDATE_MS);
+  ' "${SCRIPT_DIR}/.." "${PIPELINE_DIR:-.}" 2>>"${LOG_FILE:-/dev/null}"
+}
+
+idle_doorbell_wait() {
+  local probe db rev mtime now out reason elapsed dq_file=""
+  local src="${PACKAGE_SRC_DIR:-${REPO_DIR:-.}/src}" fallback="${ORC_TICK_SECS:-60}" min_gap="${AGENT_MANAGER_WAKE_MIN_GAP_SECS:-10}"
+  if [[ "${AGENT_MANAGER_LANE_WAKE:-on}" == "off" ]] || "${ONCE:-false}"; then wait_for_queue_change; return; fi
+  probe="$(doorbell_probe)" || probe=""
+  db="$(sed -n 1p <<<"$probe")"; rev="$(sed -n 2p <<<"$probe")"
+  if [[ -z "$db" || ! "$rev" =~ ^[0-9]+$ ]]; then wait_for_queue_change; return; fi
+  mtime="$(stat -c %Y -- "$db" 2>/dev/null)" || { wait_for_queue_change; return; }
+  now="$(date +%s)"
+  if (( (now - mtime) * 1000 > 2 * rev )); then wait_for_queue_change; return; fi
+  dq_file="${AGENT_MANAGER_DISPATCH_QUEUE:-$HOME/.local/state/agent-manager/dispatch-queue.json}"
+  LAST_WAKE=sleep
+  if out="$(node "${src}/wait-for-change.js" --timeout "$fallback" --since "${LAST_TICK_START_MS:-0}" --subdirs "pending,adhoc" --pool-queues "${QUEUE_DIR:-}" --file "$db" --file "$dq_file" 2>>"${LOG_FILE:-/dev/null}")"; then
+    reason="${out%% *}"
+    case "$reason" in event|catchup|timeout|sleep) LAST_WAKE="$reason" ;; *) LAST_WAKE=sleep ;; esac
+  else
+    sleep "$fallback"; return
+  fi
+  now="$(date +%s)"; elapsed=$(( now - ${LAST_TICK_START:-0} ))
+  if [[ "$min_gap" =~ ^[0-9]+$ ]] && (( elapsed < min_gap )); then sleep $(( min_gap - elapsed )); fi
+}
+
 # The pause at the end of a tick, shared by the normal tick and a tick that ended on a premium borrow (it reads did_work and
 # TICK_HAD_INFRA_FAILURE and maintains CONSECUTIVE_INFRA_FAILURES, exactly as when it was inline at the bottom of the loop).
 end_of_tick_pause() {
@@ -888,7 +922,7 @@ end_of_tick_pause() {
     sleep 1
   else
     CONSECUTIVE_INFRA_FAILURES=0
-    wait_for_queue_change
+    idle_doorbell_wait
   fi
 }
 
