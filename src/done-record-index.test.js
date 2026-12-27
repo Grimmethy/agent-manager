@@ -10,7 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { loadDoneFacts, indexFileFor, INDEX_VERSION } = require('./done-record-index.js');
+const { loadDoneFacts, factsOf, indexFileFor, INDEX_VERSION } = require('./done-record-index.js');
 
 const tmp = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 function rec(dir, id, extra = {}) {
@@ -118,4 +118,24 @@ test('indexDir empty reads every record and writes no index', () => {
   assert.equal(c.n, 2);
   assert.deepEqual(lines, []);
   assert.equal(fs.existsSync(indexFileFor(os.tmpdir(), done)), false);
+});
+
+test('factsOf keeps raisedFrom: own field first, then promptContext, else null', () => {
+  assert.equal(factsOf({ id: 'a', raisedFrom: 'brain-dump-1 (x)' }, 'a.json').raisedFrom, 'brain-dump-1 (x)');
+  assert.equal(factsOf({ id: 'b', promptContext: { raisedFrom: 'brain-dump-2' } }, 'b.json').raisedFrom, 'brain-dump-2');
+  assert.equal(factsOf({ id: 'c', raisedFrom: 5 }, 'c.json').raisedFrom, null);
+  assert.equal(factsOf({ id: 'd' }, 'd.json').raisedFrom, null);
+});
+
+test('an index of another version is rebuilt silently', () => {
+  const done = tmp('done-');
+  const idx = tmp('idx-');
+  rec(done, 'a');
+  fs.writeFileSync(indexFileFor(idx, done), JSON.stringify({ version: INDEX_VERSION - 1, doneDir: done, entries: {} }));
+  const c = counting();
+  const { lines, log } = logger();
+  const f = loadDoneFacts(done, { indexDir: idx, read: c.read, log });
+  assert.equal(c.n, 1);
+  assert.equal(f.length, 1);
+  assert.deepEqual(lines, []);
 });
