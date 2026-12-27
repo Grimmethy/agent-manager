@@ -272,5 +272,178 @@ class NeedsReverifyBucket(unittest.TestCase):
         self.assertNotIn("reverify", again)
 
 
+class DemoteRestore(unittest.TestCase):
+    """Demotion.demote / Demotion.restore and demote_or_restore, driven straight against a temp queue dir."""
+
+    SHA = "b" * 40
+
+    def setUp(self):
+        import os
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.queue = Path(self.tmp.name) / "queue"
+        self.queue.mkdir()
+        self.env_backup = os.environ.pop(br.DEMOTE_ENV, None)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        import os
+        if self.env_backup is None:
+            os.environ.pop(br.DEMOTE_ENV, None)
+        else:
+            os.environ[br.DEMOTE_ENV] = self.env_backup
+
+    def write_store(self, record):
+        (self.queue / bv.STORE_NAME).write_text(json.dumps({"agent/conf": {self.SHA: record}}))
+
+    def store(self):
+        return json.loads((self.queue / bv.STORE_NAME).read_text())
+
+    def test_demote_without_conflict_files_names_only_the_branch_and_the_base(self):
+        bv.record_verdict(self.queue, "agent/conf", self.SHA, "merge", ["ok"], "chat")
+        existing = self.store()["agent/conf"][self.SHA]
+        record = br.Demotion.demote(self.queue, "agent/conf", self.SHA, existing, {"mainBranch": "master", "conflictFiles": []})
+        self.assertEqual(record["verdict"], "needs-work")
+        self.assertEqual(record["reasons"][0], "conflicts with master")
+        self.assertNotIn(" on:", record["reasons"][0])
+
+    def test_demote_falls_back_to_unknown_source_and_unknown_time(self):
+        existing = {"verdict": "merge", "reasons": ["x"]}
+        self.write_store(existing)
+        record = br.Demotion.demote(self.queue, "agent/conf", self.SHA, existing, {"mainBranch": "master", "conflictFiles": ["f"]})
+        self.assertIsNotNone(record)
+        self.assertIn("the earlier unknown merge verdict (unknown time)", record["reasons"][1])
+
+    def test_restore_ignores_a_non_dict_supersedes(self):
+        existing = {"verdict": "needs-work", "supersedes": "merge"}
+        self.assertIsNone(br.Demotion.restore(self.queue, "agent/conf", self.SHA, existing))
+
+    def test_restore_ignores_a_superseded_verdict_that_is_not_merge(self):
+        existing = {"verdict": "needs-work", "supersedes": {"verdict": "hold", "reasons": ["x"]}}
+        self.assertIsNone(br.Demotion.restore(self.queue, "agent/conf", self.SHA, existing))
+
+    def test_restore_puts_the_superseded_merge_record_back(self):
+        old = {"verdict": "merge", "reasons": ["owner says go"], "source": "chat", "verifiedAt": "t1"}
+        existing = {"verdict": "needs-work", "reasons": ["c"], "source": "deterministic", "verifiedAt": "t2", "supersedes": old}
+        self.write_store(existing)
+        self.assertEqual(br.Demotion.restore(self.queue, "agent/conf", self.SHA, existing), old)
+        self.assertEqual(self.store()["agent/conf"][self.SHA], old)
+
+    def test_demote_or_restore_early_returns_false_when_the_switch_is_off(self):
+        import os
+        os.environ[br.DEMOTE_ENV] = "0"
+        existing = {"verdict": "merge", "reasons": ["x"]}
+        self.assertFalse(br.demote_or_restore(self.queue, self.tmp.name, "agent/conf", self.SHA, existing, {"willConflict": True}, None, None))
+        self.assertFalse(br.demote_or_restore(self.queue, self.tmp.name, "agent/conf", self.SHA, {"verdict": "needs-work", "supersedes": {"verdict": "merge"}}, {"willConflict": False}, None, None))
+
+    def test_demote_or_restore_restores_once_the_conflict_has_cleared(self):
+        old = {"verdict": "merge", "reasons": ["owner says go"], "source": "chat", "verifiedAt": "t1"}
+        existing = {"verdict": "needs-work", "reasons": ["c"], "source": "deterministic", "verifiedAt": "t2", "supersedes": old}
+        self.write_store(existing)
+        self.assertTrue(br.demote_or_restore(self.queue, self.tmp.name, "agent/conf", self.SHA, existing, {"willConflict": False}, None, None))
+        self.assertEqual(self.store()["agent/conf"][self.SHA], old)
+
+    def test_demote_or_restore_leaves_a_still_conflicting_demotion_alone(self):
+        old = {"verdict": "merge", "reasons": ["ok"], "source": "chat", "verifiedAt": "t1"}
+        existing = {"verdict": "needs-work", "reasons": ["c"], "source": "deterministic", "verifiedAt": "t2", "supersedes": old}
+        self.write_store(existing)
+        self.assertTrue(br.demote_or_restore(self.queue, self.tmp.name, "agent/conf", self.SHA, existing, {"willConflict": True}, None, None))
+        self.assertEqual(self.store()["agent/conf"][self.SHA], existing)
+
+
+import os  # noqa: E402
+from unittest import mock  # noqa: E402
+
+
+class DemotionDirect(unittest.TestCase):
+    """Demotion.demote, Demotion.restore and demote_or_restore called directly (no git). The store is written by hand so each record shape is exact."""
+
+    SHA = "b" * 40
+    OLD = {"verdict": "merge", "source": "chat", "verifiedAt": "2026-11-17T00:00:00+00:00", "reasons": ["owner says go"]}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.queue = Path(self.tmp.name) / "queue"
+        self.queue.mkdir()
+
+    def put(self, record):
+        (self.queue / bv.STORE_NAME).write_text(json.dumps({"agent/d": {self.SHA: record}}))
+
+    def stored(self):
+        return json.loads((self.queue / bv.STORE_NAME).read_text())["agent/d"][self.SHA]
+
+    def test_demote_with_no_conflict_files_gives_only_the_conflict_line(self):
+        existing = {"verdict": "merge", "source": "chat", "verifiedAt": "2026-11-17T00:00:00+00:00", "reasons": ["ok"]}
+        self.put(existing)
+        rec = br.Demotion.demote(self.queue, "agent/d", self.SHA, existing, {"mainBranch": "master", "conflictFiles": [], "willConflict": True})
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["reasons"][0], "conflicts with master")
+        self.assertEqual(rec["verdict"], "needs-work")
+        self.assertEqual(rec["source"], "deterministic")
+        self.assertEqual(rec["supersedes"], existing)
+
+    def test_demote_falls_back_to_unknown_source_and_unknown_time(self):
+        existing = {"verdict": "merge", "reasons": ["ok"]}
+        self.put(existing)
+        rec = br.Demotion.demote(self.queue, "agent/d", self.SHA, existing, {"mainBranch": "main", "conflictFiles": ["x.js"], "willConflict": True})
+        self.assertEqual(rec["reasons"][0], "conflicts with main on: x.js")
+        self.assertIn("the earlier unknown merge verdict (unknown time) no longer applies", rec["reasons"][1])
+
+    def test_restore_ignores_a_non_dict_supersedes(self):
+        existing = {"verdict": "needs-work", "supersedes": "merge"}
+        self.put(existing)
+        self.assertIsNone(br.Demotion.restore(self.queue, "agent/d", self.SHA, existing))
+        self.assertEqual(self.stored(), existing)
+
+    def test_restore_ignores_a_superseded_verdict_that_is_not_merge(self):
+        existing = {"verdict": "needs-work", "supersedes": {"verdict": "hold", "source": "chat"}}
+        self.put(existing)
+        self.assertIsNone(br.Demotion.restore(self.queue, "agent/d", self.SHA, existing))
+        self.assertEqual(self.stored(), existing)
+
+    def test_restore_puts_the_superseded_merge_record_back(self):
+        existing = {"verdict": "needs-work", "source": "deterministic", "verifiedAt": "2026-11-18T00:00:00+00:00", "reasons": ["conflicts with master"], "supersedes": self.OLD}
+        self.put(existing)
+        got = br.Demotion.restore(self.queue, "agent/d", self.SHA, existing)
+        self.assertEqual(got, self.OLD)
+        self.assertEqual(self.stored(), self.OLD)
+
+    def test_demote_or_restore_does_nothing_when_the_switch_is_off(self):
+        existing = {"verdict": "merge", "source": "chat", "reasons": ["ok"]}
+        self.put(existing)
+        with mock.patch.dict(os.environ, {br.DEMOTE_ENV: "off"}):
+            got = br.demote_or_restore(self.queue, self.tmp.name, "agent/d", self.SHA, existing, {"willConflict": True}, None, None)
+        self.assertFalse(got)
+        self.assertEqual(self.stored(), existing)
+
+    def test_demote_or_restore_restores_once_the_conflict_has_cleared(self):
+        existing = {"verdict": "needs-work", "source": "deterministic", "reasons": ["conflicts with master"], "supersedes": self.OLD}
+        self.put(existing)
+        with mock.patch.dict(os.environ):
+            os.environ.pop(br.DEMOTE_ENV, None)
+            got = br.demote_or_restore(self.queue, self.tmp.name, "agent/d", self.SHA, existing, {"willConflict": False}, None, None)
+        self.assertTrue(got)
+        self.assertEqual(self.stored(), self.OLD)
+
+    def test_demote_or_restore_keeps_the_demotion_when_the_conflict_state_is_unknown(self):
+        existing = {"verdict": "needs-work", "source": "deterministic", "reasons": ["conflicts with master"], "supersedes": self.OLD}
+        self.put(existing)
+        with mock.patch.dict(os.environ):
+            os.environ.pop(br.DEMOTE_ENV, None)
+            got = br.demote_or_restore(self.queue, self.tmp.name, "agent/d", self.SHA, existing, {"willConflict": None}, None, None)
+        self.assertTrue(got)
+        self.assertEqual(self.stored(), existing)
+
+    def test_demote_or_restore_passes_a_plain_record_through(self):
+        existing = {"verdict": "hold", "source": "chat", "reasons": ["x"]}
+        self.put(existing)
+        with mock.patch.dict(os.environ):
+            os.environ.pop(br.DEMOTE_ENV, None)
+            got = br.demote_or_restore(self.queue, self.tmp.name, "agent/d", self.SHA, existing, {"willConflict": False}, None, None)
+        self.assertFalse(got)
+        self.assertEqual(self.stored(), existing)
+
+
 if __name__ == "__main__":
     unittest.main()
