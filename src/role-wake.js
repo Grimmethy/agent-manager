@@ -30,6 +30,7 @@ const NUMBER_OWNERS = {
 // The line that marks a question as the open wake for a key. One open question per key.
 const STALL_KEY = 'Wake key: stall';
 const NUMBER_KEY = (name) => `Wake key: number:${name}`;
+const LOOP_KEY = (name) => `Wake key: loop:${name}`;
 
 // The fromRole that reaches each owner: a question from X goes to the holder above X.
 const ASK_FROM = { [CEO]: DEV_MANAGER, [DEV_MANAGER]: 'developer' };
@@ -118,6 +119,84 @@ function wakeForStall({ taskId, title, state, homeDir, questions = realQuestion,
   return result;
 }
 
+// The text of a loop question: the loop, its last result, how long ago, its usual gap, and how many items wait.
+// A null waiting count (ledger loops) is written as not known.
+function loopLines(entry, now) {
+  const name = String(entry.name || '');
+  const hasLast = typeof entry.lastResultAt === 'number';
+  const last = hasLast ? new Date(entry.lastResultAt).toISOString() : 'not known';
+  const ago = hasLast ? `${Math.round((now - entry.lastResultAt) / 60000)} min ago` : 'not known';
+  const gap = typeof entry.usualGapMs === 'number' ? `${Math.round(entry.usualGapMs / 60000)} min` : 'not known';
+  const waiting = typeof entry.waiting === 'number' ? String(entry.waiting) : 'not known';
+  return [
+    `The ${name} loop has stopped while work waits.`,
+    `Last result: ${last} (${ago}).`,
+    `Usual gap between results: ${gap}.`,
+    `Number waiting: ${waiting}.`,
+    'The drain can be restarted from the Workers tab.',
+  ];
+}
+
+// The loop wake. For each stopped loop, files ONE open question for the ceo while no open question carries
+// LOOP_KEY(name). A later stop of the same loop is only logged to wake.log. Never throws: a failed check, question
+// or log write is kept in that entry's result and passed to log, and the next entry is still checked.
+function wakeForLoops({ loops, homeDir, questions = realQuestion, fs: fsImpl = realFs, log } = {}) {
+  const results = [];
+  const now = Date.now();
+  try {
+    const list = Array.isArray(loops) ? loops : [];
+    for (const entry of list) {
+      const result = { name: '', role: CEO, woke: false, duplicate: false, error: '', questionId: '' };
+      try {
+        if (!entry || typeof entry !== 'object') throw new Error('malformed loop entry');
+        result.name = String(entry.name || '');
+        if (entry.stopped !== true) continue;
+        const key = LOOP_KEY(result.name);
+        if (keyIsOpen(questions, homeDir, key)) {
+          result.duplicate = true;
+        } else {
+          try {
+            const record = questions.fileQuestion(
+              {
+                fromRole: ASK_FROM[CEO],
+                title: `Loop stopped: ${result.name}`,
+                body: [...loopLines(entry, now), key].join('\n'),
+              },
+              { pipelineDir: homeDir },
+            );
+            result.woke = true;
+            result.questionId = record.id;
+          } catch (e) {
+            result.error = joinError(result.error, errorText(e));
+          }
+        }
+      } catch (e) {
+        result.error = joinError(result.error, errorText(e));
+      }
+      try {
+        appendWakeLog(fsImpl, homeDir, {
+          at: new Date().toISOString(),
+          event: 'loop',
+          role: CEO,
+          loop: result.name,
+          woke: result.woke,
+          duplicate: result.duplicate,
+          error: result.error,
+        });
+      } catch (e) {
+        result.error = joinError(result.error, `wake.log: ${errorText(e)}`);
+      }
+      if (result.error && typeof log === 'function') {
+        log(`wake: loop ${result.name || '(unnamed)'} not woken for ${CEO}: ${result.error}`);
+      }
+      results.push(result);
+    }
+  } catch (e) {
+    if (typeof log === 'function') log(`wake: loops not checked: ${errorText(e)}`);
+  }
+  return results;
+}
+
 // A reading of a number against its limit from settings.limits. No caller in this step: no number is read yet.
 // The first caller added later must catch a store error and keep the owning role.
 // No limit for the name: the reading is logged with its owner and the text 'no limit set', and nobody is woken.
@@ -169,4 +248,4 @@ function readNumber({ name, value, settings, homeDir, questions = realQuestion, 
   return result;
 }
 
-module.exports = { routeEvent, ownerOfNumber, wakeForStall, readNumber, STALL_KEY, NUMBER_KEY };
+module.exports = { routeEvent, ownerOfNumber, wakeForStall, wakeForLoops, readNumber, STALL_KEY, NUMBER_KEY, LOOP_KEY };

@@ -141,3 +141,42 @@ test('a question store that throws keeps the owning role and does not throw out 
   assert.equal(lines[0].role, 'ceo');
   assert.match(lines[0].error, /store unreadable/);
 });
+
+test('wakeForLoops: a stopped loop files one question; a second call files none and logs a duplicate', () => {
+  const home = tmpPipeline('loops');
+  const logged = [];
+  const log = (line) => logged.push(line);
+  const now = Date.now();
+  const loops = [
+    { name: 'review', lastResultAt: now - 3600000, waiting: 4, oldestWaitingAt: now - 7200000, usualGapMs: 600000, stopped: true, unknown: false },
+    { name: 'apply', lastResultAt: now - 60000, waiting: 0, oldestWaitingAt: null, usualGapMs: 600000, stopped: false, unknown: false },
+  ];
+  const first = roleWake.wakeForLoops({ loops, homeDir: home, log });
+  assert.equal(first.length, 1);
+  assert.equal(first[0].woke, true);
+  assert.equal(openWithKey(home, roleWake.LOOP_KEY('review')).length, 1);
+  assert.equal(question.listOpen({ pipelineDir: home }).length, 1);
+
+  const second = roleWake.wakeForLoops({ loops, homeDir: home, log });
+  assert.equal(second[0].woke, false);
+  assert.equal(second[0].duplicate, true);
+  assert.equal(question.listOpen({ pipelineDir: home }).length, 1);
+  assert.equal(logged.length, 0);
+  const lines = wakeLines(home).filter((l) => l.event === 'loop');
+  assert.equal(lines.length, 2);
+  assert.equal(lines[1].duplicate, true);
+});
+
+test('wakeForLoops: a question store that throws is logged and does not throw out', () => {
+  const home = tmpPipeline('loops-throws');
+  const logged = [];
+  const broken = {
+    listOpen() { return []; },
+    fileQuestion() { throw new Error('store unreadable'); },
+  };
+  const loops = [{ name: 'merger', lastResultAt: Date.now() - 3600000, waiting: null, oldestWaitingAt: null, usualGapMs: 600000, stopped: true, unknown: false }];
+  const results = roleWake.wakeForLoops({ loops, homeDir: home, questions: broken, log: (line) => logged.push(line) });
+  assert.equal(results[0].woke, false);
+  assert.match(results[0].error, /store unreadable/);
+  assert.ok(logged.some((l) => /merger/.test(l)));
+});
