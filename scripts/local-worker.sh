@@ -1492,6 +1492,27 @@ while :; do                                                                     
       PINNED_TASK_ID=$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.taskId||"")}catch(e){}' "$PIN_FILE" 2>/dev/null) || PINNED_TASK_ID=""
     fi
 
+    # Critical before pin (a borrowed critical tick only): the critical list is read ONCE per tick. An unreadable list leaves CRITICAL_LIST_OK=0, so the pin gate
+    # keeps today's rule and logs one line here. critical_before_pin (used by the pin gate below) lets a task on that list through and nothing else.
+    CRITICAL_LIST_OK=0
+    if [[ "${CRITICAL_BORROW_TICKS:-0}" -gt 0 && -n "$PINNED_TASK_ID" ]]; then
+      if [[ "$(node -e 'try{const cs=require(process.argv[1]);const r=cs.readCriticalState(process.argv[2]);console.log(r.unreadable?"unreadable":"ok")}catch(e){console.log("unreadable")}' "${PACKAGE_SRC_DIR}/critical-state.js" "$PIPELINE_DIR" 2>/dev/null)" == ok ]]; then
+        CRITICAL_LIST_OK=1
+      else
+        printf '[worker-%s] critical list unreadable -- pin gate uses today'"'"'s rule this tick\n' "$INSTANCE_ID" >&2
+      fi
+    fi
+    critical_before_pin() {
+      # $1 = task file, $2 = task id. Returns 0 only for a task on the critical list in a borrowed critical tick whose list was readable.
+      [[ "${CRITICAL_BORROW_TICKS:-0}" -gt 0 && "${CRITICAL_LIST_OK:-0}" == 1 ]] || return 1
+      node "${PACKAGE_SRC_DIR}/pin-critical.js" "$PIPELINE_DIR" "$1" 2>>"$LOG_FILE" || return 1   # src/pin-critical.js: the record must be on the critical list
+      local verdict
+      verdict="$(node -e 'try{const cs=require(process.argv[1]);const t=JSON.parse(require("fs").readFileSync(process.argv[2],"utf8"));const r=cs.readCriticalState(process.argv[3]);console.log(!r.unreadable&&cs.isCritical(t,r.items,{pipelineDir:process.argv[3]})?"yes":"no")}catch(e){console.log("no")}' "${PACKAGE_SRC_DIR}/critical-state.js" "$1" "$PIPELINE_DIR" 2>/dev/null)"
+      [[ "$verdict" == yes ]] || return 1
+      printf '[worker-%s] critical task %s goes before the pin %s\n' "$INSTANCE_ID" "$2" "$PINNED_TASK_ID" >&2
+      return 0
+    }
+
     # FF-12: a dispatch tick (dispatch_claim_tick, run by the daemon) runs this --once tick in the entry's own project with
     # AGENT_MANAGER_DISPATCH_TASK_ID set: only that task may be claimed here, nothing else. When it is not among the claimable
     # items the tick claims nothing and the daemon releases the entry. Every other tick (home, pool borrow, premium reach)
@@ -1538,7 +1559,7 @@ while :; do                                                                     
       fi
 
       # Pin gate: if this lane has an active pin, only the pinned task may be claimed. The pin file is read once before the loop; if settle just cleared it, PINNED_TASK_ID is empty and the gate is a no-op.
-      if [[ -n "$PINNED_TASK_ID" && "$task_id" != "$PINNED_TASK_ID" ]]; then
+      if [[ -n "$PINNED_TASK_ID" && "$task_id" != "$PINNED_TASK_ID" ]] && ! critical_before_pin "$wpath" "$task_id"; then
         printf '[worker-%s] pin gate: skipping %s (pinned to %s)\\n' "$INSTANCE_ID" "$task_id" "$PINNED_TASK_ID" >&2
         continue
       fi
