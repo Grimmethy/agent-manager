@@ -2624,6 +2624,7 @@ def _scan_progress_safe(fn, *args):
         logger.warning("branch scan progress %s failed (non-fatal)", fn, exc_info=True)
 
 
+@hub_index.one_listing()
 def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
     """The ACTIVE project's list by default. repo_root/pipeline_dir name another registered project (branch_projects.py): it always fetches (the caller owns that
     project's timer) and leaves the active project's held-hub cache and fetch timer alone."""
