@@ -91,6 +91,36 @@ test('a checklist with one non-deterministic item is not skipped', () => {
   assert.equal(isDeterministicChecklist(makeTask({ promptContext: { acceptanceCriteria: criteria } })), false);
 });
 
+test('a non-deterministic item in the first or last position stops the skip', () => {
+  const first = ['the code feels clean', CHECKLIST[1], CHECKLIST[2]];
+  const last = [CHECKLIST[0], CHECKLIST[1], 'the code feels clean'];
+  assert.equal(isDeterministicChecklist(makeTask({ promptContext: { acceptanceCriteria: first } })), false);
+  assert.equal(isDeterministicChecklist(makeTask({ promptContext: { acceptanceCriteria: last } })), false);
+});
+
+test('a 2-item checklist runs the plan pass and a 3-item one is skipped, through runPlanPass', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const twoCalls = { n: 0 };
+    const two = makeTask({ promptContext: { acceptanceCriteria: CHECKLIST.slice(0, 2), rawText: 'x' }, generatedForRepoRoot: dir });
+    try { await runPlanPass(two, planOptions(twoCalls)); } catch (_) { /* only the skip decision is under test */ }
+    assert.ok(twoCalls.n >= 1, 'a 2-item checklist must run the plan pass');
+    const threeCalls = { n: 0 };
+    const three = makeTask({ generatedForRepoRoot: dir });
+    await runPlanPass(three, planOptions(threeCalls));
+    assert.equal(threeCalls.n, 0, 'a 3-item checklist must skip the plan pass');
+  });
+});
+
+test('a _planCritiqueRevised task runs the plan pass once even when its checklist is deterministic', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const calls = { n: 0 };
+    const task = makeTask({ _planCritiqueRevised: true, generatedForRepoRoot: dir });
+    try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* only the skip decision is under test */ }
+    assert.ok(calls.n >= 1, 'the plan pass must run, not be skipped');
+    assert.equal(task.history.some((e) => /skipped plan pass: deterministic checklist/.test(JSON.stringify(e))), false);
+  });
+});
+
 test('a _planCritiqueRevised task still runs the plan pass (not skipped)', () => {
   assert.equal(isDeterministicChecklist(makeTask({ _planCritiqueRevised: true })), false);
 });
