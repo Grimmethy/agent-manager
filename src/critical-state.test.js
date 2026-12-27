@@ -36,6 +36,56 @@ test('the slot: empty at first, set, read back, cleared', () => withInstances((d
 const owner = (type, id) => ({ type, id, setBy: 'operator-ui' });
 const ids = (list) => list.map((i) => i.id);
 
+// The list lock and the read-again rule: a write that changes the list applies its own change to the list as it is under the lock.
+test('an add made while a project fill-in is between its scan and its write is kept', () => withInstances((dir) => {
+  cs.setCritical(owner('task', 'adhoc-fill-1'), dir, NOW);
+  cs.readCriticalState(dir, {
+    lookup: () => '/fake/repo',
+    afterScan: () => { assert.equal(cs.setCritical(owner('task', 'adhoc-fill-2'), dir, NOW).ok, true); },
+  });
+  assert.deepEqual(ids(cs.readCriticalList(dir)), ['adhoc-fill-1', 'adhoc-fill-2']);
+  assert.equal(cs.readCriticalList(dir)[0].project, '/fake/repo', 'the fill-in still lands on the first item');
+}));
+
+test('a finished item leaves while the list it is removed from holds an item added after it was read', () => withInstances((dir) => {
+  cs.setCritical(owner('task', 'adhoc-fin-1'), dir, NOW);
+  const pipe = taskFixture([['done', 'adhoc-fin-1', { id: 'adhoc-fin-1', mergedAt: '2026-12-19T00:00:00Z' }]]);
+  const first = cs.readCritical(dir);
+  assert.equal(cs.setCritical(owner('task', 'adhoc-fin-2'), dir, NOW).ok, true);
+  assert.equal(cs.clearIfTaskFinished(first, pipe, dir), true);
+  assert.deepEqual(ids(cs.readCriticalList(dir)), ['adhoc-fin-2']);
+}));
+
+test('a held list lock: an add and a clear answer ok:false with a reason; the list file is unchanged; the fill-in is skipped', () => withInstances((dir) => {
+  cs.setCritical(owner('task', 'adhoc-lk-1'), dir, NOW);
+  const file = path.join(dir, cs.FILE_NAME);
+  const lock = `${file}.lock`;
+  const before = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(lock, `999 ${Date.now()}\n`);
+  try {
+    const add = cs.setCritical(owner('task', 'adhoc-lk-2'), dir, NOW);
+    assert.deepEqual([add.ok, add.refused], [false, false]);
+    assert.match(add.error, /busy/);
+    const clr = cs.clearCritical(dir, 'adhoc-lk-1');
+    assert.equal(clr.ok, false);
+    assert.match(clr.error, /busy/);
+    const r = cs.readCriticalState(dir, { lookup: () => '/fake/repo' });
+    assert.deepEqual(ids(r.items), ['adhoc-lk-1']);
+    assert.equal(r.items[0].project, '/fake/repo', 'the reader keeps its answer');
+    assert.equal(fs.readFileSync(file, 'utf8'), before, 'the list file is unchanged');
+  } finally { fs.unlinkSync(lock); }
+}));
+
+test('a stale list lock (older than 5 s) is taken over and the add succeeds', () => withInstances((dir) => {
+  const lock = path.join(dir, `${cs.FILE_NAME}.lock`);
+  fs.writeFileSync(lock, '999 0\n');
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(lock, old, old);
+  assert.equal(cs.setCritical(owner('task', 'adhoc-st-1'), dir, NOW).ok, true);
+  assert.equal(fs.existsSync(lock), false, 'the lock is released');
+  assert.deepEqual(ids(cs.readCriticalList(dir)), ['adhoc-st-1']);
+}));
+
 test('five items are accepted in order; a sixth is refused and the refusal names the five; a listed one again changes nothing', () => withInstances((dir) => {
   const five = ['adhoc-a-1', 'adhoc-b-2', 'adhoc-c-3', 'adhoc-d-4'];
   for (const id of five) assert.equal(cs.setCritical(owner('task', id), dir, NOW).ok, true, id);
