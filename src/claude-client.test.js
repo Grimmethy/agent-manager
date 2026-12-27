@@ -666,11 +666,7 @@ function withFakeBwrapOnPath(bwrapCapture, fn) {
   // stdin write never meets a closed pipe (EPIPE) when this fake exits early.
   fs.writeFileSync(fakeBwrap, `#!/bin/sh\ncat >/dev/null\necho "$@" > "${path.join(dir, 'captured-args.txt')}"\necho '{"result":"ok"}'\n`);
   fs.chmodSync(fakeBwrap, 0o755);
-  // sandbox.js looks bwrap up with `which bwrap`, and this host may not ship `which` at all.
-  // The fake `which` resolves only the fake bwrap, so the lookup never depends on the host.
-  const fakeWhich = path.join(dir, 'which');
-  fs.writeFileSync(fakeWhich, `#!/bin/sh\n[ "$1" = bwrap ] && echo "${fakeBwrap}" && exit 0\nexit 1\n`);
-  fs.chmodSync(fakeWhich, 0o755);
+  // sandbox.js finds bwrap by scanning PATH folders, so the fake bwrap above on PATH is enough.
   const priorPath = process.env.PATH;
   process.env.PATH = `${dir}:${priorPath}`;
   try {
@@ -710,7 +706,8 @@ test('callOnce without a sandbox param never touches bwrap -- every existing cal
 });
 
 test('callOnce({ sandbox }) falls open (still runs, unsandboxed) and flags sandboxUnavailable when bwrap is not on PATH', async () => {
-  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+  const noBwrapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-client-no-bwrap-'));
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token', PATH: noBwrapDir }, async () => {
     let capturedBin = null;
     // execFileSync is fully replaced here (same as every other withMockedClient test), so
     // a real PATH change alone can't simulate "bwrap missing" -- the mock never actually
