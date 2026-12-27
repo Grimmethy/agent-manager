@@ -54,3 +54,26 @@ test('the plan prompt contains WHOLE_SUITE_RULE', () => {
   });
   assert.ok(prompt.includes(WHOLE_SUITE_RULE));
 });
+
+test('a mixed list replaces only the whole-suite entries, in order, and reports each one', () => {
+  const r = replaceWholeSuiteCriteria([WHOLE, NAMED, WHOLE], false);
+  assert.deepEqual(r.criteria, [COVERING_TESTS_CRITERION, NAMED, COVERING_TESTS_CRITERION]);
+  assert.deepEqual(r.replaced, [
+    { old: WHOLE, new: COVERING_TESTS_CRITERION },
+    { old: WHOLE, new: COVERING_TESTS_CRITERION },
+  ]);
+});
+
+test('the input array is not mutated when whole-suite criteria are replaced', () => {
+  const input = [WHOLE, NAMED];
+  const copy = [...input];
+  replaceWholeSuiteCriteria(input, false);
+  assert.deepEqual(input, copy);
+});
+
+test('with the flag true, a mixed list is returned unchanged and nothing is reported', () => {
+  const input = [WHOLE, NAMED];
+  const r = replaceWholeSuiteCriteria(input, true);
+  assert.deepEqual(r.criteria, [WHOLE, NAMED]);
+  assert.deepEqual(r.replaced, []);
+});
