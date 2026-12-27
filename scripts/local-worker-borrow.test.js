@@ -583,3 +583,19 @@ test('premium reach (apply): AGENT_MANAGER_POOL_BORROW=false still applies a non
   assert.match(r.stdout, /applying PREMIUM approved tasks of .*\/C/, r.stderr);
   assert.ok(landedIn(sb.C, 'c-premium'));
 });
+
+// --- review borrow move: the owning project's reviewable task leaves its review/ for its own queue, never the home queue ---
+
+test("review task moves home queue to owning project queue", async () => {
+  const sb = sandbox({ nonPool: true });
+  fs.mkdirSync(path.join(sb.A, 'queue', 'review'), { recursive: true }); // the daemon's early check needs the home review/ to exist before it can borrow
+  reviewItem(sb.C, 'c-review-move', true);
+  const { child, reviewed } = spawnReviewer(sb);
+  const inQueue = (dir, id) => { try { return fs.readdirSync(path.join(dir, 'queue'), { recursive: true }).some((p) => path.basename(String(p)) === `${id}.json`); } catch { return false; } };
+  try {
+    const moved = await waitFor(() => (!fs.existsSync(path.join(sb.C, 'queue', 'review', 'c-review-move.json')) && inQueue(sb.C, 'c-review-move') ? true : null), 120000);
+    assert.ok(moved, `the owning project's review item left its review/ and landed in C's queue; reviewed=${JSON.stringify(reviewed())}`);
+    assert.ok(!fs.existsSync(path.join(sb.A, 'queue', 'review', 'c-review-move.json')), 'the home review/ never holds it');
+    assert.ok(!inQueue(sb.A, 'c-review-move'), 'and the home queue never holds it');
+  } finally { stop(child); }
+});
