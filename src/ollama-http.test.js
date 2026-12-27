@@ -397,6 +397,8 @@ test('postJson and postJsonStream: a switched-off cloud lane sends nothing; swit
 
 // --- premature close, silent socket, trickle, deadline and lease (step 1 of 4) ---
 const DEADLINE_TEST_MS = 200;
+// Deadline for tests that expect STREAM_ERROR or a normal answer. A short deadline there races the server's action under CPU load and can turn a right answer into TIMEOUT.
+const LONG_DEADLINE_MS = 5000;
 
 test('postJson: headers and part of a body, then close -> STREAM_ERROR', async () => {
   await withServer(
@@ -411,7 +413,27 @@ test('postJson: headers and part of a body, then close -> STREAM_ERROR', async (
     },
     async (base) => {
       await assert.rejects(
-        postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: DEADLINE_TEST_MS }),
+        postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: LONG_DEADLINE_MS }),
+        (e) => e.code === OLLAMA_ERROR_CODES.STREAM_ERROR,
+      );
+    }
+  );
+});
+
+test('postJson: a connection dropped after 400 ms still gets STREAM_ERROR under the long deadline (not raced by TIMEOUT)', async () => {
+  await withServer(
+    (req, res) => {
+      res.on('error', () => {});
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 1000 });
+        res.write('{"partial":');
+        setTimeout(() => res.socket && res.socket.destroy(), 400);
+      });
+    },
+    async (base) => {
+      await assert.rejects(
+        postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: LONG_DEADLINE_MS }),
         (e) => e.code === OLLAMA_ERROR_CODES.STREAM_ERROR,
       );
     }
