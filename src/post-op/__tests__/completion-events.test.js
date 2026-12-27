@@ -41,3 +41,21 @@ test('no timer is started by emit or subscribe', () => {
   }
   assert.deepEqual(timerCalls, []);
 });
+
+// Loads a fresh module instance so listener state from other tests cannot leak in.
+function loadFreshModule() {
+  const modPath = require.resolve('../completion-events.js');
+  delete require.cache[modPath];
+  return require(modPath);
+}
+
+test('hasFeatureCompletedListener is false before any subscribe', () => {
+  const mod = loadFreshModule();
+  assert.equal(mod.hasFeatureCompletedListener(), false);
+});
+
+test('hasFeatureCompletedListener is true after one subscribe', () => {
+  const mod = loadFreshModule();
+  mod.subscribeFeatureCompleted(() => {});
+  assert.equal(mod.hasFeatureCompletedListener(), true);
+});
