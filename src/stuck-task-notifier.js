@@ -35,6 +35,7 @@ const path = require('path');
 const { notify } = require('./notify.js');
 const { waitForChange, poolQueueDirs } = require('./wait-for-change.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
+const roleWake = require('./role-wake.js');
 
 const BLOCKED = 'blocked';
 const NEEDS_CLARIFICATION = 'needs-clarification';
@@ -113,7 +114,9 @@ function buildDependentsMap(queueDirs, statesToScan) {
   return map;
 }
 
-async function scanOnce({ queueDirs, seenPath, notifyFn, readTask }) {
+// homeDir is the pipeline folder the stall wake writes to (instances/wake.log and the question store). logFn gets one
+// line when a wake fails. wake holds extra arguments for wakeForStall (e.g. questions, fs) and is passed through.
+async function scanOnce({ queueDirs, seenPath, notifyFn, readTask, homeDir = process.env.AGENT_MANAGER_PIPELINE_DIR || path.join(__dirname, '..'), logFn = (line) => console.error(line), wake = {} }) {
   const entries = loadSeen(seenPath);
   const isNewInstall = !fs.existsSync(seenPath);
   let notified = 0;
@@ -196,6 +199,13 @@ async function scanOnce({ queueDirs, seenPath, notifyFn, readTask }) {
       if (result && result.sent === true) {
         entries[p.key] = true;
         notified += 1;
+        // FF-38: a notice that was sent (not a duplicate) wakes the ceo. The wake files at most one open stall question.
+        // A failure is logged with the owning role and never stops the notices.
+        try {
+          roleWake.wakeForStall({ taskId: p.id, title: p.title, state: p.state, homeDir, log: logFn, ...wake });
+        } catch (e) {
+          logFn(`wake: stall of ${p.id} not woken for ceo: ${e && e.message ? e.message : e}`);
+        }
       } else if (result && result.reason === 'duplicate') {
         // Already suppressed by notify()'s window; still record so we don't keep trying.
         entries[p.key] = true;
