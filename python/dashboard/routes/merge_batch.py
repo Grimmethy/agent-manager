@@ -122,7 +122,7 @@ def _sync_and_rescan(repo_root, scope, main_branch, branches, last_context):
 @merge_batch_bp.route("/api/git/branches/merge-batch", methods=["POST"])
 @reload_hold.held_until_sent
 def api_git_merge_batch():
-    from app import _acquire_apply_lock, _release_apply_lock, get_active_repo_root, queue_dir
+    from app import _acquire_apply_lock, _release_apply_lock, get_active_repo_root, logger, queue_dir
     import branch_projects
     active = get_active_repo_root()
     if not active:
@@ -173,4 +173,6 @@ def api_git_merge_batch():
                                         lambda b=branch: single._record_merge_in_task_file(b, main_branch, scope["qdir"] if scope else None))
         single._guarded_post_merge_step(f"closing the task log of {branch}", warnings,
                                         lambda b=branch: single._record_merge_in_task_log(repo_root, b, main_branch, scope["qdir"] if scope else None))
-    return jsonify({"succeeded": True, "branches": names, "mainBranch": main_branch, "liveSync": live_sync or {"synced": False}, "warnings": warnings})
+    # Once for the whole batch, after every task record is stamped; the merger restarts the plugins named here.
+    restart_needed, _pluginsBehindS, _pluginsChecked = single._plugins_behind_after_merge(logger)
+    return jsonify({"succeeded": True, "branches": names, "mainBranch": main_branch, "liveSync": live_sync or {"synced": False}, "warnings": warnings, "restartNeeded": restart_needed})
