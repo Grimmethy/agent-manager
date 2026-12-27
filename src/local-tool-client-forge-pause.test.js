@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The tool loop (runPlanWithTools -> chatTurnWithFlakeRecovery, the /api/chat path of local-agentic-write-draft.js) must honour the Forge GPU lease before
 // EVERY turn, not only before a pass. Found 2026-10-22 in the first live GPU broker test: a pass that was between two turns (running a tool, so holding no

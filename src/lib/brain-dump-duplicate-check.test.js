@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for src/lib/brain-dump-duplicate-check.js.
 // Run: node --test src/lib/brain-dump-duplicate-check.test.js

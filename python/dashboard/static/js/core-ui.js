@@ -60,27 +60,31 @@ const fetchInFlight = new Map();
 const fetchFailures = new Map();
 
 async function fetchJsonUncached(url, timeoutMs) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  let r;
-  try {
-    r = await fetch(url, { signal: controller.signal });
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      const message = url + ' -> timed out after ' + (timeoutMs / 1000) + 's';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let r;
+    try {
+      r = await fetch(url, { signal: controller.signal });
+    } catch (e) {
+      if (e.name === 'AbortError') {
+        continue;
+      }
+      clearTimeout(timeoutId);
+      throw e;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+    if (!r.ok) {
+      const message = url + ' -> ' + r.status;
       fetchFailures.set(url, { message, at: Date.now() });
       throw new Error(message);
     }
-    throw e;
-  } finally {
-    clearTimeout(timeoutId);
+    return r.json();
   }
-  if (!r.ok) {
-    const message = url + ' -> ' + r.status;
-    fetchFailures.set(url, { message, at: Date.now() });
-    throw new Error(message);
-  }
-  return r.json();
+  const message = url + ' -> timed out after ' + (timeoutMs / 1000) + 's';
+  fetchFailures.set(url, { message, at: Date.now() });
+  throw new Error(message);
 }
 
 async function fetchJson(url, { timeoutMs = 8000 } = {}) {
@@ -112,6 +116,57 @@ function renderStaleCheck() {
   return () => gen !== renderGeneration;
 }
 
+// First-fetch retry with loading placeholder (HUB1140 4/4): when a tab's first fetch
+// times out and there's no cached data in #main, show a loading skeleton and retry once
+// after a short fixed delay. This prevents the dashboard from flashing an error on a slow
+// initial load (e.g. adhoc-tasks taking 21s on first open) while still surfacing errors
+// on the retry. Bounded: exactly one retry, no re-arming timer.
+const FIRST_FETCH_RETRY_DELAY_MS = 3000;
+const MAX_FIRST_FETCH_RETRIES = 1;
+
+function _hasRealContent() {
+  const main = document.getElementById('main');
+  if (!main || !main.children.length) return false;
+  // Reject empty/error placeholders as "no cached data"
+  const text = main.textContent || '';
+  return text.trim().length > 0 && !text.includes('Error loading data');
+}
+
+async function withFirstFetchRetry(renderFn) {
+  let attempts = 0;
+  let lastError = null;
+  while (attempts <= MAX_FIRST_FETCH_RETRIES) {
+    attempts += 1;
+    try {
+      await renderFn();
+      return; // success
+    } catch (e) {
+      lastError = e;
+      // Only retry on timeout/AbortError AND when there's no cached data
+      const isTimeout = e.message && (e.message.includes('timed out') || e.name === 'AbortError');
+      if (isTimeout && attempts <= MAX_FIRST_FETCH_RETRIES && !_hasRealContent()) {
+        // Show loading placeholder before retry
+        const main = document.getElementById('main');
+        if (main) {
+          main.innerHTML = typeof skeletonHtml === 'function'
+            ? skeletonHtml({ caption: 'Retrying...' })
+            : `<div class="empty">Retrying... (this may take a moment)</div>`;
+        }
+        // Single bounded retry after fixed delay
+        await new Promise((resolve) => setTimeout(resolve, FIRST_FETCH_RETRY_DELAY_MS));
+      } else {
+        // No more retries or not a timeout: surface the error
+        throw e;
+      }
+    }
+  }
+  // Exhausted retries: surface last error
+  const main = document.getElementById('main');
+  if (main) {
+    main.innerHTML = `<div class="empty">Error loading data: ${lastError ? lastError.message : 'request failed'}</div>`;
+  }
+}
+
 // In-flight guard for the 5s refresh() poll: setInterval fires regardless of whether the
 // last cycle finished, so a slow server stacked N concurrent cycles, each rebuilding #main.
 // A cycle older than maxMs no longer blocks, so one hung request can't wedge polling forever
@@ -128,6 +183,30 @@ async function runRefreshGuarded(fn, { now = Date.now, maxMs = 30000 } = {}) {
 }
 function _resetRenderStateForTest() { renderGeneration = 0; refreshRunningSince = 0; }
 
+// Per-browser-tab persistence of the active tab (sessionStorage: survives a reload or a tab
+// discard, and is not shared across windows). Storage can throw (private windows, quota), so
+// every access is guarded and a failure just means the tab is not remembered.
+const ACTIVE_TAB_STORAGE_KEY = 'dashboard.activeTab';
+function persistActiveTab(key) {
+  try { sessionStorage.setItem(ACTIVE_TAB_STORAGE_KEY, key); } catch (e) { /* no persistence */ }
+}
+function readStoredActiveTab() {
+  try { return sessionStorage.getItem(ACTIVE_TAB_STORAGE_KEY); } catch (e) { return null; }
+}
+
+// Restores the stored tab once, after the first successful plugin-tab merge (TABS starts
+// empty, so an earlier restore would fail findTabByKey and trip redirectFromGoneActiveTab).
+// An unknown or gone key leaves the current tab ('project' at startup) active.
+let activeTabRestoreDone = false;
+function restoreStoredActiveTabOnce() {
+  if (activeTabRestoreDone) return;
+  activeTabRestoreDone = true;
+  const stored = readStoredActiveTab();
+  if (!stored || stored === activeTab) return;
+  if (!findTabByKey(stored)) return;
+  switchToTab(stored);
+}
+
 function severityForTab(tabKey, count) {
   const thresholds = TAB_COUNT_SEVERITY_THRESHOLDS[tabKey];
   if (!thresholds || typeof count !== 'number') return null;
@@ -143,8 +222,10 @@ function severityForTab(tabKey, count) {
 // docs/design-notes/hub-tasks-extraction-plan.md section 5) -- the redirect needs the real leave/enter
 // semantics, not just an activeTab assignment, so it reuses this instead of duplicating it.
 function switchToTab(key) {
+  if (typeof workQueueTabAsked === 'function') workQueueTabAsked(key);   // work-queue-page.js: a tapped queue tab name opens its filter
   bumpRenderGeneration(); // any in-flight render for the tab being left is now stale
   activeTab = key;
+  persistActiveTab(key);
   renderNav();
   if (typeof showTabSkeleton === 'function') showTabSkeleton();   // clear the previous tab's content at once; the tab's own render replaces this
   if (key === 'project') enterProjectTab();
@@ -152,6 +233,8 @@ function switchToTab(key) {
   else if (key === 'branches') enterBranchesTab();
   else if (key === 'hygiene') enterHygieneTab();
   else renderMain();
+  // FF-1: nav-usage.js counts an open per tab-open event (and flushes the left tab's visible time).
+  if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') document.dispatchEvent(new CustomEvent('dashboard:tab-open', { detail: { tabKey: key } }));
 }
 
 // The tab's label as drawn in the nav: its line icon (nav-icons.js) followed by the label without its old leading emoji. A tab without a known icon
@@ -185,7 +268,14 @@ function renderTabButton(tab, indent) {
   }
   const count = (tab.key === 'workers' || tab.key === 'models' || tab.key === 'joblist' || tab.key === 'plugins' || tab.key === 'deepdive') ? '' : (counts[tab.key] ?? '');
   const severity = severityForTab(tab.key, count);
-  const dot = severity ? `<span class="status-dot ${severity}"></span>` : '';
+  let dot = severity ? `<span class="status-dot ${severity}"></span>` : '';
+  // Plugins nav dot (restart-needed signal): shown only when a plugin's checkout is behind its running code.
+  // Data comes from the /api/plugins load syncPluginTabs already performs -- no extra fetch, no timer.
+  if (tab.key === 'plugins' && pluginRestartState.restartNeeded) {
+    const behind = pluginRestartState.behindBy;
+    const title = Number.isFinite(behind) ? ` title="restart needed: ${behind} commits behind"` : '';
+    dot = `<span class="status-dot warn"${title}></span>`;
+  }
   btn.innerHTML = `${navTabLabelHtml(tab)}<span class="count">${dot}${count}</span>`;
   btn.onclick = () => switchToTab(tab.key);
   return btn;
@@ -288,10 +378,21 @@ function mergePluginTabs(plugins, manifestTabsEnabled) {
                // can inspect the merge result directly.
 }
 
+// Restart state for the Plugins nav dot, taken from the same /api/plugins load that
+// syncPluginTabs already performs. restartNeeded is true when any plugin's checkout is
+// behind its running code; behindBy is the largest commit gap among those plugins.
+let pluginRestartState = { restartNeeded: false, behindBy: 0 };
+
 async function syncPluginTabs() {
   try {
-    const data = await fetchJson('/api/plugins');
+    const data = await fetchJson('/api/plugins', { timeoutMs: 15000 });
+    const behindPlugins = (data.plugins || []).filter((p) => p && p.restartNeeded);
+    pluginRestartState = {
+      restartNeeded: behindPlugins.length > 0,
+      behindBy: behindPlugins.reduce((max, p) => Math.max(max, Number(p.behindBy) || 0), 0),
+    };
     mergePluginTabs(data.plugins, data.manifestTabsEnabled);
+    restoreStoredActiveTabOnce(); // first successful merge only; a no-op on every later call
   } catch (e) {
     // Fail-safe: leave TABS as whatever it already was (CORE_TABS on the very first
     // failure) rather than let a plugin-listing error block the rest of the dashboard.
@@ -401,15 +502,30 @@ async function ensurePluginTabStarted(tab, main) {
   if (!hasContent) main.innerHTML = typeof skeletonHtml === 'function' ? skeletonHtml({ caption: `Starting ${tab.label}...` }) : `<div class="empty">Starting ${escapeHtml(tab.label)}...</div>`;
   pluginTabStarting[tab.pluginName] = true;
   let why = '';
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
+  let r;
   try {
-    const r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST' });
+    r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST', signal: controller.signal });
     const body = await r.json().catch(() => ({}));
-    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; return 'ready'; }
+    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; clearTimeout(timeoutId); return 'ready'; }
     why = body.description || (r.ok ? 'it did not report healthy within its start window (it may still be starting; this retries on the next refresh)' : `HTTP ${r.status}`);
   } catch (e) {
+    clearTimeout(timeoutId);
+    if (e.name === 'AbortError') {
+      // The server may still finish starting on its own -- tell the user and let the next
+      // render retry. We deliberately return 'failed' (not 'ready') so the caller at
+      // renderPluginTab (line 516) takes its non-ready branch and skips the renderer.
+      why = 'the start request did not finish in 15 seconds (the server may still be starting; click to retry)';
+      main.innerHTML = `<div class="empty" data-plugin-start-error data-plugin-start-timeout><p>Could not start the "${escapeHtml(tab.label)}" server (plugin ${escapeHtml(tab.pluginName)}): ${escapeHtml(why)}</p><p>Start command: <code>${escapeHtml(tab.startCommand)}</code></p><p>Log: <code>${escapeHtml(tab.processLog)}</code></p><button class="plugin-start-retry" data-plugin="${escapeAttr(tab.pluginName)}">Retry start</button></div>`;
+      delete pluginTabStarting[tab.pluginName];
+      return 'failed';
+    }
     why = e.message;
   } finally {
-    delete pluginTabStarting[tab.pluginName];
+    if (why !== 'the start request did not finish in 15 seconds (the server may still be starting; click to retry)') {
+      delete pluginTabStarting[tab.pluginName];
+    }
   }
   main.innerHTML = `<div class="empty" data-plugin-start-error>Could not start the "${escapeHtml(tab.label)}" server (plugin ${escapeHtml(tab.pluginName)}): ${escapeHtml(why)}<br>Start command: <code>${escapeHtml(tab.startCommand)}</code><br>Log: <code>${escapeHtml(tab.processLog)}</code></div>`;
   return 'failed';
@@ -474,11 +590,42 @@ function renderNavFoldHeader(label, { open, sub, severity, badge, here, path }) 
   return header;
 }
 
+// FF-2 Quick select: the ranking of FF-1's GET /api/nav/state, read ONCE when the page loads (loadNavQuickSelect, called from index.html's bootstrap) and
+// then frozen -- it is never re-fetched or re-sorted while the page is shown, so the buttons do not move under the user's finger. No timer, no poll. A
+// failed read leaves Quick select out and the rest of the nav as it was. Plugin tabs that arrive later only fill the frozen ranking's slots.
+let navQuickKeys = null;
+let navSavedOrder = null;   // FF-3: the saved tab/section order from /api/nav/state (shared by phone and desktop), or null for the default
+let navQuickSelectRequested = false;
+async function loadNavQuickSelect() {
+  if (navQuickSelectRequested) return;
+  navQuickSelectRequested = true;
+  try {
+    const data = await fetchJson('/api/nav/state');
+    navQuickKeys = pickQuickSelect(data && data.tabUsage, Date.now());
+    navSavedOrder = data && data.order ? data.order : null;
+  } catch (e) {
+    console.warn('loadNavQuickSelect: could not read /api/nav/state, Quick select is left out', e);
+    navQuickKeys = [];
+  }
+  if (typeof document !== 'undefined' && document.getElementById('nav')) renderNav();
+}
+
+function navBuildSections() {
+  return buildNavSections(TABS, { quickKeys: navQuickKeys || [], order: navSavedOrder });
+}
+
+// FF-3: nav-drag.js reads and sets the saved order through these.
+function navGetOrder() { return navSavedOrder; }
+function navSetOrder(order) {
+  navSavedOrder = order || null;
+  renderNav();
+}
+
 // The wide layout: sections (nav-sections.js) with a hairline divider between them. Fold choices persist per section / sub-group in localStorage.
 function renderNavSections(nav) {
   const countOf = (key) => counts[key];
   const severityOf = (key) => severityForTab(key, counts[key]);
-  buildNavSections(TABS).forEach((section, i) => {
+  navBuildSections().forEach((section, i) => {
     if (i > 0) {
       const divider = document.createElement('div');
       divider.className = 'nav-div';
@@ -487,18 +634,37 @@ function renderNavSections(nav) {
     const containsActive = navSectionContains(section, activeTab);
     const open = navSectionOpen({ stored: localStorage.getItem(navFoldKey(section.key)), defaultOpen: section.defaultOpen, containsActive });
     const { badge, severity } = navSectionSummary(section, { countOf, severityOf });
-    nav.appendChild(renderNavFoldHeader(section.label, { open, sub: false, severity, badge, here: containsActive, path: section.key }));
+    const head = renderNavFoldHeader(section.label, { open, sub: false, severity, badge, here: containsActive, path: section.key });
+    if (section.key !== 'quick') head.setAttribute('data-nav-section', section.key);
+    nav.appendChild(head);
     if (!open) return;
-    for (const tab of section.items) nav.appendChild(renderTabButton(tab, false));
+    for (const tab of section.items) {
+      const btn = renderTabButton(tab, false);
+      if (section.key !== 'quick') { btn.setAttribute('data-nav-tab', tab.key); btn.setAttribute('data-nav-group', section.key); }
+      nav.appendChild(btn);
+    }
     for (const sub of section.subgroups || []) {
       const path = `${section.key}.${sub.key}`;
       const subActive = sub.items.some((t) => t.key === activeTab);
       const subOpen = navSectionOpen({ stored: localStorage.getItem(navFoldKey(path)), defaultOpen: false, containsActive: subActive });
       const subSeverity = sub.items.map((t) => severityOf(t.key)).includes('bad') ? 'bad' : (sub.items.map((t) => severityOf(t.key)).includes('warn') ? 'warn' : null);
       nav.appendChild(renderNavFoldHeader(sub.label, { open: subOpen, sub: true, severity: subSeverity, badge: null, here: subActive, path }));
-      if (subOpen) for (const tab of sub.items) nav.appendChild(renderTabButton(tab, true));
+      if (subOpen) for (const tab of sub.items) {
+        const btn = renderTabButton(tab, true);
+        btn.setAttribute('data-nav-tab', tab.key);
+        btn.setAttribute('data-nav-group', path);
+        nav.appendChild(btn);
+      }
     }
   });
+  if (navSavedOrder && typeof navResetOrder === 'function') {
+    const reset = document.createElement('button');
+    reset.className = 'nav-reset-order';
+    reset.textContent = 'Reset order';
+    reset.title = 'Put the tabs and sections back in the default order';
+    reset.onclick = () => navResetOrder();
+    nav.appendChild(reset);
+  }
 }
 
 const NAV_COLLAPSE_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg>';
@@ -551,7 +717,7 @@ function renderNavRailButton(tab) {
 // The collapsed sidebar: an icon per tab for the sections that are open, one letter button per folded section (clicking it opens the section and widens
 // the sidebar again), and the same hairline dividers.
 function renderNavRail(nav) {
-  const sections = buildNavSections(TABS);
+  const sections = navBuildSections();
   const openOf = (section) => navSectionOpen({ stored: localStorage.getItem(navFoldKey(section.key)), defaultOpen: section.defaultOpen, containsActive: navSectionContains(section, activeTab) });
   for (const entry of navRailEntries(sections, openOf)) {
     if (entry.type === 'divider') {
@@ -612,6 +778,7 @@ function renderNav() {
     }
   }
   if (scrollLeft && isNarrowScreen()) nav.scrollLeft = scrollLeft;
+  if (typeof navDragInit === 'function' && sectioned && !rail) navDragInit(nav);
   if (typeof navNotchUpdate === 'function') navNotchUpdate(nav);
 }
 
@@ -768,4 +935,4 @@ function adhocStateLabel(state) {
 // (`module` is undefined there, so this is a no-op in production) -- the guard exists
 // solely so safeSourceNames is requireable from a Node test, the first test coverage
 // this file has ever had.
-if (typeof module !== 'undefined') module.exports = { formatPauseLength, memoryChipModel, navOrder, safeSourceNames, bumpRenderGeneration, renderStaleCheck, runRefreshGuarded, _resetRenderStateForTest };
+if (typeof module !== 'undefined') module.exports = { formatPauseLength, memoryChipModel, navOrder, safeSourceNames, bumpRenderGeneration, renderStaleCheck, runRefreshGuarded, _resetRenderStateForTest, withFirstFetchRetry };

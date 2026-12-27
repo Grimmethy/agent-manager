@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "100xbuilder helper",
+  "version": "0.1.0",
+  "permissions": ["tabs", "tabGroups", "scripting"],
+  "host_permissions": ["https://100xbuilder.io/*", "http://localhost/*", "http://127.0.0.1/*"]
+}

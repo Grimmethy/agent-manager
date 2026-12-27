@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for fact-check-gate-audit.js -- the "close the loop" sweep for
 // review-task.js's fact-check hard-block logging (2026-09-08, Second Brain [[dspy]]

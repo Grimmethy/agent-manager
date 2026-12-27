@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for migrate-history-status-note.js -- the one-off migration that rewrites
 // { status, at, note } history entries (context-trim-sweep.js / blocked-drain.js, before

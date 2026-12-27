@@ -78,6 +78,7 @@ function append(pipelineDir, event, { fs = realFs, now = () => new Date(), maxBy
       verdict: event.verdict || null,
       source: event.source || null,
       project,
+      ...(event.refused === true ? { refused: true, reason: typeof event.reason === 'string' ? event.reason.slice(0, 200) : null } : {}),
     };
   }
   const line = `${JSON.stringify(rec)}\n`;

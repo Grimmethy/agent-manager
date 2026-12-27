@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A pipeline whose task-domains.json lacks a task's domain (2026-10-26: questforge, sparforge, lead-call-desk, uxforge were provisioned with
 // only "default") used to fail every adhoc review with "Unknown task domain: adhoc (valid: default)". review-runner.sh counted that as a failed
@@ -43,12 +44,12 @@ function configBranch() {
 
 test('getDomainConfig returns a listed domain', () => {
   const p = tmpFile('task-domains.json', JSON.stringify({ adhoc: { workDirKind: 'repoRoot', successCheck: 'git-branch-diff' } }));
-  assert.deepEqual(getDomainConfig(p, 'adhoc'), { workDirKind: 'repoRoot', successCheck: 'git-branch-diff' });
+  assert.deepEqual(getDomainConfig(p, 'adhoc', { pipelineDir: require('path').dirname(p) }), { workDirKind: 'repoRoot', successCheck: 'git-branch-diff' });
 });
 
 test('an unlisted domain names the file and the fix, and keeps the prefix the runner matches on', () => {
   const p = tmpFile('task-domains.json', JSON.stringify({ default: { workDirKind: 'repoRoot', successCheck: 'git-branch-diff' } }));
-  assert.throws(() => getDomainConfig(p, 'xyzzy-nonexistent-domain'), (e) => {
+  assert.throws(() => getDomainConfig(p, 'xyzzy-nonexistent-domain', { pipelineDir: require('path').dirname(p) }), (e) => {
     assert.ok(e.message.startsWith('Unknown task domain: xyzzy-nonexistent-domain (valid: default)'), e.message);
     assert.ok(e.message.includes(p), 'the message should name the domains file it read');
     assert.ok(e.message.includes('ensure-task-domains.sh'), 'the message should name the fix');
@@ -58,7 +59,7 @@ test('an unlisted domain names the file and the fix, and keeps the prefix the ru
 
 test('adhoc is a standard domain and self-heals the file instead of throwing', () => {
   const p = tmpFile('task-domains.json', JSON.stringify({ default: { workDirKind: 'repoRoot', successCheck: 'git-branch-diff' } }));
-  const cfg = getDomainConfig(p, 'adhoc');
+  const cfg = getDomainConfig(p, 'adhoc', { pipelineDir: require('path').dirname(p) });
   assert.deepEqual(cfg, { workDirKind: 'repoRoot', successCheck: 'git-branch-diff' });
   const reloaded = JSON.parse(fs.readFileSync(p, 'utf8'));
   assert.ok(reloaded.adhoc, 'the self-heal should write adhoc back into the file');
@@ -72,7 +73,7 @@ test('review-runner.sh still parses', () => {
 
 test('the config-failure branch sits before the generic failure counter and never counts, requeues or blocks', () => {
   const { start, text } = configBranch();
-  const counter = runnerText.indexOf('o.reviewFailureCount = (o.reviewFailureCount || 0) + 1');
+  const counter = runnerText.indexOf('rec.reviewFailureCount = (rec.reviewFailureCount || 0) + 1');
   assert.ok(counter > start, 'the generic reviewFailureCount increment must come after the config branch');
   const code = text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');   // the comments explain the old behaviour and name these fields
   assert.ok(!code.includes('reviewFailureCount'), 'the config branch must not touch reviewFailureCount');
@@ -83,11 +84,16 @@ test('the config-failure branch sits before the generic failure counter and neve
 
 test('the history note in the config branch is written once, however many ticks repeat it', () => {
   const { text } = configBranch();
-  const m = text.match(/node -e '([\s\S]*?)' "\$file"/);
+  const m = text.match(/node -e '([\s\S]*?)' "\$\{PACKAGE_SRC_DIR\}\/queue-owner\.js"/);
   assert.ok(m, 'could not find the node snippet in the config branch');
-  const task = tmpFile('task.json', JSON.stringify({ id: 't', history: [{ stage: 'draft-attempt', at: 'x', detail: 'y' }] }));
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-pipeline-'));
+  fs.mkdirSync(path.join(pipelineDir, 'queue', 'review'), { recursive: true });
+  fs.mkdirSync(path.join(pipelineDir, 'instances'), { recursive: true });
+  const task = path.join(pipelineDir, 'queue', 'review', 't.json');
+  fs.writeFileSync(task, JSON.stringify({ id: 't', history: [{ stage: 'draft-attempt', at: 'x', detail: 'y' }] }));
+  const queueOwner = path.join(__dirname, 'queue-owner.js');
   for (let i = 0; i < 3; i++) {
-    const r = spawnSync('node', ['-e', m[1], task], { encoding: 'utf8' });
+    const r = spawnSync('node', ['-e', m[1], queueOwner, 't', pipelineDir], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
   }
   const after = JSON.parse(fs.readFileSync(task, 'utf8'));

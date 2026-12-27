@@ -27,6 +27,7 @@ const { readIfExists, quotedSymbolsFromSection, snippetFromSection } = require('
 const { findFuzzyMatch, windowAroundIndex } = require('./lib/fuzzy-matching.js');
 const { collectAnchorHits, windowFetchedFileContent, relocateStaleAnchor, snippetMissingFrom } = require('./lib/file-grounding.js');
 const { extractCandidateSignatures, liveSignatureCount, staleSignatureReason, archiveStaleCandidate, nextCandidateFulfillmentTask: rawNextCandidateFulfillmentTask, SIGNATURE_RE, MAX_ARCH_REVIEW_TASK_CHARS } = require('./lib/candidate-lifecycle.js');
+const { checkCitedPaths, extractFilesLine, formatFabricatedReason } = require('../candidate-path-grounding.js');
 
 const MAX_FETCHED_FILE_CHARS = 8000;
 
@@ -58,7 +59,6 @@ const MIN_ANCHOR_SYMBOL_CHARS = 4;
 // candidates write the same way: they quote the actual code symbol or snippet they're
 // pointing at ("the `catch (e)` block", "`taskIdExistsInQueue`"), not just a description
 // of it.
-const QUOTED_SYMBOL_RE = /`([^`]{3,80})`/g;
 
 // 2026-08-27 (Grimmethy: "we should be looking for code content instead of the line
 // itself"): a `Snippet:` field, when present, is a deterministic pass-through of the
@@ -91,7 +91,6 @@ const SNIPPET_FIELD_RE = /^Snippet:\s*\n```\n([\s\S]*?)\n```/m;
 // fail). Takes the FIRST number after "line"/"lines" -- a range's start is close enough
 // to center a window on, and matches this doc format's own convention of citing the
 // start of a block ("lines 1255-1270" for a try, "line 1271" for its catch).
-const LINE_CITATION_RE = /\blines?\s+(\d+)/i;
 
 // 2026-08-27 (Grimmethy, investigating a fresh round of blocked observability_fix/
 // arch_review tasks after the AC-3 grounding-staleness fix): a flat truncation from byte 0
@@ -246,18 +245,41 @@ function validateCitationBeforeFiling(ctx) {
   };
 }
 
+// Path-hallucination guard (2026-12-10, this task). A candidate whose `Files:` line names
+// paths that resolve NOWHERE in the repo is not a "needs-clarification" candidate -- it's a
+// fabrication that should be archived before any draft cycle burns. The existing
+// validateCitationBeforeFiling only checks the Snippet is still at a cited path; it does NOT
+// check the Files: line itself. This gate runs BEFORE the draft is created: if any path is
+// fabricated, the candidate is archived with a clear reason, and the next candidate in the doc
+// is tried instead. Never blocks a candidate that has at least one real file (a candidate
+// proposing a single new file is valid).
+function validatePathsBeforeFiling(ctx) {
+  const section = ctx && ctx.section;
+  const repoRoot = ctx.repoRoot ? path.resolve(ctx.repoRoot) : null;
+  if (!section || !repoRoot) return null;
+  const filesLine = extractFilesLine(section);
+  if (!filesLine) return null; // no Files: line -> nothing to validate
+  const { fabricated } = checkCitedPaths(filesLine, repoRoot);
+  if (!fabricated.length) return null; // all paths exist -> pass
+  // All paths are fabricated -> archive the candidate
+  return {
+    archiveReason: formatFabricatedReason(fabricated),
+  };
+}
+
 // Public wrapper: apply the pre-filing citation gate to every candidate the raw lifecycle
 // function would file, without changing the public name or signature (existing callers
 // still pass just candidatesPath/sourceName). Note: this wrapper's gate takes
 // precedence over any preFilingGate a caller passed in opts (same hook slot).
 function nextCandidateFulfillmentTask(candidatesPath, sourceName, opts = {}) {
-  return rawNextCandidateFulfillmentTask(candidatesPath, sourceName, { ...opts, preFilingGate: validateCitationBeforeFiling });
+  return rawNextCandidateFulfillmentTask(candidatesPath, sourceName, { ...opts, preFilingGate: validatePathsBeforeFiling });
 }
 
 module.exports = {
   ...candidateDocs,
   nextCandidateFulfillmentTask,
   validateCitationBeforeFiling,
+  validatePathsBeforeFiling,
   snippetMissingFrom,
   windowFetchedFileContent,
   // lower-level helpers, exported for the plugin's own grounding tests

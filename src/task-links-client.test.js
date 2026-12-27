@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for task-links-client.js -- Task Linking's real primitive (2026-09-08). Run
 // against a real throwaway sqlite db (task-links-db.js itself can't be require()'d, see

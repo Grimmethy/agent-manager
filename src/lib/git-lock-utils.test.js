@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Stale ref-lock detection: age AND no git process in the repo. Real files in a throwaway dir; /proc is faked with a directory so no real process is inspected.
 

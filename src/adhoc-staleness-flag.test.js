@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -26,10 +27,10 @@ test('invalid-premise -> retire / high', () => {
 });
 
 test('duplicate of an already-done task -> retire / high; of a live task -> medium', () => {
-  const done = classifyStaleTask({ task: { id: 't' }, reasons: ['duplicate-of'], evidence: [], duplicateOf: { id: 'other', state: 'merged', sim: 0.8 } });
+  const done = classifyStaleTask({ task: { id: 't', promptContext: { newFile: 'src/shared.js' } }, reasons: ['duplicate-of'], evidence: [], duplicateOf: { id: 'other', state: 'merged', sim: 0.8, record: { id: 'other', promptContext: { newFile: 'src/shared.js' } } } });
   assert.equal(done.confidence, 'high');
   assert.equal(done.confidenceSource, 'deterministic-rule');
-  const live = classifyStaleTask({ task: { id: 't' }, reasons: ['duplicate-of'], evidence: [], duplicateOf: { id: 'other', state: 'blocked', sim: 0.7 } });
+  const live = classifyStaleTask({ task: { id: 't', promptContext: { newFile: 'src/shared.js' } }, reasons: ['duplicate-of'], evidence: [], duplicateOf: { id: 'other', state: 'blocked', sim: 0.7, record: { id: 'other', promptContext: { newFile: 'src/shared.js' } } } });
   assert.equal(live.confidence, 'medium');
   assert.equal(live.confidenceSource, 'heuristic-default');
 });
@@ -82,8 +83,8 @@ const exhaustedTask = (id, extra = {}) => ({
 
 test('sweep stamps a high-confidence flag with no vote, and never moves the file', async () => {
   const dir = tmpPipeline();
-  writeTask(dir, 'needs-clarification', exhaustedTask('dup-a', { title: 'wire the plugin marketplace catalog panel' }));
-  writeTask(dir, 'done', { id: 'dup-b', title: 'wire the plugin marketplace catalog panel', status: 'merged', createdAt: new Date().toISOString() });
+  writeTask(dir, 'needs-clarification', exhaustedTask('dup-a', { title: 'wire the plugin marketplace catalog panel', promptContext: { newFile: 'src/marketplace-catalog.js' } }));
+  writeTask(dir, 'done', { id: 'dup-b', title: 'wire the plugin marketplace catalog panel', status: 'merged', createdAt: new Date().toISOString(), promptContext: { newFile: 'src/marketplace-catalog.js' } });
 
   const majorityVote = () => { throw new Error('vote should not be called for high confidence'); };
   const s = await sweep({ pipelineDir: dir, repoRoot: null, majorityVote, now: Date.now() });
@@ -294,8 +295,8 @@ test('suppressed sibling pair writes exactly one advisory history event per task
 test('protected: a duplicate of a done task from a different parent is still retire/high', async () => {
   const dir = tmpPipeline();
   const text = 'wire the plugin marketplace catalog panel with search filters and pagination';
-  writeTask(dir, 'needs-clarification', exhaustedTask('adhoc-xp-a', { title: text, promptContext: { rawText: text, decomposedFrom: 'HUB0100' } }));
-  writeTask(dir, 'done', { id: 'adhoc-xp-b', title: text, status: 'merged', createdAt: new Date().toISOString(), promptContext: { rawText: text, decomposedFrom: 'HUB0200' } });
+  writeTask(dir, 'needs-clarification', exhaustedTask('adhoc-xp-a', { title: text, promptContext: { rawText: text, decomposedFrom: 'HUB0100', newFile: 'src/plugin-catalog.js' } }));
+  writeTask(dir, 'done', { id: 'adhoc-xp-b', title: text, status: 'merged', createdAt: new Date().toISOString(), promptContext: { rawText: text, decomposedFrom: 'HUB0200', newFile: 'src/plugin-catalog.js' } });
   const s = await sweep({ pipelineDir: dir, repoRoot: null, majorityVote: noVote, now: Date.now() });
   const t = readTask(dir, 'needs-clarification', 'adhoc-xp-a');
   assert.equal(t.stalenessFlag.disposition, 'retire');
@@ -306,7 +307,7 @@ test('protected: a duplicate of a done task from a different parent is still ret
 test('protected: two tasks with both parent fields missing are not siblings and are still evaluated', async () => {
   const dir = tmpPipeline();
   const text = 'add the orchard harvest report page with weekly totals';
-  const mk = (id) => ({ id, source: 'manual', domain: 'adhoc', status: 'needs-clarification', title: text, createdAt: new Date().toISOString(), promptContext: { rawText: text } });
+  const mk = (id) => ({ id, source: 'manual', domain: 'adhoc', status: 'needs-clarification', title: text, createdAt: new Date().toISOString(), promptContext: { rawText: text, newFile: 'src/orchard-harvest.js' } });
   writeTask(dir, 'needs-clarification', mk('adhoc-np-a'));
   writeTask(dir, 'needs-clarification', mk('adhoc-np-b'));
   const s = await sweep({ pipelineDir: dir, repoRoot: null, majorityVote: noVote, now: Date.now() });
@@ -319,8 +320,8 @@ test('protected: two tasks with both parent fields missing are not siblings and 
 test('protected: unrelated tasks with no shared parent and the same overlap are still flagged', async () => {
   const dir = tmpPipeline();
   const text = 'add the vineyard irrigation schedule editor with per-block timers';
-  writeTask(dir, 'needs-clarification', { id: 'adhoc-ur-a', source: 'manual', domain: 'adhoc', status: 'needs-clarification', title: text, createdAt: new Date().toISOString(), promptContext: { rawText: text } });
-  writeTask(dir, 'needs-clarification', { id: 'adhoc-ur-b', source: 'manual', domain: 'adhoc', status: 'needs-clarification', title: text, createdAt: new Date().toISOString(), promptContext: { rawText: text } });
+  writeTask(dir, 'needs-clarification', { id: 'adhoc-ur-a', source: 'manual', domain: 'adhoc', status: 'needs-clarification', title: text, createdAt: new Date().toISOString(), promptContext: { rawText: text, newFile: 'src/vineyard-irrigation.js' } });
+  writeTask(dir, 'needs-clarification', { id: 'adhoc-ur-b', source: 'manual', domain: 'adhoc', status: 'needs-clarification', title: text, createdAt: new Date().toISOString(), promptContext: { rawText: text, newFile: 'src/vineyard-irrigation.js' } });
   const s = await sweep({ pipelineDir: dir, repoRoot: null, majorityVote: noVote, now: Date.now() });
   assert.equal(s.sameHubSuppressed, 0, 'unrelated tasks are never suppressed');
   for (const id of ['adhoc-ur-a', 'adhoc-ur-b']) {
@@ -328,4 +329,75 @@ test('protected: unrelated tasks with no shared parent and the same overlap are 
     assert.ok(f, `${id} still flagged`);
     assert.equal(f.reason, 'duplicate-of');
   }
+});
+
+// --- staleness sweep write-path fixes ---------------------------------------------------
+// These tests cover the three behaviors called out in HUB1107:
+//   1. A task moved/deleted between the sweep's read and its write is NOT recreated at
+//      the stale (captured) path.
+//   2. classifyStaleTask does NOT return invalid-premise when the task text signals it
+//      creates a new file (e.g. "create src/x.js (new)").
+//   3. A missing-file reference that is NOT marked as new still IS flagged invalid-premise.
+
+test('sweep skips write when task file is gone between capture and write (no ghost recreation)', async () => {
+  const dir = tmpPipeline();
+  const origExistsSync = fs.existsSync;
+  let callCount = 0;
+  fs.existsSync = (p) => {
+    // First call (verifySameQueueState pre-write) sees the file; subsequent calls
+    // (including the fs.openSync r+ probe inside writeFlag) see a missing file, simulating
+    // the file being deleted between capture and write.
+    callCount += 1;
+    if (callCount === 1) return origExistsSync.call(fs, p);
+    return false;
+  };
+  try {
+    writeTask(dir, 'blocked', exhaustedTask('move-1'));
+    const filePath = path.join(dir, 'queue', 'blocked', 'move-1.json');
+    assert.ok(fs.existsSync(filePath), 'file exists before sweep');
+    await sweep({ pipelineDir: dir, repoRoot: null, majorityVote: async () => ({}), now: Date.now() });
+    assert.ok(!fs.existsSync(filePath), 'file at captured path was NOT recreated (ghost prevented)');
+  } finally {
+    fs.existsSync = origExistsSync;
+  }
+});
+
+test('classifyStaleTask returns null for invalid-premise when task text says "create src/x.js (new)"', () => {
+  const result = classifyStaleTask(
+    { task: { id: 't' }, reasons: ['invalid-premise'], evidence: ['every file this task names is absent'] },
+    'create src/x.js (new)',
+  );
+  assert.equal(result, null, 'new-file intent suppresses invalid-premise');
+});
+
+test('classifyStaleTask still returns invalid-premise for missing-file reference not marked as new', () => {
+  const result = classifyStaleTask(
+    { task: { id: 't' }, reasons: ['invalid-premise'], evidence: ['every file this task names is absent'] },
+    'patch src/y.js to wire the exporter barrel',
+  );
+  assert.ok(result, 'result is non-null');
+  assert.equal(result.reason, 'invalid-premise');
+  assert.equal(result.confidence, 'high');
+});
+
+// HUB0959-04: sweep passes knownRepoRoots through, so files that live in a named registered repo are not flagged invalid-premise.
+test('HUB0959-04: sweep does not flag invalid-premise when the named files live in a registered repo the task names', async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'adhoc-stale-repo-'));
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'adhoc-stale-other-'));
+  fs.mkdirSync(path.join(other, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(other, 'docs', 'deploy-guide.md'), 'x');
+  const task = (id) => exhaustedTask(id, { promptContext: { rawText: 'In the questforge repo, update docs/deploy-guide.md for the changed port.' } });
+  const vote = async () => ({ verdict: 'yes' });
+
+  const flagged = tmpPipeline();
+  writeTask(flagged, 'blocked', task('qf-a'));
+  await sweep({ pipelineDir: flagged, repoRoot: repo, majorityVote: vote, now: Date.now(), knownRepoRoots: [] });
+  const a = readTask(flagged, 'blocked', 'qf-a');
+  assert.equal(a.stalenessFlag && a.stalenessFlag.reason, 'invalid-premise');
+
+  const clean = tmpPipeline();
+  writeTask(clean, 'blocked', task('qf-b'));
+  await sweep({ pipelineDir: clean, repoRoot: repo, majorityVote: vote, now: Date.now(), knownRepoRoots: [{ name: 'questforge', root: other }] });
+  const b = readTask(clean, 'blocked', 'qf-b');
+  assert.notEqual(b.stalenessFlag && b.stalenessFlag.reason, 'invalid-premise');
 });

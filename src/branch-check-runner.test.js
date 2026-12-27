@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for branch-check-runner.js. Every repository here is a real temporary git repository built in the test, so the worktree lifecycle, the diff
 // parsing and the static scans run against real git, and only the test harness (which would run a project's suite) is faked.

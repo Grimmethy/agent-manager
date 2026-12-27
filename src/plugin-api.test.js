@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tripwire for the out-of-tree plugin API surface (docs/PLUGIN_API.md). An
 // AGENT_MANAGER_REGISTER_PATH plugin (agent-manager-hygiene) reaches into agent-manager/src/*

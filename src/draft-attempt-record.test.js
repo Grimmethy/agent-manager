@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -426,4 +427,50 @@ test('a call with missing or non-text arguments still summarises without throwin
   assert.deepEqual(s.calls[0].argKeys, []);
   assert.deepEqual(s.calls[1].argKeys, ['path']);
   assert.equal(typeof s.calls[1].bytes, 'number');
+});
+
+// --- clarificationHistoryDetail (yield loop 2026-12-17: the model's question must outlive task.needsClarification) ---
+
+test('clarificationHistoryDetail: a question comes back as its text', () => {
+  const { clarificationHistoryDetail } = require('./draft-attempt-record.js');
+  assert.equal(clarificationHistoryDetail('Which library?'), 'Which library?');
+});
+
+test('clarificationHistoryDetail: empty, blank and non-string give no detail', () => {
+  const { clarificationHistoryDetail } = require('./draft-attempt-record.js');
+  assert.equal(clarificationHistoryDetail(''), undefined);
+  assert.equal(clarificationHistoryDetail('   \n '), undefined);
+  assert.equal(clarificationHistoryDetail(undefined), undefined);
+  assert.equal(clarificationHistoryDetail(['a']), undefined);
+});
+
+test('clarificationHistoryDetail: a long question is cut at the response cap and says how much was cut', () => {
+  const { clarificationHistoryDetail, RESPONSE_TEXT_CAP } = require('./draft-attempt-record.js');
+  const words = (n) => 'ab cd '.repeat(Math.ceil(n / 6)).slice(0, n);   // spaces keep the credential scrubber's long-run rule out of the way
+  const exact = words(RESPONSE_TEXT_CAP);
+  assert.equal(clarificationHistoryDetail(exact), exact);
+  const out = clarificationHistoryDetail(words(RESPONSE_TEXT_CAP + 50));
+  assert.ok(out.startsWith(exact));
+  assert.match(out, /\[truncated 50 more chars\]$/);
+});
+
+test('clarificationHistoryDetail: a credential in the question is redacted before it is stored', () => {
+  const { clarificationHistoryDetail } = require('./draft-attempt-record.js');
+  const out = clarificationHistoryDetail('Use Authorization: Bearer abcdef1234567890 or token=hunter2secret?');
+  assert.doesNotMatch(out, /abcdef1234567890/);
+  assert.doesNotMatch(out, /hunter2secret/);
+  assert.match(out, /redacted/i);
+});
+
+// 2026-12-24: a run_bash call saves the markers its FULL command prints as `prints`; no markers means no key.
+test('summariseToolCalls saves prints from the FULL run_bash command, past the 120-char preview cut', () => {
+  const command = 'printf "%s\\n" ' + 'a'.repeat(130) + ' ; echo GREP_EXIT=$?';
+  const s = summariseToolCalls([{ tool: 'run_bash', args: { command }, result: {} }]);
+  assert.ok(command.length > PREVIEW_CAP);
+  assert.deepEqual(s.calls[0].prints, ['GREP_EXIT']);
+});
+
+test('summariseToolCalls saves an empty prints list on a run_bash call that prints no markers', () => {
+  const s = summariseToolCalls([{ tool: 'run_bash', args: { command: 'python3 x.py && grep -n foo bar.js' }, result: {} }]);
+  assert.deepEqual(s.calls[0].prints, []);
 });

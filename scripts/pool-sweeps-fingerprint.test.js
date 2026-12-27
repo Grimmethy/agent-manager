@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // pool-sweeps.sh skips a project's whole pass when the queue stages housekeeping acts on did not change since its last pass, but still sweeps at least every
 // AGENT_MANAGER_POOL_SWEEP_MAX_IDLE_SECS (CPU analysis 2026-11-07: 39 of 42 pool projects counted as active, half unchanged for hours, each paying ~23 node starts per interval).

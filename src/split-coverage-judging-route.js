@@ -27,13 +27,39 @@
 // originalAskInjectionLines: lines 372-389's inline logic. isSplitProposal is passed in
 // (already resolved via hub-review-detection.js) rather than re-detected here, so this
 // module stays a pure "given the detection result, build the text" concern.
+const { coverageReportLines, decisionRecorded } = require('./split-covers.js');
+const DECISION_MARK = 'HUMAN DESIGN DECISION';
+const DECISION_KEEP_CHARS = 4000;
+
+// The original request, then (when the steps say which parent acceptance lines they cover) the lines against the steps that cover them.
 function originalAskInjectionLines(task, isSplitProposal) {
+  const ask = originalAskLines(task, isSplitProposal);
+  if (!isSplitProposal) return ask;
+  return [...ask, ...coverageReportLines(task, decisionRecorded(task))];
+}
+
+function originalAskLines(task, isSplitProposal) {
   const originalAsk = task.promptContext && (task.promptContext.rawText || task.promptContext.body);
   if (!(isSplitProposal && originalAsk)) return [];
+  const text = String(originalAsk);
+  // The answer route appends 'HUMAN DESIGN DECISION (...)' blocks to the END of the text (src/chat-task-requeue.js). A long request cut at 8000 characters would lose
+  // exactly the part that narrows the scope, so the request is cut and the decision blocks are kept whole (up to DECISION_KEEP_CHARS).
+  const at = text.indexOf(DECISION_MARK);
+  if (at < 0) {
+    return [
+      '',
+      '--- ORIGINAL REQUEST (full text -- the sub-tasks below must TOGETHER cover every concrete deliverable named here) ---',
+      text.length > 8000 ? `${text.slice(0, 8000)}\n...[truncated]` : text,
+    ];
+  }
+  const ask = text.slice(0, at);
+  const decisions = text.slice(at, at + DECISION_KEEP_CHARS);
+  const room = Math.max(2000, 8000 - decisions.length);
   return [
     '',
-    '--- ORIGINAL REQUEST (full text -- the sub-tasks below must TOGETHER cover every concrete deliverable named here) ---',
-    String(originalAsk).length > 8000 ? `${String(originalAsk).slice(0, 8000)}\n...[truncated]` : String(originalAsk),
+    '--- ORIGINAL REQUEST (full text -- the sub-tasks below must TOGETHER cover every concrete deliverable named here, as narrowed by the recorded decision at its end) ---',
+    `${ask.length > room ? `${ask.slice(0, room)}\n...[truncated]\n\n` : ask}${decisions}`,
+    'RECORDED DECISION RULE: a HUMAN DESIGN DECISION above that moves a deliverable out of this task (to another repository, task or later piece) REPLACES the original request for that deliverable. That deliverable is NOT required from any sub-task, and a sub-task that builds it is outside the scope of this task. Judge coverage against the original request as narrowed by the decision.',
   ];
 }
 

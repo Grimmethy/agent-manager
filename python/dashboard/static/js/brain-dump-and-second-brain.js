@@ -612,8 +612,52 @@ function buildBrowserHtml(data, selectedFile) {
 
 // "Set Active Project" action for a Second Brain entry: confirm, then stop the
 // current pipeline and start it against the entry's repo path (safe defaults).
+// In-page replacement for the native dialog (which freezes browser-driven sessions). Resolves { confirmed, applyApproved }; only the Switch button gives confirmed:true -- Cancel, backdrop click and Escape give false.
+function confirmProjectSwitch(repoPath) {
+  return new Promise((resolve) => {
+    const mk = (tag, props) => { const e = document.createElement(tag); Object.assign(e, props || {}); return e; };
+    const overlay = mk('div', { id: 'switch-confirm-overlay' });
+    overlay.setAttribute('role', 'dialog');
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:9999;';
+    const box = mk('div');
+    box.style.cssText = 'background:#fff;color:#111;padding:16px;border-radius:6px;max-width:520px;';
+    const pathP = mk('p', { textContent: 'Repo: ' });
+    pathP.appendChild(mk('code', { id: 'switch-confirm-path', textContent: String(repoPath || '') }));
+    const label = mk('label');
+    const cb = mk('input', { id: 'switch-apply-checkbox', type: 'checkbox', checked: true });
+    label.appendChild(cb);
+    label.appendChild(mk('span', { textContent: ' Apply approved tasks' }));
+    const cancel = mk('button', { id: 'switch-confirm-cancel', className: 'secondary', textContent: 'Cancel' });
+    const ok = mk('button', { id: 'switch-confirm-ok', className: 'action', textContent: 'Switch project' });
+    const row = mk('div');
+    row.style.cssText = 'margin-top:12px;display:flex;gap:8px;justify-content:flex-end;';
+    row.appendChild(cancel);
+    row.appendChild(ok);
+    box.appendChild(mk('p', { textContent: 'Switch active project?' }));
+    box.appendChild(pathP);
+    box.appendChild(mk('p', { textContent: 'The pipeline stops, then starts on this repo.' }));
+    box.appendChild(label);
+    box.appendChild(row);
+    overlay.appendChild(box);
+    const onKey = (e) => { if (e && e.key === 'Escape') finish(false); };
+    function finish(confirmed) {
+      const applyApproved = !!cb.checked;
+      document.removeEventListener('keydown', onKey);
+      overlay.remove();
+      resolve({ confirmed, applyApproved });
+    }
+    overlay.addEventListener('click', (e) => { if (e && e.target === overlay) finish(false); });
+    cancel.addEventListener('click', () => finish(false));
+    ok.addEventListener('click', () => finish(true));
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(overlay);
+    if (ok.focus) ok.focus();
+  });
+}
+
 async function handleSetActiveProject(btn, repoPath) {
-  if (!confirm(`Stop the current pipeline (if running) and start it against:\n${repoPath}\n\nStarts in the safe default (no apply/no push) -- switch that on later from the Project tab if you want it to write changes.`)) return;
+  const sw = await confirmProjectSwitch(repoPath);
+  if (!sw.confirmed) return;
   btn.disabled = true;
   btn.textContent = 'Switching...';
   try {
@@ -621,7 +665,7 @@ async function handleSetActiveProject(btn, repoPath) {
     const resp = await fetch('/api/pipeline/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: repoPath, includeApply: false, skipPush: true }),
+      body: JSON.stringify({ path: repoPath, includeApply: sw.applyApproved, skipPush: sw.applyApproved ? false : true }),
     });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
@@ -634,6 +678,7 @@ async function handleSetActiveProject(btn, repoPath) {
     btn.textContent = 'Set Active';
   }
 }
+/* SWITCH-CONFIRM-END */
 
 // "Create GitHub Project" action for a Second Brain note: confirm, then create a
 // new git repo seeded from the note and refresh to show the newly linked project.

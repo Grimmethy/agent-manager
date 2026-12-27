@@ -48,7 +48,7 @@ _Avoid_: worker type, tier (the old reasoning/worker split is gone)
 The wok-side row (`leases.json`) tracking which task is lent to which node and until when; states: `lent`, `returned`, `expired`, `merged`. One row per claimed task, fed by node events (`POST /event`); the heartbeat is presence only. Settled at expiry by asking the node whether the task is merged, still in progress or unknown. See `docs/agents/leases.md`.
 
 **Cloud lane**:
-A lane whose endpoint is the cloud-providers gateway (an Ollama-compatible service on `127.0.0.1:7450` that forwards to Claude Haiku) instead of a GPU: a `lanes.json` entry with `"provider": "cloud"` and a mandatory `taskClasses` allowlist, conventionally `["adhoc"]`. It exists only for extra throughput on adhoc tasks. It is explicit and bounded: it is never an overflow path for tasks that fail locally, hygiene scan sources stay off it, it never changes claim order or throttles local lanes, and the GPU-only logic (Forge lease yield, host VRAM headroom, lane-health probes, chat cards) skips it. Billing is the API key by default; the subscription adapter is owner-confirmed. See `docs/agents/cloud-lane.md`.
+A lane whose endpoint is the cloud-providers gateway (an Ollama-compatible service on `127.0.0.1:7450` that forwards to Claude Haiku) instead of a GPU: a `lanes.json` entry with `"provider": "cloud"` and an optional `taskClasses` allowlist (absent or `null` = any task source). It exists only for extra throughput on adhoc tasks and takes reviews before drafts; work that needs a local resource stays on script/GPU lanes. Cloud lanes ignore the Forge GPU lease. Billing is the subscription adapter only (`claude-subscription` provider, no API key); the dial (`src/cloud-dial.js`) controls how many cloud lanes run. The setup is the owner's personal work only, not client work. See `docs/agents/cloud-lane.md`.
 _Avoid_: overflow lane, fallback lane, the old `AGENT_MANAGER_CLAUDE_SOURCES` per-source provider switch
 
 **Heartbeat**:
@@ -98,3 +98,6 @@ A service used across multiple plugins/repos (e.g., gpu-broker, cloud-providers,
 
 **Merge gate / READY record**:
 Evidence for the exact head SHA on main: branch equals reviewed diff, merges cleanly, tests pass on the trial merge, mutants rejected, diff does only what the task asked. Gated main, RESTATED: main changes only through ONE path, the merge gate, and only with a recorded READY evidence record for that exact head SHA. Nothing else may push to main: no worker, no plugin, no hand git push. The Kernel enforces the single-path rule; the merge plugin supplies the gate. A human merge is just another caller of the same path. See `docs/design-notes/2026-09-19-gated-main-incident.md` for the incident that prompted this clarification.
+
+**Critical state**:
+The critical state is one slot holding one task or one feature, offered first by every lane, before premium and before feature rank. It is only a claim-order rule: it does not switch a lane on, change a model, or bypass a lane's allowlist, the cloud pass cap, review, apply, or the merge checks. A second claim while the slot is taken is refused. See `docs/design-notes/critical-state.md`.

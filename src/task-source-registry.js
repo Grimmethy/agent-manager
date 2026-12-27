@@ -1,41 +1,74 @@
 const { ownerAllows } = require('./source-owner-guard.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
+const { ConfigReadError, readRepoRoot } = require('./lib/read-config.js');
 
 /** Per-source count of owner-mismatch suppressions, keyed by source name. */
 const ownerMismatchCounts = {};
 
-/** The running repo root for the owner guard, or null if it cannot be read (fails closed). */
+/**
+ * Returns the running repo root needed by the owner guard.
+ * @returns {string} The configured `repoRoot`.
+ * @throws {ConfigReadError} if `config.js` cannot be read or `repoRoot` is missing.
+ */
 function runningRootForOwnerGuard() {
-  try {
-    return require('./config.js').getConfig().repoRoot || null;
-  } catch {
-    return null;
-  }
+  return readRepoRoot('runningRootForOwnerGuard');
 }
 
-/** Where the owner-mismatch history event is written (same directory the pipeline already logs to). */
+/**
+ * Returns the pipeline directory for owner-mismatch history events.
+ * @returns {string} The resolved pipeline directory.
+ * @throws {ConfigReadError} if `config.js` cannot be read and no fallback (env var or repoRoot) is available.
+ */
 function pipelineDirForHistory() {
+  let config;
+  let readError = null;
   try {
-    const c = require('./config.js').getConfig();
-    return c.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR || c.repoRoot || null;
-  } catch {
-    return process.env.AGENT_MANAGER_PIPELINE_DIR || null;
+    config = require('./config.js').getConfig();
+  } catch (err) {
+    readError = err;
   }
+  if (config && config.pipelineDir) return config.pipelineDir;
+  if (process.env.AGENT_MANAGER_PIPELINE_DIR) return process.env.AGENT_MANAGER_PIPELINE_DIR;
+  if (config && config.repoRoot) return config.repoRoot;
+  if (readError) {
+    throw new ConfigReadError('pipelineDirForHistory', 'config.js', readError && readError.message);
+  }
+  throw new ConfigReadError('pipelineDirForHistory', 'pipelineDir', 'no pipelineDir, AGENT_MANAGER_PIPELINE_DIR, or repoRoot configured');
 }
 
 /**
  * Record one owner-mismatch suppression for a single source: a history event and a per-source counter.
  * taskId is not known at the gate (the source has not produced a task yet), so it is logged as null.
+ *
+ * Two outcomes:
+ * - recorded: the history event is written to the pipeline directory.
+ * - not recorded: either `pipelineDirForHistory()` could not resolve a directory (ConfigReadError) or the
+ *   write failed (logPipelineEvent returned false or threw); a warning is written to stderr.
+ * In both cases the per-source counter still increments, and the error is never rethrown, so the gate
+ * still returns null for the caller.
  */
 function recordOwnerMismatch(sourceName, runningRoot, owners) {
-  ownerMismatchCounts[sourceName] = (ownerMismatchCounts[sourceName] || 0) + 1;
-  logPipelineEvent(pipelineDirForHistory(), 'owner-mismatch', {
+  const entry = {
     source: sourceName,
     taskId: null,
     runningRoot,
     owners,
     reason: 'owner-mismatch',
-  });
+  };
+  try {
+    const dir = pipelineDirForHistory();
+    if (logPipelineEvent(dir, 'owner-mismatch', entry)) {
+      ownerMismatchCounts[sourceName] = (ownerMismatchCounts[sourceName] || 0) + 1;
+    } else {
+      process.stderr.write(`[owner-mismatch] source "${sourceName}": failed to write owner-mismatch event to "${dir}"; event NOT recorded\n`);
+    }
+  } catch (err) {
+    if (err instanceof ConfigReadError) {
+      process.stderr.write(`[owner-mismatch] source "${sourceName}": pipeline directory not configured (${err.message}); owner-mismatch event NOT recorded\n`);
+    } else {
+      process.stderr.write(`[owner-mismatch] source "${sourceName}": error recording owner-mismatch event (${err && err.message}); event NOT recorded\n`);
+    }
+  }
 }
 
 /**
@@ -47,29 +80,53 @@ const registry = {};
  * task.source string -> registry name, for sources whose generated tasks carry a `source`
  * field that differs from the name they registered under (e.g. unused_export stamps
  * source: 'deadcode_triage'). A plugin declares its own quirk via registerSourceAlias()
- * instead of this file needing to know every consumer's naming; resolveSourceName() below
- * still has hardcoded fallbacks for this package's own built-in quirks + a legacy one.
+ * instead of this file needing to know every consumer's naming. This package's own built-ins
+ * ('manual' -> adhoc) are seeded through the same call by seedBuiltinAliases() at module load.
  */
 const sourceAliases = {};
+
+/** task.domain string -> registry name (e.g. 'adhoc' -> 'adhoc'). Filled via registerDomainAlias(). */
+const domainAliases = Object.create(null);
+
+/** Unresolved-task drops, keyed by task id + raw source + raw domain. */
+const unresolvedDrops = new Map();
+
+/** Cap on recorded updateTaskSource collisions; the oldest entries are dropped past this. */
+const UPDATE_COLLISION_CAP = 500;
+
+/** Overwrites of an already-set field by updateTaskSource: [{ name, field, previous, next, at }]. */
+const updateCollisions = [];
 
 /** Markers for gated next() wrappers, so a function is never double-wrapped. */
 const gatedNextFns = new WeakSet();
 
 /**
- * The single scope:'core' eligibility gate. Wraps a source's next() so EVERY caller -- retrieval
- * (getRegisteredSource / getRegisteredSources) or direct invocation -- gets null on any other
- * project. The predicate is read on each call, never cached at registration time.
+ * Generic eligibility gate. Wraps a source's next() so EVERY caller -- retrieval
+ * (getRegisteredSource / getRegisteredSources) or direct invocation -- gets null whenever the
+ * source's `gate` returns falsy. The gate is evaluated on each call, never cached at registration time.
+ * @param {Function} gate - predicate; falsy means next() returns null without calling the source
  * @param {Function} next - the source's next() implementation
  * @returns {Function} the gated next()
  */
-function gateCoreNext(next) {
+// The one source a node still generates from (its pulled tasks are adhoc records promoted by nextAdhocTask).
+const NODE_GENERATING_SOURCES = new Set(['adhoc']);
+
+function nodeOnlyWhenLedgerOwner(next) {
+  return (...args) => (require('./node-generated-lease.js').nodeMayGenerateFulfillment() ? next(...args) : null);
+}
+
+function gateNext(gate, next) {
   if (gatedNextFns.has(next)) return next;
-  const gated = (...args) => {
-    const { sourceEligibleHere } = require('./lib/source-scope.js');
-    return sourceEligibleHere({ scope: 'core' }) ? next(...args) : null;
-  };
+  const gated = (...args) => (gate() ? next(...args) : null);
   gatedNextFns.add(gated);
   return gated;
+}
+
+/** Throws unless `config.gate` is absent or a function. */
+function validateGate(name, config) {
+  if (config && config.gate !== undefined && config.gate !== null && typeof config.gate !== 'function') {
+    throw new Error(`Task source "${name}": gate must be a function`);
+  }
 }
 
 /**
@@ -82,11 +139,17 @@ function registerTaskSource(name, config) {
   if (registry[name] !== undefined) {
     throw new Error(`Task source "${name}" is already registered`);
   }
-  // scope:'core' sources audit agent-manager ITSELF (src/lib/source-scope.js). Wrap next() so that EVERY
-  // caller -- getNextTask, the always-run watchdog sweeps that call a source directly -- gets null on any
-  // other project, not just the priority ladder.
-  if (config && config.scope === 'core' && typeof config.next === 'function') {
-    config = { ...config, next: gateCoreNext(config.next) };
+  // `gate` (optional function): evaluated on every next() call; a falsy result makes next() return null without
+  // calling the source. Wrapped here so EVERY caller -- getNextTask, the always-run watchdog sweeps that call a
+  // source directly -- sees the gate, not just the priority ladder.
+  validateGate(name, config);
+  // On a node (AGENT_MANAGER_NODE_ID set and not wok) only the 'adhoc' source generates: the tasks a node works come from wok through the pull and arrive as adhoc records. Every other source,
+  // core or plugin, generates on the ledger owner only (src/node-generated-lease.js nodeMayGenerateFulfillment); on a node its tasks cannot be delivered to wok and pile up in pending.
+  if (config && !NODE_GENERATING_SOURCES.has(name) && typeof config.next === 'function') {
+    config = { ...config, next: nodeOnlyWhenLedgerOwner(config.next) };
+  }
+  if (config && typeof config.gate === 'function' && typeof config.next === 'function') {
+    config = { ...config, next: gateNext(config.gate, config.next) };
   }
   // Owner guard (per source, no shared state): when this source declares owners, each generation call checks whether the
   // running root is one of them via ownerAllows() from source-owner-guard.js. A mismatch returns null for this source only,
@@ -97,7 +160,16 @@ function registerTaskSource(name, config) {
     config = {
       ...config,
       next: (...args) => {
-        const runningRoot = runningRootForOwnerGuard();
+        let runningRoot;
+        try {
+          runningRoot = runningRootForOwnerGuard();
+        } catch (err) {
+          if (err instanceof ConfigReadError) {
+            process.stderr.write(`[owner-guard] ${err.message}; owner-gated source "${name}" disabled\n`);
+            return null;
+          }
+          throw err;
+        }
         if (ownerAllows(runningRoot, owners)) return ownedNext(...args);
         recordOwnerMismatch(name, runningRoot, owners);
         return null;
@@ -120,7 +192,8 @@ function registerTaskSource(name, config) {
  * @returns {object[]} Array of stored entries.
  */
 function getRegisteredSources() {
-  return Object.values(registry).sort((a, b) => {
+  // applyOnly entries (src/lib/apply-core.js writeArtifact dispatch targets, AC-212) are not real task sources: never enumerate them.
+  return Object.values(registry).filter((s) => !s.applyOnly).sort((a, b) => {
     const pa = a.priority ?? Infinity;
     const pb = b.priority ?? Infinity;
     return pa - pb;
@@ -149,11 +222,46 @@ function registerSourceAlias(fromField, toName) {
 }
 
 /**
- * Clear all registered sources (and source aliases). Useful for testing.
+ * Declare that tasks carrying `task.domain === domain` belong to the registry entry `toName`.
+ * Looked up at call time (never cached), so registration order between plugins does not matter.
+ * @param {string} domain - the value a task stamps on its `domain` field
+ * @param {string} toName - the registry key that source registered under
+ */
+function registerDomainAlias(domain, toName) {
+  domainAliases[domain] = toName;
+}
+
+/** Register this package's own built-in domain/source quirks through the public alias calls. */
+function seedBuiltinAliases() {
+  registerDomainAlias('adhoc', 'adhoc');
+  registerDomainAlias('secondbrain', 'secondbrain');
+  // See resolveSourceName(): source:'manual' is adhoc-shaped whatever domain landed on the task.
+  registerSourceAlias('manual', 'adhoc');
+}
+
+/**
+ * Clear all registered sources, source aliases, domain aliases and unresolved-drop records, then
+ * re-seed this package's own built-in aliases (they are not plugin-owned). Useful for testing.
  */
 function clearRegistry() {
   Object.keys(registry).forEach(key => delete registry[key]);
   Object.keys(sourceAliases).forEach(key => delete sourceAliases[key]);
+  Object.keys(domainAliases).forEach(key => delete domainAliases[key]);
+  unresolvedDrops.clear();
+  updateCollisions.length = 0;
+  seedBuiltinAliases();
+}
+
+/** Total number of recorded unresolved-task drops (sum over all id/source/domain keys). */
+function getUnresolvedSourceCount() {
+  let n = 0;
+  for (const d of unresolvedDrops.values()) n += d.count;
+  return n;
+}
+
+/** Recorded unresolved drops: [{ taskId, source, domain, count }]. */
+function getUnresolvedSources() {
+  return [...unresolvedDrops.values()].map(d => ({ ...d }));
 }
 
 /**
@@ -173,14 +281,28 @@ function clearRegistry() {
  * source:'manual' is otherwise only ever set by queue-adhoc-task.js's CLI and
  * api_brain_dump_prioritize -- both adhoc-shaped regardless of which domain string
  * landed on the task -- so this is a safe, unambiguous second identifier, not a guess.
+ *
+ * Precedence: domain alias (registerDomainAlias), then source alias (registerSourceAlias),
+ * then task.source unchanged.
+ *
+ * REQUIRES AN INITIALIZED REGISTRY: it only resolves against what has been registered so far.
+ * Built-in aliases are seeded at module load; sources and plugin aliases register in their own
+ * registration files. Called earlier, it returns the unresolved result (task.source unchanged) --
+ * not an error, and the miss is never cached. When the registry has entries but the result is
+ * not one of them, one drop is recorded (see getUnresolvedSources()), keyed by task id, raw
+ * source and raw domain. With an empty registry nothing is recorded.
  * @param {object} task - The task record.
  * @returns {string} The registry name to look up.
  */
 function resolveSourceName(task) {
-  if (task.domain === 'adhoc' || task.source === 'manual') return 'adhoc';
-  if (task.domain === 'secondbrain') return 'secondbrain';
-  if (sourceAliases[task.source]) return sourceAliases[task.source];
-  return task.source;
+  const resolved = (task.domain !== undefined && domainAliases[task.domain]) || sourceAliases[task.source] || task.source;
+  if (registry[resolved] === undefined && Object.keys(registry).length > 0) {
+    const key = JSON.stringify([task.id ?? null, task.source ?? null, task.domain ?? null]);
+    const rec = unresolvedDrops.get(key);
+    if (rec) rec.count += 1;
+    else unresolvedDrops.set(key, { taskId: task.id ?? null, source: task.source ?? null, domain: task.domain ?? null, count: 1 });
+  }
+  return resolved;
 }
 
 /**
@@ -195,13 +317,28 @@ function updateTaskSource(name, partialConfig) {
   if (registry[name] === undefined) {
     throw new Error(`Cannot update unregistered task source: "${name}"`);
   }
-  // Same gate as registration: a core source's next() must stay gated even when it is attached
-  // or replaced after registration, or when the entry is switched to scope:'core' later.
+  // Same gate as registration: a gated source's next() must stay gated even when it is attached
+  // or replaced after registration, or when a gate is attached later.
+  validateGate(name, partialConfig);
+  // Record every overwrite of an already-set field (before the gate reassignment below, so the
+  // caller's own values are compared). The merge result itself is unchanged.
+  for (const key of Object.keys(partialConfig)) {
+    const previous = registry[name][key];
+    if (previous !== undefined && previous !== partialConfig[key]) {
+      updateCollisions.push({ name, field: key, previous, next: partialConfig[key], at: Date.now() });
+      if (updateCollisions.length > UPDATE_COLLISION_CAP) updateCollisions.shift();
+    }
+  }
   const merged = { ...registry[name], ...partialConfig };
-  if (merged.scope === 'core' && typeof merged.next === 'function' && !gatedNextFns.has(merged.next)) {
-    partialConfig = { ...partialConfig, next: gateCoreNext(merged.next) };
+  if (typeof merged.gate === 'function' && typeof merged.next === 'function' && !gatedNextFns.has(merged.next)) {
+    partialConfig = { ...partialConfig, next: gateNext(merged.gate, merged.next) };
   }
   Object.assign(registry[name], partialConfig);
+}
+
+/** Recorded updateTaskSource overwrites of already-set fields: [{ name, field, previous, next, at }]. Returns a copy. */
+function getUpdateCollisions() {
+  return updateCollisions.map(r => ({ ...r }));
 }
 
 /** The parent source `name` is a variant of, or null. Follows chains (a variant of a variant) to the root; cycle-safe. */
@@ -220,4 +357,6 @@ function getVariantsOf(parent) {
   return Object.keys(registry).filter((n) => variantParentOf(n) === parent);
 }
 
-module.exports = { variantParentOf, getVariantsOf, registerTaskSource, getRegisteredSources, getRegisteredSource, clearRegistry, updateTaskSource, resolveSourceName, registerSourceAlias };
+seedBuiltinAliases();
+
+module.exports = { variantParentOf, getVariantsOf, registerTaskSource, getRegisteredSources, getRegisteredSource, clearRegistry, updateTaskSource, resolveSourceName, registerSourceAlias, registerDomainAlias, getUnresolvedSourceCount, getUnresolvedSources, getUpdateCollisions, ownerMismatchCounts };

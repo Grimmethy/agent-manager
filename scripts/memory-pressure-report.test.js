@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // scripts/memory-pressure-report.js over canned /proc text, and the pin that it only reads. Run: node --test scripts/memory-pressure-report.test.js
 

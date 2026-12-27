@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // src/forge-mode.js (Forge mode). Unit tests inject every side effect; the CLI test runs the real script against a temp HOME, a fake PromptForge over HTTP, a fake virsh on PATH and fake /proc files.
 // Nothing here touches the real machine.
@@ -193,6 +194,47 @@ test('status: what is paused, who holds the GPU, memory, I/O and the age', async
 });
 
 // ---- the real script ----
+test('on counts the resident Ollama model memory as freed: 7853 MB avail + one 3.7 GB model -> accepted', async () => {
+  const w = world({ availMB: 7853 });
+  w.io.modelsMB = async () => 3789;
+  assert.equal(await fm.on({ vm: 'keep' }, w.io), 0);
+  assert.deepEqual(w.steps(), ['acquire:forge-mode:marker=true']);
+});
+
+test('on with no resident model and 7853 MB avail is refused with the numbers and what was counted', async () => {
+  const w = world({ availMB: 7853 });
+  w.io.modelsMB = async () => 0;
+  assert.equal(await fm.on({ vm: 'keep' }, w.io), 1);
+  assert.match(w.logs(), /refused: MemAvailable 7853 MB \+ 0 MB freed by the plan = 7853 MB, under the 10240 MB needed \(VM 0 MB \+ resident models 0 MB\)/);
+  assert.deepEqual(w.steps(), []);
+});
+
+test('a failing models reading is reported in the refusal, never silently counted as 0', async () => {
+  const w = world({ availMB: 7853 });
+  w.io.modelsMB = async () => { throw new Error('Ollama /api/ps unreachable (ECONNREFUSED)'); };
+  assert.equal(await fm.on({ vm: 'keep' }, w.io), 1);
+  assert.match(w.logs(), /models not counted, Ollama \/api\/ps unreachable \(ECONNREFUSED\)/);
+});
+
+test('VM off + keep: VM memory is still counted only with --vm off and a running VM, next to the models', async () => {
+  const keep = world({ availMB: 6500, vm: 'running' });
+  assert.equal(await fm.on({ vm: 'keep' }, keep.io), 1);
+  const off = world({ availMB: 6500, vm: 'running' });
+  assert.equal(await fm.on({ vm: 'off' }, off.io), 0);
+  const both = world({ availMB: 3000, vm: 'running' });
+  both.io.modelsMB = async () => 3789;
+  assert.equal(await fm.on({ vm: 'off' }, both.io), 0);
+});
+
+test('status --json carries modelsMB and modelsError', async () => {
+  const w = world();
+  w.io.modelsMB = async () => 3789;
+  assert.equal((await fm.status(w.io)).modelsMB, 3789);
+  w.io.modelsMB = async () => { throw new Error('nope'); };
+  const s = await fm.status(w.io);
+  assert.deepEqual([s.modelsMB, s.modelsError], [0, 'nope']);
+});
+
 test('scripts/forge-mode.sh is a thin wrapper over src/forge-mode.js', () => {
   const sh = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'forge-mode.sh'), 'utf8');
   assert.match(sh, /exec node ".*\/\.\.\/src\/forge-mode\.js" "\$@"/);
@@ -232,4 +274,45 @@ test('CLI end to end: on --vm off, status --json, off, against a fake PromptForg
     assert.deepEqual(fs.readFileSync(path.join(bin, 'log'), 'utf8').trim().split('\n'), ['shutdown', 'start']);
     assert.equal((await run('bogus')).code, 2);
   } finally { srv.close(); }
+});
+
+// 2026-12-15: a refusal for I/O pressure names what is producing it (and marks the pipeline's own processes) instead of only the number.
+function addProc(procRoot, pid, comm, cmdline, bytes) {
+  const d = path.join(procRoot, String(pid));
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'comm'), `${comm}\n`);
+  fs.writeFileSync(path.join(d, 'cmdline'), cmdline.split(' ').join('\0'));
+  fs.writeFileSync(path.join(d, 'io'), `rchar: 1\nwchar: 1\nread_bytes: ${bytes}\nwrite_bytes: 0\n`);
+}
+
+test('on refuses for I/O pressure and names the processes producing it, marking the pipeline ones', async () => {
+  const w = world({ availMB: 20000, io: 68.81 });
+  const proc = w.io.env.FORGE_MODE_PROC;
+  addProc(proc, 111, 'git', 'git gc --prune=now /media/model-cache/github/agent-manager', 0);
+  addProc(proc, 222, 'rsync', 'rsync -a /home/a /media/b', 0);
+  addProc(proc, 333, 'idle', 'idle', 0);
+  w.io.sleep = async () => { addProc(proc, 111, 'git', 'git gc --prune=now /media/model-cache/github/agent-manager', 90 * 1048576); addProc(proc, 222, 'rsync', 'rsync -a /home/a /media/b', 10 * 1048576); };
+  assert.equal(await fm.on({ vm: 'keep' }, w.io), 1);
+  assert.match(w.logs(), /refused: I\/O pressure \(some, 10 s\) is 68\.81%, the limit is under 50%; producing it now: git \(pid 111\) 90\.0 MB\/s \[pipeline\], rsync \(pid 222\) 10\.0 MB\/s/);
+  assert.doesNotMatch(w.logs(), /idle/);
+  assert.doesNotMatch(w.logs(), /rsync \(pid 222\) 10\.0 MB\/s \[pipeline\]/);
+  assert.deepEqual(w.steps(), []);
+  assert.equal(fs.existsSync(marker(w.home)), false, 'the pipeline was not paused');
+});
+
+test('status lists the I/O holders only while the pressure is over the limit', async () => {
+  const hot = world({ io: 70 });
+  addProc(hot.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 0);
+  hot.io.sleep = async () => addProc(hot.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 5 * 1048576);
+  assert.deepEqual((await fm.status(hot.io)).ioTop, ['node (pid 5) 5.0 MB/s [pipeline]']);
+  const cold = world({ io: 10 });
+  addProc(cold.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 0);
+  let slept = 0;
+  cold.io.sleep = async () => { slept += 1; addProc(cold.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 5 * 1048576); };
+  assert.deepEqual((await fm.status(cold.io)).ioTop, []);
+  assert.equal(slept, 0, 'no sampling while the pressure is under the limit');
+});
+
+test('preflight with no readable holders keeps the old message', () => {
+  assert.equal(fm.preflight({ availMB: 20000, io: 50 }).reasons[0], 'I/O pressure (some, 10 s) is 50%, the limit is under 50%');
 });

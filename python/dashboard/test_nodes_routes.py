@@ -89,6 +89,17 @@ class NodesRoutesTest(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["timeout"], nodes_routes.TIMEOUT_S)
         self.assertEqual(run.call_args.kwargs["env"]["AGENT_MANAGER_NODES_DIR"], str(self.dir))
 
+    def test_undeliverable_card_shows_count_task_reason_and_since(self):
+        d = Path(self._tmp.name) / "undeliverable"
+        d.mkdir()
+        rec = {"task": "adhoc-ff-1-1a-scaffold-1796556328078", "reason": "no original record for this task", "at": "2026-12-19T11:48:00Z", "draftSha": "a", "noticeSent": False}
+        (d / "history.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_MANAGER_NODE_UNDELIVERABLE_DIR": str(d), "AGENT_MANAGER_NODE_ID": "grimm"}):
+            got = self.client.get("/api/nodes/undeliverable").get_json()
+        self.assertEqual(got["count"], 1)
+        for text in ("grimm: 1 undeliverable", rec["task"], rec["reason"], "since 2026-12-19T11:48:00Z"):
+            self.assertIn(text, got["html"])
+
     def test_the_route_is_read_only(self):
         self.assertEqual(self.client.post("/api/nodes", json={}).status_code, 405)
 

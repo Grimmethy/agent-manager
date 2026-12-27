@@ -120,6 +120,8 @@ function removedDeclarations(text) {
   while ((m = objRe.exec(t))) add(listNames(m[1]));
   const arrRe = /\b(?:const|let|var)\s*\[([^\]]*)\]\s*=/g;
   while ((m = arrRe.exec(t))) add(listNames(m[1]));
+  const destructHeadRe = /\b(?:const|let|var)\s*([\[{])([^\]}]*)[\]}]\s*(?=[=;)]|\bof\b|\bin\b)/g;
+  while ((m = destructHeadRe.exec(t))) add(listNames(m[2]));
   const plainRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
   while ((m = plainRe.exec(t))) add([m[1]]);
   const fnRe = /\b(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/g;
@@ -135,23 +137,78 @@ function removedDeclarations(text) {
   return names;
 }
 
+// Parameter list between the brackets at `open` (the text inside the matching `)`), or null when the brackets do not balance.
+function paramList(t, open) {
+  let depth = 0;
+  for (let j = open; j < t.length; j += 1) {
+    const ch = t[j];
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      depth -= 1;
+      if (depth === 0) return t.slice(open + 1, j);
+    }
+  }
+  return null;
+}
+
+// Identifiers a parameter list binds: split on top-level commas, drop each default value (from a top-level `=`), keep the identifiers of the rest (destructuring included).
+function bindingTokens(list) {
+  const parts = [];
+  let depth = 0;
+  let cur = '';
+  for (const ch of list) {
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; } else cur += ch;
+  }
+  parts.push(cur);
+  const out = [];
+  for (const part of parts) {
+    let d = 0;
+    let pattern = '';
+    for (const ch of part) {
+      if (ch === '(' || ch === '[' || ch === '{') d += 1;
+      else if (ch === ')' || ch === ']' || ch === '}') d -= 1;
+      if (ch === '=' && d === 0) break;
+      pattern += ch;
+    }
+    out.push(...(pattern.match(/[A-Za-z_$][\w$]*/g) || []));
+  }
+  return out;
+}
+
 // Every name the text could bind: declarations plus parameters (over-inclusive on purpose -- this is only used to SKIP a name).
 function boundNames(text) {
   const t = stripNonCode(text);
   const names = removedDeclarations(text);
   const tokens = (s) => { for (const x of String(s || '').match(/[A-Za-z_$][\w$]*/g) || []) names.add(x); };
   let m;
-  const arrowParens = /\(([^()]*)\)\s*=>/g;
-  while ((m = arrowParens.exec(t))) tokens(m[1]);
+  // Parameter lists are read by matching brackets, not by a regex: a default such as `now = Date.now()` must not hide a parameter name.
+  for (let o = t.indexOf('('); o >= 0; o = t.indexOf('(', o + 1)) {
+    const list = paramList(t, o);
+    if (list === null) continue;
+    const after = t.slice(o + list.length + 2, o + list.length + 202);
+    const head = t.slice(Math.max(0, o - 200), o);
+    const isArrow = /^\s*=>/.test(after);
+    const isFn = /\bfunction\s*\*?\s*[A-Za-z_$]*\s*$/.test(head);
+    const meth = head.match(/(?:^|[\s,{;}])(?:(?:async|static|get|set)\s+)*([A-Za-z_$][\w$]*)\s*$/);
+    const isMethod = !!meth && !CONTROL.has(meth[1]) && /^\s*\{/.test(after);
+    if (isArrow || isFn || isMethod) for (const x of bindingTokens(list)) names.add(x);
+  }
   const arrowOne = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>/g;
   while ((m = arrowOne.exec(t))) tokens(m[1]);
-  const fnParams = /\bfunction\s*\*?\s*[A-Za-z_$]*\s*\(([^()]*)\)/g;
-  while ((m = fnParams.exec(t))) tokens(m[1]);
-  const methodDef = /(?:^|[\s,{;}])(?:(?:async|static|get|set)\s+)*([A-Za-z_$][\w$]*)\s*\(([^()]*)\)\s*\{/g;
-  while ((m = methodDef.exec(t))) { if (!CONTROL.has(m[1])) tokens(m[2]); }
   const catchRe = /\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g;
   while ((m = catchRe.exec(t))) names.add(m[1]);
   return names;
+}
+
+// Whether the last code character before line `i` (blank lines skipped) is `{` or `,`.
+function previousCodeEndsOpen(lines, i) {
+  for (let k = i - 1; k >= 0; k -= 1) {
+    const t = lines[k].trim();
+    if (t) return /[{,]$/.test(t);
+  }
+  return false;
 }
 
 // Lines of `post` that USE `name`: not a member access (`.name`), not an object key (`{ name:` / `, name:`), not inside a comment or string. A spread (`...name`) is a use.
@@ -168,11 +225,14 @@ function usesOf(post, name, ignoredDefs) {
       const before = line.slice(0, m.index);
       const after = line.slice(m.index + name.length);
       if (/(?<!\.)\.\s*$/.test(before)) continue;                                  // member access (`obj.name`, `obj?.name`)
-      if (/[{,]\s*$/.test(before) && /^\s*:(?!:)/.test(after)) continue;           // object-literal key
+      // object-literal key: `{ name:` / `, name:` on one line, or the key opening its own line of a multi-line literal (the line before it ends with `{` or `,`)
+      if ((/[{,]\s*$/.test(before) || (/^\s*$/.test(before) && previousCodeEndsOpen(stripped, i))) && /^\s*:(?!:)/.test(after)) continue;
       if (/(?:^|[^\w$])(?:const|let|var|function|class)\s+$/.test(before)) continue; // a declaration, not a use
       // a method definition at statement start (`name(a, b) {`, `async name() {`, `static name() {`): a class/object member, not a use of a top-level binding.
       // The parameter list may hold no parentheses, so a bare call such as `name(function () {` or `name(() => {` is still a use.
-      if (/^\s*(?:(?:async|static|get|set)\s+)*\*?\s*$/.test(before) && /^\s*\([^()]*\)\s*\{/.test(after)) {
+      const open = after.indexOf('(');
+      const params = /^\s*\(/.test(after) ? paramList(after, open) : null;
+      if (/^\s*(?:(?:async|static|get|set)\s+)*\*?\s*$/.test(before) && params !== null && /^\s*\{/.test(after.slice(open + params.length + 2))) {
         if (Array.isArray(ignoredDefs)) ignoredDefs.push({ name, line: i + 1 });
         continue;
       }

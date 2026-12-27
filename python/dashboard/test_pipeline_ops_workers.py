@@ -51,6 +51,17 @@ class BuildWorker(unittest.TestCase):
     def test_nothing_at_all_is_not_configured(self):
         self.assertEqual(build(trigger=None), {"configured": False, "name": "scout"})
 
+    def test_featuremanager_enabled_card_data(self):
+        p = build(rows=[row("a", "FILE-TASK", 50), row("b", "NO-NEW-POLLS", 40)], name="featuremanager")
+        self.assertTrue(p["configured"])
+        self.assertEqual(p["name"], "featuremanager")
+        self.assertEqual(p["decisions"], 2)
+        self.assertEqual(p["today"], {"FILE-TASK": 1, "NO-NEW-POLLS": 1})
+        self.assertEqual(p["items"]["total"], 2)
+
+    def test_featuremanager_unconfigured_is_hidden(self):
+        self.assertEqual(build(rows=(), trigger=None, switch=OFF, name="featuremanager"), {"configured": False, "name": "featuremanager"})
+
     def test_any_single_trace_is_enough(self):
         self.assertTrue(build(rows=[row("a", "NO-NEW-POLLS", 5)], trigger=None)["configured"])
         self.assertTrue(build(trigger=TRIG)["configured"])
@@ -124,8 +135,24 @@ class BuildWorker(unittest.TestCase):
         self.assertEqual(got["decisions"], 1)
 
     def test_workers_are_independent_and_named(self):
-        self.assertEqual(po.WORKERS, ("scout", "checker", "merger", "steward", "hub", "atomizer"))
+        self.assertEqual(po.WORKERS, ("scout", "checker", "merger", "steward", "hub", "atomizer", "featuremanager", "yield", "shepherd", "hubsplit", "deadend"))
         self.assertEqual(build(name="checker", trigger=TRIG)["name"], "checker")
+
+    def test_shepherd_appears_with_configured_mode_lastTickAt_when_ledger_and_switch_are_set(self):
+        tmp = tempfile.mkdtemp(prefix="po-shepherd-")
+        ledger = os.path.join(tmp, "shepherd-ledger.jsonl")
+        with open(ledger, "w") as fh:
+            fh.write(json.dumps({"at": ISO(120), "mode": "on", "key": "T1", "phase": "result", "outcome": "FILE-TASK", "action": "file-task", "result": "filed: T1", "reason": "ok"}) + "\n")
+        env = {"HOME": tmp, "SHEPHERD_LEDGER_PATH": ledger, "SHEPHERD_DISABLED_PATH": os.path.join(tmp, "nope-disabled")}
+        got = po.build_worker("shepherd", env=env, now=NOW, trigger=lambda: None, read_sw=lambda n, e: OFF)
+        self.assertTrue(got["configured"])
+        self.assertEqual(got["name"], "shepherd")
+        self.assertEqual(got["mode"], "on")
+        self.assertEqual(got["lastTickAt"], ISO(120))
+        self.assertEqual(got["lastTickAgeS"], 120)
+        self.assertFalse(got["switch"]["disabled"])
+        self.assertEqual(got["decisions"], 1)
+        self.assertEqual(got["today"], {"FILE-TASK": 1})
 
 
 class Paths(unittest.TestCase):
@@ -141,6 +168,11 @@ class Paths(unittest.TestCase):
         self.assertEqual(po.switch_path("checker", {"HOME": home, "CHECKER_DISABLED_PATH": "/x/m"}), "/x/m")
         self.assertEqual(po.ledger_path("merger", {"HOME": home, "MERGER_LEDGER_PATH": "/x/l"}), "/x/l")
         self.assertEqual(po.ledger_path("steward", {"HOME": home}), os.path.join(base, "steward-ledger.jsonl"))
+        # shepherd (step 1 of 3 of the shepherd-card chain) uses the same keyed paths and variable names as the others
+        self.assertEqual(po.ledger_path("shepherd", {"HOME": home}), os.path.join(base, "shepherd-ledger.jsonl"))
+        self.assertEqual(po.ledger_path("shepherd", {"HOME": home, "SHEPHERD_LEDGER_PATH": "/x/sh"}), "/x/sh")
+        self.assertEqual(po.switch_path("shepherd", {"HOME": home}), os.path.join(base, "shepherd-disabled"))
+        self.assertEqual(po.switch_path("shepherd", {"HOME": home, "SHEPHERD_DISABLED_PATH": "/x/sh-off"}), "/x/sh-off")
         # the hub worker (docs/hub-worker.md) uses the same keyed paths and variable names as the others
         self.assertEqual(po.ledger_path("hub", {"HOME": home}), os.path.join(base, "hub-ledger.jsonl"))
         self.assertEqual(po.ledger_path("hub", {"HOME": home, "HUB_LEDGER_PATH": "/x/h"}), "/x/h")
@@ -181,6 +213,53 @@ class Switch(unittest.TestCase):
         os.unlink(path)
         os.mkdir(path)
         self.assertEqual(po.read_switch("scout", self.env), OFF)
+
+
+class MergerBatch(unittest.TestCase):
+    def env(self, path):
+        return {"HOME": _ISO_DIR, "MERGE_BATCH_LEDGER_PATH": path}
+
+    def ledger(self, lines):
+        d = tempfile.mkdtemp(prefix="po-batch-", dir=_ISO_DIR)
+        p = os.path.join(d, "merge-batch-ledger.jsonl")
+        with open(p, "w") as fh:
+            fh.write("".join(lines))
+        return p
+
+    def batch_row(self, mode="paper", fallback=None, ins=("a", "b"), outs=()):
+        return json.dumps({"at": ISO(60), "mode": mode, "repo": "/r", "in": [{"branch": b, "sha": "s"} for b in ins],
+                           "takenOut": [{"branch": b, "sha": "s", "reason": r} for b, r in outs], "later": [], "fallback": fallback, "minutes": 3}) + "\n"
+
+    def test_last_row_two_in_one_taken_out(self):
+        got = po.read_batch(self.env(self.ledger([self.batch_row(ins=("a", "b"), outs=[("c", "red")])])))
+        self.assertEqual(got["state"], "ok")
+        self.assertEqual(got["inCount"], 2)
+        self.assertEqual(got["titles"], ["a", "b"])
+        self.assertEqual(got["outs"], [{"branch": "c", "reason": "red"}])
+        self.assertEqual(got["time"], ISO(60))
+
+    def test_no_batch_file_is_none(self):
+        self.assertEqual(po.read_batch(self.env(os.path.join(_ISO_DIR, "no-such-dir", "merge-batch-ledger.jsonl"))), {"state": "none"})
+
+    def test_empty_batch_file_is_none(self):
+        self.assertEqual(po.read_batch(self.env(self.ledger([]))), {"state": "none"})
+
+    def test_broken_last_line_gives_the_row_before_it(self):
+        got = po.read_batch(self.env(self.ledger([self.batch_row(ins=("a",)), "{torn\n"])))
+        self.assertEqual(got["inCount"], 1)
+
+    def test_clean_runs_counts_paper_rows_without_fallback_from_the_end(self):
+        p = self.ledger([self.batch_row(fallback="boom"), self.batch_row(), self.batch_row()])
+        self.assertEqual(po.read_batch(self.env(p))["cleanRuns"], 2)
+        p = self.ledger([self.batch_row(), self.batch_row(mode="on")])
+        self.assertEqual(po.read_batch(self.env(p))["cleanRuns"], 0)
+
+    def test_only_the_merger_payload_has_a_batch_key(self):
+        env = self.env(os.path.join(_ISO_DIR, "no-such-dir", "merge-batch-ledger.jsonl"))
+        m = po.build_worker("merger", env=env, now=NOW, read_rows=lambda p: [row("a", "X", 5)], trigger=lambda: None, read_sw=lambda n, e: OFF)
+        self.assertEqual(m["batch"], {"state": "none"})
+        s = po.build_worker("scout", env=env, now=NOW, read_rows=lambda p: [row("a", "X", 5)], trigger=lambda: None, read_sw=lambda n, e: OFF)
+        self.assertNotIn("batch", s)
 
 
 class Routes(unittest.TestCase):

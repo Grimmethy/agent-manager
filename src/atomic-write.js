@@ -20,14 +20,20 @@ const path = require('path');
 
 function writeAtomicSync(file, contents) {
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.tmp-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   const fd = fs.openSync(tmp, 'w');
   try {
-    fs.writeFileSync(fd, contents);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    try {
+      fs.writeFileSync(fd, contents);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true }); // a failed write leaves no part of itself behind
+    throw e;
   }
-  fs.renameSync(tmp, file);
 }
 
 function writeJsonAtomicSync(file, data) {

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // scripts/launch.sh must refuse to start the pipeline daemons when a required plugin is missing or out of range, and say so loudly (src/required-plugins.js,
 // config/required-plugins.json). Runs the REAL check block of launch.sh (between its markers) against fixture plugin directories and a fixture plugins.json, and pins the

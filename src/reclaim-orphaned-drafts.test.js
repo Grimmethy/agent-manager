@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for reclaim-orphaned-drafts.js -- see its own header for the real incident
 // this exists to prevent (60 real tasks silently stuck in queue/drafting/worker-1/ for

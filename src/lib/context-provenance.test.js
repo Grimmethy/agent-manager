@@ -4,9 +4,17 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { buildContextProvenance } = require('./context-provenance.js');
 
+const V1_KEYS = [
+  'v', 'anchorFileCount', 'anchorPaths', 'grepQueryCount', 'grepHitFileCount', 'grepHitFiles',
+  'groundingChars', 'planWasGrounded', 'orientRan', 'orientTurns', 'priorRejectionCount', 'priorVerdictCount',
+];
+const MAP_STAT_KEYS = [
+  'enabled', 'matched', 'included', 'skippedDuplicate', 'skippedUnreadable', 'error', 'truncated', 'droppedByBudget',
+];
+
 test('empty grounding gives zeros', () => {
   const stamp = buildContextProvenance({ grounding: null, orient: null, task: {} });
-  assert.equal(stamp.v, 1);
+  assert.equal(stamp.v, 2);
   assert.equal(stamp.anchorFileCount, 0);
   assert.deepEqual(stamp.anchorPaths, []);
   assert.equal(stamp.grepQueryCount, 0);
@@ -126,16 +134,14 @@ test('planWasGrounded is false when grounding is null', () => {
   assert.equal(stamp.planWasGrounded, false);
 });
 
-test('kill switch AGENT_MANAGER_CONTEXT_PROVENANCE=false returns null (tested via env)', () => {
-  // The module itself doesn't check the env; the caller (local-draft.js) does.
-  // This test verifies the module works without env.
+test('the module returns a stamp with v 2 when grounding is present (the kill switch lives in local-draft.js and is tested there)', () => {
   const stamp = buildContextProvenance({
     grounding: { text: 'x', anchorPaths: [], grepHits: [] },
     orient: null,
     task: {},
   });
   assert.ok(stamp);
-  assert.equal(stamp.v, 1);
+  assert.equal(stamp.v, 2);
 });
 
 test('a STRING grounding (task._planGrounding, the shape that shadowed the real object) reads as no usable grounding and does not throw', () => {
@@ -159,8 +165,106 @@ test('the size limit: a stamp over 2048 bytes has its anchor and grep-hit lists 
   assert.equal(JSON.stringify({ ...big, anchorPaths: many(12), grepHitFiles: many(12) }).length > 2048, true, 'the fixture really is over the limit');
   assert.equal(big.anchorPaths.length, 6);
   assert.equal(big.grepHitFiles.length, 6);
-  assert.equal(JSON.stringify(big).length < 2048, true);
+  assert.equal(Buffer.byteLength(JSON.stringify(big)) < 2048, true);
   const small = buildContextProvenance({ grounding: { text: 't', anchorPaths: ['src/a.js', 'src/b.js', 'src/c.js'], grepHits: [{ file: 'src/d.js', query: 'q' }] }, orient: null, task: {} });
   assert.equal(small.anchorPaths.length, 3);
   assert.equal(small.grepHitFiles.length, 1);
+});
+
+test('grounded adhoc task (substanceGated, grounding with mapPaths and mapStats): v 2, applicable, map fields, at most 12 map paths, all eight mapStats counters', () => {
+  const mapPaths = Array.from({ length: 15 }, (_, i) => `docs/map-${i}.md`);
+  const mapStats = { enabled: true, matched: 15, included: 15, skippedDuplicate: 0, skippedUnreadable: 0, error: null, truncated: false, droppedByBudget: 0 };
+  const stamp = buildContextProvenance({
+    grounding: { text: 'x', anchorPaths: ['src/a.js'], grepHits: [], mapPaths, mapStats },
+    orient: null,
+    task: {},
+    substanceGated: true,
+  });
+  assert.equal(stamp.v, 2);
+  assert.equal(stamp.applicable, true);
+  assert.equal(stamp.mapFileCount, 15);
+  assert.equal(stamp.mapPaths.length, 12);
+  assert.deepEqual(Object.keys(stamp.mapStats).sort(), [...MAP_STAT_KEYS].sort());
+  assert.equal(stamp.mapStats.matched, 15);
+  assert.equal(stamp.mapStats.enabled, true);
+});
+
+test('deep_dive-style task (no grounding, substanceGated false): applicable false and no map fields', () => {
+  const stamp = buildContextProvenance({ grounding: null, orient: null, task: {}, substanceGated: false });
+  assert.equal(stamp.applicable, false);
+  assert.equal('mapPaths' in stamp, false);
+  assert.equal('mapFileCount' in stamp, false);
+  assert.equal('mapStats' in stamp, false);
+  const serialized = JSON.stringify(stamp);
+  assert.equal(serialized.includes('mapPaths'), false);
+  assert.equal(serialized.includes('mapStats'), false);
+});
+
+test('substanceGated with no grounding: applicable true, map fields present with null stats and no paths', () => {
+  const stamp = buildContextProvenance({ grounding: null, orient: null, task: {}, substanceGated: true });
+  assert.equal(stamp.applicable, true);
+  assert.equal(stamp.mapFileCount, 0);
+  assert.deepEqual(stamp.mapPaths, []);
+  for (const key of MAP_STAT_KEYS) assert.equal(stamp.mapStats[key], null);
+});
+
+test('oversized stamp is under 2048 bytes and mapPaths is emptied before anchorPaths and grepHitFiles are cut', () => {
+  const mapPaths = Array.from({ length: 12 }, (_, i) => `docs/${'nested/'.repeat(25)}map-${i}.md`);
+  const anchorPaths = Array.from({ length: 12 }, (_, i) => `src/a-${i}.js`);
+  const grepHits = Array.from({ length: 12 }, (_, i) => ({ file: `src/g-${i}.js`, query: 'q' }));
+  const stamp = buildContextProvenance({
+    grounding: { text: 't', anchorPaths, grepHits, mapPaths, mapStats: { enabled: true } },
+    orient: null,
+    task: {},
+    substanceGated: true,
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(stamp)) < 2048);
+  assert.deepEqual(stamp.mapPaths, []);
+  assert.equal(stamp.anchorPaths.length, 12, 'anchorPaths must not be cut when emptying mapPaths is enough');
+  assert.equal(stamp.grepHitFiles.length, 12, 'grepHitFiles must not be cut when emptying mapPaths is enough');
+});
+
+test('oversized stamp with every list long is trimmed under 2048 bytes by Buffer.byteLength', () => {
+  const longPath = (prefix, i) => `${prefix}${'deep/'.repeat(18)}file-${i}.js`;
+  const stamp = buildContextProvenance({
+    grounding: {
+      text: 't',
+      anchorPaths: Array.from({ length: 12 }, (_, i) => longPath('src/', i)),
+      grepHits: Array.from({ length: 12 }, (_, i) => ({ file: longPath('lib/', i), query: 'q' })),
+      mapPaths: Array.from({ length: 12 }, (_, i) => longPath('docs/', i)),
+      mapStats: { enabled: true },
+    },
+    orient: null,
+    task: {},
+    substanceGated: true,
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(stamp)) < 2048);
+  assert.deepEqual(stamp.mapPaths, []);
+  assert.ok(stamp.anchorPaths.length <= 6);
+  assert.ok(stamp.grepHitFiles.length <= 6);
+});
+
+test('a v1-style reader that reads only the v1 keys still reads a v2 stamp without error', () => {
+  const stamp = buildContextProvenance({
+    grounding: { text: 'abc', anchorPaths: ['src/a.js'], grepHits: [{ file: 'src/b.js', query: 'q' }], mapPaths: ['docs/m.md'], mapStats: { enabled: true } },
+    orient: { turnsUsed: 2 },
+    task: {},
+    substanceGated: true,
+  });
+  const parsed = JSON.parse(JSON.stringify(stamp));
+  const v1Reader = (s) => ({
+    v: s.v,
+    anchorFileCount: s.anchorFileCount,
+    anchorPaths: s.anchorPaths,
+    grepHitFiles: s.grepHitFiles,
+    groundingChars: s.groundingChars,
+    planWasGrounded: s.planWasGrounded,
+    orientTurns: s.orientTurns,
+  });
+  const read = v1Reader(parsed);
+  assert.equal(read.v, 2);
+  assert.equal(read.planWasGrounded, true);
+  assert.equal(read.groundingChars, 3);
+  assert.deepEqual(read.anchorPaths, ['src/a.js']);
+  for (const key of V1_KEYS) assert.ok(key in parsed, `v1 key ${key} present`);
 });

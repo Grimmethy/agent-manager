@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for review-inert.js (the inert-addition check, brain dump #1665). Run: node --test src/review-inert.test.js
 

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/remote-url.js readRemoteUrl(repoRoot): the trimmed origin URL of a git checkout, or '' on any failure.
 // Written with require so it runs the same whether remote-url.js is an ES module or CommonJS.

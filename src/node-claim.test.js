@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-claim.js claimNext(): global ranking across pending and adhoc, same-directory order,
 // no double claim, class filter, dependsOn gate, hub stickiness, stamped leasedTo with one ledger row,
@@ -341,4 +342,405 @@ test('claimNext still offers a task the claimant node reported blocked only once
   const env = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: path.join(dir, 'nodes'), AGENT_MANAGER_NODE_ID: 'wok' };
   fs.writeFileSync(path.join(pipelineDir, 'queue', 'adhoc', 'tb2.json'), JSON.stringify({ id: 'tb2', title: 'tb2', domain: 'adhoc', source: 'manual', history: [{ stage: 'node-blocked grimm' }] }));
   assert.equal(claimNext({ claimant: 'grimm', pipelineDirs: [pipelineDir], env }).task.id, 'tb2');
+});
+
+test('requireRemote: a task whose project has no origin URL is skipped before any lease is taken, and the next one with a remote is claimed', () => {
+  const { pipe, pending, env } = setup();
+  const other = path.join(path.dirname(pipe), 'pipe-with-remote');
+  fs.mkdirSync(path.join(other, 'queue', 'pending'), { recursive: true });
+  writeTask(pending, 'no-remote-task', {}, 200);
+  writeTask(path.join(other, 'queue', 'pending'), 'remote-task', {}, 100);
+  const skipped = [];
+  const r = claimNext({
+    claimant: 'node-a', pipelineDirs: [pipe, other], env, now: Date.now(), skipped, requireRemote: true,
+    readRemote: (dir) => (dir === other ? 'git@github.com:org/repo.git' : ''),
+  });
+  assert.ok(r, 'the task with a remote is claimed');
+  assert.strictEqual(r.task.id, 'remote-task');
+  assert.deepStrictEqual(skipped.filter((x) => x.reason === 'no-remote'), [{ taskId: 'no-remote-task', reason: 'no-remote' }]);
+  assert.deepStrictEqual(listLeases(env).map((l) => l.taskId), ['remote-task'], 'no lease row for the skipped task');
+  assert.strictEqual(readJson(path.join(pending, 'no-remote-task.json')).leasedTo, undefined, 'the skipped record is not stamped');
+});
+
+test('requireRemote: a task that names its repo (generatedForRepoRoot) uses that repo\'s remote, not the pipeline dir\'s', () => {
+  const { root, pipe, pending, env } = setup();
+  const separate = path.join(root, 'separate');
+  fs.mkdirSync(separate);
+  writeTask(pending, 'named-repo-task', { generatedForRepoRoot: separate }, 100);
+  const asked = [];
+  const r = claimNext({
+    claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), skipped: [], requireRemote: true,
+    readRemote: (dir) => { asked.push(dir); return dir === separate ? 'git@github.com:org/separate.git' : ''; },
+  });
+  assert.ok(r, 'claimed although the pipeline dir itself has no remote');
+  assert.strictEqual(r.task.id, 'named-repo-task');
+  assert.deepStrictEqual(r.repo, { root: separate, remoteUrl: 'git@github.com:org/separate.git' });
+  assert.deepStrictEqual(asked, [separate]);
+});
+
+test('requireRemote off (the default) still lends a task whose project has no origin URL', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'plain-task', {}, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), readRemote: () => '' });
+  assert.ok(r);
+  assert.strictEqual(r.repo.remoteUrl, '');
+});
+
+test('requireRemote reads each project dir once per claim', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'a', {}, 300);
+  writeTask(pending, 'b', {}, 200);
+  writeTask(pending, 'c', {}, 100);
+  let calls = 0;
+  claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: () => { calls += 1; return ''; } });
+  assert.strictEqual(calls, 1);
+});
+
+// Held ids and stamped escalations (owner 2026-12-10: escalations to grimm were never claimed because grimm held an old copy).
+test('a held task is skipped as node-holds-it when it is not stamped for the claimant', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'old-work', {}, 100);
+  const skipped = [];
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), readRemote: () => '', held: ['old-work'], skipped });
+  assert.strictEqual(r, null);
+  assert.deepEqual(skipped.filter((s) => s.taskId === 'old-work').map((s) => s.reason), ['node-holds-it']);
+});
+
+test('a task stamped for the claimant is offered even when the node holds it (escalation)', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'escalated', { pinnedWorker: 'node-a' }, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), readRemote: () => '', held: ['escalated'] });
+  assert.ok(r, 'the stamped task must be offered');
+  assert.strictEqual(r.task.id, 'escalated');
+  assert.strictEqual(r.lease.nodeId, 'node-a');
+});
+
+test('a held task stamped for another node is still not offered', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'theirs', { pinnedWorker: 'node-b' }, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), readRemote: () => '', held: ['theirs'] });
+  assert.strictEqual(r, null);
+});
+
+// Which repo a task is claimed for (2026-12-10: pipeline-ops FF-2 had no generatedForRepoRoot, the claim read the remote of the
+// pipeline dir, found none and skipped it silently while it was stamped for grimm).
+function projectsFile(root, entries) {
+  const file = path.join(root, 'projects.json');
+  fs.writeFileSync(file, JSON.stringify(entries));
+  return file;
+}
+
+test('a task without generatedForRepoRoot in a split pipeline dir is claimed for the registered project repo root', () => {
+  const { root, pipe, pending, env } = setup();
+  const repo = path.join(root, 'the-repo');
+  fs.mkdirSync(repo);
+  env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'x', repoRoot: repo, pipelineDir: pipe }]);
+  writeTask(pending, 'split-task', {}, 100);
+  const asked = [];
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => { asked.push(dir); return dir === repo ? 'https://example.invalid/the-repo.git' : ''; } });
+  assert.ok(r, 'the task must be offered');
+  assert.strictEqual(r.task.id, 'split-task');
+  assert.strictEqual(r.repo.root, repo);
+  assert.strictEqual(r.repo.remoteUrl, 'https://example.invalid/the-repo.git');
+  assert.ok(!asked.includes(pipe), 'the pipeline dir is not asked for a remote when a project is registered for it');
+});
+
+test('generatedForRepoRoot still wins over the registered project', () => {
+  const { root, pipe, pending, env } = setup();
+  const named = path.join(root, 'named-repo');
+  fs.mkdirSync(named);
+  env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'x', repoRoot: path.join(root, 'other'), pipelineDir: pipe }]);
+  writeTask(pending, 'named-task', { generatedForRepoRoot: named }, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => (dir === named ? 'https://example.invalid/named.git' : '') });
+  assert.ok(r);
+  assert.strictEqual(r.repo.root, named);
+});
+
+test('a pipeline dir no project names falls back to itself, and with no remote the task is skipped as no-remote', () => {
+  const { root, pipe, pending, env } = setup();
+  env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'y', repoRoot: path.join(root, 'y'), pipelineDir: path.join(root, 'y-pipeline') }]);
+  writeTask(pending, 'orphan', {}, 100);
+  const skipped = [];
+  const asked = [];
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, skipped, readRemote: (dir) => { asked.push(dir); return ''; } });
+  assert.strictEqual(r, null);
+  assert.deepEqual(asked, [pipe]);
+  assert.deepEqual(skipped.map((s) => s.reason), ['no-remote']);
+});
+
+test('an unreadable projects file falls back to the pipeline dir', () => {
+  const { root, pipe, pending, env } = setup();
+  env.AGENT_MANAGER_PROJECTS_PATH = path.join(root, 'missing.json');
+  writeTask(pending, 't', {}, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => (dir === pipe ? 'https://example.invalid/p.git' : '') });
+  assert.ok(r);
+  assert.strictEqual(r.repo.root, pipe);
+});
+
+test('a changed projects file is read again (the cache follows the file)', () => {
+  const { root, pipe, pending, env } = setup();
+  const repo = path.join(root, 'late-repo');
+  const file = projectsFile(root, []);
+  env.AGENT_MANAGER_PROJECTS_PATH = file;
+  writeTask(pending, 'late', {}, 100);
+  const remote = (dir) => (dir === repo ? 'https://example.invalid/late.git' : '');
+  assert.strictEqual(claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: remote }), null);
+  fs.writeFileSync(file, JSON.stringify([{ label: 'late', repoRoot: repo, pipelineDir: pipe }]));
+  const later = Date.now() / 1000 + 60;
+  fs.utimesSync(file, later, later);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now() + 1000, requireRemote: true, readRemote: remote });
+  assert.ok(r, 'the registration added to the file must be seen');
+  assert.strictEqual(r.repo.root, repo);
+});
+
+test('a project registered under a symlinked pipeline path still matches (projects.json lists some projects under two mount paths)', () => {
+  const { root, pipe, pending, env } = setup();
+  const repo = path.join(root, 'linked-repo');
+  const alias = path.join(root, 'pipe-alias');
+  fs.symlinkSync(pipe, alias);
+  env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'linked', repoRoot: repo, pipelineDir: alias }]);
+  writeTask(pending, 'linked-task', {}, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => (dir === repo ? 'https://example.invalid/linked.git' : '') });
+  assert.ok(r, 'the symlinked registration must match');
+  assert.strictEqual(r.repo.root, repo);
+});
+
+// Cap check (HUB0617 / HUB0801): claimNext refuses to lend once a node holds its concurrency cap of outstanding leases.
+// Each test uses its own temp nodes dir (AGENT_MANAGER_NODES_DIR), so the real ledger is never touched.
+test('at cap: claimNext returns the cap reason and takes no new lease', () => {
+  const { lendLease } = require('./lease-ledger.js');
+  const { root, env } = setup();
+  const now = 1000000;
+  const capEnv = { ...env, AGENT_MANAGER_NODE_MAX_OUTSTANDING: '2' };
+  try {
+    lendLease('task-a', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    lendLease('task-b', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    const before = listLeases(capEnv).length;
+    const res = claimNext({ nodeId: 'grimm', env: capEnv, now, pipelineDirs: [] });
+    assert.equal(res.task, null);
+    assert.equal(res.reason, 'at cap: 2 of 2 leases held');
+    assert.equal(listLeases(capEnv).length, before);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('below cap: the guard does not fire (no cap reason returned)', () => {
+  const { lendLease } = require('./lease-ledger.js');
+  const { root, env } = setup();
+  const now = 1000000;
+  const capEnv = { ...env, AGENT_MANAGER_NODE_MAX_OUTSTANDING: '3' };
+  try {
+    lendLease('task-a', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    lendLease('task-b', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    assert.equal(claimNext({ nodeId: 'grimm', env: capEnv, now, pipelineDirs: [] }), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('no nodeId: the guard is skipped even when the ledger is over the cap', () => {
+  const { lendLease } = require('./lease-ledger.js');
+  const { root, env } = setup();
+  const now = 1000000;
+  const capEnv = { ...env, AGENT_MANAGER_NODE_MAX_OUTSTANDING: '2' };
+  try {
+    lendLease('task-a', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    lendLease('task-b', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    assert.equal(claimNext({ nodeId: null, claimant: 'grimm', env: capEnv, now, pipelineDirs: [] }), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const { writeQueue } = require('./dispatch-queue-store.js');
+const { randomUUID } = require('crypto');
+
+// Runs fn with AGENT_MANAGER_DISPATCH_QUEUE pointing at a temp queue holding one node entry for taskId.
+function withDispatchQueue(pipe, taskId, fn) {
+  const prev = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+  process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(pipe, 'dispatch-queue.json');
+  try {
+    writeQueue([{ id: randomUUID(), taskId, project: pipe, laneTypes: ['node'], size: 'normal', reason: 'node-claim test' }]);
+    return fn();
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_DISPATCH_QUEUE; else process.env.AGENT_MANAGER_DISPATCH_QUEUE = prev;
+  }
+}
+
+test('dispatch path: a record moved out of pending inside the remote lookup is not created again', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  const file = writeTask(pending, 'moved-task', {}, 100);
+  const skipped = [];
+  const r = withDispatchQueue(pipe, 'moved-task', () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now, skipped,
+    readRemote: () => { fs.renameSync(file, path.join(pipe, 'moved-away.json')); return ''; },
+  }));
+  assert.strictEqual(r, null);
+  assert.strictEqual(fs.existsSync(file), false, 'the moved record must not be created again');
+  assert.ok(skipped.some((s) => s.taskId === 'moved-task' && s.reason === 'moved-before-stamp'));
+});
+
+test('dispatch path: an amend made inside the remote lookup is stamped and is the text the node builds', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  const file = writeTask(pending, 'amend-task', { title: 'original text' }, 100);
+  const r = withDispatchQueue(pipe, 'amend-task', () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now,
+    readRemote: () => { fs.writeFileSync(file, JSON.stringify({ id: 'amend-task', title: 'amended text' })); return ''; },
+  }));
+  assert.ok(r);
+  assert.strictEqual(r.task.title, 'amended text');
+  const record = readJson(file);
+  assert.strictEqual(record.title, 'amended text');
+  assert.strictEqual(record.leasedTo, 'node-a');
+});
+
+// Runs fn with a temp dispatch queue holding one node entry for taskId, claimed by lane worker-x 2000 seconds ago. worker-x's instance file says it is working on workingOn.
+function withLaneClaim(pipe, { taskId, now, workingOn }, fn) {
+  const prevQueue = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+  const prevInstances = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  const instances = path.join(pipe, 'instances');
+  fs.mkdirSync(instances, { recursive: true });
+  fs.writeFileSync(path.join(instances, 'worker-x.json'), JSON.stringify({ instanceId: 'worker-x', status: 'working', currentTaskId: workingOn, lastHeartbeat: new Date(now).toISOString() }));
+  process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(pipe, 'dispatch-queue.json');
+  process.env.AGENT_MANAGER_INSTANCES_DIR = instances;
+  try {
+    writeQueue([{ id: randomUUID(), taskId, project: pipe, laneTypes: ['node'], size: 'normal', reason: 'node-claim test', claimedBy: 'worker-x', claimedAt: new Date(now - 2000 * 1000).toISOString() }]);
+    return fn();
+  } finally {
+    if (prevQueue === undefined) delete process.env.AGENT_MANAGER_DISPATCH_QUEUE; else process.env.AGENT_MANAGER_DISPATCH_QUEUE = prevQueue;
+    if (prevInstances === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prevInstances;
+  }
+}
+
+test('dispatch path: a stale claim held by a lane working another task is handed to the node in the same request', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  writeTask(pending, 'stale-task', {}, 100);
+  const r = withLaneClaim(pipe, { taskId: 'stale-task', now, workingOn: 'other-task' }, () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now, readRemote: () => '',
+  }));
+  assert.ok(r);
+  assert.strictEqual(r.task.id, 'stale-task');
+});
+
+test('dispatch path: a claim whose lane is working that task is not handed to the node', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  writeTask(pending, 'held-task', {}, 100);
+  const r = withLaneClaim(pipe, { taskId: 'held-task', now, workingOn: 'held-task' }, () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now, readRemote: () => '',
+  }));
+  assert.strictEqual(r, null);
+});
+
+test('dispatch path: a throwing release does not stop the claim', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  writeTask(pending, 'free-task', {}, 100);
+  const r = withDispatchQueue(pipe, 'free-task', () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now, readRemote: () => '',
+    releaseClaims: () => { throw new Error('release boom'); },
+  }));
+  assert.ok(r);
+  assert.strictEqual(r.task.id, 'free-task');
+});
+
+// Lanes folder (2026-12-24): the hand-out service runs with no pipeline folder in its settings, so the lanes must be judged in the folder they write to,
+// not in <queue dir>/instances. Each case clears AGENT_MANAGER_PIPELINE_DIR and AGENT_MANAGER_INSTANCES_DIR and keeps the queue apart from the lanes folder.
+const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds.js');
+function withLaneFolder(fn) {
+  const keys = ['AGENT_MANAGER_DISPATCH_QUEUE', 'AGENT_MANAGER_INSTANCES_DIR', 'AGENT_MANAGER_PIPELINE_DIR'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const s = setup();
+  const lanes = path.join(s.root, 'lanes');
+  fs.mkdirSync(lanes, { recursive: true });
+  const queueDir = path.join(s.root, 'state');
+  fs.mkdirSync(queueDir, { recursive: true });
+  process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(queueDir, 'dispatch-queue.json');
+  delete process.env.AGENT_MANAGER_INSTANCES_DIR;
+  delete process.env.AGENT_MANAGER_PIPELINE_DIR;
+  try {
+    return fn({ ...s, lanes });
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}
+// Queue: 'lane-task' claimed by worker-cloud2 two minutes ago, then the unclaimed 'free-task'. The lane file says worker-cloud2 works on lane-task.
+function laneWorld({ pipe, pending, lanes }, now, heartbeatAgoMs) {
+  writeTask(pending, 'lane-task', {}, 200);
+  writeTask(pending, 'free-task', {}, 100);
+  fs.writeFileSync(path.join(lanes, 'worker-cloud2.json'), JSON.stringify({ instanceId: 'worker-cloud2', status: 'working', currentTaskId: 'lane-task', lastHeartbeat: new Date(now - heartbeatAgoMs).toISOString() }));
+  writeQueue([
+    { id: randomUUID(), taskId: 'lane-task', project: pipe, laneTypes: ['node'], size: 'normal', reason: 'r', claimedBy: 'worker-cloud2', claimedAt: new Date(now - 120 * 1000).toISOString(), takenAt: new Date(now - 120 * 1000).toISOString() },
+    { id: randomUUID(), taskId: 'free-task', project: pipe, laneTypes: ['node'], size: 'normal', reason: 'r' },
+  ]);
+}
+const laneOf = (taskId) => require('./dispatch-queue-store.js').readQueue().find((e) => e.taskId === taskId).claimedBy;
+
+test('lanes folder: an entry a lane works on with a fresh heartbeat keeps its claim, and the next unclaimed entry is handed out in the same request', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    laneWorld(w, now, 5 * 1000);
+    const r = claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: w.env, now, readRemote: () => '', instancesDir: w.lanes });
+    assert.ok(r);
+    assert.strictEqual(r.task.id, 'free-task');
+    assert.strictEqual(laneOf('lane-task'), 'worker-cloud2');
+    assert.strictEqual(laneOf('free-task'), 'node-a');
+  });
+});
+
+test('lanes folder: an entry whose lane heartbeat is stale is still taken over', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    laneWorld(w, now, (STALE_HEARTBEAT_SECONDS + 60) * 1000);
+    const r = claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: w.env, now, readRemote: () => '', instancesDir: w.lanes });
+    assert.ok(r);
+    assert.notStrictEqual(laneOf('lane-task'), 'worker-cloud2', 'the dead lane loses its claim');
+  });
+});
+
+test('lanes folder: AGENT_MANAGER_INSTANCES_DIR in the settings alone is the lanes folder', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    laneWorld(w, now, 5 * 1000);
+    const r = claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: { ...w.env, AGENT_MANAGER_INSTANCES_DIR: w.lanes }, now, readRemote: () => '' });
+    assert.ok(r);
+    assert.strictEqual(r.task.id, 'free-task');
+    assert.strictEqual(laneOf('lane-task'), 'worker-cloud2');
+  });
+});
+
+test('lanes folder: with no setting and no option the core checkout\'s instances folder is judged (release and claim)', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    writeTask(w.pending, 'free-task', {}, 100);
+    writeQueue([{ id: randomUUID(), taskId: 'free-task', project: w.pipe, laneTypes: ['node'], size: 'normal', reason: 'r' }]);
+    const seen = [];
+    claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: w.env, now, readRemote: () => '', releaseClaims: (o) => { seen.push(o.instancesDir); return 0; } });
+    assert.deepStrictEqual(seen, [path.join(__dirname, '..', 'instances')]);
+  });
+});
+
+test('lanes folder unreadable: no lane-claimed entry is taken, the unclaimed entry is handed out, one line is logged', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    laneWorld(w, now, 5 * 1000);
+    const notDir = path.join(w.root, 'not-a-folder');
+    fs.writeFileSync(notDir, 'x');
+    const lines = [];
+    const orig = process.stderr.write;
+    process.stderr.write = (chunk, ...rest) => { lines.push(String(chunk)); return true; };
+    let r;
+    try {
+      r = claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: w.env, now, readRemote: () => '', instancesDir: notDir });
+    } finally { process.stderr.write = orig; }
+    assert.ok(r);
+    assert.strictEqual(r.task.id, 'free-task');
+    assert.strictEqual(laneOf('lane-task'), 'worker-cloud2');
+    assert.strictEqual(lines.length, 1);
+    assert.match(lines[0], /lanes folder unreadable/);
+  });
 });

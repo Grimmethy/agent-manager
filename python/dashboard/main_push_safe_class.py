@@ -7,6 +7,15 @@ pipeline-ops src/checker-evidence.js: it never trusts a class the worker wrote. 
 import re
 
 CHECKER_PREFIX = "Merge-ready checker worker"
+# The first reason the checker's code class writes (pipeline-ops src/checker-decide.js, only when its trial facts are all clean: trial merge clean, no new failures, invariants held, every mutant killed).
+# Owner decision 2026-12-02 ("Proceed as proposed"): a checker merge that carries this sentence is READY for a class 'other' diff too; every other refusal stays.
+CODE_CHECKED_PREFIX = CHECKER_PREFIX + " (deterministic): code-checked: class other, trial merge clean, no new failures, invariants held, every mutant killed"
+# The checker's other code-checked MERGE wording (2026-12-10, owner: "huge pipeline blocking friction"): pipeline-ops src/checker-decide.js also merges with
+# "code-checked: class other, trial merge clean of new failures, merged with a test follow-up (<gaps>)" when its code route says merge and it files a test task for
+# surviving mutants. Accepting only the sentence above refused every one of those (MAIN_PUSH_NOT_READY, then the merger dropped them for the owner). Exactly these
+# two sentences qualify; a near-miss, the shadow ("would merge ...") and the needs-work wording do not.
+CODE_CHECKED_FOLLOW_UP_PREFIX = CHECKER_PREFIX + " (deterministic): code-checked: class other, trial merge clean of new failures, merged with a test follow-up"
+CODE_CHECKED_PREFIXES = (CODE_CHECKED_PREFIX, CODE_CHECKED_FOLLOW_UP_PREFIX)
 SAFE_WORKER_CLASSES = ("docs-only", "tests-only", "new-files-only")
 
 _DOC = re.compile(r"\.(md|txt|rst)$", re.I)
@@ -91,14 +100,33 @@ def worker_class_applies(record, loader):
     return isinstance(first, str) and first.startswith(CHECKER_PREFIX)
 
 
-def unsafe_reason(loader):
-    """Why the diff is not a safe worker class (None when it is), plus the facts: (reason or None, facts or None). A diff that cannot be read is unsafe."""
+def code_checked_applies(record):
+    """True when this checker worker merge is the code class's own: its first reason starts with one of CODE_CHECKED_PREFIXES (the two merge wordings; see above)."""
+    reasons = record.get("reasons")
+    first = reasons[0] if isinstance(reasons, list) and reasons else ""
+    return isinstance(first, str) and first.startswith(CODE_CHECKED_PREFIXES)
+
+
+def unsafe_reason(loader, allow_other=False):
+    """Why the diff is not a safe worker class (None when it is), plus the facts: (reason or None, facts or None). A diff that cannot be read is unsafe.
+    allow_other (a code-checked checker merge, see code_checked_applies) also accepts the class 'other'; forbidden paths and an unreadable diff are refused all the same."""
     try:
         facts = loader()
     except Exception as exc:  # noqa: BLE001 -- fail closed on any error reading the diff
         return f"the diff could not be read ({exc})", None
     if facts["forbidden"]:
         return f"the branch adds or changes forbidden paths: {', '.join(facts['forbidden'][:5])}", facts
-    if facts["class"] not in SAFE_WORKER_CLASSES:
+    if facts["class"] not in SAFE_WORKER_CLASSES and not (allow_other and facts["class"] == "other"):
         return f"the diff class is '{facts['class']}', not one of {', '.join(SAFE_WORKER_CLASSES)}: a person must read it", facts
     return None, facts
+
+
+def forbidden_reason(loader):
+    """Why a worker merge is refused on the paths it touches (None when it is fine): a forbidden path, or a diff that cannot be read (fail closed)."""
+    try:
+        facts = loader()
+    except Exception as exc:  # noqa: BLE001 -- fail closed on any error reading the diff
+        return f"the diff could not be read ({exc})"
+    if facts["forbidden"]:
+        return f"the branch adds or changes forbidden paths: {', '.join(facts['forbidden'][:5])}"
+    return None

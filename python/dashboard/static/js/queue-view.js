@@ -82,11 +82,37 @@ var QueueView = (function () {
     });
   }
 
+  // Pure: what a needs-clarification row shows besides its reason: the first ~120 characters of the open question (one line) and how many options the draft offered.
+  // needsClarification is the record's own object: { reason, openQuestions (text), options: [..] }. Returns { question: '', options: 0 } for anything else.
+  function ncRowSummary(nc) {
+    if (!nc || typeof nc !== 'object') return { question: '', options: 0 };
+    var q = typeof nc.openQuestions === 'string' ? nc.openQuestions.replace(/\s+/g, ' ').trim() : '';
+    var max = 120;
+    return { question: q.length > max ? q.slice(0, max).replace(/\s+\S*$/, '') + '...' : q, options: Array.isArray(nc.options) ? nc.options.length : 0 };
+  }
+
+  // Pure: the owner-ask status line for a parked premium row. Empty for anything not parked-premium.
+  // States: pending -> 'question not confirmed'; sent -> 'asked owner <date>'; failed -> 'ask failed'; otherwise 'waiting on owner since <date>'.
+  function ncOwnerStatus(t) {
+    if (!t || t.premiumPriority !== true || t.ncTriageDecision !== 'leave-for-human') return '';
+    var day = function (iso) { return typeof iso === 'string' && iso.length >= 10 ? iso.slice(0, 10) : ''; };
+    if (t.ncOwnerAskState === 'pending') return 'question not confirmed';
+    if (t.ncOwnerAskState === 'sent') {
+      var asked = day(t.ncOwnerAskedAt);
+      return 'asked owner' + (asked ? ' ' + asked : '');
+    }
+    if (t.ncOwnerAskState === 'failed') return 'ask failed';
+    var since = day(t.ncTriageReviewedAt);
+    return 'waiting on owner' + (since ? ' since ' + since : '');
+  }
+
   return {
+    ncOwnerStatus: ncOwnerStatus,
     load: load,
     render: render,
     filterRows: filterRows,
     rowKey: rowKey,
+    ncRowSummary: ncRowSummary,
     get stats() { return stats; }
   };
 })();

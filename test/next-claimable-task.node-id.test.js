@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // pickClaimableTasks(opts.nodeId): the node this worker runs on is the passed nodeId when given,
 // else process.env.AGENT_MANAGER_NODE_ID, else the ledger owner (wok). Only the nodeId check is exercised here.

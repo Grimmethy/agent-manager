@@ -10,6 +10,8 @@ Question (HUB0156, first raised 2026-09-29): can an approved manual/adhoc task w
 | (b) | the plugin project's own `queue/approved/` | WORKS. The apply loop runs that project's pass with `AGENT_MANAGER_REPO_ROOT` = the plugin repo and `AGENT_MANAGER_APPLY_REPO_ROOT` unset. |
 | (c) | a premium record in any registered project's `queue/approved/` | Applied by the premium pass (`scripts/apply-loop.sh`, `node src/pool-projects.js --premium-projects apply`), again with that project's own env. Read from the code; not re-run here (nothing premium was waiting in another project). |
 
+**Status, 2026-12-05:** case (a) still fails to apply: `git apply` still runs against agent-manager's apply clone, and the clone is still left untouched. It is now a known limitation with a mitigation, not an open failure mode: when the apply fails, the error names the owning project and the `queue/approved/` directory the record belongs in, through `src/apply-target-hint.js` (covered by `src/apply-target-hint.test.js`). Whether to build a cross-project router remains an open decision; see HUB0156.
+
 ## Evidence
 
 - (a) and (b): run on two temp repos, a "core" repo with `tracked.txt` and a "plugin" repo with `content-pipeline/prompts.js`, using the real `applyAdhocDiff` from `src/apply-adhoc-diff.js` and a real diff that edits the plugin file:

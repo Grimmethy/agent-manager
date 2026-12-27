@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for branch-check-store.js: the RAM-only, expiring store of branch-check results.
 // Each test points the store at its own temp directory (AGENT_MANAGER_BRANCH_CHECK_DIR) and restores the environment afterwards.

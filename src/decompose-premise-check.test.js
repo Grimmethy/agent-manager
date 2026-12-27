@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -6,6 +7,7 @@ const { detectStaleDecomposePremise, resolveCitedFile, SUFFIX_MATCH_CAP } = requ
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 // TODO(HUB0160 2/4): the HUB0135-01 rawText was NOT retrievable (read_task: "not found";
 // search_tasks returns only the title). Paste the verbatim rawText here; until then the
@@ -79,6 +81,33 @@ test('two overshooting line refs against the same file collapse into one finding
   };
   const result = detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn: () => 100 });
   assert.equal(result.findings.length, 1);
+});
+
+test('suppresses when another named file covers the cited line (HUB0181-04 shape)', () => {
+  // "In src/short.js line 100, and also update src/long.js around line 50"
+  // The "line 100" is nearest to src/short.js, but short.js is only 10 lines.
+  // src/long.js has 100 lines and is mentioned in the same text, so the citation
+  // should be attributed to it, not flagged as stale.
+  const task = {
+    promptContext: {
+      decomposedFrom: 'p',
+      rawText: 'In src/short.js line 100, and also update src/long.js around line 50',
+    },
+  };
+  const lineCountFn = (repoRoot, relPath) => {
+    if (relPath === 'src/short.js') return 10;
+    if (relPath === 'src/long.js') return 100;
+    return null;
+  };
+  const result = detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn });
+  assert.ok(result, 'should return a result object');
+  assert.equal(result.stale, false, 'no stale flag when another named file covers the line');
+  assert.equal(result.findings.length, 0, 'no findings');
+  assert.ok(result.suppressions.length >= 1, 'at least one suppression recorded');
+  const otherCoversSupp = result.suppressions.find((s) => s.reason === 'other-named-file-covers');
+  assert.ok(otherCoversSupp, 'should have an other-named-file-covers suppression');
+  assert.equal(otherCoversSupp.path, 'src/long.js');
+  assert.equal(otherCoversSupp.lineRef, 100);
 });
 
 test('null on a task with no promptContext/rawText at all', () => {
@@ -170,6 +199,97 @@ test('kill switch: AGENT_MANAGER_DECOMPOSE_PREMISE_CHECK=false disables the chec
   } finally {
     if (prev === undefined) delete process.env.AGENT_MANAGER_DECOMPOSE_PREMISE_CHECK;
     else process.env.AGENT_MANAGER_DECOMPOSE_PREMISE_CHECK = prev;
+  }
+});
+
+// --- HUB0181-04 (2026-12-04): a line ref belongs to its sentence's subject file, not the last file named.
+const HUB0181_04_TEXT = 'In src/overseer-fleet.js, replace the body of managedFeatureSet (around lines 87-93) with a call to managedFeatureSetFor from src/managed-tasks.js ... In readFleet (around lines 130-215), set featureRank ... and keep the managedFeatureSet call near line 202.';
+const hub0181Sizes = (r, rel) => (rel === 'src/overseer-fleet.js' ? 230 : rel === 'src/managed-tasks.js' ? 117 : null);
+
+test('HUB0181-04 text: line 202 belongs to the subject overseer-fleet.js (230 lines), not managed-tasks.js (117 lines) -- not blocked', () => {
+  assert.equal(detectStaleDecomposePremise({ promptContext: { decomposedFrom: 'p', rawText: HUB0181_04_TEXT } }, { repoRoot: '/repo', lineCountFn: hub0181Sizes }), null);
+});
+
+test('a line ref whose only named file is shorter than the cited line is still blocked', () => {
+  const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/managed-tasks.js, keep the managedFeatureSet call near line 202.' } };
+  const result = detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn: hub0181Sizes });
+  assert.ok(result && result.stale, 'line 202 is impossible in a 117-line file');
+  assert.equal(result.findings[0].kind, 'line-overshoot');
+  assert.equal(result.findings[0].relPath, 'src/managed-tasks.js');
+});
+
+test('ambiguous owners (no subject): not blocked when one candidate is long enough', () => {
+  const sizes = (r, rel) => (rel === 'src/a.js' ? 50 : rel === 'src/b.js' ? 300 : null);
+  const r = detectStaleDecomposePremise({ promptContext: { decomposedFrom: 'p', rawText: 'Touch src/a.js and src/b.js: keep the call near line 120.' } }, { repoRoot: '/repo', lineCountFn: sizes });
+  assert.ok(!(r && r.stale), 'ambiguous owners with one long-enough candidate must not block');
+});
+
+// --- stacked hub-only cited files (2026-12): the file is committed on a stacked hub branch
+// (refs/remotes/origin/<branch>) and absent from the working tree. ---
+
+function hubOnlyFixture(branch, relPath) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'premise-hub-'));
+  const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'pipe' }).toString().trim();
+  git('init', '-q');
+  git('config', 'user.email', 'test@example.invalid');
+  git('config', 'user.name', 'test');
+  git('config', 'commit.gpgsign', 'false');
+  fs.mkdirSync(path.join(root, path.dirname(relPath)), { recursive: true });
+  fs.writeFileSync(path.join(root, relPath), Array.from({ length: 40 }, (_, i) => `// line ${i + 1}`).join('\n'));
+  git('add', '-A');
+  git('commit', '-q', '-m', 'add hub file');
+  git('update-ref', `refs/remotes/origin/${branch}`, git('rev-parse', 'HEAD'));
+  git('rm', '-q', relPath);
+  git('commit', '-q', '-m', 'remove from working tree');
+  return root;
+}
+
+test('stacked task citing a hub-only file (on its stacked branch) is not flagged missing', () => {
+  const root = hubOnlyFixture('feat/hub', 'src/hub-only.js');
+  try {
+    const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/hub-only.js line 20, fix it.' }, stacked: { branch: 'feat/hub' } };
+    const result = detectStaleDecomposePremise(task, { repoRoot: root });
+    assert.ok(!(result && result.stale), 'a file present on the stacked hub branch must not be reported stale');
+    assert.ok(!(result && (result.findings || []).some((f) => f.kind === 'missing-file')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('non-stacked task citing the same hub-only file still yields missing-file', () => {
+  const root = hubOnlyFixture('feat/hub', 'src/hub-only.js');
+  try {
+    const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/hub-only.js line 20, fix it.' } };
+    const result = detectStaleDecomposePremise(task, { repoRoot: root });
+    assert.ok(result);
+    assert.equal(result.findings[0].kind, 'missing-file');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('stacked task with a bad branch name gives the same result as before the change (missing-file)', () => {
+  const root = hubOnlyFixture('feat/hub', 'src/hub-only.js');
+  try {
+    const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/hub-only.js line 20, fix it.' }, stacked: { branch: 'no-such-branch' } };
+    const result = detectStaleDecomposePremise(task, { repoRoot: root });
+    assert.ok(result);
+    assert.equal(result.findings[0].kind, 'missing-file');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('protected case: stacked task citing a file absent from both the working tree and the branch still yields missing-file', () => {
+  const root = hubOnlyFixture('feat/hub', 'src/hub-only.js');
+  try {
+    const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/never-existed.js line 20, fix it.' }, stacked: { branch: 'feat/hub' } };
+    const result = detectStaleDecomposePremise(task, { repoRoot: root });
+    assert.ok(result);
+    assert.equal(result.findings[0].kind, 'missing-file');
+    assert.equal(result.findings[0].relPath, 'src/never-existed.js');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -566,4 +686,31 @@ test('nonexistent file that is NOT being created still flags missing-file', () =
   const r = detectStaleDecomposePremise(task, { repoRoot: '/r', lineCountFn: () => null, resolveFn: () => ({ status: 'none' }) });
   assert.ok(r);
   assert.equal(r.findings[0].kind, 'missing-file');
+});
+
+
+// 2026-12-04 (HUB0174-02): a bin/ path is a file citation; its line reference must not be given to the src/ path named earlier.
+test('a line reference after a bin/ path belongs to that bin/ file, not to the src/ file named before it', () => {
+  const rawText = 'Do NOT use src/overseer-trigger.js. In bin/post-merge-check-drain.js, around line 162, call onFf2Merged right after handlePostMerge.';
+  const task = { promptContext: { decomposedFrom: 'p', rawText } };
+  const lines = { 'src/overseer-trigger.js': 96, 'bin/post-merge-check-drain.js': 230 };
+  const lineCountFn = (_root, rel) => (rel in lines ? lines[rel] : null);
+  assert.equal(detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn }), null);
+});
+
+test('a bin/ path whose cited line is past its end is flagged against the bin/ file', () => {
+  const rawText = 'Do NOT use src/overseer-trigger.js. In bin/post-merge-check-drain.js, around line 162, call onFf2Merged.';
+  const task = { promptContext: { decomposedFrom: 'p', rawText } };
+  const lines = { 'src/overseer-trigger.js': 96, 'bin/post-merge-check-drain.js': 50 };
+  const lineCountFn = (_root, rel) => (rel in lines ? lines[rel] : null);
+  const result = detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn });
+  assert.ok(result);
+  assert.equal(result.findings[0].kind, 'line-overshoot');
+  assert.equal(result.findings[0].relPath, 'bin/post-merge-check-drain.js');
+});
+
+test('test/ and tools/ paths are file citations too', () => {
+  const { PATH_RE } = require('./decompose-premise-check.js');
+  const found = [...'see test/a.test.js and tools/grillbot/answer.py'.matchAll(new RegExp(PATH_RE.source, 'g'))].map((m) => m[1]);
+  assert.deepEqual(found, ['test/a.test.js', 'tools/grillbot/answer.py']);
 });

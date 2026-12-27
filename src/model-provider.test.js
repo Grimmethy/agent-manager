@@ -158,6 +158,25 @@ test('resolveModelProfile returns null (fails open) when the declared profile na
   });
 });
 
+test('an unknown modelProfile warns exactly once across repeated calls and still routes to the tier-based default', () => {
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (msg) => warnings.push(String(msg));
+  try {
+    withRegisteredProfile({ modelProfile: 'typo-profile' }, null, () => {
+      const { providerFor, resolveModelProfile } = freshModelProvider();
+      const ornith = require('./local-client.js');
+      assert.equal(resolveModelProfile({ source: 'observability_review' }), null);
+      assert.equal(providerFor({ source: 'observability_review' }), ornith);
+      assert.equal(providerFor({ source: 'observability_review' }), ornith);
+    });
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /typo-profile/);
+});
+
 test('resolveModelProfile returns null when AGENT_MANAGER_FORCE_PROVIDER is set -- a human override always wins outright, a profile never overrides it', () => {
   withEnv({ AGENT_MANAGER_FORCE_PROVIDER: 'local' }, () => {
     withRegisteredProfile(

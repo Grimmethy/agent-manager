@@ -1,0 +1,8 @@
+[
+  {
+    "name": "M6: remove precheck call from review-executed-verification.js",
+    "file": "src/review-executed-verification.js",
+    "find": "const { renderFailureText, summarizeRunnerFailures } = require('./lib/verification-failure-text.js');",
+    "replace": ""
+  }
+]

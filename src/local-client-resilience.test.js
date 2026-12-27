@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Focused tests for call()'s and majorityVote()'s resilience to a hard call failure
 // (network error / non-200 / timeout -- anything that makes postJson() reject), added

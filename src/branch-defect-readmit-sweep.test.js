@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -7,7 +8,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const { sweepBranchDefects, defectVerdict, countReadmits, SETTLE_MS, STATE_FILE, READMIT_STAGE } = require('./branch-defect-readmit-sweep.js');
+const { sweepBranchDefects, slimCandidate, defectVerdict, countReadmits, SETTLE_MS, STATE_FILE, READMIT_STAGE } = require('./branch-defect-readmit-sweep.js');
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const queueEvents = require('./queue-events.js');
 
@@ -622,4 +623,156 @@ test('storeDefectVerdict: the shape a stamped verdict has, nothing for anything 
   assert.equal(pv.reasons[0].length, 1500); assert.equal(pv.at, '2026-11-04T08:56:54Z');
   assert.equal(storeDefectVerdict(store, 'b', 's2'), null); assert.equal(storeDefectVerdict(null, 'b', 's1'), null); assert.equal(storeDefectVerdict(store, 'zz', 's1'), null);
   assert.equal(defectVerdict({ promptContext: { priorVerdict: pv } }) !== null, true, 'and the sweep accepts it as a stamped verdict');
+});
+
+// ---- a worker verdict that rests only on named checks waits for a re-verification when the checks changed after it ----
+const sweepMod = require('./branch-defect-readmit-sweep.js');
+const SIZE_ONLY = 'Automated check (touched tests and conflict check only; the whole suite, mutation checks and reading the code were not done): 1 touched test(s) fail on the branch and not on origin/main: check: size-ratchet';
+const TEST_FAIL = 'Automated check (touched tests and conflict check only; the whole suite, mutation checks and reading the code were not done): 2 touched test(s) fail on the branch and not on origin/main: src/a.test.js, check: size-ratchet';
+
+test('checkOnlyVerdict: only a worker verdict whose every reason is a failing named check', () => {
+  const v = (reasons, source = 'worker') => ({ verdict: 'needs-work', source, reasons });
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY])), true);
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY.replace('check: size-ratchet', 'check: size-ratchet, check: lint')])), true);
+  assert.equal(sweepMod.checkOnlyVerdict(v([TEST_FAIL])), false, 'a failing test file beside the check is a real defect');
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY, 'The change does not do what it says.'])), false);
+  assert.equal(sweepMod.checkOnlyVerdict(v(['The change does not do what it says.'])), false);
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY], 'chat')), false, 'a person or the Needs-Work worker said so: acted on as before');
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY], 'manual')), false);
+  assert.equal(sweepMod.checkOnlyVerdict(v([])), false);
+  assert.equal(sweepMod.checkOnlyVerdict(null), false);
+});
+
+test('checksChangedAtMs: the commit time of the newest commit on main touching package.json or scripts; null when git cannot say', () => {
+  const calls = [];
+  const git = (root, args) => { calls.push(args); return { code: 0, out: '1795000000\n' }; };
+  assert.equal(sweepMod.checksChangedAtMs(git, '/r', 'main'), 1795000000000);
+  assert.deepEqual(calls[0], ['log', '-1', '--format=%ct', 'origin/main', '--', 'package.json', 'scripts']);
+  assert.equal(sweepMod.checksChangedAtMs(() => ({ code: 1, out: '' }), '/r', 'main'), null);
+  assert.equal(sweepMod.checksChangedAtMs(() => ({ code: 0, out: '' }), '/r', 'main'), null);
+  assert.equal(sweepMod.checksChangedAtMs(() => { throw new Error('boom'); }, '/r', 'main'), null);
+});
+
+// A world whose main has a scripts/ commit at a known time, and a task with a worker verdict recorded before or after it.
+function checkWorld(verdictAt, reasons, source = 'worker') {
+  const w = makeWorld();
+  fs.mkdirSync(path.join(w.repo, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(w.repo, 'scripts', 'check.js'), '// the check\n');
+  git(w.repo, 'add', '.');
+  execFileSync('git', ['commit', '-q', '-m', 'the check changes'], { cwd: w.repo, env: { ...process.env, GIT_COMMITTER_DATE: '2026-11-30T00:36:00Z', GIT_AUTHOR_DATE: '2026-11-30T00:36:00Z' } });
+  git(w.repo, 'push', '-q', 'origin', 'main');
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO\nthree\n');
+  putTask(w.pipelineDir, 't1', 'agent/t1', verdict(w.head('agent/t1'), { source, at: verdictAt, reasons }));
+  return w;
+}
+
+test('a check-only worker verdict recorded BEFORE the checks last changed is reported as recheck and never requeued', async () => {
+  const w = checkWorld('2026-11-29T22:45:54Z', [SIZE_ONLY]);
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, env: OFF }); const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, env: OFF });
+  assert.deepEqual(s.recheck, [{ id: 't1', branch: 'agent/t1' }]);
+  assert.equal(s.requeued.length, 0); assert.equal(calls.length, 0);
+  assert.equal((readTask(w.pipelineDir, 't1').history || []).some((h) => h.stage === READMIT_STAGE), false);
+});
+
+test('a check-only worker verdict recorded AFTER the checks last changed is requeued as before', async () => {
+  const w = checkWorld('2026-11-30T00:40:00Z', [SIZE_ONLY]);
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, env: OFF }); const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, env: OFF });
+  assert.equal(s.recheck.length, 0); assert.equal(s.requeued.length, 1); assert.equal(calls.length, 1);
+});
+
+test('an old verdict that names a failing test, or comes from a person, is requeued as before', async () => {
+  for (const [reasons, source] of [[[TEST_FAIL], 'worker'], [[SIZE_ONLY], 'chat'], [[SIZE_ONLY, 'It also breaks the retry.'], 'worker']]) {
+    const w = checkWorld('2026-11-29T22:45:54Z', reasons, source);
+    const { calls, requeue } = recorder();
+    const t0 = Date.now();
+    await run(w, t0, { requeue, env: OFF }); const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, env: OFF });
+    assert.equal(s.recheck.length, 0, source); assert.equal(calls.length, 1, `${source} ${reasons.length}`);
+  }
+});
+
+// The journal consumer: a verdict_recorded event names the task to examine; a refused one (the writer's decideVerdictWrite refused it, nothing was written) must not.
+test('a verdict_recorded event naming a branch makes the run examine that task (protected case)', async () => {
+  const w = defectWorld();
+  const t0 = Date.now();
+  await run(w, t0, { env: {} });                                   // first run: full scan, writes the scan stamp
+  queueEvents.append(w.pipelineDir, { type: 'verdict_recorded', branch: 'agent/t1', sha: w.head('agent/t1'), verdict: 'needs-work', source: 'chat' });
+  const s = await run(w, t0 + 1000, { env: {} });
+  assert.equal(s.journal.fullScan, false);
+  assert.equal(s.journal.eventRun, true);
+  assert.equal(s.checked, 1);
+});
+
+test('a refused verdict_recorded event is ignored: the task is not examined and the run is not an event run', async () => {
+  // no verdict on the task, so the first run leaves no pending sighting that would be examined anyway
+  const w = makeWorld();
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO\nthree\n');
+  putTask(w.pipelineDir, 't1', 'agent/t1', null);
+  const t0 = Date.now();
+  await run(w, t0, { env: {} });
+  queueEvents.append(w.pipelineDir, { type: 'verdict_recorded', branch: 'agent/t1', sha: w.head('agent/t1'), verdict: 'needs-work', source: 'chat', refused: true, reason: 'hold', taskId: null });
+  const s = await run(w, t0 + 1000, { env: {} });
+  assert.equal(s.journal.fullScan, false);
+  assert.equal(s.journal.eventRun, false);
+  assert.equal(s.checked, 0);
+});
+
+// Same as git() but returns the sweep's { code, out } shape, so a test can hook the sweep's own git calls.
+const realGit = (cwd, args) => { try { return { code: 0, out: git(cwd, ...args) }; } catch (e) { return { code: typeof e.status === 'number' ? e.status : 2, out: String(e.stdout || '') }; } };
+
+test('the pre-pass keeps only small fields per candidate: no candidate holds the record or its history', () => {
+  const task = { id: 't9', terminalDisposition: 'pending-merge', promptContext: { rawText: 'fix it', priorVerdict: verdict('abc') },
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/t9' }, { stage: READMIT_STAGE, at: 'y', detail: 'earlier' }] };
+  const c = slimCandidate('t9.json', '/made/up/t9.json', task, defectVerdict(task), 'agent/t9');
+  assert.deepEqual(Object.keys(c).sort(), ['branch', 'id', 'name', 'filePath', 'pv', 'readmits'].sort());
+  assert.equal('task' in c, false);
+  assert.equal(JSON.stringify(c).includes('fix it'), false, 'the raw task text is not carried');
+  assert.equal(c.readmits, 1);
+  assert.equal(c.pv.sha, 'abc');
+});
+
+test('a stamp lost from the task is recovered from the verdict store at the current head', async () => {
+  const w = makeWorld();
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO\nthree\n');
+  putTask(w.pipelineDir, 't1', 'agent/t1', null);
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'branch-verdicts.json'), JSON.stringify({ 'agent/t1': { [w.head('agent/t1')]: { verdict: 'needs-work', source: 'worker', reasons: ['The change does not do what it says.'], verifiedAt: '2026-10-24T00:00:00Z' } } }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, env: OFF });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, env: OFF });
+  assert.equal(s.requeued.length, 1); assert.equal(calls.length, 1);
+  assert.equal(s.fromStore.length, 1);
+});
+
+test('a record removed between the pre-pass and the requeue is skipped as gone', async () => {
+  const w = defectWorld();
+  const file = path.join(w.pipelineDir, 'queue', 'done', 't1.json');
+  let armed = false;
+  const gitHook = (cwd, args) => { if (armed && args[0] === 'rev-parse') { armed = false; fs.unlinkSync(file); } return realGit(cwd, args); };
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, git: gitHook, env: OFF });
+  armed = true;
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, git: gitHook, env: OFF });
+  assert.equal(s.skipped.gone, 1); assert.equal(s.requeued.length, 0); assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('a record changed between the pre-pass and the requeue is skipped as changed and not overwritten', async () => {
+  const w = defectWorld();
+  const file = path.join(w.pipelineDir, 'queue', 'done', 't1.json');
+  const edited = { ...readTask(w.pipelineDir, 't1'), promptContext: { rawText: 'changed by someone else', priorVerdict: verdict('0000000000000000000000000000000000000000') } };
+  const after = JSON.stringify(edited, null, 2);
+  let armed = false;
+  const gitHook = (cwd, args) => { if (armed && args[0] === 'rev-parse') { armed = false; fs.writeFileSync(file, after); } return realGit(cwd, args); };
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, git: gitHook, env: OFF });
+  armed = true;
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, git: gitHook, env: OFF });
+  assert.equal(s.skipped.changed, 1); assert.equal(s.requeued.length, 0); assert.equal(calls.length, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), after, 'the changed record is left as it was');
 });

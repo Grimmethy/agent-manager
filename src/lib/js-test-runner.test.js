@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // js-test-runner.js: which runner executes a JS/TS test file (node:test, vitest, or none), chosen from the package that owns the file.
 // Run: node --test src/lib/js-test-runner.test.js

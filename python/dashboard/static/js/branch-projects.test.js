@@ -115,3 +115,31 @@ test('the confirm text names the project for another project\'s card and is unto
   assert.equal(bp.branchConfirmWithProject('msg', null), 'msg');
   assert.match(bp.branchConfirmWithProject('m', { dataset: { project: '/r' }, closest: () => null }), /^PROJECT: \/r\n/, 'no chip: falls back to the root');
 });
+
+test('the list is read from both answer shapes of the route: the bare list and { branches, scan }', () => {
+  const rows = [{ branch: 'agent/a' }, { branch: 'agent/b' }];
+  assert.deepEqual(bp.branchListFrom(rows), rows);
+  assert.deepEqual(bp.branchListFrom({ branches: rows, scan: { pending: [], errors: [{ label: 'x', error: 'no origin' }] } }), rows);
+  assert.deepEqual(bp.branchListFrom({ branches: [] }), []);
+  for (const bad of [null, undefined, {}, { branches: 'no' }, 'text', 7]) assert.throws(() => bp.branchListFrom(bad), /neither a list nor/);
+  assert.equal(bp.branchScanFrom(rows), null);
+  assert.deepEqual(bp.branchScanFrom({ branches: rows, scan: { pending: [1], errors: [] } }), { pending: [1], errors: [] });
+  assert.equal(bp.branchScanFrom({ branches: rows }), null);
+});
+
+test('fetchBranchList gives the page a list when the server answers { branches, scan } (the 2026-11-30 empty tab), and an error it can show for any other answer', async () => {
+  const rows = [{ branch: 'agent/a' }];
+  const answer = (body) => async () => ({ ok: true, status: 200, headers: { get: () => '' }, json: async () => body });
+  const saved = global.fetch;
+  try {
+    global.fetch = answer({ branches: rows, scan: { pending: [], errors: [{ label: 'gemma-agent-comp', error: 'git fetch origin --prune failed' }] } });
+    const got = await bp.fetchBranchList();
+    assert.equal(Array.isArray(got), true);
+    assert.equal(got.length, 1);
+    global.fetch = answer(rows);
+    assert.deepEqual(await bp.fetchBranchList(), rows);
+    global.fetch = answer({ error: 'boom' });
+    await assert.rejects(bp.fetchBranchList(), /neither a list nor/);
+  } finally { global.fetch = saved; }
+});
+

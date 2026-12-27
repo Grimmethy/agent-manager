@@ -54,24 +54,34 @@ function cacheFileFor(dir) {
 }
 
 function emptyState(dir) {
-  return { version: CACHE_VERSION, dir, dirMtimeMs: 0, checkedAtMs: 0, names: [], files: {} };
+  return { version: CACHE_VERSION, dir, dirMtimeMs: 0, checkedAtMs: 0, names: [], files: {}, parseFailures: {} };
 }
 
 function loadState(file, dir) {
   try {
     const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (s && s.version === CACHE_VERSION && s.dir === dir && Array.isArray(s.names) && s.files && typeof s.files === 'object') return s;
+    if (s && s.version === CACHE_VERSION && s.dir === dir && Array.isArray(s.names) && s.files && typeof s.files === 'object') {
+      if (!s.parseFailures || typeof s.parseFailures !== 'object') s.parseFailures = {};
+      return s;
+    }
   } catch (_) { /* missing, garbage or another version: start empty */ }
   return emptyState(dir);
 }
 
 // Same shape and semantics as readTaskSafe in next-claimable-task.js: task is null when the file is unreadable or corrupt, mtimeMs is 0 when it vanished.
+// On JSON.parse failure, parseError is the first 200 chars of the error message (omitted otherwise).
+// When the file vanished (statSync threw), parseError is omitted even if readFileSync also threw.
 function readFileTask(fullPath) {
   let mtimeMs = 0;
   let size = 0;
-  try { const st = fs.statSync(fullPath); mtimeMs = st.mtimeMs; size = st.size; } catch (_) { /* vanished */ }
+  let vanished = false;
+  try { const st = fs.statSync(fullPath); mtimeMs = st.mtimeMs; size = st.size; } catch (_) { vanished = true; }
   let task = null;
-  try { task = JSON.parse(fs.readFileSync(fullPath, 'utf8')); } catch (_) { /* corrupt or partial write */ }
+  if (!vanished) {
+    try { task = JSON.parse(fs.readFileSync(fullPath, 'utf8')); } catch (err) {
+      return { task: null, mtimeMs, size, parseError: (err.message || err.toString()).slice(0, 200) };
+    }
+  }
   return { task, mtimeMs, size };
 }
 
@@ -89,6 +99,10 @@ function openQueueCache(dir, opts = {}) {
   function listJson() {
     return fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
   }
+
+  // Directories where parse failures should be recorded (open queue stages only).
+  const OPEN_DIRS = ['pending', 'adhoc', 'review', 'approved', 'blocked', 'needs-clarification'];
+  const isOpener = OPEN_DIRS.includes(path.basename(dir));
 
   function names() {
     if (namesMemo) return namesMemo.slice();
@@ -124,8 +138,28 @@ function openQueueCache(dir, opts = {}) {
         stats.reads += 1;
         fresh.add(name);
         files[name] = { mtimeMs: read.mtimeMs || st.mtimeMs, size: st.size, task: read.task };
+        if (isOpener && read.parseError) {
+          const key = `${dir}::${name}::${read.mtimeMs || st.mtimeMs}`;
+          state.parseFailures[key] = { file: name, dir, error: read.parseError, firstSeen: t };
+        } else if (isOpener) {
+          const key = `${dir}::${name}::${read.mtimeMs || st.mtimeMs}`;
+          delete state.parseFailures[key];
+        }
       }
       kept.push(name);
+    }
+    // Clear records for files that disappeared (not in current listing or mtime changed).
+    if (isOpener) {
+      const present = new Set(kept);
+      for (const key of Object.keys(state.parseFailures)) {
+        const parts = key.split('::');
+        if (parts.length !== 3) { delete state.parseFailures[key]; continue; }
+        const [, fileName, fileMtime] = parts;
+        if (!present.has(fileName)) { delete state.parseFailures[key]; continue; }
+        // File is present but mtime changed: the record is stale.
+        const entry = files[fileName];
+        if (entry && entry.mtimeMs !== Number(fileMtime)) { delete state.parseFailures[key]; }
+      }
     }
     state.files = files;
     state.names = kept;
@@ -151,21 +185,22 @@ function openQueueCache(dir, opts = {}) {
     }
   }
 
-  return { dir, names, save, stats, entry: (name) => state.files[name] || null, fresh, disabled };
+  return { dir, names, save, stats, entry: (name) => state.files[name] || null, fresh, disabled, getParseFailures: () => state.parseFailures || {} };
 }
 
 // { task, mtimeMs } for fullPath, from the cache when its directory scan already holds the file, else read directly (and not cached).
+// Also returns parseError (first 200 chars of JSON.parse error) when the file is corrupt; omitted otherwise.
 function readTaskCached(cache, fullPath) {
   if (cache && !cache.disabled) {
     const hit = cache.entry(path.basename(fullPath));
     if (hit) {
       if (!cache.fresh.has(path.basename(fullPath))) cache.stats.hits += 1;
-      return { task: hit.task, mtimeMs: hit.mtimeMs };
+      return hit.parseError !== undefined ? { task: hit.task, mtimeMs: hit.mtimeMs, parseError: hit.parseError } : { task: hit.task, mtimeMs: hit.mtimeMs };
     }
   }
   const read = readFileTask(fullPath);
   if (cache) cache.stats.reads += 1;
-  return { task: read.task, mtimeMs: read.mtimeMs };
+  return read.parseError !== undefined ? { task: read.task, mtimeMs: read.mtimeMs, parseError: read.parseError } : { task: read.task, mtimeMs: read.mtimeMs };
 }
 
 // Build a snapshot of all queue stages by reading every .json file in SCAN_DIRS once,

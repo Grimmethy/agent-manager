@@ -1,3 +1,4 @@
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Tests for resolve_task_id / report_id_mismatch in scripts/apply-task.sh.
 // The functions are extracted from the script itself and run under bash, so the
 // test exercises the real code rather than a copy of it.

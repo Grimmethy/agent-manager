@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // brain-dump-reconcile-sweep.js: the gated caller for the brain-dump reconcile. Injected reconcile, fake clock, a temp pipeline dir.
 // Run: node --test src/brain-dump-reconcile-sweep.test.js
@@ -9,7 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { sweepBrainDumpReconcile, mode, RECONCILE_EVERY_MS, STATE_FILE } = require('./brain-dump-reconcile-sweep.js');
+const { sweepBrainDumpReconcile, mode, buildTaskIndex, lookupEntryInIndex, RECONCILE_EVERY_MS, STATE_FILE } = require('./brain-dump-reconcile-sweep.js');
 
 const HOUR = 3600 * 1000;
 const T0 = Date.UTC(2026, 9, 31, 12);
@@ -137,4 +138,41 @@ test('scripts/queue-watcher.sh invokes the sweep exactly once and still parses',
   const text = fs.readFileSync(sh, 'utf8');
   assert.equal((text.match(/brain-dump-reconcile-sweep\.js"/g) || []).length, 1);
   assert.equal(spawnSync('bash', ['-n', sh]).status, 0);
+});
+
+test('buildTaskIndex reads the done folders through the index: an unchanged second build opens no done record', () => {
+  const f = fixture();
+  const idx = fs.mkdtempSync(path.join(os.tmpdir(), 'bd-idx-'));
+  const doneDir = path.join(f.pipelineDir, 'queue', 'done');
+  fs.writeFileSync(path.join(doneDir, 'a.json'), JSON.stringify({ id: 'a', source: 'derived_task', promptContext: { brainDumpEntryId: 'bd-1' } }));
+  const reads = [];
+  const read = (p) => { reads.push(path.basename(p)); return JSON.parse(fs.readFileSync(p, 'utf8')); };
+  buildTaskIndex(f.pipelineDir, { indexDir: idx, read, log: () => {} });
+  assert.deepEqual(reads, ['a.json']);
+  reads.length = 0;
+  buildTaskIndex(f.pipelineDir, { indexDir: idx, read, log: () => {} });
+  assert.deepEqual(reads, []);
+});
+
+test('lookupEntryInIndex matches done records by brainDumpEntryId, raisedFrom (id and serial) and queuedTaskId; a changed record is matched on its new content; brain_dump_sort is skipped', () => {
+  const f = fixture();
+  const idx = fs.mkdtempSync(path.join(os.tmpdir(), 'bd-idx-'));
+  const doneDir = path.join(f.pipelineDir, 'queue', 'done');
+  const put = (name, obj) => fs.writeFileSync(path.join(doneDir, name), JSON.stringify(obj));
+  put('t1.json', { id: 't1', source: 'derived_task', promptContext: { brainDumpEntryId: 'bd-1' } });
+  put('t2.json', { id: 't2', source: 'derived_task', raisedFrom: 'brain-dump-bd-2 (x)' });
+  put('t3.json', { id: 't3', source: 'derived_task', promptContext: { raisedFrom: 'brain-dump-7 (y)' } });
+  put('q4.json', { id: 'q4', source: 'derived_task' });
+  put('s5.json', { id: 's5', source: 'brain_dump_sort', promptContext: { brainDumpEntryId: 'bd-5' } });
+  const opts = { indexDir: idx, log: () => {} };
+  let index = buildTaskIndex(f.pipelineDir, opts);
+  assert.deepEqual(lookupEntryInIndex({ id: 'bd-1' }, index), { taskId: 't1', how: 'brainDumpEntryId' });
+  assert.deepEqual(lookupEntryInIndex({ id: 'bd-2' }, index), { taskId: 't2', how: 'raisedFrom' });
+  assert.deepEqual(lookupEntryInIndex({ id: 'bd-9', serial: 7 }, index), { taskId: 't3', how: 'raisedFrom' });
+  assert.deepEqual(lookupEntryInIndex({ id: 'bd-8', queuedTaskId: 'q4' }, index), { taskId: 'q4', how: 'queuedTaskId' });
+  assert.equal(lookupEntryInIndex({ id: 'bd-5' }, index), null);
+  put('q4.json', { id: 'q4', source: 'derived_task', promptContext: { brainDumpEntryId: 'bd-4-changed' } });
+  index = buildTaskIndex(f.pipelineDir, opts);
+  assert.deepEqual(lookupEntryInIndex({ id: 'bd-4-changed' }, index), { taskId: 'q4', how: 'brainDumpEntryId' });
+  assert.equal(lookupEntryInIndex({ id: 'bd-4' }, index), null);
 });

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // src/queue-events.js: the queue-events journal (ADR-0024 S1). Real files in a temp directory; the clock is injected.
 

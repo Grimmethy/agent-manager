@@ -28,8 +28,13 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { isForgePause } = require('./gpu-guard.js');
 const { findStalenessCandidates } = require('./staleness-audit.js');
 const { classifyVote } = require('./auto-confirm-review.js');
-const { normalizeTaskTokens, dupSimilarityThreshold } = require('./staleness-audit-dedup.js');
+const { normalizeTaskTokens, dupSimilarityThreshold, sharedFileTargets } = require('./staleness-audit-dedup.js');
 const { jaccardSimilarity } = require('./text-similarity.js');
+const { siblingsShareFeatureOrChain } = require('./staleness-feature-preamble.js');
+const { performance } = require('perf_hooks');
+const { createRealGitRunner } = require('./git-runner.js');
+const { gitTimeoutMs } = require('./lib/git-timeout.js');
+const { tickCacheKey } = require('./stacked-grounding.js');
 
 const SCAN_DIRS = ['blocked', 'needs-clarification', 'coordinating'];
 const CORPUS_DIRS = ['pending', 'drafting', 'blocked', 'needs-clarification', 'coordinating', 'adhoc', 'approved', 'review'];
@@ -50,27 +55,57 @@ const MAX_VOTES_PER_SWEEP = Number(process.env.AGENT_MANAGER_ADHOC_STALENESS_MAX
 
 // --- classification -----------------------------------------------------------------
 
+// True when the task text signals an intent to CREATE a new file rather than operate on
+// an existing one. Used to suppress `invalid-premise` (which presumes the file should
+// already exist) for tasks whose own words say they are creating something new.
+function isNewFileIntent(taskText) {
+  if (typeof taskText !== 'string') return false;
+  const t = taskText.toLowerCase();
+  // "(new)" anywhere in the text is a strong signal (common in task titles like
+  // "add foo (new)").
+  if (/\(new\)/i.test(t)) return true;
+  // "create <path>", "add a new <path>", "new <path>" patterns.
+  if (/\b(create|add\s+(?:a\s+)?new|new\s+)\S/i.test(t)) return true;
+  return false;
+}
+
 // candidate: { task, reasons[], evidence[], duplicateOf, touchedFiles[] } from
 // findStalenessCandidates. Returns { reason, disposition, confidence, evidence[] } or null
 // (nothing this module acts on -- e.g. stale-age only).
-function classifyStaleTask(candidate) {
+//
+// `taskText` is the raw prompt text of the task (from candidate.task.promptContext.rawText
+// or candidate.task.title), passed in by the caller so this pure function can decide whether
+// the task's own words indicate it intends to CREATE a new file rather than reference an
+// existing one. When the text says "new", "create", "add a new file", or contains "(new)",
+// the invalid-premise classification is suppressed -- the task is asking to create something
+// that does not yet exist, so the premise is not invalid.
+function classifyStaleTask(candidate, taskText) {
   const r = new Set(candidate.reasons || []);
   const dup = candidate.duplicateOf || null;
   const ev = Array.isArray(candidate.evidence) ? candidate.evidence.slice() : [];
 
   const mk = (reason, disposition, confidence, extra = [], confidenceSource = 'heuristic-default') => ({
-    reason, disposition, confidence, evidence: [...ev, ...extra], confidenceSource,
+    reason, disposition: (candidate.featureGuarded && disposition === 'retire') ? 'review' : disposition, confidence, evidence: [...ev, ...extra], confidenceSource,
   });
 
   // High-confidence deterministic -- nothing left to build.
   if (r.has('already-implemented-strong')) return mk('already-implemented', 'retire', 'high', [], 'deterministic-rule');
+  // If the task text itself says it creates a new file, the invalid-premise claim
+  // (which presumes the file should already exist) has a false premise.
+  if (r.has('invalid-premise') && isNewFileIntent(taskText)) return null;
   if (r.has('invalid-premise')) return mk('invalid-premise', 'retire', 'high', [], 'deterministic-rule');
+  // The overlap is high but the titles name different work (steps of a series, studies of different parts): a person looks, nothing is stamped 'high, retire'.
+  if (dup && dup.titlesDiffer) return mk('duplicate-of', 'review', 'medium', [`the matched task ${dup.id} has a different title: likely a sibling step, not the same work`]);
+  // Deliberately conservative: a duplicate-of match is rated retire only when both records share at least one normalized file target
+  // (sharedFileTargets). Records with no Files lines, or with different files, are never rated retire on token overlap alone.
+  const sharedFiles = dup ? sharedFileTargets(candidate.task, dup.record || null) : [];
+  if (dup && sharedFiles.length === 0) return mk('similar text, different files', 'review', 'low', [`token overlap with ${dup.id} but no shared file target: not rated retire`]);
   if (dup && !dup.hubCapped && DONE_STATES.has(String(dup.state))) {
-    return mk('duplicate-of', 'retire', 'high', [`the matched task ${dup.id} is already ${dup.state}`], 'deterministic-rule');
+    return mk('duplicate-of', 'retire', 'high', [`the matched task ${dup.id} is already ${dup.state} and shares file target(s): ${sharedFiles.join(', ')}`], 'deterministic-rule');
   }
 
   // Medium -- a human (or a vote) should confirm.
-  if (dup) return mk('duplicate-of', 'retire', 'medium', [`overlaps live task ${dup.id} (${dup.state || 'queued'})`]);
+  if (dup) return mk('duplicate-of', 'retire', 'medium', [`overlaps live task ${dup.id} (${dup.state || 'queued'}) and shares file target(s): ${sharedFiles.join(', ')}`]);
   if (r.has('decompose-loop')) {
     return mk('decompose-loop', 're-scope', 'medium',
       ['every draft attempt chose to decompose and never produced usable pieces -- re-file as a product_spec or split into smaller adhoc tasks by hand']);
@@ -121,14 +156,47 @@ function writeFlag(taskFilePath, task, flag, now) {
   };
   appendHistoryEvent(task, 'advisory',
     `staleness flag: ${flag.reason} (${flag.confidence}, ${flag.disposition}) -- ${flag.evidence[0] || ''}`.slice(0, 400));
+  // NOTE: Between the re-check in the sweep (verifySameQueueState) and this write, the
+  // file could be deleted or moved by another process. Opening with 'r+' (read-write,
+  // file must exist) ensures a missing file fails with ENOENT instead of silently creating
+  // a ghost record at the stale path. The residual race window is the brief interval
+  // between the existence check and this open() -- acceptably small for a local filesystem
+  // operation but not zero.
+  let fd;
+  try {
+    fd = fs.openSync(taskFilePath, 'r+');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      console.error(`[adhoc-staleness-flag] ${task.id}: skipping write, file no longer at captured path ${taskFilePath}`);
+      return false;
+    }
+    throw e;
+  }
+  fs.closeSync(fd);
   fs.writeFileSync(taskFilePath, JSON.stringify(task, null, 2));
+  return true;
 }
 
 function writeKeep(taskFilePath, task, reason, now) {
   delete task.stalenessFlag;
   task.stalenessKeep = { until: new Date(now + KEEP_COOLDOWN_MS).toISOString(), by: 'staleness-vote', reason };
   appendHistoryEvent(task, 'advisory', `staleness flag dropped by CONFIRM/DENY vote -- ${reason}`.slice(0, 300));
+  // NOTE: Same residual race window as writeFlag -- file could be deleted between
+  // re-check and this open(). 'r+' fails with ENOENT if the file is gone, preventing
+  // a ghost Keep record at a stale path.
+  let fd;
+  try {
+    fd = fs.openSync(taskFilePath, 'r+');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      console.error(`[adhoc-staleness-flag] ${task.id}: skipping keep write, file no longer at captured path ${taskFilePath}`);
+      return false;
+    }
+    throw e;
+  }
+  fs.closeSync(fd);
   fs.writeFileSync(taskFilePath, JSON.stringify(task, null, 2));
+  return true;
 }
 
 // --- vote (medium confidence only) ------------------------------------------------
@@ -218,12 +286,41 @@ function recentDoneTasks(pipelineDir, limit) {
 
 function safeMtime(p) { try { return fs.statSync(p).mtimeMs; } catch { return 0; } }
 
+// Re-check that the task file still exists at its captured path. Called immediately before
+// each write (writeFlag, writeKeep, advisory write) to detect the race where another
+// process moved or deleted the task between our initial read and the write. If the file
+// is gone, we skip the write and log -- never recreate a ghost record at a stale path.
+//
+// NOTE: There is a residual race window between this check and the actual file open() in
+// writeFlag/writeKeep (both use 'r+' to fail fast if the file disappears in that gap). This
+// is acceptable for local filesystem operations but not zero.
+function verifySameQueueState(filePath, taskId) {
+  try {
+    if (!fs.existsSync(filePath)) {
+      console.error(`[adhoc-staleness-flag] ${taskId}: file no longer at captured path ${filePath}, skipping write`);
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.error(`[adhoc-staleness-flag] ${taskId}: error checking file existence at ${filePath}: ${e && e.message}`);
+    return false;
+  }
+}
+
 // --- same-hub sibling guard -----------------------------------------------------------
 // Pieces of one decomposed hub repeat the same contract text, so they overlap heavily without
 // being duplicates. This runs BEFORE the duplicate-of overlap result is acted on: a same-hub pair
 // never takes the high-confidence retire path. Missing/empty fields never match.
 
 function nonEmptyStr(v) { return typeof v === 'string' && v.trim() !== ''; }
+
+// States whose records count as 'live pieces' of a feature (HUB0498 cap).
+const LIVE_PIECE_STATES = new Set(['pending', 'adhoc', 'drafting', 'coordinating', 'needs-clarification']);
+
+// True when another live record (from the already-loaded corpus) shares a feature signal with task.
+function hasOtherLivePieces(task, corpus) {
+  return corpus.some((o) => o && o.id && o.id !== task.id && LIVE_PIECE_STATES.has(String(o.state)) && siblingsShareFeatureOrChain(task, o));
+}
 
 function hubIdPrefix(id) {
   const m = /^(HUB\d+)-\d+$/.exec(String(id || ''));
@@ -288,6 +385,7 @@ function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary }) {
       const raw = jaccardSimilarity(mine, normalizeTaskTokens(other));
       if (raw < threshold) continue;
       const key = sameHubKey(task, other);
+      if (siblingsShareFeatureOrChain(task, other)) summary.siblingFeatureGuard = (summary.siblingFeatureGuard || 0) + 1; // 'sibling-feature-guard' skip, counted
       const pairKey = [task.id, other.id].sort().join('|');
       if (!counted.has(pairKey)) { counted.add(pairKey); summary.sameHubSuppressed += 1; }
       const sa = normalizeTaskTokens(withoutRepeatedParagraphs(task, group));
@@ -324,8 +422,29 @@ function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary }) {
     if (!parts) continue;
     const text = [...new Set(parts)].sort().join('; ').slice(0, 400);
     if (dryRun || lastAdvisoryDetail(entry.task) === text) continue;
+    // Re-check: has the task file moved or been deleted since we captured state?
+    // If the file at the captured path no longer exists, another process moved or
+    // removed it -- writing to the stale path would recreate a ghost record.
+    if (!verifySameQueueState(entry.filePath, entry.task.id)) {
+      summary.skipped += 1;
+      continue;
+    }
     try {
       appendHistoryEvent(entry.task, 'advisory', text);
+      // NOTE: Same residual race window as writeFlag -- file could be deleted between
+      // the verifySameQueueState check and this open(). 'r+' fails with ENOENT if the
+      // file is gone, preventing a ghost record at a stale path.
+      let fd;
+      try {
+        fd = fs.openSync(entry.filePath, 'r+');
+      } catch (openErr) {
+        if (openErr && openErr.code === 'ENOENT') {
+          console.error(`[adhoc-staleness-flag] ${entry.task.id}: skipping advisory write, file no longer at captured path ${entry.filePath}`);
+          continue;
+        }
+        throw openErr;
+      }
+      fs.closeSync(fd);
       fs.writeFileSync(entry.filePath, JSON.stringify(entry.task, null, 2));
     } catch (e) {
       console.error(`[adhoc-staleness-flag] ${entry.task.id}: ${e && e.message}`);
@@ -334,8 +453,12 @@ function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary }) {
   return out.filter((c) => c.duplicateOf || (c.reasons || []).some((r) => r !== 'duplicate-of'));
 }
 
-async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now = Date.now() }) {
-  const summary = { scanned: 0, flagged: 0, highConfidence: 0, voted: 0, confirmed: 0, dropped: 0, skipped: 0, errors: 0, sameHubSuppressed: 0, wouldFlag: [] };
+// Time budget for one sweep (budgetMs, from the caller; omitted = no budget). clock is injectable for tests and defaults to a monotonic
+// source (performance.now). gitRunner is injectable for tests; the default is the real adapter for repoRoot.
+async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now = Date.now(), knownRepoRoots, budgetMs, clock = () => performance.now(), gitRunner }) {
+  const summary = { scanned: 0, flagged: 0, highConfidence: 0, voted: 0, confirmed: 0, dropped: 0, skipped: 0, errors: 0, sameHubSuppressed: 0, siblingFeatureGuard: 0, deferred: 0, wouldFlag: [] };
+  const startMs = clock();
+  const budgetExceeded = () => Number.isFinite(budgetMs) && clock() - startMs >= budgetMs;
   if (process.env.AGENT_MANAGER_ADHOC_STALENESS_FLAG === 'false') return summary;
 
   // Scoped to adhoc / brain-dump / manual tasks -- the "dead adhoc task" question. Other
@@ -351,20 +474,73 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
     ...recentDoneTasks(pipelineDir, RECENT_DONE_LIMIT),
   ];
 
+  // One tick cache per sweep. Before classification, fetch each distinct stacked branch ONCE (one batched fetch for the repo) and mark it in the cache,
+  // so resolveGroundingRef does not fetch the same branch again. A repo with no stacked branches makes no call. A branch whose fetch fails (or a
+  // fetch when the budget is already spent) defers its records: they are left out of this tick and counted in summary.deferred.
+  const tickCache = { fetched: new Set() };
+  const deferredIds = new Set();
+  const stackedOf = (task) => (task && task.stacked && task.stacked.branch) || null;
+  const wanted = [...new Set(scanned.map(({ task }) => stackedOf(task)).filter(Boolean))];
+  if (wanted.length) {
+    const deferBranch = (b) => { for (const { task } of scanned) if (stackedOf(task) === b) deferredIds.add(task.id); };
+    if (budgetExceeded()) {
+      wanted.forEach(deferBranch);
+    } else {
+      const runner = gitRunner || createRealGitRunner(repoRoot);
+      const timeoutMs = Number.isFinite(budgetMs) ? budgetMs - (clock() - startMs) : gitTimeoutMs();
+      let results;
+      try {
+        results = runner.fetchBranches(repoRoot, wanted, timeoutMs);
+      } catch (e) {
+        console.error(`[adhoc-staleness-flag] prefetch failed for ${repoRoot}: ${e && e.message}`);
+        results = new Map();
+      }
+      for (const b of wanted) {
+        tickCache.fetched.add(tickCacheKey(repoRoot, b));
+        if (!results || results.get(b) !== true) {
+          console.error(`[adhoc-staleness-flag] fetch of ${b} failed or timed out; deferring its records this tick`);
+          deferBranch(b);
+        }
+      }
+    }
+  }
+  summary.deferred += deferredIds.size;
+  const live = scanned.filter(({ task }) => !deferredIds.has(task.id));
+
   const rawCandidates = findStalenessCandidates(
-    scanned.map((s) => s.task), {}, now, { repoRoot, corpusTasks: corpus },
+    live.map((s) => s.task), {}, now, { repoRoot, corpusTasks: corpus, knownRepoRoots, tickCache },
   );
-  const candidates = applySameHubGuard({ scanned, corpus, candidates: rawCandidates, dryRun, summary });
+  const candidates = applySameHubGuard({ scanned: live, corpus, candidates: rawCandidates, dryRun, summary });
+  // Attach the full matched record so classifyStaleTask can gate duplicate-of retire on shared file targets.
+  for (const c of candidates) {
+    if (c.duplicateOf && !c.duplicateOf.record) {
+      const rec = corpus.find((o) => o && o.id === c.duplicateOf.id);
+      if (rec) c.duplicateOf.record = rec;
+    }
+  }
+  for (const c of candidates) { if (hasOtherLivePieces(c.task, corpus)) c.featureGuarded = true; }
   const byId = new Map(scanned.map((s) => [s.task.id, s]));
 
-  for (const candidate of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    // Budget check between records: once spent, stop. Remaining records get no flag and are counted in summary.deferred.
+    if (budgetExceeded()) { summary.deferred += candidates.length - i; break; }
     const entry = byId.get(candidate.task.id);
     if (!entry) continue;
     const { task, filePath } = entry;
 
     if (keepCooldownActive(task, now)) { summary.skipped += 1; continue; }
 
-    const flag = classifyStaleTask(candidate);
+    // Re-check: has the task file moved or been deleted since we captured state?
+    // If the file at the captured path no longer exists, another process moved or
+    // removed it -- writing to the stale path would recreate a ghost record.
+    if (!verifySameQueueState(filePath, task.id)) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const taskText = (candidate.task.promptContext && candidate.task.promptContext.rawText) || candidate.task.title || '';
+    const flag = classifyStaleTask(candidate, taskText);
     if (!flag) { summary.skipped += 1; continue; }
     if (existingFlagIsFresh(task, flag.reason, now)) { summary.skipped += 1; continue; }
 
@@ -376,13 +552,15 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
 
     try {
       if (flag.confidence === 'high') {
-        writeFlag(filePath, task, flag, now);
+        if (writeFlag(filePath, task, flag, now) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; summary.highConfidence += 1;
         continue;
       }
       // medium -> optionally a capped CONFIRM/DENY vote; otherwise stamp directly.
-      if (!VOTE_ENABLED || !majorityVote || summary.voted >= MAX_VOTES_PER_SWEEP) {
-        writeFlag(filePath, task, flag, now); summary.flagged += 1; continue;
+      // A low-confidence (different-files) flag is never sent to the CONFIRM/DENY vote, so it cannot be promoted by a vote.
+      if (flag.confidence === 'low' || !VOTE_ENABLED || !majorityVote || summary.voted >= MAX_VOTES_PER_SWEEP) {
+        if (writeFlag(filePath, task, flag, now) === false) { summary.skipped += 1; continue; }
+        summary.flagged += 1; continue;
       }
       summary.voted += 1;
       let vote;
@@ -391,19 +569,19 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
       } catch (e) {
         if (isForgePause(e)) { summary.paused = true; break; }   // the Forge family holds the GPU: stop this sweep quietly -- no history note, no stamp
         // all votes hard-failed (infra) -- stamp the medium flag anyway so the human sees it
-        writeFlag(filePath, task, { ...flag, voteResult: 'vote-error' }, now);
+        if (writeFlag(filePath, task, { ...flag, voteResult: 'vote-error' }, now) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; summary.errors += 1;
         continue;
       }
       const votedAt = new Date(now).toISOString();
       if (vote.confident && vote.verdict === 'CONFIRM') {
-        writeFlag(filePath, task, { ...flag, confidence: 'high', confidenceSource: 'model-vote', votedAt, voteResult: `CONFIRM ${vote.realVoteCount}/${vote.requestedVotes}` }, now);
+        if (writeFlag(filePath, task, { ...flag, confidence: 'high', confidenceSource: 'model-vote', votedAt, voteResult: `CONFIRM ${vote.realVoteCount}/${vote.requestedVotes}` }, now) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; summary.confirmed += 1;
       } else if (vote.confident && vote.verdict === 'DENY') {
-        writeKeep(filePath, task, `vote DENY ${vote.realVoteCount}/${vote.requestedVotes}`, now);
+        if (writeKeep(filePath, task, `vote DENY ${vote.realVoteCount}/${vote.requestedVotes}`, now) === false) { summary.skipped += 1; continue; }
         summary.dropped += 1;
       } else {
-        writeFlag(filePath, task, { ...flag, votedAt, voteResult: 'inconclusive' }, now);
+        if (writeFlag(filePath, task, { ...flag, votedAt, voteResult: 'inconclusive' }, now) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1;
       }
     } catch (e) {

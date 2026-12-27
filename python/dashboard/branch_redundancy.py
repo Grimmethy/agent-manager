@@ -135,22 +135,237 @@ def rewires_code(run_git, repo_root, main_branch, branch):
     return False
 
 
+# Python declarations, ported from the Python branch of declRe in extractChangedSymbols (src/review-verify.js):
+# `def name` / `class name`, optionally async. The JS also matches const/let arrow functions; those are not Python.
+_PY_DECL_RE = re.compile(r"^(?:async\s+)?(?:def\s+|class\s+)([A-Za-z_]\w*)")
+# Lines that open a module-level export list. JS `module.exports` / `exports.x`, and Python `__all__ = ` or `__all__ += `.
+_EXPORT_OPEN_RE = re.compile(r"^\s*(?:module\.exports\b|exports\.|__all__\s*\+?=)")
+_HUNK_NEW_RE = re.compile(r"^@@ -\S+ \+(\d+)")
+
+
+def _export_block_lines(text):
+    """1-based line numbers that belong to an export statement, including multi-line ones.
+
+    A statement starts at an export opener line and runs until its bracket depth returns to zero, so a multi-line
+    `__all__ = [` ... `]` list is covered line by line. An opener with no brackets is a one-line block.
+    Hits inside these lines are re-listings of a name, not uses, so they do not count as references.
+    """
+    lines = (text or "").splitlines()
+    inside = set()
+    i = 0
+    while i < len(lines):
+        if not _EXPORT_OPEN_RE.match(lines[i]):
+            i += 1
+            continue
+        depth, j = 0, i
+        while j < len(lines):
+            inside.add(j + 1)
+            depth += sum(lines[j].count(c) for c in "([{") - sum(lines[j].count(c) for c in ")]}")
+            if depth <= 0:
+                break
+            j += 1
+        i = j + 1
+    return inside
+
+
+def check_inert_additions(run_git, repo_root, main_branch, branch):
+    """('needs-work', [message]) when the branch adds Python functions/classes and NONE of them is referenced; else None.
+
+    Never returns 'red'. It only fires when every added name is unreferenced; if any added name is used, the branch
+    is not inert and this returns None. A failed git call returns None, because a guess would flag a branch on
+    missing evidence.
+
+    Reference rule: `git grep -w` at origin/<branch> finds the name in a non-test .py file, outside its own definition
+    line, and outside an export block (see _export_block_lines). Export blocks are handled as follows: a name that is
+    only listed in `module.exports` or `__all__` is an inert re-export, so it does not count. Multi-line blocks are
+    covered by the bracket-depth scan. If a file cannot be read for that scan, its hits count as references, so we
+    lean toward not flagging.
+    """
+    ok, diff = _git(run_git, ["diff", "-U0", f"origin/{main_branch}...origin/{branch}", "--", "*.py"], repo_root)
+    if not ok:
+        return None
+    added = {}  # (name, defining path) -> line number on the branch
+    path, lineno, active = "", 0, False
+    prev_added = ""  # the previous added line of this hunk (stripped): a def right under a decorator is registered, not unused
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            path = line[6:]
+            active = path.endswith(".py") and not _TEST_PATH_RE.search(path)
+            continue
+        if line.startswith("+++"):
+            active, path = False, ""
+            continue
+        m = _HUNK_NEW_RE.match(line)
+        if m:
+            lineno = int(m.group(1))
+            prev_added = ""
+            continue
+        if not active or not line.startswith("+"):
+            continue
+        body = line[1:].lstrip()
+        decl = _PY_DECL_RE.match(body)
+        # 2026-12-04: a function under a decorator (@bp.route(...), @app.get(...), any @...) is registered by it -- a Flask route handler
+        # is never called by name, so it was flagged as unused (failures_json, routes/failures.py). Count it as referenced.
+        if decl and not prev_added.startswith("@"):
+            added.setdefault((decl.group(1), path), lineno)
+        if body:
+            prev_added = body
+        lineno += 1
+    if not added:
+        return None
+    hits_by_name = {}
+    for name in sorted({n for n, _ in added}):
+        ok, out = _git(run_git, ["grep", "-n", "-w", "-e", name, f"origin/{branch}", "--", "*.py"], repo_root)
+        if not ok:
+            return None
+        hits_by_name[name] = out.splitlines()
+    export_cache = {}
+
+    def export_lines(p):
+        if p not in export_cache:
+            ok_show, text = _git(run_git, ["show", f"origin/{branch}:{p}"], repo_root)
+            export_cache[p] = _export_block_lines(text) if ok_show else set()
+        return export_cache[p]
+
+    prefix = f"origin/{branch}:"
+    unreferenced = []
+    for (name, defpath), defline in sorted(added.items()):
+        referenced = False
+        for h in hits_by_name[name]:
+            if not h.startswith(prefix):
+                continue
+            parts = h[len(prefix):].split(":", 2)
+            if len(parts) < 3 or not parts[1].isdigit():
+                continue
+            hpath, hline = parts[0], int(parts[1])
+            if not hpath.endswith(".py") or _TEST_PATH_RE.search(hpath):
+                continue
+            if hpath == defpath and hline == defline:
+                continue
+            if hline in export_lines(hpath):
+                continue
+            referenced = True
+            break
+        if not referenced:
+            unreferenced.append((name, defpath))
+    if not unreferenced or len(unreferenced) != len(added):
+        return None
+    listed = ", ".join(f"{n} ({p})" for n, p in unreferenced)
+    return ("needs-work", [f"adds {len(unreferenced)} Python function/class name(s) that nothing references: {listed}"])
+
+
+_EXPORT_LINE_RE = re.compile(r"(module\.exports\b|exports\.|__all__\b)")
+_TOKEN_RE_ALL = re.compile(r"\w+|[^\w\s]")
+
+
+def _side_ordering_only(run_git, repo_root, main_branch, branch):
+    """True when this branch's diff against main only adds code, or only edits export lists without dropping a name.
+
+    Removed blank and comment lines do not count. Any other removed code line makes it False, and so does a git failure.
+    """
+    ok, diff = _git(run_git, ["diff", "-U0", f"origin/{main_branch}...origin/{branch}"], repo_root)
+    if not ok:
+        return False
+    hunks = []
+    for line in diff.splitlines():
+        if line.startswith("@@"):
+            hunks.append(([], []))
+        elif not hunks or line.startswith(("--- ", "+++ ")):
+            continue
+        elif line.startswith("-"):
+            hunks[-1][0].append(line[1:])
+        elif line.startswith("+"):
+            hunks[-1][1].append(line[1:])
+    for removed, added in hunks:
+        added_tokens = set(_TOKEN_RE_ALL.findall("\n".join(added)))
+        for body in removed:
+            s = body.strip()
+            if not s or s.startswith(("//", "#", "*", "/*")):
+                continue
+            if not _EXPORT_LINE_RE.match(s):
+                return False
+            if not set(_TOKEN_RE_ALL.findall(s)) <= added_tokens:
+                return False
+    return True
+
+
+def _ordering_only(run_git, repo_root, main_branch, a, b):
+    """True when the two branches merge in order: neither side removes or rewrites existing code."""
+    return _side_ordering_only(run_git, repo_root, main_branch, a) and _side_ordering_only(run_git, repo_root, main_branch, b)
+
+
+_is_ordering_only_conflict = _ordering_only  # the same check, under the name the conflict rule uses
+
+
 def _conflicts(run_git, repo_root, a, b):
     """True only when git reports a real content CONFLICT between the two branch heads (never on a git failure)."""
     ok, out = _git(run_git, ["merge-tree", "--write-tree", "--name-only", f"origin/{a}", f"origin/{b}"], repo_root)
     return (not ok) and bool(_CONFLICT_RE.search(out))
 
 
-def find_alternatives(branches, repo_root, main_branch, run_git):
+def find_alternatives(branches, repo_root, main_branch, run_git, verdicts=None, stats=None):
     """{branch: (verdict, reasons)} for branches that have a rival from a different hub.
 
     `branches` are the tab's branch dicts (need 'branch' and 'subject'). See the module docstring for the rule.
+
+    `verdicts` is the per-branch verdict store from branch_verdicts.load_verdicts():
+    ``{branch: {sha: {verdict, reasons, source, verifiedAt}}}``. Branches whose latest recorded verdict is
+    ``discard`` are treated as decided and are never presented as a live rival (a discarded branch cannot
+    itself land, so it cannot be a genuine conflict for anything still open). Both the branch being judged
+    and the potential rival are filtered this way; a discarded branch is never named in another branch's
+    'alternative to' / 'superseded by' reason.
+
+    A logger.info line is emitted for every branch skipped because of its discard verdict, so the filter
+    is auditable without changing the return shape.
     """
+    import logging
+    _log = logging.getLogger(f"{__name__}.find_alternatives")
+    v = verdicts or {}
+
+    def _is_discarded(branch):
+        """True if any recorded verdict for `branch` is 'discard' (latest by verifiedAt)."""
+        per_branch = v.get(branch) or {}
+        if not per_branch:
+            return False
+        latest_ts = None
+        for sha, rec in per_branch.items():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("verdict") != "discard":
+                continue
+            ts = rec.get("verifiedAt", "") or ""
+            if latest_ts is None or ts > latest_ts:
+                latest_ts = ts
+        return latest_ts is not None
+
     info = {}
     for b in branches:
+        name = b["branch"]
+        if _is_discarded(name):
+            _log.info("find_alternatives: skipping %s (branch has a discard verdict)", name)
+            continue
         label = hub_label(b.get("subject"))
         if label:
-            info[b["branch"]] = {"label": label, "files": set(_changed_files(run_git, repo_root, main_branch, b["branch"])), "rewires": None}
+            info[name] = {"label": label, "files": set(_changed_files(run_git, repo_root, main_branch, name)), "rewires": None}
+    dirty_cache = {}
+    behind_cache = {}
+
+    def _dirty_on_main(branch):
+        """True when the branch does not merge cleanly onto the main branch (memoized per call)."""
+        if branch not in dirty_cache:
+            dirty_cache[branch] = _conflicts(run_git, repo_root, main_branch, branch)
+        return dirty_cache[branch]
+
+    def _behind(branch):
+        """Commits the main branch has that the branch lacks, or None when git cannot say (memoized per call)."""
+        if branch not in behind_cache:
+            ok, text = _git(run_git, ["rev-list", "--count", f"origin/{branch}..origin/{main_branch}"], repo_root)
+            try:
+                behind_cache[branch] = int(text.strip()) if ok else None
+            except ValueError:
+                behind_cache[branch] = None
+        return behind_cache[branch]
+
     out = {}
     names = sorted(info)
     for i, a in enumerate(names):
@@ -160,15 +375,39 @@ def find_alternatives(branches, repo_root, main_branch, run_git):
                 continue
             if not _conflicts(run_git, repo_root, a, b):
                 continue
+            if _ordering_only(run_git, repo_root, main_branch, a, b):
+                # Both sides only add (or extend export lists): they merge in order, so this is not an alternative.
+                if stats is not None:
+                    stats["ordering_only_dismissals"] = stats.get("ordering_only_dismissals", 0) + 1
+                    stats.setdefault("ordering_only", []).append({"branches": [a, b], "reason": f"{a} and {b} merge in order; the second needs a restack onto {main_branch} after the first merges"})
+                continue
+            # A rival that does not merge cleanly onto the main branch is never a live alternative: skip the pair (no verdict is set).
+            dirty = [n for n in (a, b) if _dirty_on_main(n)]
+            if dirty:
+                _log.info("find_alternatives: skipping pair %s / %s (not clean on %s: %s)", a, b, main_branch, ", ".join(dirty))
+                if stats is not None:
+                    stats["not_clean_on_main_skipped"] = stats.get("not_clean_on_main_skipped", 0) + 1
+                    stats.setdefault("not_clean_on_main", []).append({"branches": [a, b], "notCleanOnMain": dirty, "reason": f"{' and '.join(dirty)} does not merge cleanly onto {main_branch}"})
+                continue
             for name in (a, b):
                 if info[name]["rewires"] is None:
                     info[name]["rewires"] = rewires_code(run_git, repo_root, main_branch, name)
             ra, rb = info[a]["rewires"], info[b]["rewires"]
             shared = ", ".join(sorted(ia["files"] & ib["files"]))
             for me, rival, mine, theirs in ((a, b, ra, rb), (b, a, rb, ra)):
+                # A rival that already carries a discard verdict is not a live option: never name it.
+                if _is_discarded(rival):
+                    _log.info("find_alternatives: skipping rival %s for %s (rival has a discard verdict)", rival, me)
+                    continue
                 rl = info[rival]["label"]
                 if mine is False and theirs is True:
                     res = ("discard", [f"superseded by {rival} ({rl}): the two cannot both merge (they conflict in {shared}), and {rival} rewires the code while this branch only adds unused helpers"])
+                elif mine is True and theirs is True and _behind(me) is not None and _behind(rival) is not None:
+                    # Different goals, both rewire the same code: the fresher branch (fewer commits behind, then lower hub label) is not held.
+                    key_me, key_rival = (_behind(me), info[me]["label"]), (_behind(rival), rl)
+                    if key_me <= key_rival:
+                        continue
+                    res = ("needs-work", [f"restack after {rival} ({rl}) merges: the two conflict in {shared} and both rewire the same code; {me} is {key_me[0]} commits behind {main_branch}, {rival} is {key_rival[0]}"])
                 elif mine is not None and mine == theirs:
                     # Same class on both sides: which to keep is a human call. (A rewiring branch against an add-only rival
                     # is the winner and gets no flag at all.)

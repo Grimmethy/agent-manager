@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -252,7 +253,8 @@ test('docs-only-gate-read-only-deliverable applies to both real verification tas
 test('live state: with the old docs-only entry already first-seen in September, the NEW entry requeues the two real tasks and the old entry alone requeues nothing', async () => {
   const build = () => {
     const dir = pipeline();
-    seedState(dir, { 'docs-only-gate-negated-paths': OLD_DOCS_ENTRY_FIRST_SEEN });
+    // The later created-document entry is already live too (as in the once-only test below); otherwise it is first seen here and requeues the code task.
+    seedState(dir, { 'docs-only-gate-negated-paths': OLD_DOCS_ENTRY_FIRST_SEEN, 'docs-only-gate-created-document-deliverable': '2026-10-15T00:00:00.000Z' });
     put(dir, 'needs-clarification', verifyTask('verify-pf', READONLY_PF_TEXT, '2026-10-16T00:41:26Z'));
     put(dir, 'needs-clarification', verifyTask('verify-core', READONLY_CORE_TEXT, '2026-10-15T18:15:11Z'));
     put(dir, 'needs-clarification', verifyTask('code', 'Create docs/x.md and change the timeout in src/foo.js.', '2026-10-15T18:15:11Z'));
@@ -579,4 +581,19 @@ test('mislabeledAsDesign entry drains a design-decision task that was never exha
 
 test('the out-of-turns known-fixed entry opts out of the design-question guard', () => {
   assert.equal(byId['agentic-empty-forced-summary-parked-as-design-question'].mislabeledAsDesign, true);
+});
+
+test('ungrounded-cited-name-correction-attempt: a needs-clarification task with the cited-name block in its feedback is requeued once; an unrelated one is not', async () => {
+  const dir = pipeline();
+  const BLOCK = 'Ungrounded draft: the draft cites `mock.timers`, but neither that path nor its final segment (`timers`) appears anywhere in the real fetched content of any file in this community';
+  const mk = (id, feedback) => ({ id, domain: 'adhoc', source: 'manual', title: id, status: 'pending', createdAt: '2026-12-05T01:00:00Z', needsClarification: { reason: 'design-decision', openQuestions: 'I could not ground this' }, priorRejectionFeedback: feedback, history: [at('2026-12-05T09:00:00Z')] });
+  put(dir, 'needs-clarification', mk('stuck-dotted', [BLOCK]));
+  put(dir, 'needs-clarification', mk('stuck-other', ['Plan pass degenerate: truncated']));
+  const entries = KNOWN_FIXED.filter((e) => e.id === 'ungrounded-cited-name-correction-attempt');
+  assert.equal(entries.length, 1);
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, now: new Date('2026-12-20T07:00:00Z'), entries });
+  assert.deepEqual(s.requeued.map((r) => r.id), ['stuck-dotted']);
+  assert.equal(has(dir, 'needs-clarification', 'stuck-other'), true);
+  assert.ok(has(dir, 'adhoc', 'stuck-dotted'));
+  assert.ok(read(dir, 'adhoc', 'stuck-dotted').requeuedForFixes.includes('ungrounded-cited-name-correction-attempt'));
 });

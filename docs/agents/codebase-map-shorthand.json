@@ -1,0 +1,4 @@
+[
+  { "match": "^app\\.py$", "path": "python/dashboard/app.py" },
+  { "match": "^([A-Za-z0-9_-]+\\.js)$", "path": "python/dashboard/static/js/$1" }
+]

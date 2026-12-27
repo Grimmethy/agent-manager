@@ -240,6 +240,25 @@ test('drain does not start a second refresh for a tab while one is still running
   }
 });
 
+test('channelMode: OPEN is sse, CLOSED is polling, CONNECTING is polling', () => {
+  assert.equal(lu.channelMode(1), 'sse');
+  assert.equal(lu.channelMode(2), 'polling');
+  assert.equal(lu.channelMode(0), 'polling');
+});
+
+test('the open and error listeners set the channel from the EventSource readyState', () => {
+  const modes = [];
+  const live = lu.startLiveUpdates({
+    EventSource: FakeEventSource, apply: async () => {}, poll: async () => {}, getTab: () => 'pending',
+    setChannel: (m) => modes.push(m), setIntervalFn: () => 1, clearIntervalFn: () => {},
+  });
+  const stream = FakeEventSource.last;
+  stream.readyState = 1; stream.emit('open');
+  stream.readyState = 2; stream.emit('error');
+  live.close();
+  assert.deepEqual(modes, ['sse', 'polling']);
+});
+
 test('an unknown event asks for nothing', () => {
   assert.deepEqual(lu.planForEvent('nonsense-changed', 'pending'), lu.NO_PLAN);
 });
@@ -372,13 +391,13 @@ test('a closed stream (the server said no) falls back to the 5 s full refresh, o
   h.fire(0);
   await new Promise((r) => setImmediate(r));
   assert.equal(h.polls.length, 1);
-  assert.deepEqual(h.statuses, ['disconnected', 'disconnected (polling)', 'disconnected']);
+  assert.deepEqual(h.statuses, ['disconnected', 'stream unavailable — polling fallback', 'disconnected']);
 });
 
 test('no EventSource support goes straight to the fallback', () => {
   const h = harness({ EventSource: null });
   assert.equal(h.live.state().fallback, true);
-  assert.deepEqual(h.statuses, ['disconnected (polling)']);
+  assert.deepEqual(h.statuses, ['stream unavailable — polling fallback']);
 });
 
 test('a constructor that throws goes to the fallback', () => {

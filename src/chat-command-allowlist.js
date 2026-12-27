@@ -23,6 +23,18 @@ function realOrResolved(p) {
   try { return fs.realpathSync(p); } catch { return path.resolve(String(p)); }
 }
 
+// The directories an allowlisted repo must resolve inside: the realpath of the home directory, plus each entry of AGENT_MANAGER_CHAT_REPO_ROOTS
+// (path-delimiter separated). A repo whose realpath is outside all of them is never honoured.
+function approvedRoots() {
+  const extra = String(process.env.AGENT_MANAGER_CHAT_REPO_ROOTS || '').split(path.delimiter).filter((r) => r.trim());
+  return [os.homedir(), ...extra].map((r) => realOrResolved(r));
+}
+
+// True when the real path is one of the roots or lies beneath one (a sibling like /home/user2 is not beneath /home/user).
+function insideApprovedRoot(real, roots) {
+  return roots.some((root) => real === root || real.startsWith(root.endsWith(path.sep) ? root : root + path.sep));
+}
+
 // The valid entries of the allowlist file as [{ repo (realpath), argv, env, timeoutSeconds }]. A missing, unreadable or malformed file is an empty allowlist;
 // a malformed entry is skipped, never partly honoured.
 function loadAllowlist(file) {
@@ -31,6 +43,7 @@ function loadAllowlist(file) {
   const commands = data && typeof data === 'object' && !Array.isArray(data) ? data.commands : null;
   if (!Array.isArray(commands)) return [];
   const out = [];
+  const roots = approvedRoots();
   for (const e of commands) {
     if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
     const env = e.env === undefined ? {} : e.env;
@@ -39,7 +52,9 @@ function loadAllowlist(file) {
     if (!Array.isArray(e.argv) || !e.argv.length || !e.argv.every((a) => typeof a === 'string' && a)) continue;
     if (!env || typeof env !== 'object' || Array.isArray(env) || !Object.values(env).every((v) => typeof v === 'string')) continue;
     if (!Number.isInteger(timeout) || timeout <= 0) continue;
-    out.push({ repo: realOrResolved(e.repo), argv: [...e.argv], env: { ...env }, timeoutSeconds: Math.min(timeout, MAX_TIMEOUT_S) });
+    const real = realOrResolved(e.repo);
+    if (!insideApprovedRoot(real, roots)) continue;
+    out.push({ repo: real, argv: [...e.argv], env: { ...env }, timeoutSeconds: Math.min(timeout, MAX_TIMEOUT_S) });
   }
   return out;
 }

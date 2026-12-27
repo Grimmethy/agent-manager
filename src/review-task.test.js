@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for review-task.js -- previously untested entirely, despite being the
 // review gate that decides approved vs. blocked for every task in this pipeline.
@@ -1733,7 +1734,7 @@ test('empty deep_dive draft + ZERO harness hits -> deterministic block, no revie
   assert.equal(result.verdict, 'blocked');
   assert.equal(result.blockedStage, 'review');
   assert.equal(task.reviewProvider, 'deterministic-empty-fail');
-  assert.match(result.blockedReason, /zero hits/i);
+  assert.equal(result.blockedReason, 'empty-payload-no-grounding');
   assert.equal(captured.length, 0, 'no reviewer vote spent on a mechanically-decidable empty+zero-hit outcome');
 });
 
@@ -1995,7 +1996,7 @@ test('executed verification: a genuinely failed check blocks before any vote, na
   assert.equal(task.reviewProvider, 'deterministic-executed-verification');
   assert.match(result.blockedReason, /executed verification failed/);
   assert.match(result.blockedReason, /src\/a\.test\.js/);
-  assert.match(result.blockedReason, /the helper adds; the helper subtracts/);
+  assert.match(result.blockedReason, /the helper adds, the helper subtracts/);
   assert.match(result.blockedReason, /claimed PASS for `node --test src\/a\.test\.js` but it exits 1/);
   assert.equal(captured.length, 0, 'no vote is spent on a draft whose own tests fail');
   assert.equal(task.executedVerification.status, 'failed');
@@ -2273,6 +2274,8 @@ test('executed verification: a stacked hub sub-task is verified against its shar
     git(['init', '--bare', '-b', 'main', origin], dir);
     git(['clone', origin, work], dir);
     git(['checkout', '-b', 'main'], work);
+    fs.mkdirSync(path.join(work, 'src'));
+    fs.writeFileSync(path.join(work, 'src', 'a.js'), 'a\n');
     fs.writeFileSync(path.join(work, 'f.txt'), 'base\n');
     git(['add', '-A'], work); git(['commit', '-m', 'base'], work); git(['push', 'origin', 'main'], work);
     git(['checkout', '-b', 'agent/decompose-hub-x'], work);
@@ -2429,10 +2432,11 @@ function replayTask(id, rawDiff, check) {
 async function runReplay(task, work, domainsPath) {
   const captured = [];
   process.env.AGENT_MANAGER_REVIEW_EXECUTED_VERIFY = 'true';
+  let result;
   try {
-    await reviewTask(task, { repoRoot: work, domainsPath, localMajorityVote: fakeApprove(captured), recordModelOutcome: () => {} });
+    result = await reviewTask(task, { repoRoot: work, domainsPath, localMajorityVote: fakeApprove(captured), recordModelOutcome: () => {} });
   } finally { process.env.AGENT_MANAGER_REVIEW_EXECUTED_VERIFY = 'false'; }
-  return captured;
+  return { captured, result };
 }
 
 // Replay of HUB0068-02: a diff whose only content is a NEW test file. The voters called the new path fabricated ("does not exist") and
@@ -2440,11 +2444,11 @@ async function runReplay(task, work, domainsPath) {
 test('replay: a diff that creates a new passing test file is seen by the voters as a create target whose claimed command the harness CONFIRMED', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
   await withReplayRepo({ 'src/a.js': 'module.exports = { add: (x, y) => x + y };\n' }, async ({ work, domainsPath }) => {
     const task = replayTask('replay-create', newFileDiff('src/a.test.js', REPLAY_TEST_SRC), 'node --test src/a.test.js');
-    const captured = await runReplay(task, work, domainsPath);
+    const { captured } = await runReplay(task, work, domainsPath);
     assert.equal(captured.length, 1, 'a passing change must reach the vote');
     assert.equal(task.executedVerification.status, 'passed');
     const prompt = captured[0];
-    assert.match(prompt, /"claimedPath":"src\/a\.test\.js","exists":false,"resolvedPath":null,"resolvedVia":null,"isCreateTarget":true/);
+    assert.match(prompt, /"claimedPath":"src\/a\.test\.js","exists":false,"resolvedPath":null,"resolvedVia":null,"candidates":\[\],"isCreateTarget":true/);
     assert.match(prompt, /Result: PASSED\./);
     assert.match(prompt, /Covering test files run \(1\): src\/a\.test\.js -- all PASSED\./);
     assert.match(prompt, /re-ran and CONFIRMED \(they exited 0\): `node --test src\/a\.test\.js`/);
@@ -2454,32 +2458,33 @@ test('replay: a diff that creates a new passing test file is seen by the voters 
 
 // A path the diff only MODIFIES (never creates) and that is not on the base is still flagged: the create-target fix must not turn
 // every missing path into a pass.
-test('replay: a path the diff modifies but the base does not contain is still flagged missing-file, and nothing is called PASSED', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
+test('replay: a diff that does not apply to the base (a path it modifies that is missing) is stopped before the vote as blocked, and the reason names the file', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
   await withReplayRepo({ 'src/a.js': 'module.exports = { add: (x, y) => x + y };\n' }, async ({ work, domainsPath }) => {
     const diff = 'diff --git a/src/ghost.js b/src/ghost.js\n--- a/src/ghost.js\n+++ b/src/ghost.js\n@@ -1 +1 @@\n-old\n+new\n';
     const task = replayTask('replay-ghost', diff, 'node --test src/ghost.test.js');
-    const captured = await runReplay(task, work, domainsPath);
-    assert.equal(captured.length, 1);
-    const prompt = captured[0];
-    assert.match(prompt, /"type":"missing-file","detail":"src\/ghost\.test\.js"/, 'the test file the draft claims to run does not exist anywhere');
-    assert.doesNotMatch(prompt, /"claimedPath":"[^"]*ghost[^"]*","exists":false,"resolvedPath":null,"resolvedVia":null,"isCreateTarget":true/, 'nothing here is a create target');
-    assert.notEqual(task.executedVerification.status, 'passed');
-    assert.doesNotMatch(prompt, /Result: PASSED\./);
+    const { captured, result } = await runReplay(task, work, domainsPath);
+    assert.equal(captured.length, 0, 'a diff that does not apply is stopped before the vote');
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(result.blockedStage, 'review');
+    assert.match(result.blockedReason, /does not apply to the scratch worktree/);
+    assert.match(result.blockedReason, /src\/ghost\.js/);
+    assert.notEqual((task.executedVerification || {}).status, 'passed');
   });
 });
 
-// Replay of the dependent-slice rejection: slice 2 edits a file only slice 1 (unmerged) creates. The diff cannot apply to the base,
-// which is "cannot tell", never "failed" -- the review must reach the vote instead of hard-blocking.
-test('replay: a slice that depends on an unmerged sibling is INCONCLUSIVE -- it is not blocked, and the voters are told not to count it either way', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
+// Replay of the dependent-slice rejection: slice 2 edits a file only slice 1 (unmerged) creates. A slice is not drafted until its dependsOn
+// is merged, so a diff that does not apply is a real stop: blocked before any vote.
+test('replay: a slice that depends on an unmerged sibling is stopped before the vote as blocked, and the reason names the sibling file', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
   await withReplayRepo({ 'src/a.js': 'module.exports = { add: (x, y) => x + y };\n' }, async ({ work, domainsPath }) => {
     const diff = 'diff --git a/src/sibling.js b/src/sibling.js\n--- a/src/sibling.js\n+++ b/src/sibling.js\n@@ -1,2 +1,3 @@\n keep\n-old\n+new\n+more\n';
     const task = replayTask('replay-dependent', diff, 'node --test src/a.test.js');
-    const captured = await runReplay(task, work, domainsPath);
-    assert.equal(captured.length, 1, 'inconclusive must not block');
-    assert.equal(task.executedVerification.status, 'inconclusive');
-    assert.notEqual(task.status, 'blocked');
-    assert.match(captured[0], /Result: INCONCLUSIVE\./);
-    assert.match(captured[0], /INCONCLUSIVE is neither a pass nor a failure/);
+    const { captured, result } = await runReplay(task, work, domainsPath);
+    assert.equal(captured.length, 0, 'a diff that does not apply is stopped before the vote');
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(result.blockedStage, 'review');
+    assert.match(result.blockedReason, /does not apply to the scratch worktree/);
+    assert.match(result.blockedReason, /src\/sibling\.js/);
+    assert.notEqual((task.executedVerification || {}).status, 'passed');
   });
 });
 
@@ -2554,7 +2559,7 @@ test('replay: the real verification engine reports the hunk the new test does no
     const diff = git(['diff', '--cached', '--full-index', '--binary']);
     git(['reset', '-q', '--hard']);
     const task = replayTask('replay-unpinned', diff, 'node --test src/add.test.js');
-    const captured = await runReplay(task, work, domainsPath);
+    const { captured } = await runReplay(task, work, domainsPath);
     assert.equal(captured.length, 1);
     assert.equal(task.executedVerification.status, 'passed');
     assert.equal(task.executedVerification.unpinned.hunks.length, 1);
@@ -3300,14 +3305,18 @@ test('only brain-dump-derived, non-hub adhoc fixes are short-circuited', async (
 });
 
 test('the kill switch AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK=false sends a comment-only diff to the vote', async () => {
-  process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK = 'false';
+  const prevCheck = process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK;
   try {
+    process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK = 'false';
     const task = brainDumpFix({ id: 'co-off' });
     const { captured } = await reviewWithVote(task);
     assert.equal(captured.length, 1);
     assert.notEqual(task.reviewProvider, 'deterministic-comment-only');
     assert.equal(task.rawDiff, COMMENT_ONLY_DIFF);
-  } finally { delete process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK; }
+  } finally {
+    if (prevCheck === undefined) delete process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK;
+    else process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK = prevCheck;
+  }
 });
 
 // 2026-11-02 stalled-task loop: a function_length_review Solution that NAMES the extracted pieces is concrete without a code fence -----------------------------------------
@@ -3332,4 +3341,112 @@ test('reviewTask lets a function_length_review draft that names its extracted pi
   await reviewTask(task, { repoRoot, domainsPath, localMajorityVote: fakeApprove(captured), recordModelOutcome: () => {} });
   assert.notEqual(task.reviewProvider, 'deterministic-missing-code-diff');
   assert.equal(captured.length, 1, 'reaches a real vote');
+});
+
+// --- text-contradiction label (HUB1091-04): the REAL case, HUB1086-01-create-pure-pin-state-helper-module, 2026-12-01 ---
+// The review reason below is the real text of that block. The plan sentence is the one the reason itself quotes (the record kept no plan text for that first attempt).
+const { detectTextContradiction } = require('./review-task.js');
+const HUB1086_PIECE_SENTENCE = 'Read worker-status-helpers.js to find the lane field that marks a cloud lane and use it.';
+const HUB1086_REASON = 'The draft violates the "no cloud check" instruction from the task — the task explicitly says "Read worker-status-helpers.js to find the lane field that marks a cloud lane and use it," but the plan and implementation both refuse to do this, with the plan stating "The contract\'s three signatures do not take a provider argument, so the helper should not need a cloud check" and the implementation saying "Do not add a provider or cloud check, since the contract signatures take no provider argument." This is a direct contradiction of the task\'s explicit requirement.';
+const HUB1086_PLAN = 'PLAN\n1. Create the helper module.\nThe contract\'s three signatures do not take a provider argument, so the helper should not need a cloud check.\n2. Add tests.';
+const taskWith = (over = {}) => ({ promptContext: { rawText: `SHARED CONTRACT (use exactly these names):\nindexPins(pinsResponse) -> Map\n\nCreate the file. ${HUB1086_PIECE_SENTENCE} Map position left to off.` }, planResponse: HUB1086_PLAN, ...over });
+
+test('text contradiction: the real HUB1086-01 block is labelled, with the task sentence and the plan refusal as quotes', () => {
+  const r = detectTextContradiction(taskWith(), HUB1086_REASON);
+  assert.equal(r.blockedLabel, 'text-contradiction');
+  assert.equal(r.quotes.taskSentence, HUB1086_PIECE_SENTENCE.replace(/\.$/, ''));
+  assert.match(r.quotes.planRefusal, /should not need a cloud check/);
+});
+
+test('text contradiction: no label when the quoted sentence is not in the piece text', () => {
+  const t = taskWith({ promptContext: { rawText: 'A completely different piece text.' } });
+  assert.equal(detectTextContradiction(t, HUB1086_REASON), null);
+});
+
+test('text contradiction: no label when the plan does not refuse anything', () => {
+  const t = taskWith({ planResponse: 'PLAN\n1. Create the helper module and read the lane field as the task says.\n2. Add tests.' });
+  assert.equal(detectTextContradiction(t, HUB1086_REASON), null);
+});
+
+test('text contradiction: no label without a plan on the record, without a reason, or when the reason quotes nothing', () => {
+  assert.equal(detectTextContradiction(taskWith({ planResponse: '' }), HUB1086_REASON), null);
+  assert.equal(detectTextContradiction(taskWith(), ''), null);
+  assert.equal(detectTextContradiction(taskWith(), 'The draft has no tests and does not run the full file.'), null);
+});
+
+test('text contradiction: a refusal in the plan that shares no distinctive word with any quoted phrase does not label', () => {
+  const t = taskWith({ planResponse: 'PLAN\n1. Create the helper module.\nThe tests do not need fixtures.\n2. Add tests.' });
+  assert.equal(detectTextContradiction(t, HUB1086_REASON), null);
+});
+
+// --- checkBlockSymbols (symbol-absence claim check on blocks) ---
+// A deterministic block (reviewProvider 'deterministic-*') carries its own reason, which can be
+// raw test output, so it stays a block. A block from the model votes is still corrected.
+const { checkBlockSymbols } = require('./review-task.js');
+const BLOCK_SYMBOLS_REASON = 'the function add does not exist here';
+
+function makeRepoWithAdd() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-block-symbols-'));
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { stdio: 'pipe' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(dir, 'lib.js'), 'function add(a, b) {\n  return a + b;\n}\n');
+  git('add', 'lib.js');
+  git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'init');
+  git('update-ref', 'refs/remotes/origin/master', 'HEAD');
+  return dir;
+}
+
+test('checkBlockSymbols: a deterministic block whose reason names an existing function stays blocked with its reason', () => {
+  const dir = makeRepoWithAdd();
+  try {
+    const task = { reviewProvider: 'deterministic-executed-verification', blockedReason: BLOCK_SYMBOLS_REASON };
+    const result = { succeeded: true, verdict: 'blocked', blockedReason: BLOCK_SYMBOLS_REASON };
+    checkBlockSymbols(task, result, dir);
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(task.blockedReason, BLOCK_SYMBOLS_REASON);
+    assert.equal(task.droppedClaims, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkBlockSymbols: the same words from a voted block are still dropped and the task is approved', () => {
+  const dir = makeRepoWithAdd();
+  try {
+    const task = { reviewProvider: 'local', blockedReason: BLOCK_SYMBOLS_REASON };
+    const result = { succeeded: true, verdict: 'blocked', blockedReason: BLOCK_SYMBOLS_REASON };
+    checkBlockSymbols(task, result, dir);
+    assert.equal(result.verdict, 'approved');
+    assert.equal(task.blockedReason, undefined);
+    assert.equal(task.droppedClaims.length, 1);
+    assert.equal(task.droppedClaims[0].symbol, 'add');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Fake verifier: a claim that mentions 'add' is disproved by the base ref, anything else is kept.
+function verifyDisprovesAdd(claims) {
+  return {
+    verifiedReasons: claims.filter((c) => !/\badd\b/.test(c)),
+    droppedClaims: claims.filter((c) => /\badd\b/.test(c)).map((c) => ({ originalReason: c, symbol: 'add' })),
+  };
+}
+
+test('checkBlockSymbols: a two-point refusal with one disproved claim stays blocked with the other point as its reason', () => {
+  const joined = '[spec] the function add does not exist here; the plan forbids timers';
+  const task = { reviewProvider: 'local', blockedReason: joined };
+  const result = { succeeded: true, verdict: 'blocked', blockedReason: joined, blockedReasons: ['the function add does not exist here', 'the plan forbids timers'] };
+  checkBlockSymbols(task, result, '/unused', verifyDisprovesAdd);
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(task.blockedReason, '[spec] the plan forbids timers');
+  assert.equal(task.droppedClaims.length, 1);
+});
+
+test('checkBlockSymbols: a refusal whose only point is a disproved claim is approved', () => {
+  const task = { reviewProvider: 'local', blockedReason: 'the function add does not exist here' };
+  const result = { succeeded: true, verdict: 'blocked', blockedReason: 'the function add does not exist here', blockedReasons: ['the function add does not exist here'] };
+  checkBlockSymbols(task, result, '/unused', verifyDisprovesAdd);
+  assert.equal(result.verdict, 'approved');
+  assert.equal(task.blockedReason, undefined);
 });

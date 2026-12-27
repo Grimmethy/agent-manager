@@ -1,4 +1,8 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
+// No stats writes from stub drafts: each default recordCall starts model-stats-db.js and commits to sqlite, hundreds of times
+// in this file, and on a busy disk that alone ran past the branch check's 300 s limit. Stubbed before local-draft.js takes it.
+require('./model-stats-client.js').recordCall = () => 'stub-call-id';
 
 // Focused tests for the real plan/implement lock split (2026-08-22, Grimmethy: "build it
 // now" -- see single-flight-lock.js's own header for the full incident this fixes). NOT
@@ -11,11 +15,110 @@
 // call at all -- if it did, a real double-lock would deadlock the child node process).
 
 const test = require('node:test');
+process.env.AGENT_MANAGER_PRINCIPLES = 'false'; // a principles skill installed on this machine must not gate the stub plans
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
+
+// Every scratch dir withFixtureRepo() creates is recorded here so one file-level hook
+// removes them all after the run (test hygiene: no leftover local-draft-lock-test-* dirs).
+const leakedDirs = new Set();
+test.after(() => {
+  for (const dir of leakedDirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  leakedDirs.clear();
+});
 const path = require('path');
 const { EventEmitter } = require('events');
+
+// resolveShortNameFromPlan (local-draft.js): a short name with two tracked matches is
+// resolved only when exactly one full path is named as an edit target and the file list
+// agrees; otherwise the stage blocks as before. Each case runs runPlanPathStage on a real
+// temp git repo holding two same-named files in two folders.
+const PLAN_SHORT = ['gad', 'get', '.js'].join('');
+const PLAN_A = ['pkg', 'a'].join('-') + '/' + PLAN_SHORT;
+const PLAN_B = ['pkg', 'b'].join('-') + '/' + PLAN_SHORT;
+function planPathRepo() {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-draft-plan-path-'));
+  leakedDirs.add(dir);
+  for (const f of [PLAN_A, PLAN_B]) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), 'x\n');
+  }
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  return dir;
+}
+function runPlanPathCase(planText, fileList) {
+  // extractDeclaredTargets reads an explicit edit_file mention as an edit target, including for a
+  // bare file name; the 'Edit'/'Update' wording used in the cases is not read that way, so it is
+  // written as edit_file here. Negated 'Do not edit' lines are left unchanged.
+  const text = planText.replace(/\b(?:Edit|Update) `/g, 'edit_file `');
+  const repo = planPathRepo();
+  const prevRoot = process.env.AGENT_MANAGER_REPO_ROOT;
+  process.env.AGENT_MANAGER_REPO_ROOT = repo; // local-draft.js reads it at load time
+  try {
+    const { runPlanPathStage } = require('./local-draft.js');
+    const task = { id: 'plan-path-test', promptContext: fileList ? { files: fileList } : {} };
+    const result = runPlanPathStage(task, text, repo);
+    return { result, task };
+  } finally {
+    if (prevRoot === undefined) delete process.env.AGENT_MANAGER_REPO_ROOT; else process.env.AGENT_MANAGER_REPO_ROOT = prevRoot;
+  }
+}
+function assertPlanPathResolvesTo(out, full) {
+  assert.equal(out.result, null);
+  const hit = out.task.planPathResolutions.find((r) => r.action === 'corrected' && r.to === full);
+  assert.ok(hit, 'the short name must resolve to ' + full);
+}
+function assertPlanPathBlocks(out) {
+  assert.ok(out.result && out.result.blocked === true, 'the stage must block');
+}
+
+// Short-name cases for resolveShortNameFromPlan: a basename with two tracked matches resolves
+// only when exactly one full path is an edit target. A line such as "Do not edit" never counts as named.
+test('plan path: (a) plan and file list both name one full path -- resolves to it', () => {
+  const out = runPlanPathCase(`Edit \`${PLAN_A}\`.\nUpdate \`${PLAN_SHORT}\`.`, [PLAN_A]);
+  assertPlanPathResolvesTo(out, PLAN_A);
+});
+
+test('plan path: (b) both full paths named, no file list -- blocks', () => {
+  const out = runPlanPathCase(`Edit \`${PLAN_A}\`.\nEdit \`${PLAN_B}\`.\nUpdate \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathBlocks(out);
+});
+
+test('plan path: (c) no full path anywhere -- blocks', () => {
+  const out = runPlanPathCase(`Update \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathBlocks(out);
+});
+
+test('plan path: (d) one full path in the plan, no file list -- resolves to it', () => {
+  const out = runPlanPathCase(`Edit \`${PLAN_A}\`.\nUpdate \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathResolvesTo(out, PLAN_A);
+});
+
+test('plan path: (e) both full paths named as edit targets, file list names one -- blocks', () => {
+  const out = runPlanPathCase(`Edit \`${PLAN_A}\`.\nEdit \`${PLAN_B}\`.\nUpdate \`${PLAN_SHORT}\`.`, [PLAN_A]);
+  assertPlanPathBlocks(out);
+});
+
+test('plan path: (f) one named only as not touched, the other as changed, no file list -- blocks', () => {
+  const out = runPlanPathCase(`Do not edit \`${PLAN_A}\`.\nEdit \`${PLAN_B}\`.\nUpdate \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathBlocks(out);
+});
+
+test('plan path: (g) same as (f) with a file list naming the changed one -- resolves to that one', () => {
+  const out = runPlanPathCase(`Do not edit \`${PLAN_A}\`.\nEdit \`${PLAN_B}\`.\nUpdate \`${PLAN_SHORT}\`.`, [PLAN_B]);
+  assertPlanPathResolvesTo(out, PLAN_B);
+});
+
+test('plan path: (h) the only full path stands in a "do not edit" line, no file list -- blocks', () => {
+  const out = runPlanPathCase(`Do not edit \`${PLAN_A}\`.\nUpdate \`${PLAN_SHORT}\`.`, null);
+  assertPlanPathBlocks(out);
+});
+const { isValidDuplicateMatch } = require('./apply-group-a-brain-dump.js');
 
 // The real decompose-pass primitive (prompt building + parsing) moved to the
 // agent-manager-hub-tasks plugin (S4b of the hub-tasks extraction, 2026-09-25); core now
@@ -143,6 +246,7 @@ function registerHygieneStubs() {
 
 function withFixtureRepo(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-draft-lock-test-'));
+  leakedDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   process.env.LOCAL_MODEL = 'test-local-model';
@@ -205,7 +309,7 @@ function declineLocalTiers() {
   };
 }
 
-test('adhoc: plan + the write-agentic tier are lock-wrapped; nothing ever calls claude-client', async () => {
+test('adhoc: plan is lock-wrapped, the write-agentic tier locks per model call (not as a whole); nothing ever calls claude-client', async () => {
   await withFixtureRepo(async (draftTask) => {
     const { calls, withLockFn } = spyLock();
     const task = { id: 'adhoc-test-1', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
@@ -220,10 +324,12 @@ test('adhoc: plan + the write-agentic tier are lock-wrapped; nothing ever calls 
       },
     });
 
-    // plan + preliminary decompose-check + write agentic = 3 lock cycles, all local.
-    // (The decompose-check returns non-JSON here so the task falls through to the write
-    // tier.)
-    assert.deepEqual(calls, ['start', 'end', 'start', 'end', 'start', 'end']);
+    // plan + preliminary decompose-check = 2 lock cycles, all local. The write agentic tier
+    // takes no whole-pass lock (2026-12-08, the 600 s local-turn wait): each of its model
+    // calls takes its own 'draft' ticket inside runPlanWithTools, so an interactive turn
+    // gets the GPU between them. (The decompose-check returns non-JSON here so the task
+    // falls through to the write tier.)
+    assert.deepEqual(calls, ['start', 'end', 'start', 'end']);
   });
 });
 
@@ -322,6 +428,72 @@ test('adhoc: the preliminary check splits a fresh task straight to decompose, no
   });
 });
 
+test('adhoc: a coordinator piece (promptContext.decomposedFrom) is NOT split again by the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-piece-noresplit', domain: 'adhoc', source: 'manual', title: 'one piece', promptContext: { rawText: 'build the plugin catalog, endpoints and UI', decomposedFrom: 'adhoc-parent-1' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    let tierRan = false;
+    const markTier = async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; };
+
+    await draftTask(task, {
+      localCall,
+      withLockFn: async (d, fn) => fn(),
+      draftAdhocViaLocalAgenticWriteFn: markTier,
+    });
+
+    assert.equal(decomposeCheckCalls, 0, 'the decompose pass is never called for a leaf piece');
+    assert.equal(tierRan, true, 'the piece proceeds to the normal write tier');
+    assert.notEqual(task.adhocResolution, 'decompose');
+    assert.equal((task.history || []).some((e) => /preliminary size check -> decompose/.test(e.detail || '')), false);
+  });
+});
+
+// 2026-12-03: the shape is stamped at the preliminary gate itself, so the one-file rule (task-shape.js one-file-fix) applies to a FRESH
+// task there. Before, task.shape was written only later inside the agentic pass and six one-file cloud tasks were split in one night.
+test('adhoc: a fresh one-file task (one source file plus its test) is NOT split by the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-onefile-noprelim', domain: 'adhoc', source: 'manual', title: 'fix the dependency check',
+      promptContext: { rawText: 'In src/task-sources.js make isDependencySatisfied honour a merged replacement. Add the cases to src/task-sources.test.js.' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    let tierRan = false;
+    const markTier = async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; };
+
+    await draftTask(task, { localCall, withLockFn: async (d, fn) => fn(), draftAdhocViaLocalAgenticWriteFn: markTier });
+
+    assert.equal(task.shape && task.shape.class, 'one-file-fix', 'the shape is stamped before the preliminary gate decides');
+    assert.equal(decomposeCheckCalls, 0, 'the decompose pass is never called for a one-file task');
+    assert.equal(tierRan, true, 'the task proceeds to the normal write tier');
+    assert.notEqual(task.adhocResolution, 'decompose');
+  });
+});
+
+test('adhoc: a fresh task naming three source files is still offered to the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-threefile-prelim', domain: 'adhoc', source: 'manual', title: 'three modules',
+      promptContext: { rawText: 'Change src/alpha.js, src/beta.js and src/gamma.js to share one helper.' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    const markTier = async () => ({ applied: false, succeeded: true, reason: 'stub tier' });
+
+    await draftTask(task, { localCall, withLockFn: async (d, fn) => fn(), draftAdhocViaLocalAgenticWriteFn: markTier });
+
+    assert.equal(task.shape && task.shape.class, 'multi-file');
+    assert.equal(decomposeCheckCalls, 1, 'a multi-file task still gets the preliminary size check');
+    assert.equal(task.adhocResolution, 'decompose');
+  });
+});
+
 test('adhoc: the preliminary check is a no-op when no decompose-pass runner is registered (plugin not loaded) -- falls through to the normal tier, does not block', async () => {
   setDecomposePassRunner(null); // this file's test.before default -- restored below, not left null for later tests
   try {
@@ -368,6 +540,46 @@ test('adhoc: the preliminary check writes the real sub-task titles/rawText into 
       assert.ok(task.implementResponse.includes(st.title), `implementResponse must include sub-task title "${st.title}"`);
       assert.ok(task.implementResponse.includes(st.rawText), `implementResponse must include sub-task rawText for "${st.title}"`);
     }
+  });
+});
+
+test('adhoc: a leaf (promptContext.decomposedFrom) is not split and records exactly one leaf-lock skip event carrying its task id', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-leaf-skip-event', domain: 'adhoc', source: 'manual', title: 'one piece', promptContext: { rawText: 'build the plugin catalog, endpoints and UI', decomposedFrom: 'adhoc-parent-x' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    await draftTask(task, {
+      localCall,
+      withLockFn: async (d, fn) => fn(),
+      draftAdhocViaLocalAgenticWriteFn: async () => ({ applied: false, succeeded: true, reason: 'stub tier' }),
+    });
+    assert.equal(decomposeCheckCalls, 0, 'the decompose pass is never called for a leaf');
+    assert.notEqual(task.adhocResolution, 'decompose');
+    const skips = (task.history || []).filter((e) => /leaf-lock/.test(e.detail || '') && (e.detail || '').includes('adhoc-leaf-skip-event'));
+    assert.equal(skips.length, 1, 'exactly one leaf-lock skip event carrying the task id');
+  });
+});
+
+test('adhoc: a leaf on a turn-budget-exhausted run still completes its drafting path (not dropped)', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-leaf-budget', domain: 'adhoc', source: 'manual', title: 'one piece', turnBudgetExhaustedBefore: true, promptContext: { rawText: 'build the plugin catalog, endpoints and UI', decomposedFrom: 'adhoc-parent-y' } };
+    let decomposeCheckCalls = 0;
+    let tierRan = false;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    await draftTask(task, {
+      localCall,
+      withLockFn: async (d, fn) => fn(),
+      draftAdhocViaLocalAgenticWriteFn: async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; },
+    });
+    assert.equal(decomposeCheckCalls, 0, 'a leaf is never preliminarily split, even on a budget-exhausted run');
+    assert.equal(tierRan, true, 'the leaf proceeds to the normal write tier and is not dropped');
+    assert.notEqual(task.adhocResolution, 'decompose');
   });
 });
 
@@ -418,6 +630,9 @@ test('an adhoc task whose agentic draft needs a human decision skips needs-revie
     assert.equal(result.needsClarification, true);
     assert.equal(task.status, undefined, 'must NOT be routed into the normal needs-review flow');
     assert.deepEqual(task.needsClarification, { reason: 'design-decision', openQuestions: 'Which charting library should this use?' });
+    // The question also lands on the history event: every answer/requeue path clears task.needsClarification, history survives.
+    const ncEvent = task.history.filter((h) => h.stage === 'needs-clarification').pop();
+    assert.equal(ncEvent.detail, 'Which charting library should this use?');
   });
 });
 
@@ -444,6 +659,51 @@ test('adhoc: the orient pass runs, stamps orientNotes + oriented + orient-done h
     assert.ok((task.history || []).some((h) => h.stage === 'orient-done'));
     assert.match(seenAtWriteTier, /Pre-plan orientation report/);
     assert.match(seenAtWriteTier, /EDIT LOCATION: src\/widget\.js:40/);
+  });
+});
+
+test('adhoc: orient notes that still hold are reused: the orient pass is not run, the history says so, and the notes still feed the write pass', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    seedWidget(dir);
+    const { withLockFn } = spyLock();
+    const task = { id: 'adhoc-orient-reuse', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'change updateWidgetCache in src/widget.js' },
+      orientNotes: 'CURRENT STATE: widget.js has a cache\nEDIT LOCATION: src/widget.js:40', orientBaseSha: 'a'.repeat(40), orientTextHash: 'h' };
+    let ran = 0; let asked = null; let seenAtWriteTier;
+    await draftTask(task, {
+      localCall: fakeLocalCall(PLAN_STUB),
+      withLockFn,
+      orientReuseFn: (t, opts) => { asked = { id: t.id, repoRoot: opts.repoRoot }; return { reuse: true, why: 'reused notes from aaaaaaa', baseSha: 'b'.repeat(40), textHash: 'h' }; },
+      runOrientPassFn: async () => { ran += 1; return { notes: 'NEW NOTES', turnsUsed: 4, skipped: false }; },
+      draftAdhocViaLocalAgenticWriteFn: async (t) => { seenAtWriteTier = t._priorInvestigation; t.adhocResolution = 'implemented'; t.implementResponse = 'RESOLUTION: implemented\ndone'; return { succeeded: true }; },
+    });
+    assert.equal(ran, 0, 'the orient pass must not run');
+    assert.equal(asked.id, 'adhoc-orient-reuse');
+    assert.ok(asked.repoRoot);
+    assert.match(task.orientNotes, /CURRENT STATE: widget\.js has a cache/);
+    assert.equal(task.orientBaseSha, 'a'.repeat(40), 'reused notes keep the commit they were written against');
+    assert.ok((task.history || []).some((h) => h.stage === 'orient-done' && h.detail === 'reused notes from aaaaaaa'));
+    assert.match(seenAtWriteTier, /EDIT LOCATION: src\/widget\.js:40/);
+  });
+});
+
+test('adhoc: when reuse is refused the orient pass runs and the new notes are stamped with the commit and text hash they were written against', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    seedWidget(dir);
+    const { withLockFn } = spyLock();
+    const task = { id: 'adhoc-orient-again', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'change updateWidgetCache in src/widget.js' },
+      orientNotes: 'OLD NOTES about src/widget.js', orientBaseSha: 'a'.repeat(40), orientTextHash: 'old' };
+    let ran = 0;
+    await draftTask(task, {
+      localCall: fakeLocalCall(PLAN_STUB),
+      withLockFn,
+      orientReuseFn: () => ({ reuse: false, why: '1 cited file(s) changed on the base (src/widget.js)', baseSha: 'c'.repeat(40), textHash: 'new' }),
+      runOrientPassFn: async () => { ran += 1; return { notes: 'NEW NOTES: src/widget.js:41', turnsUsed: 3, skipped: false }; },
+      draftAdhocViaLocalAgenticWriteFn: async (t) => { t.adhocResolution = 'implemented'; t.implementResponse = 'RESOLUTION: implemented\ndone'; return { succeeded: true }; },
+    });
+    assert.equal(ran, 1);
+    assert.match(task.orientNotes, /^NEW NOTES/);
+    assert.deepEqual([task.orientBaseSha, task.orientTextHash], ['c'.repeat(40), 'new']);
+    assert.ok((task.history || []).some((h) => h.stage === 'orient-done' && h.detail === '3 turn(s)'));
   });
 });
 
@@ -540,7 +800,7 @@ test('adhoc: the write-agentic pass gets no _priorInvestigation when there is no
   });
 });
 
-test('adhoc: every lock-cycle (plan, decompose-check, write-agentic) is fully closed in turn, no nesting', async () => {
+test('adhoc: every lock-cycle (plan, decompose-check) is fully closed in turn, and the write-agentic tier runs with none held', async () => {
   await withFixtureRepo(async (draftTask) => {
     const { calls, withLockFn } = spyLock();
     const task = { id: 'adhoc-test-2', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
@@ -561,13 +821,14 @@ test('adhoc: every lock-cycle (plan, decompose-check, write-agentic) is fully cl
 
     assert.equal(result.succeeded, true);
     assert.equal(calls.length % 2, 0, 'all lock cycles closed by the end');
-    assert.ok(calls.length >= 4, 'plan + write agentic each locked');
-    // The write tier runs inside its OWN (single) lock -- the plan/decompose-check locks
-    // are already released, so exactly one `start` is unmatched at that point.
+    assert.ok(calls.length >= 2, 'plan locked');
+    // The write tier holds NO lock of its own (2026-12-08, the 600 s local-turn wait: its
+    // model calls each take a per-call ticket inside runPlanWithTools) and the plan /
+    // decompose-check locks are already released, so no `start` is unmatched at that point.
     const starts = callsAtWriteTier.filter((c) => c === 'start').length;
     const ends = callsAtWriteTier.filter((c) => c === 'end').length;
-    assert.equal(starts - ends, 1);
-    assert.equal(callsAtWriteTier[callsAtWriteTier.length - 1], 'start');
+    assert.equal(starts - ends, 0, 'nothing locked while the write tier runs');
+    assert.deepEqual(calls, callsAtWriteTier, 'the write tier takes no whole-pass lock cycle');
   });
 });
 
@@ -932,7 +1193,7 @@ test('a research task runs its Claude implement pass when research_task IS in AG
     try {
       await draftTask(task, {
         localCall: async () => ({ response: 'plan', degenerate: null, attempts: 1 }),
-        withLockFn: async (dir2, fn) => fn(), draftResearchImplementFn, isClaudePausedFn: () => false,
+        withLockFn: async (dir2, fn) => fn(), draftResearchImplementFn,
       });
       assert.equal(claudeCalled, true);
     } finally {
@@ -940,6 +1201,18 @@ test('a research task runs its Claude implement pass when research_task IS in AG
       delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
     }
   });
+});
+
+// 2026-09-16: truncation regression for the possible-duplicate gate. existingQueuedTaskTitles()
+// cuts titles to 140 chars, so a "Research: ..." title can lose the literal words a free-text
+// match needs. The research-domain branch must still match it via the structured domain/prefix.
+test('isValidDuplicateMatch: truncated Research: title matches a research-domain candidate with no "web research" substring', () => {
+  const title = 'Research: Open WebUI opt-in context compa';
+  assert.ok(title.length <= 140);
+  assert.equal(
+    isValidDuplicateMatch('web research on Open WebUI context compression', [title], { title, domain: 'research' }),
+    true,
+  );
 });
 
 // 2026-09: routing regression tests for isResearchDomainTask (local-draft.js) -- the
@@ -977,7 +1250,6 @@ test('routing: "Research: current state of X" routes to draftResearchImplementFn
         localCall: c.localCall,
         withLockFn: async (dir2, fn) => fn(),
         draftResearchImplementFn: c.draftResearchImplementFn,
-        isClaudePausedFn: () => false,
       });
       assert.equal(c.researchCalls, 1, 'draftResearchImplementFn should be called exactly once');
       assert.equal(c.localCallCount, 0, 'the plan-stage localCall must NOT be called for a research-routed task');
@@ -1026,7 +1298,6 @@ test('routing: "  research: something  " (padded, lowercase) still routes to dra
         localCall: c.localCall,
         withLockFn: async (dir2, fn) => fn(),
         draftResearchImplementFn: c.draftResearchImplementFn,
-        isClaudePausedFn: () => false,
       });
       assert.equal(c.researchCalls, 1, 'trimmed + lowercased "research:" title should still match');
       assert.equal(c.localCallCount, 0, 'the plan-stage localCall must NOT be called');
@@ -2149,7 +2420,8 @@ test('end to end: an oversized candidate is drafted as a hub-routed split and ap
       const queued = fs.readdirSync(path.join(dir, 'queue', 'adhoc')).map((f) => JSON.parse(fs.readFileSync(path.join(dir, 'queue', 'adhoc', f), 'utf8')));
       assert.equal(queued.length, 2);
       assert.ok(queued.every((k) => k.promptContext.decomposedFrom === 'forensics-fix-e2e-hub-1'));
-      const second = queued.find((k) => k.stacked.seq === 2);
+      assert.ok(queued.every((k) => k.stacked === undefined), 'separate tasks, no shared branch');
+      const second = queued.find((k) => k.dependsOn);
       assert.match(second.promptContext.rawText, /Part 2 of 2/);
       assert.ok(second.dependsOn && second.dependsOn.length === 1);
     });
@@ -2569,6 +2841,47 @@ test('critique-time grounding: a NON-candidateDocFormat source with the same dra
   assert.equal(task.critiqueOutcome, 'grounding-failed');
   assert.equal(task.blockedStage, 'review');
   assert.match(task.blockedReason, /legalContent\.tsx/);
+});
+
+// 2026-12-20: one correction attempt before an ungrounded deep-dive draft is blocked (src/lib/grounding-correction.js).
+async function draftWithCorrection(id, implementResponses) {
+  let out; const prompts = [];
+  await withFixtureRepo(async (draftTask) => {
+    const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
+    const p = require('./prompts.js');
+    if (!getRegisteredSource('correction_source')) {
+      registerTaskSource('correction_source', { priority: 80, next: () => null, apply: () => {}, postImplementCheck: async () => ({ verdict: 'ok' }) });
+      updateTaskSource('correction_source', { buildPlanPrompt: p.archReviewPlanPrompt, buildImplementPrompt: p.archReviewImplementPrompt });
+    }
+    const task = { id, domain: 'default', source: 'correction_source', title: 'test',
+      promptContext: { candidateId: 'AC-1', title: 'x', files: [{ path: 'src/a.js', degree: 1, content: 'const x = 1;\n' }], fetchedFiles: [{ path: 'src/a.js', content: 'const x = 1;\n' }], body: 'Files: src/a.js' } };
+    let n = 0;
+    const localCall = async ({ prompt }) => {
+      prompts.push(prompt); n += 1;
+      if (n === 1) return { response: 'plan text', degenerate: null, attempts: 1 };
+      if (/NOT in it/.test(prompt)) return { response: implementResponses.shift(), degenerate: null, attempts: 1 };
+      return { response: 'Problem: `mock.timers` is misused.', degenerate: null, attempts: 1 };
+    };
+    await draftTask(task, { localCall, withLockFn: async (dir, fn) => fn() });
+    out = task;
+  });
+  return { task: out, prompts };
+}
+
+test('ungrounded citations get ONE correction attempt naming the names; a clean revision is kept and not blocked', async () => {
+  const { task, prompts } = await draftWithCorrection('correct-1', ['Problem: the timer is misused.']);
+  assert.notEqual(task.critiqueOutcome, 'grounding-failed', task.blockedReason);
+  assert.equal(task.blockedStage, undefined);
+  assert.equal(prompts.filter((p) => /NOT in it/.test(p) && /`mock\.timers`/.test(p)).length, 1);
+  assert.ok(task.history.some((e) => /grounding correction.*recheck passed/.test(String(e.detail || e.message || e.note || ''))), JSON.stringify(task.history.map((e) => e.stage)));
+});
+
+test('a revision that still cites an ungrounded name is blocked with a single Ungrounded draft message and no second attempt', async () => {
+  const { task, prompts } = await draftWithCorrection('correct-2', ['Problem: still `mock.timers`.']);
+  assert.equal(task.critiqueOutcome, 'grounding-failed');
+  assert.equal(task.blockedStage, 'review');
+  assert.match(task.blockedReason, /^Ungrounded draft: .*mock\.timers/);
+  assert.equal(prompts.filter((p) => /NOT in it/.test(p)).length, 1);
 });
 
 test('draftTask proceeds normally when the source has no postImplementCheck registered (regression guard)', async () => {
@@ -3474,7 +3787,7 @@ test('draftTask grants the plan call real WebSearch/WebFetch tool access for a r
     };
 
     try {
-      await draftTask(task, { localCall, withLockFn: async (dir, fn) => fn(), draftResearchImplementFn, isClaudePausedFn: () => false });
+      await draftTask(task, { localCall, withLockFn: async (dir, fn) => fn(), draftResearchImplementFn });
       assert.equal(capturedOpts.allowedTools, 'WebSearch,WebFetch');
       assert.equal(capturedOpts.maxTurns, 8);
     } finally {
@@ -3617,6 +3930,43 @@ test('arch_review (candidate-fulfillment): the plan call is NOT allowed to be em
     // retry-check.js's entry gate, so a task landing here sat in queue/blocked/ forever
     // with zero automated retry. See reject-retry-check.js's isPlanDegenerateBlock.
     assert.equal(result.blockedStage, 'plan');
+  });
+});
+
+// 2026-11 (HUB0822 3/3): a degenerate plan pass on an adhoc task must route back to
+// plan stage, NOT get requeued for implement retry. The prior bug (HUB0822 1/3) was that
+// the blocked result carried no blockedStage, so reject-retry-check.js's entry gate
+// missed it and the task sat in queue/blocked/ forever. The fix (HUB0822 2/3) added
+// blockedStage: 'plan' to the degenerate-plan return value. This test pins that routing:
+// a degenerate plan response must yield blockedStage 'plan' and must NOT have triggered
+// the implement tier (proving the task was not requeued for implement retry).
+test('degenerate plan pass on an adhoc task routes to blockedStage "plan" (not implement retry)', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    let implementTierRan = false;
+    let planCalls = 0;
+    const localCall = async () => {
+      planCalls += 1;
+      return { response: '', degenerate: 'truncated', attempts: 3 };
+    };
+    const result = await draftTask(
+      { id: 'degenerate-plan-route-1', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } },
+      {
+        localCall,
+        withLockFn: async (d, fn) => fn(),
+        draftAdhocViaLocalAgenticWriteFn: async (t) => {
+          implementTierRan = true;
+          t.adhocResolution = 'no-changes-needed';
+          t.implementResponse = 'RESOLUTION: no-changes-needed\n\nnothing to do';
+          return { succeeded: true, blocked: false };
+        },
+      },
+    );
+    assert.equal(result.blocked, true, 'a degenerate plan must block the draft');
+    assert.match(result.blockedReason, /Plan pass degenerate: truncated/);
+    // The fix: blockedStage is set so reject-retry-check.js can recognize and act on it.
+    assert.equal(result.blockedStage, 'plan', 'degenerate plan must route to plan stage, not implement retry');
+    assert.equal(implementTierRan, false, 'the implement tier must NOT run after a degenerate plan');
+    assert.ok(planCalls >= 1, `plan pass was invoked at least once (got ${planCalls})`);
   });
 });
 
@@ -4178,7 +4528,7 @@ test('every real call site threads task.id and its own stage name into opts, so 
 // subprocess and simulating an OS-level broken pipe -- the risky, novel part is the
 // listener's own logic (does it swallow EPIPE and exit clean, does it still surface a
 // genuinely different error), not the OS plumbing around it.
-test('installStdoutEpipeGuard: an EPIPE on stdout is swallowed -- exitCode set to 0, not crashed, nothing written to stderr', () => {
+test('installStdoutEpipeGuard: an EPIPE on stdout is swallowed -- exitCode set to 0, not crashed, and the lost result is reported on stderr', () => {
   const { installStdoutEpipeGuard } = require('./local-draft.js');
   const originalExitCode = process.exitCode;
   const stderrWrites = [];
@@ -4192,7 +4542,8 @@ test('installStdoutEpipeGuard: an EPIPE on stdout is swallowed -- exitCode set t
     err.code = 'EPIPE';
     fakeStream.emit('error', err);
     assert.equal(process.exitCode, 0);
-    assert.deepEqual(stderrWrites, [], 'a clean EPIPE swallow should not print anything');
+    assert.equal(stderrWrites.length, 1, 'an EPIPE swallow reports the lost result on stderr exactly once');
+    assert.match(stderrWrites[0], /\[test-label\] stdout broken pipe \(EPIPE\): result not delivered/);
   } finally {
     process.stderr.write = originalStderrWrite;
     process.exitCode = originalExitCode;
@@ -4457,6 +4808,52 @@ test('reusePriorPlanForContinuation never short-circuits the plan-critique re-pl
     const task = { id: 'adhoc-x', domain: 'adhoc', source: 'manual', promptContext: { rawText: 'x' }, isAgenticContinuation: true, lastGoodPlan: CONTINUATION_PLAN, _planCritiqueRevised: true };
     assert.equal(reusePriorPlanForContinuation(task, null), false);
     assert.equal(task.planResponse, undefined);
+  });
+});
+
+test('bestPriorPlan: the plan the gate accepted (lastGoodPlan) wins over the roll recorded on the attempt before the gate', () => {
+  const { bestPriorPlan } = require('./local-draft.js');
+  const rejected = CONTINUATION_PLAN;
+  const accepted = `${CONTINUATION_PLAN}\n## Principles\nP-1: the file change wakes it\n`;
+  assert.equal(bestPriorPlan({ draftAttempts: [{ plan: { text: rejected } }], lastGoodPlan: accepted }), accepted);
+});
+
+test('bestPriorPlan: a plan cut at the attempt record cap is never reused, from the attempt record or from lastGoodPlan', () => {
+  const { bestPriorPlan } = require('./local-draft.js');
+  const { beginDraftAttempt, recordPlan, PLAN_TEXT_CAP } = require('./draft-attempt-record.js');
+  const long = `${CONTINUATION_PLAN}\n${'x'.repeat(PLAN_TEXT_CAP)}`;
+  const attempt = beginDraftAttempt({ id: 'adhoc-cap', history: [] });
+  recordPlan(attempt, { text: long });
+  assert.equal(bestPriorPlan({ draftAttempts: [attempt] }), null);
+  assert.equal(bestPriorPlan({ draftAttempts: [attempt], lastGoodPlan: attempt.plan.text }), null);
+  assert.equal(bestPriorPlan({ draftAttempts: [attempt], lastGoodPlan: long }), long, 'the whole copy is used');
+  assert.equal(bestPriorPlan({ draftAttempts: [{ plan: { text: CONTINUATION_PLAN } }, attempt] }), CONTINUATION_PLAN, 'an older whole plan beats a newer cut one');
+});
+
+test('a continuation does not reuse, ungated, a plan the principles gate already sent back', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    const skill = path.join(dir, 'principles.md');
+    fs.writeFileSync(skill, '## P-1 Triggers, not polls\nPlan question: What event wakes this?\n');
+    const prev = process.env.AGENT_MANAGER_PRINCIPLES_PATH;
+    process.env.AGENT_MANAGER_PRINCIPLES_PATH = skill;
+    delete process.env.AGENT_MANAGER_PRINCIPLES; // the file turns the gate off; this test needs it on
+    try {
+      const history = [{ stage: 'plan-rejected', detail: 'missing Principles section' }];
+      const h = continuationHarness({ history: [...history] });
+      await draftTask(h.task, h.deps);
+      assert.ok(h.stages.filter((s) => s === 'plan').length >= 1, 'the rejected plan goes through the gated plan pass');
+
+      const ok = continuationHarness({ history: [...history], lastGoodPlan: `${CONTINUATION_PLAN}\n## Principles\nP-1: the file change wakes it\n` });
+      await draftTask(ok.task, ok.deps);
+      assert.equal(ok.stages.filter((s) => s === 'plan').length, 0, 'the accepted plan is reused with no model call');
+
+      const never = continuationHarness({});
+      await draftTask(never.task, never.deps);
+      assert.equal(never.stages.filter((s) => s === 'plan').length, 0, 'a task the gate never sent back keeps its reuse');
+    } finally {
+      process.env.AGENT_MANAGER_PRINCIPLES = 'false';
+      if (prev === undefined) delete process.env.AGENT_MANAGER_PRINCIPLES_PATH; else process.env.AGENT_MANAGER_PRINCIPLES_PATH = prev;
+    }
   });
 });
 

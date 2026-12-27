@@ -1,0 +1,934 @@
+diff --git a/python/dashboard/routes/failures.py b/python/dashboard/routes/failures.py
+index 235105b82..1a7f68b72 100644
+--- a/python/dashboard/routes/failures.py
++++ b/python/dashboard/routes/failures.py
+@@ -9,6 +9,7 @@ requests coordinate with an O_CREAT|O_EXCL lock file (failures-cache.lock).
+ """
+ import json
+ import os
++import re
+ import subprocess
+ from datetime import datetime, timedelta, timezone
+ from subprocess import DEVNULL, Popen
+@@ -70,25 +71,26 @@ def _trend(row):
+     return days
+ 
+ 
+-def _acquire_lock():
++def _acquire_lock(lock_file=None):
+     """Try to create the lock file with O_CREAT|O_EXCL.
+ 
+     If the existing lock is stale (>1800 s), remove it once and retry.
+     Returns True on success, False if another process holds a fresh lock.
+     """
++    lock_file = lock_file or _LOCK_FILE
+     try:
+-        fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
++        fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+         os.close(fd)
+         return True
+     except FileExistsError:
+         pass
+     # Existing lock: check staleness
+     try:
+-        mtime = os.path.getmtime(_LOCK_FILE)
++        mtime = os.path.getmtime(lock_file)
+         if (datetime.now(timezone.utc).timestamp() - mtime) > _LOCK_STALE_S:
+-            os.remove(_LOCK_FILE)
++            os.remove(lock_file)
+             # One retry: try again with O_CREAT|O_EXCL
+-            fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
++            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+             os.close(fd)
+             return True
+     except OSError:
+@@ -96,10 +98,10 @@ def _acquire_lock():
+     return False
+ 
+ 
+-def _remove_lock():
++def _remove_lock(lock_file=None):
+     """Best-effort removal of the lock file."""
+     try:
+-        os.remove(_LOCK_FILE)
++        os.remove(lock_file or _LOCK_FILE)
+     except OSError:
+         pass
+ 
+@@ -194,12 +196,86 @@ def _serve_from_cache():
+     )
+ 
+ 
++_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
++_DRAFTING_GROUP = "drafting-model"
++
++
++def _valid_day(text):
++    """True for an empty filter or a real YYYY-MM-DD date."""
++    if not text:
++        return True
++    if not _DAY_RE.match(text):
++        return False
++    try:
++        datetime.strptime(text, "%Y-%m-%d")
++    except ValueError:
++        return False
++    return True
++
++
++def _drafting_paths(frm, to):
++    key = f"{frm or 'recent'}_{to or 'now'}"
++    base = os.path.join(_CACHE_DIR, f"failures-drafting-{key}")
++    return base + ".json", base + ".lock"
++
++
++def _serve_drafting(frm, to):
++    """The Drafting model grouping (FF-5), cached per date range like the cause rows.
++
++    Returns (body, status). body: status ok | refreshing | error, models, turnsSource, turnsError, from, to, message.
++    A model-stats.db that cannot be read is not an error here: the body carries turnsError and the pieces still show.
++    """
++    empty = {"models": [], "turnsSource": None, "turnsError": None, "from": frm, "to": to, "computedAt": None, "ageMinutes": None}
++    if not _valid_day(frm) or not _valid_day(to):
++        return dict(empty, status="error", message="Dates must be real days written YYYY-MM-DD."), 400
++    cache_file, lock_file = _drafting_paths(frm, to)
++    try:
++        age = datetime.now(timezone.utc).timestamp() - os.path.getmtime(cache_file)
++        if age < _FRESHNESS_S:
++            with open(cache_file, "r", encoding="utf-8") as f:
++                data = json.load(f)
++            if data.get("error"):
++                return dict(empty, status="error", message=data["error"]), 200
++            return dict(empty, status="ok", models=data.get("models") or [], turnsSource=data.get("turnsSource"),
++                        turnsError=data.get("turnsError"), computedAt=data.get("computedAt"),
++                        ageMinutes=round(age / 60), **{"from": data.get("from") or frm, "to": data.get("to") or to}), 200
++    except (OSError, ValueError):
++        pass
++    if not _acquire_lock(lock_file):
++        try:
++            running = round((datetime.now(timezone.utc).timestamp() - os.path.getmtime(lock_file)) / 60)
++        except OSError:
++            running = 0
++        message = f"Refresh in progress, started {running} minutes ago. A refresh that died is retried by the first page load after {_LOCK_STALE_S // 60} minutes."
++        return dict(empty, status="refreshing", message=message), 200
++    args = ["node", _CLI, "--drafting-model", "--cache", cache_file, "--lock", lock_file]
++    if frm:
++        args += ["--from", frm]
++    if to:
++        args += ["--to", to]
++    try:
++        Popen(args, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, start_new_session=True)
++    except OSError as exc:
++        _remove_lock(lock_file)
++        return dict(empty, status="error", message=str(exc)), 200
++    return dict(empty, status="refreshing", message="Refreshing in background"), 200
++
++
+ @failures_bp.route("/failures")
+ def failures_page():
+     """The Failures page (the dashboard's Failures tab shows it): the cached rows, each with its 7-day trend.
+ 
+     ?group=grill-model shows the Feature Forge pieces grouped by the model that grilled their feature (FF-3) instead.
+     """
++    if request.args.get("group", "") == _DRAFTING_GROUP:
++        frm, to = request.args.get("from", "").strip(), request.args.get("to", "").strip()
++        body, status = _serve_drafting(frm, to)
++        return render_template(
++            "failures.html",
++            rows=[], resolved={}, days=_TREND_DAYS, group=_DRAFTING_GROUP, grillModels=[],
++            drafting=body, dateFrom=frm, dateTo=to,
++            status=body.get("status"), ageMinutes=body.get("ageMinutes"), message=body.get("message"),
++        ), status
+     body, status = _serve_from_cache()
+     rows = [dict(r, trend=_trend(r)) for r in (body.get("rows") or [])]
+     return render_template(
+@@ -215,6 +291,13 @@ def failures_page():
+     ), status
+ 
+ 
++@failures_bp.route("/failures/drafting-model.json")
++def failures_drafting_json():
++    """The Drafting model grouping as JSON (?from=YYYY-MM-DD&to=YYYY-MM-DD, both optional)."""
++    body, status = _serve_drafting(request.args.get("from", "").strip(), request.args.get("to", "").strip())
++    return jsonify(body), status
++
++
+ @failures_bp.route("/failures.json")
+ def failures_json():
+     """The same cached body as JSON, for scripts."""
+diff --git a/python/dashboard/templates/failures.html b/python/dashboard/templates/failures.html
+index 9557cc66d..a11114cd2 100644
+--- a/python/dashboard/templates/failures.html
++++ b/python/dashboard/templates/failures.html
+@@ -2,24 +2,69 @@
+ <html lang="en">
+ <head>
+ <meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
+ <title>Failures</title>
+ <style>
+   table { border-collapse: collapse; }
+   th, td { border: 1px solid #ccc; padding: 4px 8px; vertical-align: top; }
+   .bar { display: inline-block; width: 8px; margin-right: 2px; background: #4a7; vertical-align: bottom; }
+   .error { color: #b00; }
++  /* Drafting model grouping (FF-5): one column of cards, no table, so a 375 px phone never scrolls sideways */
++  body { overflow-wrap: anywhere; }
++  .dm-filter, .dm-card { box-sizing: border-box; max-width: 100%; border: 1px solid #ccc; padding: 8px; margin: 8px 0; }
++  .dm-filter label { display: block; margin: 4px 0; }
++  .dm-filter input, .dm-filter button, .dm-filter a.preset { box-sizing: border-box; width: 100%; min-height: 44px; font-size: 16px; display: block; margin: 4px 0; }
++  .dm-card h2 { margin: 0 0 4px; font-size: 1.1em; }
++  .dm-card dl { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
++  .dm-card dt { margin: 0; }
++  .dm-card dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+ </style>
+ </head>
+ <body>
+-<h1>Failures, last {{ days }} days</h1>
++<h1>{% if group == 'drafting-model' %}Failures by Drafting model{% else %}Failures, last {{ days }} days{% endif %}</h1>
+ {% set rows = rows or [] %}
+ {% set resolved = resolved or {} %}
+ {% set status = status or ('error' if error else 'ok') %}
+-{% if status == 'error' %}<p class="error">Could not read failures: {{ message or error or 'unknown error' }}</p>{% endif %}
+-{% if ageMinutes is defined and ageMinutes is not none %}<p>computed {{ ageMinutes|round|int }} minutes ago</p>{% endif %}
+-{% if status != 'error' %}
++{% if status == 'error' and group != 'drafting-model' %}<p class="error">Could not read failures: {{ message or error or 'unknown error' }}</p>{% endif %}
++{% if group != 'drafting-model' and ageMinutes is defined and ageMinutes is not none %}<p>computed {{ ageMinutes|round|int }} minutes ago</p>{% endif %}
++{% if group == 'drafting-model' %}
++<p>Grouped by Drafting model (the lane model that drafted each piece, first implement run) | <a href="{{ url_for('failures-bp.failures_page') }}">group by cause</a> | <a href="{{ url_for('failures-bp.failures_page', group='grill-model') }}">group by Grill model</a></p>
++<form class="dm-filter" id="drafting-filter" method="get" action="{{ url_for('failures-bp.failures_page') }}">
++  <input type="hidden" name="group" value="drafting-model">
++  <label>From (UTC day)<input type="date" name="from" value="{{ dateFrom or '' }}"></label>
++  <label>To (UTC day)<input type="date" name="to" value="{{ dateTo or '' }}"></label>
++  <button type="submit">Show</button>
++  <a class="preset" href="{{ url_for('failures-bp.failures_page', group='drafting-model', to='2026-12-09') }}">Before 2026-12-10</a>
++  <a class="preset" href="{{ url_for('failures-bp.failures_page', group='drafting-model', **{'from': '2026-12-10'}) }}">From 2026-12-10</a>
++</form>
++{% if status == 'error' %}<p class="error" id="drafting-error">Could not read the drafting model figures: {{ message or 'unknown error' }}</p>{% endif %}
++{% if status == 'refreshing' %}<p id="drafting-refreshing">{{ message or 'refreshing' }}: reload in a minute.</p>{% endif %}
++{% if status == 'ok' %}
++<p>{{ drafting['from'] }} to {{ drafting['to'] }}, computed {{ ageMinutes|round|int }} minutes ago.</p>
++{% if drafting.turnsError %}<p class="error" id="drafting-turns-error">Turns are not from model-stats.db: {{ drafting.turnsError }}. Showing the last run kept on each task instead.</p>{% endif %}
++{% for g in drafting.models %}
++<section class="dm-card" id="drafting-{{ loop.index }}">
++  <h2>{{ g.model }}</h2>
++  <dl>
++    <dt>Pieces drafted</dt><dd>{{ g.pieces }}</dd>
++    <dt>Clean first passes</dt><dd>{{ g.cleanFirstPass }}</dd>
++    <dt>Failed then passed</dt><dd>{{ g.failedThenPassed }}</dd>
++    <dt>Carried by hand</dt><dd>{{ g.carriedByHand }}</dd>
++    <dt>Carried by Sonnet</dt><dd>{{ g.carriedBySonnet }}</dd>
++    <dt>Carried by Opus</dt><dd>{{ g.carriedByOpus }}</dd>
++    <dt>Not yet built</dt><dd>{{ g.notYetBuilt }}</dd>
++    <dt>Implement runs</dt><dd>{{ g.runs }}</dd>
++    <dt>Median turns per run</dt><dd>{{ g.medianTurns if g.medianTurns is not none else 'n/a' }}</dd>
++    <dt>Max turns per run</dt><dd>{{ g.maxTurns if g.maxTurns is not none else 'n/a' }}</dd>
++  </dl>
++</section>
++{% else %}
++<p>No drafted pieces or implement runs in this range.</p>
++{% endfor %}
++{% endif %}
++{% elif status != 'error' %}
+ {% if group == 'grill-model' %}
+-<p>Grouped by Grill model (the model that ran the Feature Forge Grill of each piece's feature) | <a href="{{ url_for('failures-bp.failures_page') }}">group by cause</a></p>
++<p>Grouped by Grill model (the model that ran the Feature Forge Grill of each piece's feature) | <a href="{{ url_for('failures-bp.failures_page') }}">group by cause</a> | <a href="{{ url_for('failures-bp.failures_page', group='drafting-model') }}">group by Drafting model</a></p>
+ <table id="grill-model-table">
+   <tr>
+     <th>Grill model</th><th>Pieces</th><th>Clean first passes</th><th>Failed then passed</th><th>Carried by hand</th>
+@@ -42,7 +87,7 @@
+   {% endfor %}
+ </table>
+ {% else %}
+-<p><a href="{{ url_for('failures-bp.failures_page', group='grill-model') }}">group by Grill model</a></p>
++<p><a href="{{ url_for('failures-bp.failures_page', group='grill-model') }}">group by Grill model</a> | <a href="{{ url_for('failures-bp.failures_page', group='drafting-model') }}">group by Drafting model</a></p>
+ <table>
+   <tr>
+     <th>Cause</th><th>Failures</th><th>Tasks</th><th>First failures</th><th>Resolved</th>
+diff --git a/python/dashboard/test_failures_routes.py b/python/dashboard/test_failures_routes.py
+index 988fe3ba0..57fae37f8 100644
+--- a/python/dashboard/test_failures_routes.py
++++ b/python/dashboard/test_failures_routes.py
+@@ -2,6 +2,7 @@ import json
+ import os
+ import subprocess
+ import sys
++import tempfile
+ import unittest
+ from unittest import mock
+ 
+@@ -194,6 +195,139 @@ class FailuresRoutesTest(unittest.TestCase):
+         self.assertIn("plan-missing-file: 2", html)
+         self.assertNotIn(ROW["cause"], html)
+ 
++    # ---- FF-5: the Drafting model grouping ----
++
++    DRAFT = {
++        "model": "Haiku",
++        "pieces": 6,
++        "cleanFirstPass": 3,
++        "failedThenPassed": 1,
++        "carriedByHand": 1,
++        "carriedBySonnet": 0,
++        "carriedByOpus": 0,
++        "notYetBuilt": 1,
++        "runs": 5,
++        "medianTurns": 8,
++        "maxTurns": 16,
++        "taskIds": ["a"],
++    }
++
++    def _draft_cache(self, tmpdir, frm="2026-12-10", to="", **extra):
++        """Write a fresh drafting cache file for the range into tmpdir and return its path."""
++        with mock.patch.object(failures_mod, "_CACHE_DIR", tmpdir):
++            cache_file, _ = failures_mod._drafting_paths(frm, to)
++        body = {"computedAt": "2026-12-12T00:00:00Z", "from": frm or "2026-12-05", "to": to or "2026-12-12",
++                "models": [self.DRAFT], "turnsSource": "model-stats.db", "turnsError": None}
++        body.update(extra)
++        with open(cache_file, "w", encoding="utf-8") as f:
++            json.dump(body, f)
++        return cache_file
++
++    def test_drafting_page_from_a_fresh_cache_shows_one_card_per_model_with_turns(self):
++        with tempfile.TemporaryDirectory() as d:
++            self._draft_cache(d)
++            with mock.patch.object(failures_mod, "_CACHE_DIR", d), mock.patch.object(failures_mod, "Popen") as popen:
++                resp = self.client.get("/failures?group=drafting-model&from=2026-12-10")
++            html = resp.get_data(as_text=True)
++        self.assertEqual(resp.status_code, 200)
++        self.assertIn('class="dm-card"', html)
++        self.assertIn("<h2>Haiku</h2>", html)
++        self.assertIn("<dt>Clean first passes</dt><dd>3</dd>", html)
++        self.assertIn("<dt>Median turns per run</dt><dd>8</dd>", html)
++        self.assertIn("<dt>Max turns per run</dt><dd>16</dd>", html)
++        self.assertIn('value="2026-12-10"', html)           # the date filter keeps the chosen day
++        self.assertIn("to=2026-12-09", html)                # the before-2026-12-10 preset
++        self.assertNotIn("drafting-turns-error", html)
++        self.assertNotIn("<table", html)                    # cards, not a table: no sideways scroll on a phone
++        self.assertIn('name="viewport"', html)
++        popen.assert_not_called()
++
++    def test_drafting_page_with_no_cache_starts_one_refresh_for_that_range(self):
++        with tempfile.TemporaryDirectory() as d, mock.patch.object(failures_mod, "_CACHE_DIR", d):
++            with mock.patch.object(failures_mod, "Popen") as popen:
++                resp = self.client.get("/failures?group=drafting-model&from=2026-12-10&to=2026-12-12")
++            html = resp.get_data(as_text=True)
++        self.assertEqual(resp.status_code, 200)
++        self.assertIn("drafting-refreshing", html)
++        self.assertEqual(popen.call_count, 1)
++        args = popen.call_args[0][0]
++        self.assertEqual(args[:3], ["node", failures_mod._CLI, "--drafting-model"])
++        self.assertEqual(args[args.index("--from") + 1], "2026-12-10")
++        self.assertEqual(args[args.index("--to") + 1], "2026-12-12")
++        self.assertIn("--cache", args)
++        self.assertIn("--lock", args)
++
++    def test_drafting_page_does_not_start_the_cause_rows_refresh(self):
++        with tempfile.TemporaryDirectory() as d, mock.patch.object(failures_mod, "_CACHE_DIR", d):
++            with mock.patch.object(failures_mod, "Popen") as popen, mock.patch.object(failures_mod, "_serve_from_cache") as causes:
++                self.client.get("/failures?group=drafting-model")
++        causes.assert_not_called()
++        self.assertEqual(popen.call_count, 1)
++        self.assertNotIn("--refresh", popen.call_args[0][0])
++
++    def test_drafting_page_with_a_lock_held_says_refreshing_and_spawns_nothing(self):
++        with tempfile.TemporaryDirectory() as d, mock.patch.object(failures_mod, "_CACHE_DIR", d):
++            with mock.patch.object(failures_mod, "_acquire_lock", return_value=False), mock.patch.object(failures_mod, "Popen") as popen:
++                html = self.client.get("/failures?group=drafting-model").get_data(as_text=True)
++        self.assertIn("drafting-refreshing", html)
++        popen.assert_not_called()
++
++    def test_drafting_page_with_a_running_refresh_says_how_long_and_when_it_is_retried(self):
++        with tempfile.TemporaryDirectory() as d, mock.patch.object(failures_mod, "_CACHE_DIR", d):
++            _, lock_file = failures_mod._drafting_paths("", "")
++            with open(lock_file, "w", encoding="utf-8"):
++                pass
++            old = os.path.getmtime(lock_file) - 7 * 60
++            os.utime(lock_file, (old, old))
++            with mock.patch.object(failures_mod, "Popen") as popen:
++                html = self.client.get("/failures?group=drafting-model").get_data(as_text=True)
++        self.assertIn("started 7 minutes ago", html)
++        self.assertIn("retried by the first page load after 30 minutes", html)
++        popen.assert_not_called()
++
++    def test_drafting_page_unreadable_model_stats_shows_the_reason_and_still_the_cards(self):
++        with tempfile.TemporaryDirectory() as d:
++            self._draft_cache(d, turnsSource="task records", turnsError="model-stats.db not found at /x/model-stats.db")
++            with mock.patch.object(failures_mod, "_CACHE_DIR", d):
++                html = self.client.get("/failures?group=drafting-model&from=2026-12-10").get_data(as_text=True)
++        self.assertIn('id="drafting-turns-error"', html)
++        self.assertIn("model-stats.db not found at /x/model-stats.db", html)
++        self.assertIn("<h2>Haiku</h2>", html)
++
++    def test_drafting_page_a_failed_refresh_shows_its_error_and_the_filter_form(self):
++        with tempfile.TemporaryDirectory() as d:
++            cache_file = self._draft_cache(d)
++            with open(cache_file, "w", encoding="utf-8") as f:
++                json.dump({"computedAt": "2026-12-12T00:00:00Z", "error": "ENOENT: projects.json"}, f)
++            with mock.patch.object(failures_mod, "_CACHE_DIR", d):
++                resp = self.client.get("/failures?group=drafting-model&from=2026-12-10")
++            html = resp.get_data(as_text=True)
++        self.assertEqual(resp.status_code, 200)
++        self.assertIn('id="drafting-error"', html)
++        self.assertIn("ENOENT: projects.json", html)
++        self.assertIn('id="drafting-filter"', html)
++
++    def test_drafting_page_rejects_a_bad_date_without_running_anything(self):
++        with mock.patch.object(failures_mod, "Popen") as popen:
++            resp = self.client.get("/failures?group=drafting-model&from=2026-13-45")
++        self.assertEqual(resp.status_code, 400)
++        self.assertIn("YYYY-MM-DD", resp.get_data(as_text=True))
++        popen.assert_not_called()
++
++    def test_drafting_json_serves_the_models_of_the_range(self):
++        with tempfile.TemporaryDirectory() as d:
++            self._draft_cache(d, frm="2026-12-01", to="2026-12-09")
++            with mock.patch.object(failures_mod, "_CACHE_DIR", d):
++                body = self.client.get("/failures/drafting-model.json?from=2026-12-01&to=2026-12-09").get_json()
++        self.assertEqual(body["status"], "ok")
++        self.assertEqual(body["models"], [self.DRAFT])
++        self.assertEqual(body["turnsSource"], "model-stats.db")
++
++    def test_the_other_views_link_to_the_drafting_grouping(self):
++        with mock.patch.object(failures_mod, "_read_cache", return_value=(CACHE_BODY, 1)):
++            for url in ("/failures", "/failures?group=grill-model"):
++                self.assertIn("group=drafting-model", self.client.get(url).get_data(as_text=True))
++
+     # ---- POST /failures/<cause>/resolved (existing behavior) ----
+ 
+     def test_post_cli_exit_2_is_400(self):
+diff --git a/src/lib/drafting-model.js b/src/lib/drafting-model.js
+new file mode 100644
+index 000000000..eb5214fa3
+--- /dev/null
++++ b/src/lib/drafting-model.js
+@@ -0,0 +1,120 @@
++'use strict';
++
++// drafting-model.js -- the Failures tab grouped by the lane model that DRAFTED each piece (Feature Forge 'A Failures tab on the dashboard', FF-5).
++// Owner 2026-12-10: Haiku runs with no turn cap since then and every implement run records turns_used, so "does uncapped Haiku pass first time more often,
++// and what does it cost in turns?" needs an answer by drafting model, with a date filter to compare before and after. Read-only, no timer, no model call,
++// no new store: it reads the task records (as FF-3's grill-model.js does), the friction ledger carry rows, and model-stats.db (table model_calls, stage
++// 'implement', column turns_used; the task's own implementTurns is the fallback when the database cannot be read).
++//
++//   drafting model   the model of the piece's FIRST implement call in model_calls (earliest started_at), as a lane label: claude-haiku-* = 'Haiku', claude-sonnet-*
++//                    = 'Sonnet', claude-opus-* = 'Opus', ornith* = 'local ornith', any other local model 'local <name>'. Database unreadable: the model on the
++//                    task's implementTurns, else 'unknown'. A task with no implement call is not a drafted piece (a hand-carry record is not counted).
++//   pieces           every task (a hub parent whose pieces are records is left out) with a drafting model and any history entry in the window; its outcome
++//                    buckets are pieceOutcome of src/lib/grill-model.js (clean first pass, failed then passed, carried by hand / Sonnet / Opus, not yet built).
++//   turns            per lane model: the implement runs that STARTED in the window (that run's own model): runs, median and maximum turns_used.
++
++const fs = require('fs');
++const { pieceOutcome } = require('./grill-model');
++
++const ms = (iso) => { const t = Date.parse(iso); return Number.isFinite(t) ? t : null; };
++const UNKNOWN = 'unknown';
++
++function draftingLabel(model) {
++  const m = String(model || '').trim().toLowerCase();
++  if (!m) return UNKNOWN;
++  if (/^claude-haiku/.test(m)) return 'Haiku';
++  if (/^claude-sonnet/.test(m)) return 'Sonnet';
++  if (/^claude-opus/.test(m)) return 'Opus';
++  if (/^ornith/.test(m)) return 'local ornith';
++  return `local ${m.split(':')[0]}`;
++}
++
++function median(values) {
++  if (!values.length) return null;
++  const s = [...values].sort((a, b) => a - b);
++  const mid = s.length >> 1;
++  return s.length % 2 ? s[mid] : Math.round(((s[mid - 1] + s[mid]) / 2) * 10) / 10;
++}
++
++// The implement-stage rows of model-stats.db: { ok: true, calls: [{ taskId, model, startedAt, turnsUsed }] } or { ok: false, reason } (missing file, unreadable
++// database, no model_calls table or turns_used column). Read-only open; never throws.
++function readImplementCalls(dbPath) {
++  if (!dbPath || !fs.existsSync(dbPath)) return { ok: false, reason: `model-stats.db not found at ${dbPath || '(no path)'}`, calls: [] };
++  let db;
++  try {
++    const { DatabaseSync } = require('node:sqlite');
++    db = new DatabaseSync(dbPath, { readOnly: true });
++    const rows = db.prepare("SELECT task_id AS taskId, model, started_at AS startedAt, turns_used AS turnsUsed FROM model_calls WHERE stage = 'implement'").all();
++    return { ok: true, calls: rows.map((r) => ({ ...r })) };
++  } catch (e) {
++    return { ok: false, reason: `model-stats.db could not be read (${dbPath}): ${e.message}`, calls: [] };
++  } finally {
++    try { if (db) db.close(); } catch { /* closing a failed open */ }
++  }
++}
++
++const newGroup = (model) => ({ model, pieces: 0, cleanFirstPass: 0, failedThenPassed: 0, carriedByHand: 0, carriedBySonnet: 0, carriedByOpus: 0, notYetBuilt: 0, runs: 0, medianTurns: null, maxTurns: null, taskIds: [] });
++
++// records: Map id -> record; db: readImplementCalls(...) result; since/until: ms. Returns { models: [group], turnsSource: 'model-stats.db' | 'task records', turnsError: string | null }.
++function groupByDraftingModel({ records, db, since, until, failStages, isCarriedByHand, ledgerModel }) {
++  const inWindow = (t) => t !== null && t >= since && t <= until;
++  const parents = new Set();
++  for (const rec of records.values()) if (rec.parentHub) parents.add(String(rec.parentHub));
++  const firstCall = new Map();   // task id -> its earliest implement call
++  const turnsBy = new Map();     // lane label -> turns_used of the runs that started in the window
++  const groups = new Map();
++  const group = (label) => { if (!groups.has(label)) groups.set(label, newGroup(label)); return groups.get(label); };
++  if (db.ok) {
++    for (const c of db.calls) {
++      const t = ms(c.startedAt);
++      if (t === null) continue;
++      const prev = firstCall.get(c.taskId);
++      if (!prev || t < prev.t) firstCall.set(c.taskId, { t, model: c.model });
++      if (inWindow(t) && Number.isFinite(c.turnsUsed) && c.turnsUsed !== null) {
++        const label = draftingLabel(c.model);
++        if (!turnsBy.has(label)) turnsBy.set(label, []);
++        turnsBy.get(label).push(c.turnsUsed);
++      }
++    }
++  } else {
++    // fallback: the last implement run each task kept on itself (implementTurns { turnsUsed, model })
++    for (const rec of records.values()) {
++      const it = rec.implementTurns;
++      if (!it || !Number.isFinite(Number(it.turnsUsed)) || it.turnsUsed === null) continue;
++      const history = Array.isArray(rec.history) ? rec.history : [];
++      if (!history.some((h) => h && inWindow(ms(h.at)))) continue;
++      const label = draftingLabel(it.model);
++      if (!turnsBy.has(label)) turnsBy.set(label, []);
++      turnsBy.get(label).push(Number(it.turnsUsed));
++    }
++  }
++  for (const rec of records.values()) {
++    if (parents.has(rec.id)) continue;
++    let label;
++    if (db.ok) {
++      const first = firstCall.get(rec.id);
++      if (!first) continue;
++      label = draftingLabel(first.model);
++    } else {
++      if (!rec.implementTurns) continue;
++      label = draftingLabel(rec.implementTurns.model);
++    }
++    const history = Array.isArray(rec.history) ? rec.history : [];
++    if (!history.some((h) => h && inWindow(ms(h.at)))) continue;
++    const g = group(label);
++    g.pieces += 1;
++    g.taskIds.push(rec.id);
++    g[pieceOutcome(rec, { failStages, isCarriedByHand, ledgerModel }).bucket] += 1;
++  }
++  for (const [label, turns] of turnsBy) {
++    const g = group(label);
++    g.runs = turns.length;
++    g.medianTurns = median(turns);
++    g.maxTurns = Math.max(...turns);
++  }
++  const models = [...groups.values()].map((g) => ({ ...g, taskIds: g.taskIds.sort() }))
++    .sort((a, b) => b.pieces - a.pieces || b.runs - a.runs || a.model.localeCompare(b.model));
++  return { models, turnsSource: db.ok ? 'model-stats.db' : 'task records', turnsError: db.ok ? null : db.reason };
++}
++
++module.exports = { draftingLabel, median, readImplementCalls, groupByDraftingModel, UNKNOWN };
+diff --git a/src/lib/drafting-model.test.js b/src/lib/drafting-model.test.js
+new file mode 100644
+index 000000000..413b68fac
+--- /dev/null
++++ b/src/lib/drafting-model.test.js
+@@ -0,0 +1,183 @@
++'use strict';
++
++// src/lib/drafting-model.js and readDraftingReport (src/lib/failure-reader.js) on a temporary pipeline folder of real record files, a temporary friction ledger
++// and a temporary model-stats.db with model_calls rows (Feature Forge 'A Failures tab', FF-5). Nothing here touches the real ~/.local/state or the real database.
++
++const test = require('node:test');
++const assert = require('node:assert');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++const { DatabaseSync } = require('node:sqlite');
++const { draftingLabel, median, readImplementCalls, groupByDraftingModel } = require('./drafting-model.js');
++const { readDraftingReport } = require('./failure-reader.js');
++
++const NOW = Date.parse('2026-12-12T18:00:00Z');
++const write = (f, o) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, typeof o === 'string' ? o : JSON.stringify(o)); };
++const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'drafting-model-'));
++const h = (stage, iso, detail) => ({ stage, at: iso, ...(detail ? { detail } : {}) });
++
++function makeDb(file, rows) {
++  const db = new DatabaseSync(file);
++  db.exec('CREATE TABLE model_calls (call_id TEXT PRIMARY KEY, task_id TEXT, stage TEXT, model TEXT, started_at TEXT, turns_used INTEGER)');
++  const ins = db.prepare('INSERT INTO model_calls VALUES (?,?,?,?,?,?)');
++  rows.forEach((r, i) => ins.run(`c${i}`, r[0], r[1], r[2], r[3], r[4]));
++  db.close();
++}
++
++// Before 2026-12-10: two ornith pieces (one clean, one failed then passed); from 2026-12-10: Haiku pieces (clean x2, carried by hand, not built), a Sonnet carry run.
++function world() {
++  const root = tmp();
++  const a = path.join(root, 'a');
++  write(path.join(root, 'projects.json'), [{ label: 'a', repoRoot: a, pipelineDir: a }]);
++  const q = (...rest) => path.join(a, 'queue', ...rest);
++  write(q('done', 'o-clean.json'), { id: 'o-clean', mergedAt: '2026-12-08T10:00:00Z', history: [h('pending', '2026-12-08T09:00:00Z'), h('merged', '2026-12-08T10:00:00Z')] });
++  write(q('done', 'o-fixed.json'), { id: 'o-fixed', mergedAt: '2026-12-09T12:00:00Z', history: [h('blocked', '2026-12-09T09:00:00Z', 'plan truncated'), h('merged', '2026-12-09T12:00:00Z')] });
++  write(q('done', 'h-clean1.json'), { id: 'h-clean1', mergedAt: '2026-12-10T10:00:00Z', history: [h('merged', '2026-12-10T10:00:00Z')] });
++  write(q('done', 'h-clean2.json'), { id: 'h-clean2', mergedAt: '2026-12-11T10:00:00Z', history: [h('merged', '2026-12-11T10:00:00Z')] });
++  write(q('blocked', 'h-hand.json'), { id: 'h-hand', history: [h('blocked', '2026-12-11T09:00:00Z', 'plan truncated')] });
++  write(q('done', 'carry-h-hand.json'), { id: 'carry-h-hand', promptContext: { rawText: 'CARRIED BY HAND (operator). REPLACES h-hand' }, history: [h('pending', '2026-12-11T13:00:00Z')] });
++  write(q('done', 'h-esc.json'), { id: 'h-esc', mergedAt: '2026-12-11T12:00:00Z', history: [h('merged', '2026-12-11T12:00:00Z')] });
++  write(q('pending', 'h-wait.json'), { id: 'h-wait', history: [h('pending', '2026-12-12T09:00:00Z')] });
++  // a hub parent (left out) and its piece (counted); a task with no implement call (not drafted); a piece whose only history is before the window
++  write(q('coordinating', 'hub.json'), { id: 'hub', history: [h('coordinating', '2026-12-11T08:30:00Z')] });
++  write(q('done', 'hub-01.json'), { id: 'hub-01', parentHub: 'hub', mergedAt: '2026-12-11T11:00:00Z', history: [h('merged', '2026-12-11T11:00:00Z')] });
++  write(q('pending', 'no-call.json'), { id: 'no-call', history: [h('pending', '2026-12-11T09:00:00Z')] });
++  write(q('done', 'old.json'), { id: 'old', mergedAt: '2026-11-01T10:00:00Z', history: [h('merged', '2026-11-01T10:00:00Z')] });
++  write(q('blocked', 'h-son.json'), { id: 'h-son', history: [h('blocked', '2026-12-11T09:00:00Z', 'plan truncated')] });
++  write(q('blocked', 'h-op.json'), { id: 'h-op', history: [h('blocked', '2026-12-11T09:00:00Z', 'plan truncated')] });
++  const ledger = path.join(root, 'friction-ledger.jsonl');
++  write(ledger, [
++    { kind: 'carry', task: 'h-son', carryModel: 'claude-sonnet-5-5', at: '2026-12-11T14:00:00Z' },
++    { kind: 'carry', task: 'h-op', carryModel: 'claude-opus-5-5', at: '2026-12-11T15:00:00Z' },
++    { kind: 'carry', task: 'h-op', carryModel: 'claude-sonnet-5-5', at: '2026-12-11T14:00:00Z' },   // an earlier Sonnet row after the Opus one: Opus still wins
++  ].map((r) => JSON.stringify(r)).join('\n') + '\n');
++  const dbPath = path.join(root, 'model-stats.db');
++  makeDb(dbPath, [
++    ['o-clean', 'implement', 'ornith:35b', '2026-12-08T09:10:00Z', 10],
++    ['o-fixed', 'implement', 'ornith:35b', '2026-12-09T09:10:00Z', 30],
++    ['o-fixed', 'implement', 'ornith-p40:35b', '2026-12-09T10:10:00Z', 20],   // a second run on another ornith lane: the first run decides the model
++    ['h-clean1', 'implement', 'claude-haiku-5-5', '2026-12-10T09:10:00Z', 4],
++    ['h-clean2', 'implement', 'claude-haiku-5-5', '2026-12-11T09:10:00Z', 8],
++    ['h-clean2', 'orient', 'claude-haiku-5-5', '2026-12-11T09:00:00Z', 99],   // not an implement run: never counted
++    ['h-hand', 'implement', 'claude-haiku-5-5', '2026-12-11T09:20:00Z', 12],
++    ['h-esc', 'implement', 'claude-haiku-5-5', '2026-12-11T09:40:00Z', 3],
++    ['h-esc', 'implement', 'claude-sonnet-5-5', '2026-12-11T11:40:00Z', 5],   // the later Sonnet run is a Sonnet run; the piece stays Haiku's
++    ['h-wait', 'implement', 'claude-haiku-5-5', '2026-12-12T09:20:00Z', 16],
++    ['hub-01', 'implement', 'claude-haiku-5-5', '2026-12-11T10:20:00Z', null],   // a run with no turns_used: counted as a piece, not as a turn sample
++    ['h-op', 'implement', 'claude-haiku-5-5', '2026-12-11T09:35:00Z', 5],
++    ['h-son', 'implement', 'claude-haiku-5-5', '2026-12-11T09:30:00Z', 6],
++    ['carry-x', 'implement', 'claude-sonnet-5-5', '2026-12-11T15:00:00Z', 2],
++    ['old', 'implement', 'claude-opus-5-5', '2026-11-01T09:00:00Z', 50],
++    ['hub', 'implement', 'ornith:35b', '2026-12-11T08:00:00Z', 1],   // the hub parent: left out of the pieces
++  ]);
++  return { projectsPath: path.join(root, 'projects.json'), frictionLedgerPath: ledger, dbPath, root };
++}
++
++const by = (report) => Object.fromEntries(report.models.map((m) => [m.model, m]));
++
++test('draftingLabel: Haiku / Sonnet / Opus lanes, ornith as local ornith, other local models by name, empty = unknown', () => {
++  assert.deepStrictEqual(
++    ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'ornith:35b', 'ornith-p40:35b', 'qwen3.8:27b-q4_K_M', ''].map(draftingLabel),
++    ['Haiku', 'Sonnet', 'Opus', 'local ornith', 'local ornith', 'local qwen3.8', 'unknown'],
++  );
++});
++
++test('median: odd count, even count (mean of the middle two), empty', () => {
++  assert.strictEqual(median([5, 1, 9]), 5);
++  assert.strictEqual(median([1, 2, 3, 10]), 2.5);
++  assert.strictEqual(median([]), null);
++});
++
++test('readDraftingReport, from 2026-12-10: Haiku pieces, outcomes and the turns median and max per model', async () => {
++  const w = world();
++  const r = await readDraftingReport({ ...w, from: '2026-12-10', now: NOW });
++  assert.strictEqual(r.turnsError, null);
++  assert.strictEqual(r.turnsSource, 'model-stats.db');
++  assert.deepStrictEqual([r.from, r.to], ['2026-12-10', '2026-12-12']);
++  const m = by(r);
++  assert.deepStrictEqual(Object.keys(m).sort(), ['Haiku', 'Sonnet', 'local ornith']);
++  // the hub parent's own ornith run is a run (a turn sample) but not a piece
++  assert.deepStrictEqual([m['local ornith'].pieces, m['local ornith'].runs, m['local ornith'].maxTurns], [0, 1, 1]);
++  const hk = m.Haiku;
++  // pieces: h-clean1, h-clean2, h-esc, h-hand, h-wait, hub-01, h-son (the hub parent, no-call and old are left out); h-clean1, h-clean2, h-esc and hub-01 are the 4 clean passes
++  assert.deepStrictEqual(
++    [hk.pieces, hk.cleanFirstPass, hk.failedThenPassed, hk.carriedByHand, hk.carriedBySonnet, hk.carriedByOpus, hk.notYetBuilt],
++    [8, 4, 0, 1, 1, 1, 1],
++  );
++  assert.deepStrictEqual(hk.taskIds, ['h-clean1', 'h-clean2', 'h-esc', 'h-hand', 'h-op', 'h-son', 'h-wait', 'hub-01']);
++  // turns: 4, 8, 3, 12, 16, 6 (the null run and the orient row are not samples): plus h-op's 5: sorted 3 4 5 6 8 12 16, median 6, max 16
++  assert.deepStrictEqual([hk.runs, hk.medianTurns, hk.maxTurns], [7, 6, 16]);
++  assert.deepStrictEqual([m.Sonnet.pieces, m.Sonnet.runs, m.Sonnet.medianTurns, m.Sonnet.maxTurns], [0, 2, 3.5, 5]);
++  assert.strictEqual(r.models[0].model, 'Haiku');   // most pieces first
++});
++
++test('readDraftingReport, to 2026-12-09: the earlier window shows the ornith pieces and their turns', async () => {
++  const w = world();
++  const r = await readDraftingReport({ ...w, from: '2026-12-01', to: '2026-12-09', now: NOW });
++  assert.strictEqual(r.to, '2026-12-09');
++  const m = by(r);
++  assert.deepStrictEqual(Object.keys(m), ['local ornith']);
++  const o = m['local ornith'];
++  assert.deepStrictEqual([o.pieces, o.cleanFirstPass, o.failedThenPassed, o.notYetBuilt], [2, 1, 1, 0]);
++  // runs that started in the window: 10, 30 (ornith:35b) and 20 (ornith-p40:35b): median 20, max 30
++  assert.deepStrictEqual([o.runs, o.medianTurns, o.maxTurns], [3, 20, 30]);
++});
++
++test('readDraftingReport: the default window is the last 7 days; a piece outside the window and its runs are not counted', async () => {
++  const w = world();
++  const r = await readDraftingReport({ ...w, days: 7, now: NOW });
++  assert.strictEqual(r.from, '2026-12-05');
++  assert.ok(!by(r).Opus, 'the November Opus run is outside the window');
++  assert.strictEqual(by(r)['local ornith'].pieces, 2);
++});
++
++test('readDraftingReport: a missing model-stats.db gives turnsError (a reason, not blank), the pieces from implementTurns on the task, and does not throw', async () => {
++  const w = world();
++  const q = path.join(w.root, 'a', 'queue');
++  write(path.join(q, 'done', 'o-clean.json'), { id: 'o-clean', mergedAt: '2026-12-11T10:00:00Z', implementTurns: { turnsUsed: 14, model: 'ornith:35b' }, history: [h('merged', '2026-12-11T10:00:00Z')] });
++  write(path.join(q, 'done', 'h-clean1.json'), { id: 'h-clean1', mergedAt: '2026-12-11T10:00:00Z', implementTurns: { turnsUsed: 4, model: 'claude-haiku-5-5' }, history: [h('merged', '2026-12-11T10:00:00Z')] });
++  write(path.join(q, 'done', 'h-clean2.json'), { id: 'h-clean2', mergedAt: '2026-12-11T10:00:00Z', implementTurns: { turnsUsed: 10, model: 'claude-haiku-5-5' }, history: [h('merged', '2026-12-11T10:00:00Z')] });
++  const missing = path.join(w.root, 'nope', 'model-stats.db');
++  const r = await readDraftingReport({ ...w, dbPath: missing, from: '2026-12-10', now: NOW });
++  assert.match(r.turnsError, /model-stats\.db not found at .*nope/);
++  assert.strictEqual(r.turnsSource, 'task records');
++  const m = by(r);
++  assert.deepStrictEqual([m.Haiku.pieces, m.Haiku.cleanFirstPass, m.Haiku.runs, m.Haiku.medianTurns, m.Haiku.maxTurns], [2, 2, 2, 7, 10]);
++  assert.deepStrictEqual([m['local ornith'].pieces, m['local ornith'].maxTurns], [1, 14]);
++});
++
++test('readDraftingReport: an unreadable model-stats.db (not a database) and one with no model_calls table both give a reason and the task-record fallback', async () => {
++  const w = world();
++  const junk = path.join(w.root, 'junk.db');
++  fs.writeFileSync(junk, 'this is not a sqlite file at all, just text');
++  const r1 = await readDraftingReport({ ...w, dbPath: junk, from: '2026-12-10', now: NOW });
++  assert.match(r1.turnsError, /could not be read/);
++  assert.strictEqual(r1.turnsSource, 'task records');
++  const empty = path.join(w.root, 'empty.db');
++  new DatabaseSync(empty).close();
++  const r2 = await readDraftingReport({ ...w, dbPath: empty, from: '2026-12-10', now: NOW });
++  assert.match(r2.turnsError, /could not be read.*model_calls/);
++});
++
++test('readDraftingReport: an invalid or reversed date throws a message naming it', async () => {
++  const w = world();
++  await assert.rejects(readDraftingReport({ ...w, from: '2026-13-40', now: NOW }), /invalid from date '2026-13-40'/);
++  await assert.rejects(readDraftingReport({ ...w, to: 'yesterday', now: NOW }), /invalid to date 'yesterday'/);
++  await assert.rejects(readDraftingReport({ ...w, from: '2026-12-11', to: '2026-12-10', now: NOW }), /is after to/);
++});
++
++test('readImplementCalls never throws and reads only the implement stage', () => {
++  const w = world();
++  const ok = readImplementCalls(w.dbPath);
++  assert.strictEqual(ok.ok, true);
++  assert.ok(ok.calls.every((c) => c.taskId && c.model));
++  assert.ok(!ok.calls.some((c) => c.turnsUsed === 99), 'the orient row is not read');
++  assert.strictEqual(readImplementCalls('').ok, false);
++});
++
++test('groupByDraftingModel: a task with no implement call is not a drafted piece', () => {
++  const records = new Map([['x', { id: 'x', history: [h('pending', '2026-12-11T09:00:00Z')] }]]);
++  const g = groupByDraftingModel({ records, db: { ok: true, calls: [] }, since: 0, until: NOW, failStages: new Set(), isCarriedByHand: () => false, ledgerModel: () => null });
++  assert.deepStrictEqual(g.models, []);
++});
+diff --git a/src/lib/failure-reader.js b/src/lib/failure-reader.js
+index 6b72e82aa..742874239 100644
+--- a/src/lib/failure-reader.js
++++ b/src/lib/failure-reader.js
+@@ -18,12 +18,14 @@
+ //   readFailures({ days = 7, projectsPath, frictionLedgerPath, now }) -> Promise of [{ cause, failureCount, tasksHit, firstFailures, firstFailureAt, resolvedCount,
+ //                   carries: { byHand, sonnet, opus }, taskIds, examples, perDay: { 'YYYY-MM-DD': { events, carries } } }], most failures first
+ //   readFailureReport(same options, featuresDir) -> Promise of { rows: the rows above, each with grillModels, grillModels: pieces per Grill model } (FF-3)
++//   readDraftingReport({ from, to, dbPath, ... }) -> { from, to, models: pieces per drafting model with outcomes and turns, turnsSource, turnsError } (FF-5, src/lib/drafting-model.js)
+ //   classify(detail, rec) -> cause name (rec: the record, read only when the event has no detail); CATEGORIES is the ordered rule list (first match wins); anything else is 'unclassified' (with up to 5 example task ids).
+ 
+ const fs = require('fs');
+ const os = require('os');
+ const path = require('path');
+ const { grillModelLookup, groupByGrillModel } = require('./grill-model');
++const { readImplementCalls, groupByDraftingModel } = require('./drafting-model');
+ 
+ const FAIL_STAGES = new Set(['blocked', 'needs-clarification', 'apply-failed', 'plan-rejected']);
+ const DONE_SUBDIRS = ['_archived_no_action', '_superseded'];
+@@ -273,4 +275,41 @@ async function readFailureReport(opts = {}) {
+   return { rows, grillModels };
+ }
+ 
+-module.exports = { readFailures, readFailureReport, classify, CATEGORIES, FAIL_STAGES, NO_REASON };
++// 'YYYY-MM-DD' (UTC) -> the day's start in ms, or null for anything else (a date that does not exist counts as invalid).
++function dayStart(text) {
++  if (typeof text !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(text)) return null;
++  const t = Date.parse(`${text}T00:00:00Z`);
++  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === text ? t : null;
++}
++
++// FF-5: pieces grouped by the lane model that drafted them, with each outcome and the turns per implement run. from/to: 'YYYY-MM-DD' (UTC, both days
++// included), either may be empty (no from = days back from now, default 7; no to = now). An invalid date throws an Error naming it. A model-stats.db that
++// cannot be read does not throw: turnsError says why and the turns come from the task records.
++async function readDraftingReport(opts = {}) {
++  const { nowMs, since: defaultSince, pPath, lPath } = windowOf(opts);
++  let since = defaultSince;
++  let until = nowMs;
++  if (opts.from) { since = dayStart(opts.from); if (since === null) throw new Error(`invalid from date '${opts.from}' (use YYYY-MM-DD)`); }
++  if (opts.to) { const t = dayStart(opts.to); if (t === null) throw new Error(`invalid to date '${opts.to}' (use YYYY-MM-DD)`); until = t + DAY_MS - 1; }
++  if (since > until) throw new Error(`from ${opts.from} is after to ${opts.to}`);
++  const records = loadRecords(pPath);
++  const carryTexts = handCarryTexts(records);
++  const ledger = new Map();
++  for (const c of carryRows(lPath)) {
++    const t = ms(c.at);
++    const id = String(c.task || c.taskId || '');
++    if (!id || t === null) continue;
++    const model = String(c.carryModel || '').toLowerCase();
++    const which = model.includes('opus') ? 'opus' : model.includes('sonnet') ? 'sonnet' : null;
++    if (which && ledger.get(id) !== 'opus') ledger.set(id, which);
++  }
++  const dbPath = opts.dbPath || process.env.AGENT_MANAGER_MODEL_STATS_DB_PATH || path.join(coreRoot(), 'model-stats.db');
++  const grouped = groupByDraftingModel({
++    records, db: readImplementCalls(dbPath), since, until, failStages: FAIL_STAGES,
++    isCarriedByHand: (id) => carryTexts.some((t) => t.includes(id)),
++    ledgerModel: (id) => ledger.get(id) || null,
++  });
++  return { from: new Date(since).toISOString().slice(0, 10), to: new Date(until).toISOString().slice(0, 10), ...grouped };
++}
++
++module.exports = { readFailures, readFailureReport, readDraftingReport, classify, CATEGORIES, FAIL_STAGES, NO_REASON };
+diff --git a/src/lib/failures-cli.js b/src/lib/failures-cli.js
+index b1d80cc11..35c6f3613 100644
+--- a/src/lib/failures-cli.js
++++ b/src/lib/failures-cli.js
+@@ -1,25 +1,31 @@
+ // CLI bridge between the Flask Failures tab and the FF-1 reader.
+ // Read (default): prints one JSON line {rows, resolved, grillModels} from readFailureReport({ days }) and readMarks() (FF-3 added grillModels; a reader that
+ // returns a plain row array, as the tests inject, gives {rows, resolved}).
++// Drafting model (FF-5): --drafting-model [--from YYYY-MM-DD] [--to YYYY-MM-DD] prints {from, to, models, turnsSource, turnsError} from readDraftingReport; with --cache <file> --lock <file>
++// it writes that body (or {error}) to the cache file and removes the lock, as --refresh does.
+ // Write (--write-mark <cause>): reads {note, fixTaskId} as JSON from stdin and records the mark.
+ // Exit codes: 0 ok, 2 invalid input (unknown cause or bad JSON), 1 unexpected error.
+ 'use strict';
+ const fs = require('fs');
+ const os = require('os');
+ const path = require('path');
+-const { readFailureReport } = require('./failure-reader');
++const { readFailureReport, readDraftingReport } = require('./failure-reader');
+ const { readMarks, writeMark, DEFAULT_MARKS_PATH } = require('./failures-resolved');
+ 
+ const DEFAULT_CACHE_PATH = path.join(os.homedir(), '.local', 'state', 'agent-manager', 'failures-cache.json');
+ const DEFAULT_LOCK_PATH = path.join(os.homedir(), '.local', 'state', 'agent-manager', 'failures-cache.lock');
+ 
+ function parseArgs(argv) {
+-  const args = { days: 7, writeMark: null, refresh: false, lock: null };
++  const args = { days: 7, writeMark: null, refresh: false, lock: null, draftingModel: false, from: '', to: '', cache: null };
+   for (let i = 0; i < argv.length; i++) {
+     if (argv[i] === '--days') args.days = Number(argv[++i]);
+     else if (argv[i] === '--write-mark') args.writeMark = argv[++i];
+     else if (argv[i] === '--refresh') args.refresh = true;
+     else if (argv[i] === '--lock') args.lock = argv[++i];
++    else if (argv[i] === '--drafting-model') args.draftingModel = true;
++    else if (argv[i] === '--from') args.from = argv[++i] || '';
++    else if (argv[i] === '--to') args.to = argv[++i] || '';
++    else if (argv[i] === '--cache') args.cache = argv[++i];
+   }
+   return args;
+ }
+@@ -40,8 +46,34 @@ function readStdin() {
+   });
+ }
+ 
+-async function run(argv, { readFailures: read = readFailureReport, marksPath = DEFAULT_MARKS_PATH, readInput = readStdin, cachePath, clock } = {}) {
++async function runDrafting(args, { readDrafting, clock }) {
++  const computedAt = new Date((clock || Date.now)()).toISOString();
++  const lockPath = args.cache ? (args.lock || null) : null;
++  if (lockPath) fs.writeFileSync(lockPath, '');
++  let result;
++  let body;
++  try {
++    body = { computedAt, ...(await readDrafting({ from: args.from, to: args.to })) };
++    result = { exitCode: 0, stdout: JSON.stringify(body) };
++  } catch (e) {
++    body = { computedAt, error: e.message };
++    result = { exitCode: /^invalid |is after to/.test(e.message) ? 2 : 1, stdout: JSON.stringify({ error: e.message }) };
++  }
++  if (args.cache) {
++    try {
++      fs.mkdirSync(path.dirname(args.cache), { recursive: true });
++      const tmpPath = args.cache + '.tmp.' + process.pid;
++      fs.writeFileSync(tmpPath, JSON.stringify(body));
++      fs.renameSync(tmpPath, args.cache);
++    } catch (e) { result = { exitCode: 1, stdout: JSON.stringify({ error: e.message }) }; }
++    if (lockPath) { try { fs.unlinkSync(lockPath); } catch {} }
++  }
++  return result;
++}
++
++async function run(argv, { readFailures: read = readFailureReport, marksPath = DEFAULT_MARKS_PATH, readInput = readStdin, cachePath, clock, readDrafting = readDraftingReport } = {}) {
+   const args = parseArgs(argv);
++  if (args.draftingModel) return runDrafting(args, { readDrafting, clock });
+   if (args.writeMark !== null && args.writeMark !== undefined) {
+     let body;
+     try { body = JSON.parse((await readInput()) || 'null') || {}; } catch { return { exitCode: 2, stdout: JSON.stringify({ error: 'stdin must be a JSON object' }) }; }
+diff --git a/src/lib/failures-cli.test.js b/src/lib/failures-cli.test.js
+index e15c3e257..61652841e 100644
+--- a/src/lib/failures-cli.test.js
++++ b/src/lib/failures-cli.test.js
+@@ -99,3 +99,28 @@ test('--refresh writes grillModels into the cache when the reader returns a repo
+   assert.equal(res.exitCode, 0);
+   assert.deepEqual(JSON.parse(fs.readFileSync(cachePath, 'utf8')).grillModels, report.grillModels);
+ });
++
++test('--drafting-model prints the report for --from and --to and passes only those to the reader (FF-5)', async () => {
++  const seen = [];
++  const report = { from: '2026-12-10', to: '2026-12-12', models: [{ model: 'Haiku', pieces: 2 }], turnsSource: 'model-stats.db', turnsError: null };
++  const res = await run(['--drafting-model', '--from', '2026-12-10', '--to', '2026-12-12'], { readDrafting: async (o) => { seen.push(o); return report; }, clock: () => 0 });
++  assert.deepEqual(seen, [{ from: '2026-12-10', to: '2026-12-12' }]);
++  assert.equal(res.exitCode, 0);
++  assert.deepEqual(JSON.parse(res.stdout), { computedAt: '1970-01-01T00:00:00.000Z', ...report });
++});
++
++test('--drafting-model with --cache writes the body, removes the lock, and an invalid date exits 2 with the reason in the cache too (FF-5)', async () => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'failures-cli-'));
++  const cache = path.join(dir, 'drafting.json');
++  const lock = path.join(dir, 'drafting.lock');
++  const ok = await run(['--drafting-model', '--cache', cache, '--lock', lock], { readDrafting: async () => ({ models: [] }), clock: () => 0 });
++  assert.equal(ok.exitCode, 0);
++  assert.deepEqual(JSON.parse(fs.readFileSync(cache, 'utf8')), { computedAt: '1970-01-01T00:00:00.000Z', models: [] });
++  assert.ok(!fs.existsSync(lock), 'the lock is removed');
++  const bad = await run(['--drafting-model', '--from', 'nope', '--cache', cache, '--lock', lock], { readDrafting: async () => { throw new Error("invalid from date 'nope' (use YYYY-MM-DD)"); }, clock: () => 0 });
++  assert.equal(bad.exitCode, 2);
++  assert.match(JSON.parse(fs.readFileSync(cache, 'utf8')).error, /invalid from date/);
++  assert.ok(!fs.existsSync(lock));
++  const boom = await run(['--drafting-model'], { readDrafting: async () => { throw new Error('disk gone'); } });
++  assert.equal(boom.exitCode, 1);
++});
+diff --git a/src/lib/grill-model.js b/src/lib/grill-model.js
+index 69811231e..c9d747979 100644
+--- a/src/lib/grill-model.js
++++ b/src/lib/grill-model.js
+@@ -77,6 +77,23 @@ function grillModelLookup(records, featuresDir) {
+   };
+ }
+ 
++// One piece's outcome bucket (a counter name of the groups) and its failure events: a friction-ledger carry row wins over a CARRIED BY HAND record, then merged
++// with no failure ever = cleanFirstPass, merged after a failure = failedThenPassed, else notYetBuilt. Shared with src/lib/drafting-model.js (FF-5).
++function pieceOutcome(rec, { failStages, isCarriedByHand, ledgerModel }) {
++  const history = Array.isArray(rec.history) ? rec.history : [];
++  const fails = history.filter((h) => h && failStages.has(h.stage) && ms(h.at) !== null);
++  const merged = ms(rec.mergedAt) !== null || history.some((h) => h && h.stage === 'merged');
++  const carrier = ledgerModel(rec.id);
++  let bucket;
++  if (carrier === 'opus') bucket = 'carriedByOpus';
++  else if (carrier === 'sonnet') bucket = 'carriedBySonnet';
++  else if (isCarriedByHand(rec.id)) bucket = 'carriedByHand';
++  else if (merged && !fails.length) bucket = 'cleanFirstPass';
++  else if (merged) bucket = 'failedThenPassed';
++  else bucket = 'notYetBuilt';
++  return { bucket, fails };
++}
++
+ // records: Map id -> record; modelOf: grillModelLookup(...); isCarriedByHand(id); ledgerModel(id) -> 'sonnet' | 'opus' | null; classifyFirst(rec, event) -> cause.
+ function groupByGrillModel({ records, modelOf, since, nowMs, failStages, isCarriedByHand, ledgerModel, classifyFirst }) {
+   const parents = new Set();
+@@ -93,15 +110,8 @@ function groupByGrillModel({ records, modelOf, since, nowMs, failStages, isCarri
+     const g = groups.get(model);
+     g.pieces += 1;
+     g.taskIds.push(rec.id);
+-    const fails = history.filter((h) => h && failStages.has(h.stage) && ms(h.at) !== null);
+-    const merged = ms(rec.mergedAt) !== null || history.some((h) => h && h.stage === 'merged');
+-    const carrier = ledgerModel(rec.id);
+-    if (carrier === 'opus') g.carriedByOpus += 1;
+-    else if (carrier === 'sonnet') g.carriedBySonnet += 1;
+-    else if (isCarriedByHand(rec.id)) g.carriedByHand += 1;
+-    else if (merged && !fails.length) g.cleanFirstPass += 1;
+-    else if (merged) g.failedThenPassed += 1;
+-    else g.notYetBuilt += 1;
++    const { bucket, fails } = pieceOutcome(rec, { failStages, isCarriedByHand, ledgerModel });
++    g[bucket] += 1;
+     if (fails.length) {
+       const first = fails.reduce((a, b) => (ms(b.at) < ms(a.at) ? b : a));
+       const cause = classifyFirst(rec, first);
+@@ -112,4 +122,4 @@ function groupByGrillModel({ records, modelOf, since, nowMs, failStages, isCarri
+     .sort((a, b) => b.pieces - a.pieces || a.model.localeCompare(b.model));
+ }
+ 
+-module.exports = { featureSlugOf, grillModelOfFeature, grillModelLookup, groupByGrillModel, NONE, MIXED, NO_FEATURE };
++module.exports = { pieceOutcome, featureSlugOf, grillModelOfFeature, grillModelLookup, groupByGrillModel, NONE, MIXED, NO_FEATURE };

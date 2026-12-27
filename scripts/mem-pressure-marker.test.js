@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Lanes read the gpu-broker's memory-pressure marker instead of launching `node mem-guard.js` on every tick (2026-11-02, phase 4 of the
 // memory-pressure plan). These tests source the REAL shipped functions from scripts/agent-manager-common.sh in a throwaway bash with a

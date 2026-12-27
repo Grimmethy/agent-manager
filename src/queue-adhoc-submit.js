@@ -36,7 +36,7 @@ function main() {
     return;
   }
 
-  const { title, promptContext, premium, pipelineDir, raisedFrom } = input;
+  const { title, promptContext, premium, pipelineDir, raisedFrom, replaces } = input;
   if (typeof title !== 'string' || !title.trim()) {
     fail('title must be a non-empty string');
     return;
@@ -73,6 +73,7 @@ function main() {
         domain: 'adhoc',
         premiumPriority: premium === true,
         raisedFrom,
+        replaces,
       },
       { pipelineDir: pipeline, domainsPath },
     );

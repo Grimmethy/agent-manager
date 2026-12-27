@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Pins the drafting-folder watchers, the per-worker watchers, watcher error logging and the safety timer of src/node-pull.js startDaemon.
 // Everything is injected (deps.watch, deps.listDirs, deps.setTimeout, deps.fetch): no real timers, no real fs.watch, no network.

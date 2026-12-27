@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // hubHasUnmergedEarlierSibling(pipelineDir, task, hubRecord): sibling-dependency gating for hub children.
 // Every test passes the hub record directly. Sibling task records live in <tmp>/queue/done/<id>.json so the

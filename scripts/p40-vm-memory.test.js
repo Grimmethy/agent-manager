@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for scripts/p40-vm-memory/ (docs/agents/p40-vm-memory.md): the virtio-mem policy, the controller against a fake virsh, the read-only precheck,
 // the XML conversion against a copy of the live domain XML, the measurement sampler and the offline guest-disk script against fake binaries.

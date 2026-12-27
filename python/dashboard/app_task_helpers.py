@@ -23,6 +23,8 @@ def task_summary(data: dict, filename: str) -> dict:
         "status": data.get("status"),
         "blockedReason": data.get("blockedReason"),
         "blockedStage": data.get("blockedStage"),
+        # {principles: [{id, answer}]} from the plan pass (src/plan-principles.js); the row shows the ids.
+        "plan": data.get("plan"),
         "branch": data.get("branch"),
         "compareUrl": data.get("compareUrl"),
         "doneMarker": data.get("doneMarker"),
@@ -169,16 +171,6 @@ def _read_pipeline_history_events(instances_d, event_type, instance_id=None, lim
 # re-read this file once per tick (get_model_override in agent-manager-common.sh) so a
 # change here reaches a running worker within one tick, no restart needed. watchdog has no
 # entry -- it never calls a model at all (queue-watcher.sh always heartbeats model="").
-# Manual "pause Claude" kill switch (Grimmethy, 2026-08-25: "I need a way to pause the
-# claude use... preserve the tokens since I know I'm very likely to hit my weekly
-# limit"). Distinct from budget-monitor.js's own reactive rate-limit detection -- this is
-# a deliberate, proactive stop a human can flip from the Workers tab before actually
-# hitting the cap. Global (not per-instance): src/claude-pause.js's own header explains
-# why -- adhoc's real Claude spend happens on whichever lane's task escalates there, not
-# exclusively worker-reasoning, so a per-instance checkbox would leave a real spend path
-# unprotected. Read via src/claude-pause.js (Node call sites) and
-# agent-manager-common.sh's get_claude_paused (bash call sites) -- both read this exact
-# same dashboard-settings.json field, no separate plumbing.
 # Model benchmark panel (Models tab, 2026-08-19, Grimmethy: "benchmarking needs to be a
 # part of the models tab UI... exhaustive... each benchmark test response should be saved
 # in second brain and accessible to the user in app, same as reading any other task").

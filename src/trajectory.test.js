@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for trajectory.js (brain-dump 1892 part 1): build/cap, best-effort write and its off
 // switch, age-based prune with its hourly marker, and the list/read/CLI side.

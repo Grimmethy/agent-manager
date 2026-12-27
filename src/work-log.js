@@ -114,18 +114,57 @@ function appendTierWorkLog(task, { tier, turnsUsed, toolCallLog, finalMessage } 
         : {}),
     });
 
-    let out = JSON.stringify(doc, null, 2);
-    for (let i = 0; i < doc.tiers.length && out.length > FILE_BYTE_CAP; i += 1) {
-      if (!doc.tiers[i].truncated) {
-        doc.tiers[i] = slimTier(doc.tiers[i]);
-        out = JSON.stringify(doc, null, 2);
-      }
-    }
-
-    const tmp = `${p}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, out);
-    fs.renameSync(tmp, p);
+    writeWorkLogDoc(p, doc);
   } catch { /* best-effort: never break a draft over a worklog */ }
+}
+
+// Write a worklog document atomically: slim older tiers until the file fits FILE_BYTE_CAP, then
+// write a temp file and rename it over the target. Throws on failure; callers decide what to do.
+function writeWorkLogDoc(p, doc) {
+  let out = JSON.stringify(doc, null, 2);
+  for (let i = 0; i < doc.tiers.length && out.length > FILE_BYTE_CAP; i += 1) {
+    if (!doc.tiers[i].truncated) {
+      doc.tiers[i] = slimTier(doc.tiers[i]);
+      out = JSON.stringify(doc, null, 2);
+    }
+  }
+  const tmp = `${p}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, out);
+  fs.renameSync(tmp, p);
+}
+
+const SAFE_TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+// Merge a node's work-log tiers into queue/worklogs/<taskId>.json. Each incoming tier is copied
+// with nodeId and receivedAt set and appended after the existing tiers. Unlike appendTierWorkLog,
+// this reports failures: returns {ok: true} or {ok: false, reason}.
+function mergeNodeWorkLog(taskId, workLog, nodeId, receivedAt, pipelineDir) {
+  if (typeof taskId !== 'string' || !SAFE_TASK_ID.test(taskId)) return { ok: false, reason: 'bad taskId: must be a non-empty filename-safe string' };
+  if (!workLog || typeof workLog !== 'object' || !Array.isArray(workLog.tiers)) return { ok: false, reason: 'malformed workLog: tiers must be an array' };
+  if (workLog.tiers.some((t) => !t || typeof t !== 'object' || Array.isArray(t))) return { ok: false, reason: 'malformed workLog: every tier must be an object' };
+  if (typeof nodeId !== 'string' || nodeId === '') return { ok: false, reason: 'bad nodeId: must be a non-empty string' };
+  if (typeof receivedAt !== 'string' || receivedAt === '') return { ok: false, reason: 'bad receivedAt: must be a non-empty string' };
+
+  const p = worklogPath(taskId, pipelineDir);
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') return { ok: false, reason: `failed to read existing worklog: ${err.message}` };
+    doc = null;
+  }
+  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.tiers)) doc = { taskId, tiers: [] };
+  doc.taskId = taskId;
+  doc.updatedAt = new Date().toISOString();
+  for (const t of workLog.tiers) doc.tiers.push({ ...t, nodeId, receivedAt });
+
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    writeWorkLogDoc(p, doc);
+  } catch (err) {
+    return { ok: false, reason: `write failed: ${err.message}` };
+  }
+  return { ok: true };
 }
 
 function readWorkLog(taskId, pipelineDir) {
@@ -183,7 +222,7 @@ function pruneWorkLogs(pipelineDir) {
   } catch (err) { console.error(`pruneWorkLogs: unexpected error: ${err.message}`, err.stack); return { pruned: 0 }; }
 }
 
-module.exports = { appendTierWorkLog, readWorkLog, pruneWorkLogs, worklogDir, worklogPath };
+module.exports = { appendTierWorkLog, mergeNodeWorkLog, readWorkLog, pruneWorkLogs, worklogDir, worklogPath };
 
 // CLI: node work-log.js --prune   (used by scripts/apply-task.sh once per tick)
 if (require.main === module) {

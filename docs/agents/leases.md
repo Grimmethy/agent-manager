@@ -16,6 +16,15 @@ A lease is a record `{taskId, nodeId, leasedAt, expiresAt, state}` with `state` 
 
 A damaged `leases.json` reads as an empty ledger.
 
+## Outstanding-lease cap
+
+The cap limits how many leases one node may hold at once.
+
+- The cap applies per `nodeId`. Each node is counted separately.
+- Only `lent` rows whose `expiresAt` is later than now count. Expired, returned and merged leases do not count.
+- The cap is the node's registered `concurrencyCap`. If none is registered, it is `AGENT_MANAGER_NODE_MAX_OUTSTANDING`, which defaults to 3.
+- When a node is at its cap, the refusal reason is `at cap: N of M leases held`, where N is the node's outstanding lent count and M is its cap.
+
 ## CLI
 
 Nothing runs by itself; the owner runs these:

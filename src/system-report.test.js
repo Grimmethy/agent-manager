@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -91,6 +92,62 @@ test('scanTaskActivity: malformed task JSON is skipped, not fatal', () => {
   fs.mkdirSync(doneDir, { recursive: true });
   fs.writeFileSync(path.join(doneDir, 'bad.json'), '{not valid json');
   assert.doesNotThrow(() => scanTaskActivity(dir, '2026-08-19T00:00:00.000Z', '2026-08-20T00:00:00.000Z'));
+});
+
+test('scanTaskActivity: a record file dated before the window is not opened', () => {
+  const dir = tempDir();
+  const doneDir = path.join(dir, 'queue', 'done');
+  writeTask(doneDir, 'old-file', { source: 'manual', history: [{ at: '2026-08-19T10:30:00.000Z' }] });
+  const twoDaysBefore = new Date('2026-08-17T10:00:00.000Z');
+  fs.utimesSync(path.join(doneDir, 'old-file.json'), twoDaysBefore, twoDaysBefore);
+  const realRead = fs.readFileSync;
+  const reads = [];
+  fs.readFileSync = function (p, ...rest) {
+    if (String(p).endsWith('old-file.json')) reads.push(p);
+    return realRead.call(fs, p, ...rest);
+  };
+  const stats = {};
+  let tasks;
+  try {
+    tasks = scanTaskActivity(dir, '2026-08-19T10:00:00.000Z', '2026-08-19T11:00:00.000Z', stats);
+  } finally {
+    fs.readFileSync = realRead;
+  }
+  assert.equal(reads.length, 0);
+  assert.deepEqual(tasks.map((t) => t.id), []);
+  assert.deepEqual(stats.skippedFiles, ['old-file.json']);
+  assert.equal(stats.skippedByFileDate, 1);
+});
+
+test('scanTaskActivity: a record file dated inside or just before the window is opened and judged on its last event', () => {
+  const dir = tempDir();
+  const doneDir = path.join(dir, 'queue', 'done');
+  writeTask(doneDir, 'inside', { source: 'manual', history: [{ at: '2026-08-19T10:30:00.000Z' }] });
+  fs.utimesSync(path.join(doneDir, 'inside.json'), new Date('2026-08-19T10:45:00.000Z'), new Date('2026-08-19T10:45:00.000Z'));
+  writeTask(doneDir, 'slack', { source: 'manual', history: [{ at: '2026-08-19T10:20:00.000Z' }] });
+  fs.utimesSync(path.join(doneDir, 'slack.json'), new Date('2026-08-19T09:59:30.000Z'), new Date('2026-08-19T09:59:30.000Z'));
+  const stats = {};
+  const tasks = scanTaskActivity(dir, '2026-08-19T10:00:00.000Z', '2026-08-19T11:00:00.000Z', stats);
+  assert.deepEqual(tasks.map((t) => t.id).sort(), ['inside', 'slack']);
+  assert.deepEqual(stats.skippedFiles, []);
+});
+
+test('scanTaskActivity: a failed stat still opens the record and judges it on its last event', () => {
+  const dir = tempDir();
+  const doneDir = path.join(dir, 'queue', 'done');
+  writeTask(doneDir, 'stat-fail', { source: 'manual', history: [{ at: '2026-08-19T10:30:00.000Z' }] });
+  const realStat = fs.statSync;
+  fs.statSync = function (p, ...rest) {
+    if (String(p).endsWith('stat-fail.json')) throw new Error('EACCES: simulated stat failure');
+    return realStat.call(fs, p, ...rest);
+  };
+  let tasks;
+  try {
+    tasks = scanTaskActivity(dir, '2026-08-19T10:00:00.000Z', '2026-08-19T11:00:00.000Z');
+  } finally {
+    fs.statSync = realStat;
+  }
+  assert.deepEqual(tasks.map((t) => t.id), ['stat-fail']);
 });
 
 test('computeDowntime: a gap wider than the threshold is reported as pipeline-down', () => {

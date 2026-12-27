@@ -44,11 +44,28 @@ function signature(paths, statImpl = fs.statSync) {
   return crypto.createHash('sha1').update(JSON.stringify(parts)).digest('hex');
 }
 
-function readState(file) {
+function keyHash(key) {
+  return crypto.createHash('sha1').update(real(key)).digest('hex');
+}
+
+// Best-effort append to <stateDir>/sweep-gate-events.log: one NDJSON line per corrupt state, failed write, or skip.
+function logGateEvent(env, entry) {
   try {
-    const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return s && typeof s === 'object' && typeof s.sig === 'string' ? s : null;
-  } catch { return null; }
+    const dir = stateDir(env);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'sweep-gate-events.log'), `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
+  } catch { /* the event log must never break the gate */ }
+}
+
+// Three outcomes: { state } for a valid file, { missing: true } when there is no file yet, { corrupt: reason } for an unreadable file, a parse error or a bad shape.
+function readState(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) {
+    return e && e.code === 'ENOENT' ? { missing: true } : { corrupt: `unreadable: ${e && e.code ? e.code : e}` };
+  }
+  let s;
+  try { s = JSON.parse(text); } catch (e) { return { corrupt: `parse: ${e.message}` }; }
+  return s && typeof s === 'object' && typeof s.sig === 'string' ? { state: s } : { corrupt: 'bad shape' };
 }
 
 function writeState(file, state) {
@@ -65,15 +82,24 @@ function checkGate({ name, key, paths, pending = false, now = Date.now(), env = 
     if (String(env.AGENT_MANAGER_SWEEP_GATE || '').trim().toLowerCase() === 'off') return { run: true, reason: 'gate off' };
     const sig = signature(paths);
     const file = statePath(name, key, env);
-    const prev = readState(file);
+    const got = readState(file);
+    const prev = got.state;
     const maxIdleMs = Math.max(1, Number(env.AGENT_MANAGER_SWEEP_GATE_MAX_IDLE_MIN) || DEFAULT_MAX_IDLE_MIN) * 60000;
     let answer;
-    if (!prev) answer = { run: true, reason: 'first run' };
+    if (got.corrupt) {
+      logGateEvent(env, { name, keyHash: keyHash(key), event: 'corrupt', detail: got.corrupt });
+      answer = { run: true, reason: 'state corrupt' };
+    } else if (got.missing) answer = { run: true, reason: 'first run' };
     else if (prev.sig !== sig) answer = { run: true, reason: 'input changed' };
     else if (pending) answer = { run: true, reason: 'a sweep is waiting for its second sighting' };
     else if (!Number.isFinite(prev.at) || now - prev.at >= maxIdleMs) answer = { run: true, reason: 'safety net' };
-    else return { run: false, reason: 'unchanged' };
-    writeState(file, { sig, at: now });
+    else {
+      logGateEvent(env, { name, keyHash: keyHash(key), event: 'skip', detail: 'unchanged' });
+      return { run: false, reason: 'unchanged' };
+    }
+    try { writeState(file, { sig, at: now }); } catch (e) {
+      logGateEvent(env, { name, keyHash: keyHash(key), event: 'write-failed', detail: e && e.message ? e.message : String(e) });
+    }
     return answer;
   } catch (e) {
     return { run: true, reason: `gate error: ${e && e.message ? e.message : e}` };

@@ -2,7 +2,7 @@
 
 // Registry snapshot (roadmap step 1, piece P7.0): the task sources src/task-sources.js registers at load time. P7 moves the source families into
 // src/sources/*.js one piece at a time; every move must leave this list unchanged: the same 26 names, in the same order (priority, then registration order),
-// with the same priority, scope, next/apply kinds and the same set of config keys (so a flag such as reasoningTier or harnessSearch is not dropped on the move).
+// (27th: ceo_concern, CEO Concerns 2026-12-14; 28th: role_question, the question chain 2026-12-20) with the same priority, scope, next/apply kinds and the same set of config keys (so a flag such as reasoningTier or harnessSearch is not dropped on the move).
 // Frozen from the registry as it stood on origin/master b5ac9069. A deliberate new source or flag changes this file in the same commit.
 
 process.env.AGENT_MANAGER_REPO_ROOT = process.env.AGENT_MANAGER_REPO_ROOT || require('node:os').tmpdir();
@@ -16,6 +16,8 @@ const { taskPriority } = require('./lib/task-priority.js');
 
 // [name, default priority, scope, typeof next, typeof apply, sorted config keys]
 const FROZEN = [
+  ["ceo_concern", 10, null, "function", "undefined", "name,next,priority,reportClass"],
+  ["role_question", 10, null, "function", "undefined", "name,next,priority,reportClass"],
   ["adhoc", 10, null, "function", "function", "apply,dependencyRelease,hubOrder,name,next,priority,reasoningTier,reportClass,reviewCompletenessQuestion,reviewGuidance"],
   ["research_task", 10, null, "function", "undefined", "name,next,priority,reasoningTier"],
   ["product_spec_section", 13, null, "function", "undefined", "candidateDocTitle,candidateFulfillment,candidatesPath,harnessSearch,name,next,priority"],
@@ -60,10 +62,10 @@ test('backlog_fulfillment does not auto-approve an empty draft (no emptyApproval
   assert.equal(src.candidateFulfillment, true);
 });
 
-test('the registry has exactly the 26 frozen source names, each once', () => {
+test('the registry has exactly the 28 frozen source names, each once', () => {
   const names = getRegisteredSources().map((c) => c.name);
-  assert.equal(names.length, 26);
-  assert.equal(new Set(names).size, 26);
+  assert.equal(names.length, 28);
+  assert.equal(new Set(names).size, 28);
   assert.deepEqual([...names].sort(), FROZEN.map((r) => r[0]).sort());
 });
 

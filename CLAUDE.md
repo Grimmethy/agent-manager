@@ -66,7 +66,7 @@ gitignored here, so it can't ship in-repo):
 
 ```json
 "hooks": {"SessionStart": [{"matcher": "startup|clear|compact", "hooks": [{
-  "type": "command", "command": "python3 <your agent-manager checkout>/python/dashboard/codebase_map_digest.py"}]}]}
+  "type": "command", "command": "AGENT_MANAGER_CODEBASE_MAP_ROOT=<repo-root> python3 <your agent-manager checkout>/python/dashboard/codebase_map_digest.py"}]}]}
 ```
 
 It no-ops silently when the cwd isn't inside a repo that has the map.
