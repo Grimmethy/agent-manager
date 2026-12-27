@@ -430,7 +430,23 @@ mem_marker_num() {
 # AGENT_MANAGER_TIGHT_YIELD_MEM_SOME (5), io stall some >= AGENT_MANAGER_TIGHT_YIELD_IO_SOME (20), io stall full >= AGENT_MANAGER_TIGHT_YIELD_IO_FULL (5)
 # or available RAM < AGENT_MANAGER_TIGHT_YIELD_AVAILABLE_MB (2048). A number that is missing from the marker counts as stall (fail closed to the old behaviour).
 mem_tight_stalls() {
-  local key lim val
+  local key lim val backstop avail
+  backstop="$(mem_marker_num backstop_available_mb)"
+  if [[ "$backstop" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    avail="$(mem_marker_num available_mb)"
+    if [[ -n "$avail" ]] && awk -v a="$avail" -v b="$backstop" 'BEGIN{exit !(a+0 >= b+0)}'; then
+      # Roomy: RAM is at or above the marker's own backstop. mem_some and io_some alone do not yield here (a stall with free RAM is pages being read back from swap, not a shortage). Only a full stall yields: mem_full at its limit, or io_full at its limit. A missing number counts as stall.
+      val="$(mem_marker_num mem_full)"
+      lim="${AGENT_MANAGER_TIGHT_YIELD_MEM_SOME:-5}"
+      [[ -n "$val" && "$lim" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 0
+      awk -v a="$val" -v b="$lim" 'BEGIN{exit !(a+0 >= b+0)}' && return 0
+      val="$(mem_marker_num io_full)"
+      lim="${AGENT_MANAGER_TIGHT_YIELD_IO_FULL:-5}"
+      [[ -n "$val" && "$lim" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 0
+      awk -v a="$val" -v b="$lim" 'BEGIN{exit !(a+0 >= b+0)}' && return 0
+      return 1
+    fi
+  fi
   for key in mem_some io_some io_full available_mb; do
     val="$(mem_marker_num "$key")"
     [[ -n "$val" ]] || return 0

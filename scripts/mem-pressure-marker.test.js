@@ -185,6 +185,34 @@ test('the three stall limits and the RAM floor can be set from the environment; 
   assert.equal(yields(world({ marker: tightWith({}), env: { AGENT_MANAGER_TIGHT_YIELD_IO_FULL: 'lots' } }).run('mem_pressure_high')), true);
 });
 
+// 2026-12-27: a TIGHT marker with RAM far above its own backstop and no full stall (mem_full / io_full) is page-in from swap, not a shortage: no yield.
+const roomy = (over = {}) => marker('tight', { reason: 'memory stall 21.11%', thresholds: { backstop_available_mb: 4096 }, numbers: { available_mb: 12654, swap_free_mb: 101, swap_total_mb: 6143, mem_some: 21.11, mem_full: 0.0, io_some: 30.0, io_full: 0.02, ...over } });
+
+test('a roomy tight marker (RAM above its backstop, mem_some and io_some over limit, no full stall) does not yield', () => {
+  const r = world({ marker: roomy() }).run('mem_pressure_high');
+  assert.deepEqual([yields(r), r.launches.length], [false, 0]);
+  assert.equal(r.log, '');
+});
+
+test('a roomy tight marker yields on a full stall: mem_full or io_full at its limit', () => {
+  assert.equal(yields(world({ marker: roomy({ mem_full: 6 }) }).run('mem_pressure_high')), true);
+  assert.equal(yields(world({ marker: roomy({ io_full: 6 }) }).run('mem_pressure_high')), true);
+  assert.equal(yields(world({ marker: roomy({ mem_full: 4.9, io_full: 4.9 }) }).run('mem_pressure_high')), false);
+});
+
+test('a roomy tight marker yields when RAM is below the backstop, when critical, or when a full-stall number is missing', () => {
+  assert.equal(yields(world({ marker: roomy({ available_mb: 3000 }) }).run('mem_pressure_high')), true);
+  assert.equal(yields(world({ marker: { ...roomy(), state: 'critical' } }).run('mem_pressure_high')), true);
+  assert.equal(yields(world({ marker: roomy({ mem_full: undefined }) }).run('mem_pressure_high')), true);
+  assert.equal(yields(world({ marker: roomy({ io_full: undefined }) }).run('mem_pressure_high')), true);
+});
+
+test('a tight marker without thresholds.backstop_available_mb keeps today rule: the same numbers yield', () => {
+  const m = roomy();
+  delete m.thresholds;
+  assert.equal(yields(world({ marker: m }).run('mem_pressure_high')), true);
+});
+
 test('the yield line carries the marker reason and the numbers', () => {
   const r = world({ marker: tightWith({ io_full: 9.5, io_some: 11.25 }, 'holding tight: io stall full 9.5%') }).run('mem_pressure_high');
   assert.equal(yields(r), true);
