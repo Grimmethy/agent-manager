@@ -477,13 +477,37 @@ function parseModifiedHunks(diff) {
   return out;
 }
 
+// Classifies a Python test file's text: 'pytest' when it imports pytest, or when it has module-level test_ functions and no unittest.TestCase class;
+// otherwise 'unittest'. Pure: no file or process access.
+function classifyPyTestFile(text) {
+  const src = String(text || '');
+  if (/^\s*(?:import\s+pytest\b|from\s+pytest\b)/m.test(src)) return 'pytest';
+  if (/^\s*class\s+\w+\s*\([^)]*\bTestCase\b/m.test(src)) return 'unittest';
+  if (/^def\s+test_\w*\s*\(/m.test(src)) return 'pytest';
+  return 'unittest';
+}
+
+// Failing test names from a pytest run (-rfE prints FAILED or ERROR <path>::<name> lines). Also reads the unittest FAIL:/ERROR: lines via
+// parsePyTestFailures. A run where pytest itself is missing names that, so the blocked reason says why instead of listing no test.
+function parsePythonFailures(output) {
+  const text = String(output || '');
+  const out = [];
+  const re = /^(?:FAILED|ERROR) ([^\s:]+::[^\s]+)/gm;
+  let m;
+  while ((m = re.exec(text))) out.push(m[1]);
+  if (!out.length && /No module named pytest\b/.test(text)) return ['pytest is not installed for this python'];
+  return out.concat(parsePyTestFailures(text));
+}
+
 // The `python -m unittest` arguments for the covering Python test files. A file is named by its dotted module path (python/dashboard/test_x.py ->
 // python.dashboard.test_x), EXCEPT under a top-level `test/` directory: Python's own standard-library package `test` shadows it, so `test.test_x`
 // fails with ModuleNotFoundError and a correct change is blocked with zero model calls spent (JournalForge, SparForge, CutForge, VoiceForge, VideoForge
 // and CharacterForge all keep their tests there). Such a file runs by discovery from its own directory instead. The suites run one file per process,
 // so discovery is used only for a single-file list; a longer list keeps the dotted form.
-function pythonTestArgs(files) {
+function pythonTestArgs(files, readText) {
   const list = files || [];
+  // A single pytest-style file (no TestCase class, module-level test_ functions or an import of pytest) runs under pytest so its tests are found.
+  if (list.length === 1 && typeof readText === 'function' && classifyPyTestFile(readText(list[0])) === 'pytest') return ['-m', 'pytest', '-q', '-rfE', list[0]];
   if (list.length === 1 && /^test\//.test(list[0])) {
     return ['-m', 'unittest', 'discover', '-s', path.posix.dirname(list[0]), '-p', path.posix.basename(list[0])];
   }
@@ -805,7 +829,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     const suites = [];
     const depSuites = [];
     const jsArgs = (files) => ['--test', ...files];
-    const pyArgs = pythonTestArgs;
+    const pyArgs = (files) => pythonTestArgs(files, (f) => { try { return fs.readFileSync(path.join(worktreeDir, f), 'utf8'); } catch { return ''; } });
     // JS test files go to the runner their own package uses (lib/js-test-runner.js): node:test for plain .js, vitest for a package that declares it (.tsx!), and a
     // stated 'no runner' skip otherwise -- node cannot execute a .tsx, so running it anyway only ever produced a spurious failure.
     const jsPlan = partitionJsTests(worktreeDir, affected.js);
@@ -815,10 +839,10 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     if (noRunner.length) { result.noRunner = noRunner.map((x) => ({ file: x.file, reason: x.reason })).slice(0, 12); }
     if (jsPlan.nodeTest.length) suites.push({ label: 'js', bin: 'node', buildArgs: jsArgs, files: jsPlan.nodeTest, parse: parseNodeTestFailures });
     for (const [pkgRel, files] of jsPlan.vitest) suites.push(vitestSuite(pkgRel, files));
-    if (affected.py.length) suites.push({ label: 'py', bin: 'python', buildArgs: pyArgs, files: affected.py, parse: parsePyTestFailures });
+    if (affected.py.length) suites.push({ label: 'py', bin: 'python', buildArgs: pyArgs, files: affected.py, parse: parsePythonFailures });
     if (depJsPlan.nodeTest.length) depSuites.push({ label: 'js', bin: 'node', buildArgs: jsArgs, files: depJsPlan.nodeTest, parse: parseNodeTestFailures });
     for (const [pkgRel, files] of depJsPlan.vitest) depSuites.push(vitestSuite(pkgRel, files));
-    if (tiers.dependents.py.length) depSuites.push({ label: 'py', bin: 'python', buildArgs: pyArgs, files: tiers.dependents.py, parse: parsePyTestFailures });
+    if (tiers.dependents.py.length) depSuites.push({ label: 'py', bin: 'python', buildArgs: pyArgs, files: tiers.dependents.py, parse: parsePythonFailures });
     // A vitest suite needs its package's node_modules inside the sandbox worktree (copied on demand, size-capped). If it cannot be provided the files are
     // reported as 'no runner' with the reason -- never as a failure of the diff.
     const provisioned = new Map();
