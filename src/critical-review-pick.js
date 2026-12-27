@@ -6,10 +6,12 @@
 // Only when no such review is unclaimed in any project, the oldest unclaimed review whose record's `blocks` list names the id of a critical item (task or feature) is
 // picked, so a finished repair that a critical item waits for is not queued behind unrelated premium drafts. This is review order only: isCritical and criticalRank
 // are not changed, and no check is waived.
+// With the `premium` option (CLI flag --premium), and only when neither of the above is unclaimed in any project, the oldest unclaimed review whose record has
+// premiumPriority === true is picked. Without the option nothing changes.
 // The claim rule is src/review-unclaimed.js (claims live in the HOME instances dir, as in a borrowed review-runner tick). Nothing is written here.
 // Any failure answers 'nothing', so a broken read never stops a lane drafting.
 //
-// CLI: node src/critical-review-pick.js <homePipelineDir> [<homeInstancesDir>]  prints "<pipelineDir>\t<file name>" and exits 0, or prints nothing and exits 1.
+// CLI: node src/critical-review-pick.js <homePipelineDir> [<homeInstancesDir>] [--premium]  prints "<pipelineDir>\t<file name>" and exits 0, or prints nothing and exits 1.
 
 const fs = require('fs');
 const path = require('path');
@@ -30,6 +32,11 @@ function blocksCritical(record, criticalIds) {
   return record.blocks.some((b) => typeof b === 'string' && criticalIds.has(b));
 }
 
+// True when the record file's premiumPriority is exactly true. A record that cannot be read or parsed is not a match, so the picker passes it over.
+function premiumRecord(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')).premiumPriority === true; } catch (e) { return false; }
+}
+
 // The oldest unclaimed review across the projects that passes makeFilter(project), or null.
 function oldestPick(projects, instancesDir, opts, makeFilter) {
   let best = null;
@@ -47,30 +54,37 @@ function oldestPick(projects, instancesDir, opts, makeFilter) {
 function pickCriticalReview(homePipelineDir, homeInstancesDir, opts = {}) {
   const critical = require('./critical-state.js');
   const list = opts.list || critical.readCriticalList(homePipelineDir);
-  if (!list || !list.length) return null;
+  const hasList = !!(list && list.length);
+  if (!hasList && !opts.premium) return null;
   const projects = opts.projects || require('./pool-projects.js').registeredProjects();
   const instancesDir = homeInstancesDir || path.join(homePipelineDir, 'instances');
-  const first = oldestPick(projects, instancesDir, opts, (p) => {
-    const cache = new Map();
-    return (name, file) => {
-      const task = JSON.parse(fs.readFileSync(file, 'utf8'));
-      return critical.isCritical(task, list, { pipelineDir: p.pipelineDir, cache });
-    };
-  });
-  if (first) return first;
-  try {
-    const ids = criticalIdSet(list);
-    return oldestPick(projects, instancesDir, opts, () => (name, file) => blocksCritical(JSON.parse(fs.readFileSync(file, 'utf8')), ids));
-  } catch (e) {
-    return null;
+  if (hasList) {
+    const first = oldestPick(projects, instancesDir, opts, (p) => {
+      const cache = new Map();
+      return (name, file) => {
+        const task = JSON.parse(fs.readFileSync(file, 'utf8'));
+        return critical.isCritical(task, list, { pipelineDir: p.pipelineDir, cache });
+      };
+    });
+    if (first) return first;
+    try {
+      const ids = criticalIdSet(list);
+      const repair = oldestPick(projects, instancesDir, opts, () => (name, file) => blocksCritical(JSON.parse(fs.readFileSync(file, 'utf8')), ids));
+      if (repair) return repair;
+    } catch (e) {
+      if (!opts.premium) return null;
+    }
   }
+  if (!opts.premium) return null;
+  return oldestPick(projects, instancesDir, opts, () => (name, file) => premiumRecord(file));
 }
 
 module.exports = { pickCriticalReview };
 
 if (require.main === module) {
   let pick = null;
-  try { pick = pickCriticalReview(process.argv[2] || process.env.AGENT_MANAGER_PIPELINE_DIR || '', process.argv[3] || process.env.AGENT_MANAGER_INSTANCES_DIR || ''); } catch (e) { pick = null; }
+  const premium = process.argv.includes('--premium');
+  try { pick = pickCriticalReview(process.argv[2] || process.env.AGENT_MANAGER_PIPELINE_DIR || '', process.argv[3] || process.env.AGENT_MANAGER_INSTANCES_DIR || '', { premium }); } catch (e) { pick = null; }
   if (!pick) process.exit(1);
   process.stdout.write(`${pick.pipelineDir}\t${pick.name}\n`);
 }
