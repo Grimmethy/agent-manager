@@ -605,6 +605,15 @@ function externalDepAdvisoryBlock(task) {
   return label ? `Note: the task text mentions ${label}. Confirm this is an ordinary code edit before treating it as an external operation; if it truly needs a resource the sandbox cannot reach, answer RESOLUTION: needs-human-decision and name it.` : '';
 }
 
+// Adhoc tasks read their grounding through resolveGrounding (src/grounding-resolver.js), the same source the fact-check gate checks against.
+// Non-adhoc tasks keep the inline fallback: resolveGrounding is adhoc-only by contract, so it cannot serve them.
+function groundingTextFor(task, ctx) {
+  if (task && (task.kind === 'adhoc' || task.domain === 'adhoc')) {
+    return require('./grounding-resolver.js').resolveGrounding(task).content;
+  }
+  return ctx.rawText || JSON.stringify(ctx).slice(0, 4000);
+}
+
 // The project's real test conventions (lib/test-framework.js) ride along on every write prompt for a task that concerns tests. Never throws.
 function buildWriteAgenticPrompt(task, opts = {}) {
   const prompt = buildWriteAgenticPromptBase(task, opts);
@@ -649,7 +658,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     leaf ? 'This task is a CONFIRMED-ATOMIC LEAF: a prior decompose pass already split the larger feature and this is one indivisible piece. It MUST be implemented in this pass with edit_file / write_file. Do NOT answer RESOLUTION: decompose.' : '',
     ctx.decomposedFrom ? `(decomposed from parent task ${ctx.decomposedFrom})` : '',
     '',
-    ctx.rawText || JSON.stringify(ctx).slice(0, 4000),
+    groundingTextFor(task, ctx),
     '',
     anchorFilesPromptBlock(task),
     hubStatusGroundingBlock(task),
