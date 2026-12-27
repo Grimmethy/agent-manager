@@ -50,6 +50,37 @@ test('nearMatches entries appear in the revise feedback', () => {
 });
 const { PLAN_TARGET_REASON_RE } = require('./lib/gate-readmit.js');
 
+test('task-text-only missing path: blocked on the first check, no revise, fromTask names it, reason ends with the added sentence', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Edit src/task-only-phantom.js', promptContext: { rawText: 'Edit src/task-only-phantom.js to add the guard.' } };
+  const r = guardOutcome(task, 'Add the guard to the planner.', repo, ['src']);
+  assert.equal(r.blocked, true);
+  assert.equal(r.revise, undefined);
+  assert.deepEqual(r.fromTask, ['src/task-only-phantom.js']);
+  assert.match(r.reason, /^plan cites missing-file target\(s\): src\/task-only-phantom\.js/);
+  assert.ok(r.reason.endsWith(' The plan does not name these files, the task text does; correct the task.'));
+  assert.match(r.reason, PLAN_TARGET_REASON_RE);
+  const { classify } = require('./lib/failure-reader.js');
+  assert.equal(classify(r.reason), 'plan-missing-file');
+});
+
+test('plan-named missing path: revise first, blocked second, empty fromTask, reasons still match the reader', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Edit src/plan-named-phantom.js' };
+  const planText = 'EDIT `src/plan-named-phantom.js` to add the guard.';
+  const first = guardOutcome(task, planText, repo, ['src']);
+  assert.equal(first.blocked, false);
+  assert.deepEqual(first.fromTask, []);
+  assert.match(first.revise.feedback, PLAN_TARGET_REASON_RE);
+  const second = guardOutcome({ ...task, revisionCount: 1 }, planText, repo, ['src']);
+  assert.equal(second.blocked, true);
+  assert.deepEqual(second.fromTask, []);
+  assert.match(second.reason, PLAN_TARGET_REASON_RE);
+  const { classify } = require('./lib/failure-reader.js');
+  assert.equal(classify(first.revise.feedback), 'plan-missing-file');
+  assert.equal(classify(second.reason), 'plan-missing-file');
+});
+
 test('isRuntimePath: a .local/state mention without ~/ does not count as a repo hit', () => {
   const repo = tmpRepo();
   assert.equal(isRuntimePath('q.json', '~/.local/state/x/q.json and .local/state/x/q.json', repo), true);
