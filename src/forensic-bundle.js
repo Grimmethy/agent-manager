@@ -22,6 +22,7 @@
 // column is pragma-guarded and a missing/unreadable DB degrades to "no cost data", exactly
 // as system-report.js's computeTimeAccounting already does.
 
+const { summarizeDiffStat } = require('./first-build.js');
 const fs = require('fs');
 const path = require('path');
 const { signatureForTask } = require('./blocked-task-classifiers.js');
@@ -326,21 +327,6 @@ function selectWinners(pipelineDir, subjectRecords) {
 function renderTierMap() {
   return ['TIER → SOURCE FILE (cite these, not invented module names):',
     ...TIER_SOURCE_MAP.map(([tier, file]) => `  ${tier}  →  ${file}`)].join('\n');
-}
-
-// [{ path, added, removed }] per touched file, parsed from a unified diff. Deterministic, no
-// model. Counts content lines only (the +++/--- file headers are not content).
-function summarizeDiffStat(rawDiff) {
-  const stats = [];
-  let cur = null;
-  for (const line of String(rawDiff || '').split('\n')) {
-    const header = /^diff --git a\/(\S+) b\/(\S+)/.exec(line);
-    if (header) { cur = { path: header[2], added: 0, removed: 0 }; stats.push(cur); continue; }
-    if (!cur || line.startsWith('+++') || line.startsWith('---')) continue;
-    if (line.startsWith('+')) cur.added += 1;
-    else if (line.startsWith('-')) cur.removed += 1;
-  }
-  return stats;
 }
 
 // A compact, never-dropped contrast: what each winner actually SHIPPED (files + line counts +

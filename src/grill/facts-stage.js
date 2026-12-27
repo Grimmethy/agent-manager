@@ -8,8 +8,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const SCAN_EXTS = ['.js', '.cjs', '.mjs', '.py', '.ts', '.md', '.json'];
-const SKIP_DIRS = ['node_modules', '.git', 'dist', 'build', 'coverage'];
+const SCAN_EXTS = ['.js', '.cjs', '.mjs', '.py', '.ts', '.rs', '.md', '.json'];
+const SKIP_DIRS = ['node_modules', '.git', 'dist', 'build', 'coverage', 'target'];
 const MAX_TERMS = 30;
 const MAX_HITS = 40;
 const MAX_FILE_BYTES = 512 * 1024;

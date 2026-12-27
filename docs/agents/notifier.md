@@ -104,6 +104,7 @@ After=network-online.target
 Type=simple
 Environment=AGENT_MANAGER_PIPELINE_DIR=/media/model-cache/github/agent-manager
 Environment=AGENT_MANAGER_NOTIFY_URL=http://<wok tailnet address>:<port>/agentmanager
+# The blocked-retry drain is started alongside the notifier.
 ExecStart=/usr/bin/node /media/model-cache/github/agent-manager/src/stuck-task-notifier.js --drain \
   --home-queue /media/model-cache/github/agent-manager/queue \
   --seen /media/model-cache/github/agent-manager/.stuck-task-seen.json \

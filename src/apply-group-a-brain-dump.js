@@ -41,6 +41,29 @@ function readProjectRegistry() {
   }
 }
 
+// Strict variant: a missing file is the legitimate "no projects" state and returns [];
+// a malformed, non-array, or unreadable registry throws with the path in the message.
+function readProjectRegistryStrict() {
+  const registryPath = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || path.join(__dirname, '..', 'projects.json');
+  let raw;
+  try {
+    raw = fs.readFileSync(registryPath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return [];
+    throw new Error(`projects registry unreadable at ${registryPath}: ${err.message}`);
+  }
+  let list;
+  try {
+    list = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`projects registry malformed JSON at ${registryPath}: ${err.message}`);
+  }
+  if (!Array.isArray(list)) {
+    throw new Error(`projects registry at ${registryPath} must be a JSON array`);
+  }
+  return list;
+}
+
 function sameDir(a, b) {
   const real = (x) => { try { return fs.realpathSync(x); } catch { return path.resolve(x); } };
   return !!a && !!b && real(a) === real(b);
@@ -791,4 +814,4 @@ function closeBrainDumpEntryResolved({ brainDumpPath, brainDumpEntryId, note }) 
   return { closed: true, entryId: brainDumpEntryId };
 }
 
-module.exports = { allNoteBasenames, resolveNoteLinks, appendMarkdownLineAtomic, loadBrainDump, findEntry, recoverableSortSkip, applyBrainDumpSort, closeBrainDumpEntryResolved, readProjectRegistry, isValidDuplicateMatch, originProjectFor };
+module.exports = { allNoteBasenames, resolveNoteLinks, appendMarkdownLineAtomic, loadBrainDump, findEntry, recoverableSortSkip, applyBrainDumpSort, closeBrainDumpEntryResolved, readProjectRegistry, readProjectRegistryStrict, isValidDuplicateMatch, originProjectFor };

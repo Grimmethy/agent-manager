@@ -89,15 +89,19 @@ function extractPromptContextValues(promptContext) {
   return values;
 }
 
-// The worklog tiers that belong to the task's current draft attempt: those whose `at` is not before the latest 'draft-started' history event. Pure.
+// What marks a new draft attempt: a lane here starts one, or a node hands one in. A node keeps its own worklog, so every tier here that is older than
+// its 'node-draft-received' is another attempt's (2026-12-26, ...1798238417521: a correct node draft was rejected on failing test output of older attempts).
+const ATTEMPT_START_STAGES = new Set(['draft-started', 'node-draft-received']);
+
+// The worklog tiers that belong to the task's current draft attempt: those whose `receivedAt` (a node's tier, set when it arrived) or else `at` is not before the latest attempt start in the history. Pure.
 function tiersOfCurrentAttempt(tiers, history) {
   const list = Array.isArray(tiers) ? tiers : [];
   let started = NaN;
   for (const h of Array.isArray(history) ? history : []) {
-    if (h && h.stage === 'draft-started') { const t = Date.parse(h.at); if (Number.isFinite(t) && !(t < started)) started = t; }
+    if (h && ATTEMPT_START_STAGES.has(h.stage)) { const t = Date.parse(h.at); if (Number.isFinite(t) && !(t < started)) started = t; }
   }
   if (!Number.isFinite(started)) return list;
-  return list.filter((tier) => { const t = Date.parse(tier && tier.at); return !Number.isFinite(t) || t >= started - 1000; });
+  return list.filter((tier) => { const t = Date.parse(tier && (tier.receivedAt || tier.at)); return !Number.isFinite(t) || t >= started - 1000; });
 }
 
 function buildRequestObjectGrounding(rawText) {
@@ -149,7 +153,7 @@ function buildRequestObjectGrounding(rawText) {
 // 2026-09-20: the JS/TS family is [cm]?[jt]sx? (js/jsx/ts/tsx/mjs/cjs/...) -- a prose citation of a .tsx file was never live-grounded on PF's
 // TypeScript projects. The trailing \b is load-bearing, not cosmetic: with no boundary the shorter `js` alternative matched first and a
 // cited `src/config.json` was silently truncated to `src/config.js` (a file that does not exist), so it was never fetched either.
-const REPO_FILE_PATH_RE = /\b((?:src|python|scripts|docs)\/[\w./-]+\.(?:[cm]?[jt]sx?|py|sh|md|html|json))\b(?::(\d+)(?:-(\d+))?)?/g;
+const REPO_FILE_PATH_RE = /\b((?:src|python|scripts|docs)\/[\w./-]+\.(?:[cm]?[jt]sx?|rs|py|sh|md|html|json))\b(?::(\d+)(?:-(\d+))?)?/g;
 // Same incident, second half of the bug: the OTHER file the draft cited (app.py) DID
 // match, but flat-truncating from the start of a 4600-line/231KB file never reached line
 // 399 where the actually-relevant route lived -- the "grounding" was still functionally

@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waiting questions</title>
+<style>
+  /* One column, no table: a 375 px phone never scrolls sideways. */
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { background: #15171c; color: #e6e8ec; font: 15px/1.4 system-ui, sans-serif; margin: 0; padding: 10px; overflow-wrap: anywhere; }
+  h1 { font-size: 1.2em; margin: 0 0 8px; }
+  h2 { font-size: 1em; margin: 16px 0 4px; }
+  button, input, textarea { font: inherit; font-size: 16px; color: inherit; background: #20242c; border: 1px solid #3a4150; border-radius: 8px; min-height: 44px; padding: 8px 10px; width: 100%; margin: 4px 0; }
+  textarea { min-height: 96px; }
+  button:disabled { opacity: 0.5; }
+  .card { border: 1px solid #3a4150; border-radius: 10px; padding: 10px; margin: 8px 0; max-width: 720px; }
+  .card.yours { border-color: #e0a030; }
+  .meta { color: #9aa3b2; font-size: 0.88em; margin: 4px 0; }
+  .body { white-space: pre-wrap; margin: 8px 0; }
+  .pass { border-left: 3px solid #3a4150; padding-left: 8px; margin: 8px 0; font-size: 0.93em; white-space: pre-wrap; }
+  .suggested { border: 1px solid #5b9dff; background: #1d2b45; border-radius: 8px; padding: 8px; margin: 8px 0; white-space: pre-wrap; }
+  summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+  .error { color: #ff8080; }
+  .done { color: #7fd58a; }
+</style>
+</head>
+<body>
+<h1>Waiting questions</h1>
+<p class="done" id="done" role="status" hidden></p>
+<p class="error" id="error" role="alert" hidden></p>
+<div id="list">Loading...</div>
+<details id="cases"></details>
+<button type="button" id="refresh">Refresh</button>
+<script>
+(function () {
+  'use strict';
+  var SEND_LIMIT_MS = 5000;
+  var NAMES = { owner: 'you', ceo: 'CEO', 'dev-manager': 'Dev manager', developer: 'Developer' };
+  var questions = [];
+  var drafts = {};   // id -> what is typed, so a redraw or a failed send never loses it
+
+  function el(tag, text, cls) {
+    var node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  }
+  function name(role) { return /^developer:/.test(role) ? 'Developer of ' + role.slice(10) : NAMES[role] || role; }
+  function when(iso) {
+    var date = new Date(iso);
+    if (isNaN(date.getTime())) return 'an unknown time';
+    var minutes = Math.max(0, Math.round((Date.now() - date.getTime()) / 60000));
+    var age = minutes < 60 ? minutes + ' min' : minutes < 2880 ? Math.round(minutes / 60) + ' h' : Math.round(minutes / 1440) + ' days';
+    return date.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' (' + age + ')';
+  }
+  function say(id, message) {
+    var box = document.getElementById(id);
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+  function answerOf(response) {
+    return response.json().catch(function () { return {}; }).then(function (json) {
+      if (!response.ok) throw new Error(json.error || json.description || ('request failed (' + response.status + ')'));
+      return json;
+    });
+  }
+  function send(url, body) {
+    var stop = new AbortController();
+    var timer = setTimeout(function () { stop.abort(); }, SEND_LIMIT_MS);
+    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: stop.signal })
+      .then(answerOf)
+      .catch(function (e) {
+        if (e.name === 'AbortError') throw new Error('No reply within 5 seconds. It may still have been saved: tap Refresh to check.');
+        throw e;
+      })
+      .finally(function () { clearTimeout(timer); });
+  }
+  function load() {
+    return fetch('/api/questions').then(answerOf)
+      .then(function (json) { questions = json.questions; cases = json.cases || []; say('error', ''); draw(); drawCases(); })
+      .catch(function (e) {
+        say('error', 'Could not load the questions: ' + e.message);
+        if (!questions.length) document.getElementById('list').textContent = '';
+      });
+  }
+
+  // Sends one owner action. On failure the card stays as it is, with the typed text and the reason.
+  function act(q, verb, body, card, sent) {
+    var buttons = card.querySelectorAll('button');
+    var problem = card.querySelector('.problem');
+    buttons.forEach(function (b) { b.disabled = true; });
+    problem.hidden = true;
+    say('done', '');
+    send('/api/questions/' + encodeURIComponent(q.id) + '/' + verb, body)
+      .then(function () {
+        delete drafts[q.id];
+        say('done', sent + ': ' + q.title);
+        window.scrollTo(0, 0);
+        return load();
+      })
+      .catch(function (e) {
+        problem.textContent = 'Not sent. ' + e.message;
+        problem.hidden = false;
+        buttons.forEach(function (b) { b.disabled = false; });
+      });
+  }
+
+  function textField(q, key, placeholder, tag) {
+    var input = document.createElement(tag);
+    input.placeholder = placeholder;
+    input.setAttribute('aria-label', placeholder);
+    input.value = (drafts[q.id] && drafts[q.id][key]) || '';
+    input.addEventListener('input', function () {
+      drafts[q.id] = drafts[q.id] || {};
+      drafts[q.id][key] = input.value;
+    });
+    return input;
+  }
+  function button(text, onTap) {
+    var node = el('button', text);
+    node.type = 'button';
+    node.addEventListener('click', onTap);
+    return node;
+  }
+  function suggestionOf(q) {
+    for (var i = q.passes.length - 1; i >= 0; i -= 1) {
+      if (q.passes[i].recommendation) return q.passes[i];
+    }
+    return null;
+  }
+
+  function card(q) {
+    var box = el('div', undefined, 'card' + (q.holder === 'owner' ? ' yours' : ''));
+    if (q.unreadable) {
+      box.appendChild(el('strong', q.id));
+      box.appendChild(el('div', 'This question cannot be read: ' + q.reason, 'error'));
+      return box;
+    }
+    box.appendChild(el('strong', q.title));
+    box.appendChild(el('div', 'From ' + name(q.fromRole) + ' · filed ' + when(q.filedAt), 'meta'));
+    box.appendChild(el('div', 'Held by ' + name(q.holder) + ' since ' + when(q.since), 'meta holder'));
+    box.appendChild(el('div', q.body, 'body'));
+    if (q.undelivered !== undefined) {
+      box.appendChild(el('div', 'Answered, but the chat has not got the answer: ' + q.undelivered, 'error'));
+      box.appendChild(el('div', 'It is tried again the next time a question is filed, answered or passed up.', 'meta'));
+      return box;
+    }
+    q.passes.forEach(function (p) {
+      var line = name(p.from) + ' passed it to ' + name(p.to) + ', ' + when(p.at) + '\nWhy: ' + p.reason;
+      if (p.recommendation) line += '\nRecommends: ' + p.recommendation;
+      box.appendChild(el('div', line, 'pass'));
+    });
+    if (q.stuck) box.appendChild(el('div', 'The worker could not decide: ' + q.stuck, 'error'));
+    if (q.where === 'working') {
+      box.appendChild(el('div', 'A lane is working on this question now, so it takes no answer until the lane is done. Tap Refresh in a moment.', 'error'));
+    }
+    var busy = q.where === 'working';
+    var suggested = suggestionOf(q);
+    if (suggested) {
+      box.appendChild(el('div', 'Suggested by ' + name(suggested.from) + ':\n' + suggested.recommendation, 'suggested'));
+      var accept = button('Accept this answer', function () {
+        act(q, 'answer', { answer: suggested.recommendation }, box, 'Answer sent');
+      });
+      accept.disabled = busy;
+      box.appendChild(accept);
+    }
+    var answer = textField(q, 'answer', 'Your answer', 'textarea');
+    box.appendChild(answer);
+    var go = button('Send answer', function () {
+      act(q, 'answer', { answer: answer.value }, box, 'Answer sent');
+    });
+    go.disabled = busy;
+    box.appendChild(go);
+    if (q.holder !== 'owner') {
+      var more = el('details');
+      more.appendChild(el('summary', 'Pass it up instead'));
+      var reason = textField(q, 'reason', 'Why it goes up', 'input');
+      more.appendChild(reason);
+      var up = button('Pass up', function () {
+        act(q, 'up', { reason: reason.value }, box, 'Passed up');
+      });
+      up.disabled = busy;
+      more.appendChild(up);
+      box.appendChild(more);
+    }
+    var drop = el('details');
+    drop.appendChild(el('summary', 'Close without an answer'));
+    drop.appendChild(textField(q, 'closeReason', 'Why it is closed', 'input'));
+    var close = button('Close question', function () {
+      act(q, 'close', { reason: (drafts[q.id] && drafts[q.id].closeReason) || '' }, box, 'Closed');
+    });
+    close.disabled = busy;
+    drop.appendChild(close);
+    box.appendChild(drop);
+    var problem = el('div', undefined, 'error problem');
+    problem.setAttribute('role', 'alert');
+    problem.hidden = true;
+    box.appendChild(problem);
+    return box;
+  }
+
+  // FF-46: one case per stalled critical question. A missing usage is shown as 'not recorded', never as 0.
+  var cases = [];
+  function tokensOf(usage) {
+    if (!usage || typeof usage !== 'object') return null;
+    var keys = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
+    var known = keys.filter(function (k) { return typeof usage[k] === 'number'; });
+    if (!known.length) return null;
+    return known.reduce(function (sum, k) { return sum + usage[k]; }, 0);
+  }
+  function isToday(iso) {
+    var d = new Date(iso);
+    return !isNaN(d.getTime()) && d.toDateString() === new Date().toDateString();
+  }
+  // FF-10: what settled a case = the step of its last entry that passed. The small steps settled it only when the last of them ('text') passed.
+  function settledBy(c) {
+    var passed = c.usageLog.filter(function (e) { return e.step && e.passed === true; });
+    var last = passed.length ? passed[passed.length - 1].step : '';
+    if (last === 'rule') return 'rule';
+    if (last === 'bigger read') return 'bigger';
+    return last === 'text' ? 'small' : 'none';
+  }
+  function caseCard(c) {
+    var box = el('div', undefined, 'card');
+    box.appendChild(el('strong', c.title || c.id));
+    box.appendChild(el('div', 'Task ' + ((c.stalledTask && c.stalledTask.id) || 'unknown') + ' · stage ' + (c.stage || 'unknown'), 'meta'));
+    box.appendChild(el('div', 'Stopped because: ' + (c.reason || 'not given'), 'body'));
+    if (c.action && c.action.unparsed) {
+      box.appendChild(el('div', 'Action (not readable as JSON): ' + c.action.raw, 'pass'));
+    } else if (c.action) {
+      box.appendChild(el('div', 'Action: ' + (c.action.action || '') + '\nText: ' + (c.action.text || '') + '\nReason: ' + (c.action.reason || '') + '\nEvidence: ' + (c.action.evidence || ''), 'pass'));
+    } else {
+      box.appendChild(el('div', 'No action taken yet.', 'meta'));
+    }
+    c.passes.forEach(function (p) {
+      box.appendChild(el('div', 'Passed up by ' + name(p.from) + ' to ' + name(p.to) + ': ' + p.reason, 'pass'));
+    });
+    c.usageLog.forEach(function (e) {
+      var t = tokensOf(e.usage);
+      var row = 'Model ' + (e.model || 'unknown') + ' · tokens ' + (t === null ? 'not recorded' : t);
+      if (e.step) row = 'Step ' + e.step + ' · ' + row + ' · ' + (e.passed === true ? 'passed' : 'failed');
+      box.appendChild(el('div', row, 'meta'));
+    });
+    if (!c.usageLog.length) box.appendChild(el('div', 'Tokens: not recorded', 'meta'));
+    box.appendChild(el('div', 'Outcome: ' + c.outcome, 'meta'));
+    return box;
+  }
+  // The id ends in its creation time as a number before the last dash. No number sorts last.
+  function createdOf(id) {
+    var parts = String(id || '').split('-');
+    var part = parts.length > 1 ? parts[parts.length - 2] : '';
+    return /^\d+$/.test(part) ? Number(part) : -Infinity;
+  }
+  // Not-merged cases first; inside each group, newest first.
+  function byOrder(a, b) {
+    var aOpen = a.outcome !== 'merged';
+    var bOpen = b.outcome !== 'merged';
+    if (aOpen !== bOpen) return aOpen ? -1 : 1;
+    var ca = createdOf(a.id);
+    var cb = createdOf(b.id);
+    if (ca === cb) return 0;
+    return ca < cb ? 1 : -1;
+  }
+  function drawCases() {
+    var box = document.getElementById('cases');
+    var wasOpen = box.open;
+    var openIds = {};
+    box.querySelectorAll('details[data-case-id]').forEach(function (d) {
+      if (d.open) openIds[d.getAttribute('data-case-id')] = true;
+    });
+    box.textContent = '';
+    box.open = wasOpen;
+    var sorted = cases.slice().sort(byOrder);
+    var today = sorted.filter(function (c) { return c.usageLog.some(function (e) { return isToday(e.at); }); });
+    var tokens = 0;
+    var known = 0;
+    today.forEach(function (c) {
+      c.usageLog.forEach(function (e) {
+        var t = tokensOf(e.usage);
+        if (isToday(e.at) && t !== null) { tokens += t; known += 1; }
+      });
+    });
+    var by = { rule: 0, small: 0, bigger: 0, none: 0 };
+    today.forEach(function (c) { by[settledBy(c)] += 1; });
+    var notMerged = sorted.filter(function (c) { return c.outcome !== 'merged'; }).length;
+    var line = cases.length
+      ? 'Stalled critical cases: ' + cases.length + ', ' + notMerged + ' not merged · today: ' + today.length + ' case(s), ' + (known ? tokens + ' tokens recorded' : 'tokens not recorded')
+        + ' · settled by: rule ' + by.rule + ', small steps (local) ' + by.small + ', bigger model ' + by.bigger + ', not settled ' + by.none
+      : 'Stalled critical cases: 0';
+    box.appendChild(el('summary', line));
+    sorted.forEach(function (c) {
+      var d = el('details');
+      d.setAttribute('data-case-id', c.id);
+      d.open = !!openIds[c.id];
+      d.appendChild(el('summary', (c.title || c.id) + ' · ' + (c.outcome || 'outcome unknown')));
+      d.appendChild(caseCard(c));
+      box.appendChild(d);
+    });
+  }
+
+  function group(list, title, items) {
+    if (!items.length) return;
+    list.appendChild(el('h2', title + ' (' + items.length + ')'));
+    items.forEach(function (q) { list.appendChild(card(q)); });
+  }
+  function draw() {
+    var list = document.getElementById('list');
+    list.textContent = '';
+    group(list, 'Cannot be read', questions.filter(function (q) { return q.unreadable; }));
+    var open = questions.filter(function (q) { return !q.unreadable && q.undelivered === undefined; });
+    group(list, 'Answer not delivered to the chat', questions.filter(function (q) { return q.undelivered !== undefined; }));
+    group(list, 'Waiting on you', open.filter(function (q) { return q.holder === 'owner'; }));
+    group(list, 'Held further down the chain', open.filter(function (q) { return q.holder !== 'owner'; }));
+    if (!questions.length) list.appendChild(el('p', 'No question is waiting.', 'meta'));
+  }
+  document.getElementById('refresh').addEventListener('click', function () {
+    say('done', '');
+    load();
+  });
+  load();
+}());
+</script>
+</body>
+</html>

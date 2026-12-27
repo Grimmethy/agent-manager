@@ -1,5 +1,6 @@
 'use strict';
 
+const { ONE_REPLY_RULE } = require('./plan-reply.js');
 const { PLAN_UNITS_LINES } = require('./plan-units.js');
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 const { isRustRepo } = require('./lib/rust-detect.js');
@@ -338,8 +339,9 @@ function adhocPlanPrompt(task) {
     ...brainDumpDirective,
     ...decomposeMoveDirective,
     ...skipPathDirective(task, 'plan'),
+    ONE_REPLY_RULE,
     'Write a numbered, actionable PLAN.',
-    'PATH RULES: For every NEW file the plan will create, label it as a create target in the exact form ``create `<path>` `` (for example ``create `src/new-module.js` ``). Before citing any EXISTING path in the plan, confirm that the path exists in the repository; if it does not exist, label it as a create target instead of citing it as existing.',
+    'PATH RULES: For every NEW file the plan will create, label it as a create target in the exact form ``create `<path>` `` (for example ``create `src/new-module.js` ``). Before citing any EXISTING path in the plan, check it against the repository content in this prompt; if nothing here shows it exists, say \'assuming it exists - verify\', or label it as a create target if the task creates it.',
     GIT_OWNERSHIP_RULE,
     POLL_PLAN_LINES,
     IO_PLAN_LINES,
@@ -347,7 +349,9 @@ function adhocPlanPrompt(task) {
     ...statedAcceptanceBlock(task),
     '',
     ...planUnitsBlock(task),
-    'End your PLAN with a line "CRITERIA:" followed by 2-5 bullets, each a concrete, checkable definition of done for this task (a command that would pass, a file that would contain X, an endpoint that would return Y). These are what the implementation and the review will be held to.',
+    'The draft sandbox has no browser, no running dashboard or other live service, and no network, so a check that needs any of them cannot be run during the draft. A CRITERION is something a repo command can show: a unit test of rendered HTML or CSS, a route test through the test client, or a grep. A live check (a browser, a running server, a deployed URL) goes on its own line starting with the literal "AFTER MERGE:" and is NOT a criterion; put those lines after the last CRITERIA bullet, never between bullets.',
+    'End your PLAN with a line "CRITERIA:" followed by 2-5 bullets, each a concrete, checkable definition of done for this task that a repo command can show (a unit test, a route test through the test client, a grep that would pass, or a file that would contain X). Every bullet must meet that rule. These are what the implementation and the review will be held to.',
+    'Write each criterion as BEHAVIOUR: it states what the code does, and it is checked by running tests in this repo (a grep or a file check is enough when the request changes only comments, docs or config). A criterion must not require a grep for an identifier name (a function, test or constant) that the request did not specify; if the request names no identifier, describe the behaviour instead. Every criterion must come from a sentence of the request. When the request asks to remove, rename or replace something, a "no match" grep for it over the whole files is the right check; otherwise a "no match" grep is about the lines the change ADDS, because the file may have held a match before. A criterion must be checkable by a test in this repo: not by another repo\'s command, not by a live page.',
     ...seedPlanBlock(task),
     ...planCritiqueFeedbackBlock(task),
     ...adhocPlanSizeBlock(task),
@@ -541,6 +545,10 @@ function archDiscoveryImplementPrompt(task, planText) {
     '### AC-NNN · Title',
     'Strength: Strong',
     'Files: comma, separated, file, paths',
+    'Snippet:',
+    '```',
+    '(REQUIRED: 8-20 lines copied VERBATIM from the file content you were shown for this community -- the exact code the friction is about, character for character, not paraphrased)',
+    '```',
     '',
     'Problem:',
     'A paragraph describing the friction.',
@@ -670,6 +678,10 @@ function archImportImplementPrompt(task, planText) {
     'Strength: Strong',
     `Source: ${ctx.sourceProject} — "${ctx.itemTitle}"`,
     `Files: comma, separated, ${P}, file, paths (from the real matches above)`,
+    'Snippet:',
+    '```',
+    '(REQUIRED: 8-20 lines copied VERBATIM from the Full content of the matched file(s) above -- the exact code the finding applies to, character for character, not paraphrased)',
+    '```',
     '',
     'Problem:',
     `A paragraph describing the friction in ${P}'s own code, grounded in the real files above.`,

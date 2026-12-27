@@ -1065,6 +1065,7 @@ async function renderMain() {
   // The old queue tab names open the Work queue page with their filter on (work-queue-page.js).
   if (typeof workQueueRedirect === 'function' && workQueueRedirect(activeTab)) return;
   bumpRenderGeneration(); // supersedes any older in-flight render; renderers check renderStaleCheck() before writing
+  if (activeTab !== 'workers' && typeof workersTabLeft === 'function') workersTabLeft();
   // Wrap the tab render in first-fetch retry logic: on timeout with no cached data,
   // show a loading placeholder and retry once (HUB1140 4/4).
   await withFirstFetchRetry(async () => {
@@ -1090,8 +1091,8 @@ async function renderMain() {
     else if (activeTab === 'discovery') await renderDiscoveryTab();
     else if (activeTab === 'branches') await renderBranchesTab();
     else if (activeTab === 'reports') await renderReportsTab();
-    else if (activeTab === 'concerns') renderConcernsTab();
-    else if (activeTab === 'failures') renderFailuresTab();
+    else if (activeTab === 'concerns') renderConcernsTab(); else if (activeTab === 'questions') renderQuestionsTab();
+    else if (activeTab === 'failures') renderFailuresTab(); else if (activeTab === 'wikilinks') renderWikilinksTab();
     else if (activeTab === 'schedule') renderScheduleTab();
     else if (activeTab === 'tokenfold') await renderTokenfoldTab(); else if (activeTab === 'triggers') await renderTriggersTab();
     else if (activeTab === 'promptforge') await renderPromptForgeTab();
@@ -1229,6 +1230,12 @@ function escapeAttr(s) { return String(s).replace(/"/g, '&quot;'); }
 function renderConcernsTab() {
   if (document.querySelector('#main .concerns-frame')) return;
   document.getElementById('main').innerHTML = '<iframe class="concerns-frame" src="/concerns" title="Concerns" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
+
+// Waiting questions tab: the page is served by routes/concerns.py at /api/questions/page; like Concerns it keeps its own state (a half-typed answer).
+function renderQuestionsTab() {
+  if (document.querySelector('#main .questions-frame')) return;
+  document.getElementById('main').innerHTML = '<iframe class="questions-frame" src="/api/questions/page" title="Waiting questions" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
 }
 
 // Schedule tab: the page is served by routes/schedule.py at /schedule; it loads itself and is never redrawn by a refresh.

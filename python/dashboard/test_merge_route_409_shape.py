@@ -46,6 +46,10 @@ class TestMergeRoute409Shape(unittest.TestCase):
     def _setup(self, branches, repo_root="/tmp/409-shape-probe-repo"):
         self._patch("get_active_repo_root", return_value=repo_root)
         self._patch("list_unmerged_branches", return_value=branches)
+        import merge_gate_rows  # the gate reads its rows here, not from the whole list
+        p = mock.patch.object(merge_gate_rows, "merge_gate_rows", return_value=(branches, 0.0))
+        self._patches.append(p)
+        p.start()
 
     def _post(self, **kw):
         return self.client.post(f"/api/git/branches/{BRANCH.replace('/', '%2F')}/merge", **kw)

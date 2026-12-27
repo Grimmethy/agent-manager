@@ -19,6 +19,7 @@ const path = require('path');
 const { loadNodes } = require('./node-registry');
 const { leaseFor } = require('./lease-ledger');
 const { isDependencySatisfied } = require('./task-sources');
+const { SOURCE: QUESTION_SOURCE } = require('./question');
 
 const FOLDERS = ['pending', 'adhoc'];
 const ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -75,6 +76,7 @@ function stampTaskForNode(opts = {}) {
   const found = locate(fs, pipelineDir, taskId);
   if (!found) throw new Error(`'${taskId}' is not in queue/pending or queue/adhoc`);
   const { file, folder, task } = found;
+  if (task.source === QUESTION_SOURCE) throw new Error(`'${taskId}' is a question: it is answered on the primary, never on a node`);
   if (task.pinnedWorker) throw new Error(`'${taskId}' is already pinned to ${task.pinnedWorker}`);
   if (hasLiveLease(taskId, env, nowMs)) throw new Error(`'${taskId}' has a live lease`);
   const unmet = (Array.isArray(task.dependsOn) ? task.dependsOn : []).find((dep) => !depMet(pipelineDir, dep));

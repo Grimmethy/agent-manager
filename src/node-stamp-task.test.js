@@ -173,3 +173,12 @@ test('a bad carryModel is refused and nothing is written; a plain stamp writes n
   assert.equal(w.read(path.join(w.pipe, 'queue', 'pending', 't-cli2.json')).carryModel, 'claude-sonnet-5-5');
   w.cleanup();
 });
+
+test('a question cannot be stamped for a node', () => {
+  const w = setup();
+  try {
+    const file = w.write('pending', 'question-q-1', { source: 'role_question' });
+    assert.throws(() => stampTaskForNode(w.args('question-q-1')), /is a question/);
+    assert.equal(w.read(file).pinnedWorker, undefined);
+  } finally { w.cleanup(); }
+});

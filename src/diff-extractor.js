@@ -214,4 +214,4 @@ function extractTaskDiff(task) {
   return { unifiedDiff, touchedFiles };
 }
 
-module.exports = { extractTaskDiff, findUnifiedDiff, DOCS_ONLY_SOURCES };
+module.exports = { extractTaskDiff, findUnifiedDiff, extractEditSet, DOCS_ONLY_SOURCES };

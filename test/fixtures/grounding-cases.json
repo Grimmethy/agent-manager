@@ -1,0 +1,12 @@
+[
+  { "hits": [], "scopesTried": [], "scopeLadder": ["repo", "repo-extra", "imported"], "expect": { "action": "next-scope", "scope": "repo" } },
+  { "hits": [], "scopesTried": ["repo"], "scopeLadder": ["repo", "repo-extra", "imported"], "expect": { "action": "next-scope", "scope": "repo-extra" } },
+  { "hits": [], "scopesTried": ["repo"], "scopeLadder": ["repo", "repo-extra"], "expect": { "action": "next-scope", "scope": "repo-extra" } },
+  { "hits": ["src/a.js"], "scopesTried": ["a", "b"], "scopeLadder": ["a", "b"], "expect": { "action": "grounded" } },
+  { "hits": ["src/a.js"], "scopesTried": ["a"], "scopeLadder": null, "expect": { "action": "grounded" } },
+  { "hits": ["src/a.js"], "scopesTried": ["a"], "scopeLadder": [], "expect": { "action": "grounded" } },
+  { "hits": [], "scopesTried": ["a", "b"], "scopeLadder": ["a", "b"], "expect": { "action": "closed-empty-search" } },
+  { "hits": [], "scopesTried": [], "scopeLadder": null, "expect": { "action": "closed-empty-search" } },
+  { "hits": [], "scopesTried": [], "scopeLadder": [], "expect": { "action": "closed-empty-search" } },
+  { "hits": [], "scopesTried": null, "scopeLadder": ["repo", "imported"], "expect": { "action": "next-scope", "scope": "repo" } }
+]

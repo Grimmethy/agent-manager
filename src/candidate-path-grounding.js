@@ -47,7 +47,7 @@ function extractFilesLine(text) {
 // resolveCitedFile: exact / extraRoots prefix / unique basename (fact-checker's resolver), and for an
 // extension-less entry also probes the common code extensions. Returns
 // { claimedPath, exists, resolvedPath, resolvedVia, relPath, isFile }.
-const PROBE_EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.cjs', '.py'];
+const PROBE_EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.cjs', '.py', '.rs'];
 
 function cleanEntry(raw) {
   return String(raw || '').trim().replace(/^[`'"]+|[`'"]+$/g, '').replace(/\s*\([^)]*\)\s*$/, '').trim();
@@ -444,9 +444,9 @@ function formatSymbolWarnings(fabricated) {
 // paths, (b) relative require/import specifiers resolved EXACTLY against each declared file's directory (never by basename: `./index` must not pick an arbitrary index.js),
 // (c) any other path with a directory prefix. Each must exist as a regular file inside repoRoot, must not be a declared file, a test/fixture/vendor/build file, and at most `max`
 // are returned. Never throws; a miss is skipped silently (prose may name hypothetical or other-repo paths).
-const CONTEXT_PREFIX_RE = /(?<![\w/.-])((?:src|python|scripts|lib)\/[\w./-]+\.(?:js|ts|py|mjs|cjs))\b/g;
+const CONTEXT_PREFIX_RE = /(?<![\w/.-])((?:src|python|scripts|lib)\/[\w./-]+\.(?:js|ts|py|rs|mjs|cjs))\b/g;
 const CONTEXT_SPECIFIER_RE = /(?:\brequire\(\s*|\bfrom\s+|\bimport\(\s*)['"`](\.{1,2}\/[^'"`\s)]+)['"`]/g;
-const CONTEXT_PATH_RE = /(?<![\w/.-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:jsx?|tsx?|py|mjs|cjs))(?![\w/-])/g;
+const CONTEXT_PATH_RE = /(?<![\w/.-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:jsx?|tsx?|py|rs|mjs|cjs))(?![\w/-])/g;
 const CONTEXT_SKIP_RE = /(?:^|\/)(?:node_modules|dist|build|coverage|\.git|fixtures?|__tests__|tests?)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.py$|\.min\.[cm]?js$|\.d\.ts$/;
 const SPECIFIER_INDEX_FILES = PROBE_EXTENSIONS.map((e) => `/index${e}`);
 

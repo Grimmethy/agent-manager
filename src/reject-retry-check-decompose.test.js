@@ -218,6 +218,14 @@ test('a real rejection that mentions the number 429 still counts as a rejection'
   assert.equal(out.task.reviewInfraFailure, undefined);
 });
 
+test('a reviewer REJECT that talks about setTimeout or a request timeout is a rejection, its reasons reach the next pass and an attempt is used', () => {
+  const reason = 'REJECT [category: plan-gap] The draft drops the criterion that the module has no setInterval or self-re-arming setTimeout and keeps a request timeout';
+  const out = runDecompose(reason, 0);
+  assert.equal(out.task.localRejectCount, 1, 'the attempt is counted');
+  assert.equal(out.task.reviewInfraFailure, undefined, 'not stored as an infrastructure failure');
+  assert.ok(out.task.priorRejectionFeedback.includes(reason), 'the reviewer reasons go to the next pass');
+});
+
 // Chain step 4: at the retry cap, one last redraft on the biggest lane before the plan is parked.
 const LANES = [{ id: 'small', tier: 8 }, { id: 'mid', tier: 35 }, { id: 'big', tier: 120 }];
 function runAtCap(extra, lanes) {

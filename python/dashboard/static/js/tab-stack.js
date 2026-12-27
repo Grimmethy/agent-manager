@@ -90,11 +90,13 @@ function markActivated(registry, tabId) {
   return registry;
 }
 
-// Return the id of the most recently activated tab (highest lastActivatedAt).
+// Return the id of the open tab with the highest lastActivatedAt, or null if no tab is open.
+// Ties keep the first encountered tab (strict > comparison).
 function mostRecentlyActivated(registry) {
   var best = null;
   var bestAt = -1;
   for (var i = 0; i < registry.tabs.length; i++) {
+    if (!registry.tabs[i].open) continue;
     if (registry.tabs[i].lastActivatedAt > bestAt) {
       bestAt = registry.tabs[i].lastActivatedAt;
       best = registry.tabs[i].id;

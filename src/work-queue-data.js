@@ -407,4 +407,4 @@ function cli({ stdin = () => fs.readFileSync(0, 'utf8'), out = (s) => process.st
 
 if (require.main === module) cli();
 
-module.exports = { workQueuePage, cli, DataError, PAGE_SIZE };
+module.exports = { workQueuePage, cli, DataError, PAGE_SIZE, featuresDir };

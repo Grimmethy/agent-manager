@@ -11,6 +11,13 @@
 #   - the loop ends by itself when PARENT_PID is gone, so a killed watchdog leaves nothing running for longer than a tick.
 
 dead_process_pass() {
+  # The stall listener starts here, as the first statement of every pass: a restart must start it at once, a slow sweep pass must not delay it,
+  # a dead listener is restarted on the next tick, and the lock keeps it to one copy. poll-ok: no event signals a listener death to this process,
+  # so the existing dead-process tick is the only restart trigger. Idle cost per tick is one lock read and one liveness check.
+  # The stalled-task question listener (src/stalled-task-question.js) starts the same way, right after it: it opens a question for the dev manager when a critical task stalls.
+  start_singleton_bg "${PID_DIR}/stall-announcer.lock" "${HOME_LOGS}/stall-announcer.log" node "${PACKAGE_SRC_DIR}/stall-announcer.js"
+  start_singleton_bg "${PID_DIR}/stalled-task-question.lock" "${HOME_LOGS}/stalled-task-question.log" node "${PACKAGE_SRC_DIR}/stalled-task-question.js"
+
   # Dead-process detection + restart: a daemon instance whose heartbeat has gone stale
   # (pid confirmed gone, or -- workers only -- pid alive but stuck well past a normal
   # call) gets killed if still lingering and relaunched, same pidfile convention
@@ -44,6 +51,12 @@ dead_process_pass() {
       printf '[watchdog] killed orphaned model-call process pid %s (%s)\n' "$action_pid" "$action_reason" >&2
       continue
     fi
+
+    # Only these kinds spawn a daemon; they share one kill-check, pidfile and start path.
+    case "$action_kind" in
+      restart|restart-after-kill|start-missing) ;;
+      *) continue ;;
+    esac
 
     action_script="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.script||"")}catch(e){}')"
     action_pidfile_name="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.pidfileName||"")}catch(e){}')"
@@ -108,7 +121,7 @@ dead_process_pass() {
     fi
     new_pid=$!
     echo "$new_pid" > "${PID_DIR}/${action_pidfile_name}"
-    printf '[watchdog] restarted %s (was pid %s, %s) -- new pid %s via %s\n' "$action_instance" "$action_pid" "$action_reason" "$new_pid" "$action_script" >&2
+    printf '[watchdog] restarted %s (was pid %s, %s) -- new pid %s via %s\n' "$action_instance" "${action_pid:-none}" "$action_reason" "$new_pid" "$action_script" >&2
   done < <(node "${PACKAGE_SRC_DIR}/dead-process-check.js" 2>>"${HOME_LOGS}/dead-process-check.log")
 }
 

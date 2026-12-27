@@ -18,6 +18,14 @@
   .dm-card dl { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
   .dm-card dt { margin: 0; }
   .dm-card dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  /* No response section: one column of rows, so a 375 px phone never scrolls sideways */
+  .nr-section { box-sizing: border-box; max-width: 100%; }
+  .nr-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+  .nr-row { box-sizing: border-box; max-width: 100%; border: 1px solid #ccc; padding: 8px; margin: 8px 0; }
+  .nr-row > span, .nr-row > a { display: block; margin: 2px 0; }
+  .nr-row > a { min-height: 44px; line-height: 44px; }
+  .nr-status-open { color: #b00; }
+  .nr-status-merged { color: #4a7; }
 </style>
 </head>
 <body>
@@ -33,6 +41,45 @@
   {% endfor %}
 </section>
 {% endif %}
+<section id="no-response" class="nr-section">
+  <h2>No response</h2>
+  <p id="no-response-loading">Loading findings...</p>
+  <p class="error" id="no-response-error" hidden></p>
+  <p class="error" id="no-response-note" hidden></p>
+  <p id="no-response-skipped" hidden></p>
+  <p id="no-response-empty" hidden>No findings filed through the dedupe gate.</p>
+  <ul class="nr-list" id="no-response-rows"></ul>
+</section>
+<script src="/static/failures-no-response.js"></script>
+<script>
+(function () {
+  'use strict';
+  function el(id) { return document.getElementById(id); }
+  function show(id, text) { var n = el(id); if (text != null) n.textContent = text; n.hidden = false; }
+  function load() {
+    fetch('/failures/no-response', { headers: { 'Accept': 'application/json' } })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.json();
+      })
+      .then(function (body) {
+        el('no-response-loading').hidden = true;
+        if (body && body.note) show('no-response-note', 'Ledger unreadable: ' + body.note);
+        var skipped = body && Number(body.skipped_lines) > 0 ? Number(body.skipped_lines) : 0;
+        if (skipped) show('no-response-skipped', skipped + (skipped === 1 ? ' ledger line was' : ' ledger lines were') + ' torn or not a JSON object and skipped.');
+        var html = buildNoResponseRows(body);
+        if (html) el('no-response-rows').innerHTML = html;
+        else show('no-response-empty');
+      })
+      .catch(function (err) {
+        el('no-response-loading').hidden = true;
+        show('no-response-error', 'Could not load no-response findings: ' + (err && err.message ? err.message : 'unknown error'));
+      });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', load);
+  else load();
+})();
+</script>
 {% if status == 'error' and group != 'drafting-model' %}<p class="error">Could not read failures: {{ message or error or 'unknown error' }}</p>{% endif %}
 {% if group != 'drafting-model' and ageMinutes is defined and ageMinutes is not none %}<p>computed {{ ageMinutes|round|int }} minutes ago</p>{% endif %}
 {% if group == 'drafting-model' %}

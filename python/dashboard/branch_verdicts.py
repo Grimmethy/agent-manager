@@ -22,6 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from branch_verdict_log import write_task_log, _task_file, apply_prior_verdict, _PRIOR_VERDICT_MAX_REASONS, _PRIOR_VERDICT_REASON_CHARS  # noqa: F401 -- re-exported so existing callers resolve
+from verdict_store import (STORE_NAME, VerdictStoreCorruptError, load_verdicts, _store_path, _with_store_lock,  # noqa: F401 -- re-exported so bv.<name> callers resolve
+                           _read_verdicts_strict, _atomic_write_json, _save_verdicts, _apply_verdicts_change)
+save_verdicts = _save_verdicts
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +35,6 @@ VERDICTS = ("merge", "needs-work", "hold", "discard")
 # it replaces a deterministic verdict, never a chat/manual one (a human verdict wins), and a deterministic check never replaces it.
 SOURCES = ("deterministic", "chat", "manual", "worker")
 HUMAN_SOURCES = ("chat", "manual")
-STORE_NAME = "branch-verdicts.json"
 ROLLING_BRANCH = "agent/triage-queue"
 STALE_NOTE = "verdict is for an older commit"
 # Per branch, keep the newest few SHAs so the store cannot grow without bound.
@@ -42,6 +44,15 @@ _TASK_DIRS = ("pending", "review", "approved", "blocked", "done", "needs-clarifi
 # Same trailer app.py's _TASK_TRAILER_RE reads: apply-task.js stamps "Task: <id> (...)" on every commit it makes.
 _TASK_TRAILER_RE = re.compile(r"^Task:\s*(\S+)", re.MULTILINE)
 _CONFLICT_RE = re.compile(r"^CONFLICT \([^)]+\):.*\bin (.+)$", re.MULTILINE)
+_BEHIND_COUNT_RE = re.compile(r"\b\d+ commits? behind\b")
+_VERIFIED_AGE_RE = re.compile(r"\bverified \S+( h| days)? ago\b")
+BEHIND_LIMIT = 50
+REVERIFY_BEHIND_TEXT = "behind master past the limit; needs a fresh check on today's master"
+
+
+def normalize_reasons(reasons):
+    """The reasons without the counts that change on every merge, so two verdicts that differ only in a count compare equal."""
+    return [_VERIFIED_AGE_RE.sub("verified ago", _BEHIND_COUNT_RE.sub("commits behind", r)) for r in (reasons or [])]
 
 
 class VerdictReadbackError(RuntimeError):
@@ -49,46 +60,60 @@ class VerdictReadbackError(RuntimeError):
     code = "verdict_readback_failed"
 
 
+# A merge may not replace a standing needs-work or hold (with reasons) on the same commit, unless the request names that verdict's time and gives a reason.
+SUPERSEDE_GUARDED = ("needs-work", "hold")
+
+
+class VerdictSupersedeRefused(RuntimeError):
+    """A merge verdict was refused because the commit already carries a needs-work or hold with reasons."""
+    code = "verdict_supersede_refused"
+
+    def __init__(self, current):
+        self.current = dict(current)
+        verdict, src, when = self.current.get("verdict"), self.current.get("source"), self.current.get("verifiedAt")
+        super().__init__(f"this commit already has a {verdict} verdict from {src} at {when}; a merge cannot replace it unless the request names that time (replaces_time) and gives supersede_reason")
+
+    def current_view(self):
+        return {"verdict": self.current.get("verdict"), "verifiedAt": self.current.get("verifiedAt"), "source": self.current.get("source"), "reasons": list(self.current.get("reasons") or [])}
+
+
+def _supersede_allowed(existing, replaces_time, supersede_reason):
+    """True only when the request names the standing verdict's exact time and gives a non-empty reason."""
+    return bool(replaces_time) and replaces_time == existing.get("verifiedAt") and isinstance(supersede_reason, str) and supersede_reason.strip() != ""
+
+
+def _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason):
+    """Raise when a merge would replace a person's standing needs-work or hold (with reasons). Only a person may replace it, by naming its time and giving a reason."""
+    if (verdict == "merge" and existing and existing.get("verdict") in SUPERSEDE_GUARDED and existing.get("reasons")
+            and existing.get("source") in HUMAN_SOURCES):
+        if source not in HUMAN_SOURCES or not _supersede_allowed(existing, replaces_time, supersede_reason):
+            raise VerdictSupersedeRefused(existing)
+
+
+def check_supersede(queue_dir, branch, sha, verdict, source, replaces_time=None, supersede_reason=None):
+    """The same refusal for a verdict that is parked now and recorded later, so the caller hears it at once."""
+    _refuse_supersede((load_verdicts(queue_dir).get(branch) or {}).get(sha), verdict, source, replaces_time, supersede_reason)
+    # The parked verdict for the same head is overwritten by the next store, so the same rule applies to it; its time is parkedAt.
+    import branch_verdicts_pending as bvp
+    parked = bvp.parked_for_supersede(queue_dir, branch)
+    if parked and parked.get("headSha") == sha:
+        _refuse_supersede({"verdict": parked.get("verdict"), "source": parked.get("source"), "reasons": parked.get("reasons"), "verifiedAt": parked.get("parkedAt")}, verdict, source, replaces_time, supersede_reason)
+
+
+def history_reasons(reasons, verdict, prior, supersede_reason):
+    """The reasons written to the history line. A merge that replaced a standing needs-work or hold also names the replaced verdict (time, source, reasons) and why."""
+    out = list(reasons)
+    if verdict == "merge" and prior and prior.get("verdict") in SUPERSEDE_GUARDED and prior.get("source") in HUMAN_SOURCES:
+        # First, because the task log keeps only the start of a long text.
+        out.insert(0, f"replaced {prior.get('verdict')} verdict from {prior.get('verifiedAt')} ({prior.get('source')}), because: {supersede_reason} -- it said: " + "; ".join(prior.get("reasons") or []))
+    return out
+
+
 OWNER_MERGE_REASON = "owner clicked Merge in the dashboard"
 
 
 def _now_iso():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def _store_path(queue_dir):
-    return Path(queue_dir) / STORE_NAME
-
-
-def load_verdicts(queue_dir):
-    """{branch: {sha: record}}. A missing or unreadable store is an empty one, never an error."""
-    if not queue_dir:
-        return {}
-    try:
-        data = json.loads(_store_path(queue_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _atomic_write_json(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def save_verdicts(queue_dir, verdicts):
-    _atomic_write_json(_store_path(queue_dir), verdicts)
 
 
 def validate_verdict_body(verdict, reasons, source):
@@ -113,32 +138,54 @@ def _emit_verdict_event(queue_dir, branch, sha, verdict, source):
         logger.warning("queue-events: verdict_recorded not journaled for %s: %s", branch, exc)
 
 
-def record_verdict(queue_dir, branch, sha, verdict, reasons, source):
-    """Persist a verdict for (branch, sha). Returns (record, written).
+def _is_protected(rec):
+    # A person's verdict (chat/manual source) or an owner decision is never pruned by age, so it cannot silently vanish when newer heads are recorded.
+    return rec.get('owner_decision') is True or rec.get('source') in HUMAN_SOURCES
 
-    A deterministic verdict never replaces a chat/manual one for the same SHA -- returns the existing
-    record with written=False. Raises ValueError on a bad body.
-    """
+
+def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
+    # Persist a verdict for (branch, sha). Returns (record, written).
+    # A standing verdict that refuses this one (a deterministic or worker verdict against a person's) comes back with written False: nothing is written and nothing is announced.
+    # Raises ValueError on a bad body; VerdictStoreCorruptError when the store cannot be parsed (the file is left as it was) or the entry is not in the file after the write.
     err = validate_verdict_body(verdict, reasons, source)
     if err:
         raise ValueError(err)
     if not sha:
-        raise ValueError("sha is required")
-    verdicts = load_verdicts(queue_dir)
-    per_branch = verdicts.setdefault(branch, {})
-    existing = per_branch.get(sha)
-    if existing and source == "deterministic" and existing.get("source") != "deterministic":
-        return existing, False
-    if existing and source == "worker" and existing.get("source") in HUMAN_SOURCES:
-        return existing, False
-    record = {"verdict": verdict, "reasons": list(reasons), "source": source, "verifiedAt": _now_iso()}
-    per_branch[sha] = record
-    if len(per_branch) > _KEEP_SHAS:
-        for old in sorted(per_branch, key=lambda s: per_branch[s].get("verifiedAt", ""))[:-_KEEP_SHAS]:
+        raise ValueError('sha is required')
+    for name, val in (('replaces_time', replaces_time), ('supersede_reason', supersede_reason)):
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f'{name} must be a string')
+    out = {}
+
+    def _apply(verdicts):
+        per_branch = verdicts.setdefault(branch, {})
+        existing = per_branch.get(sha)
+        _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason)
+        # An owner's hold (owner_decision set) is never replaced by a merge from a non-human source: a drain or worker cannot merge over the owner's hold.
+        if existing and existing.get('owner_decision') is True and verdict == 'merge' and source not in HUMAN_SOURCES:
+            raise VerdictSupersedeRefused(existing)
+        if existing and ((source == 'deterministic' and existing.get('source') != 'deterministic') or (source == 'worker' and existing.get('source') in HUMAN_SOURCES)):
+            out['record'], out['written'] = existing, False
+            return False
+        # owner_decision: a person's hold, needs-work or discard. Derived from source only, never from reasons.
+        owner_decision = verdict in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
+        record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
+        per_branch[sha] = record
+        # Only unprotected (non-human) records count toward _KEEP_SHAS and are pruned oldest-first. Human holds are kept regardless of count, so the store can grow past _KEEP_SHAS for human-owned heads (deliberate trade-off).
+        unprotected = sorted((s for s in per_branch if not _is_protected(per_branch[s])), key=lambda s: per_branch[s].get('verifiedAt', ''))
+        for old in unprotected[:max(0, len(unprotected) - _KEEP_SHAS)]:
             del per_branch[old]
-    save_verdicts(queue_dir, verdicts)
-    _emit_verdict_event(queue_dir, branch, sha, verdict, source)
-    return record, True
+        out['record'], out['written'] = record, True
+        return True
+
+    def _check_readback(verdicts):
+        if (verdicts.get(branch) or {}).get(sha) != out['record']:
+            raise VerdictStoreCorruptError(f'verdict for {branch} @ {sha} is not in {STORE_NAME} after the write')
+
+    _apply_verdicts_change(queue_dir, _apply, after_write=_check_readback)
+    if out['written']:
+        _emit_verdict_event(queue_dir, branch, sha, verdict, source)
+    return out['record'], out['written']
 
 
 def record_owner_merge_verdict(queue_dir, branch, sha):
@@ -147,7 +194,10 @@ def record_owner_merge_verdict(queue_dir, branch, sha):
     Goes through record_verdict (the single store writer). Returns the row as read back from the store.
     Raises VerdictReadbackError when the row is missing or does not match what was written.
     """
-    record_verdict(queue_dir, branch, sha, "merge", [OWNER_MERGE_REASON], "manual")
+    # The owner's click is the explicit decision that the supersede guard asks for, so it names the standing verdict itself.
+    standing = (load_verdicts(queue_dir).get(branch) or {}).get(sha) or {}
+    record_verdict(queue_dir, branch, sha, "merge", [OWNER_MERGE_REASON], "manual",
+                   replaces_time=standing.get("verifiedAt"), supersede_reason=OWNER_MERGE_REASON)
     stored = (load_verdicts(queue_dir).get(branch) or {}).get(sha)
     if (not isinstance(stored, dict) or stored.get("verdict") != "merge"
             or stored.get("source") != "manual" or stored.get("reasons") != [OWNER_MERGE_REASON]):
@@ -157,16 +207,41 @@ def record_owner_merge_verdict(queue_dir, branch, sha):
 
 
 def clear_verdict(queue_dir, branch, sha):
-    """Drop a DETERMINISTIC record whose finding no longer holds. Never removes a chat/manual one."""
-    verdicts = load_verdicts(queue_dir)
-    rec = (verdicts.get(branch) or {}).get(sha)
-    if rec and rec.get("source") == "deterministic":
+    # Drop a DETERMINISTIC record whose finding no longer holds. Never removes a chat/manual one.
+    # Returns True when it removed something; with nothing to remove the file is not written. Raises VerdictStoreCorruptError if the store cannot be parsed.
+    def _apply(verdicts):
+        rec = (verdicts.get(branch) or {}).get(sha)
+        if not rec or rec.get('source') != 'deterministic':
+            return False
         del verdicts[branch][sha]
         if not verdicts[branch]:
             del verdicts[branch]
-        save_verdicts(queue_dir, verdicts)
         return True
-    return False
+
+    return _apply_verdicts_change(queue_dir, _apply)
+
+
+def mark_owner_hold(pipeline_dir, branch, head_sha):
+    # Flag the existing hold at (branch, head_sha) as an owner decision. Never creates an entry.
+    # Returns True when it flagged something; False when there is no entry, the entry is not a hold, the sha is stale, or it is already flagged.
+    # Raises VerdictReadbackError if the flag is not in the store after the write.
+    changed = {}
+
+    def _apply(verdicts):
+        rec = (verdicts.get(branch) or {}).get(head_sha)
+        if not rec or rec.get('verdict') != 'hold' or rec.get('owner_decision') is True:
+            return False
+        rec['owner_decision'] = True
+        changed['yes'] = True
+        return True
+
+    def _check_readback(verdicts):
+        if not changed.get('yes'):
+            return
+        if ((verdicts.get(branch) or {}).get(head_sha) or {}).get('owner_decision') is not True:
+            raise VerdictReadbackError(f'owner hold flag for {branch} @ {head_sha} is not in {STORE_NAME} after the write')
+
+    return _apply_verdicts_change(pipeline_dir, _apply, after_write=_check_readback)
 
 
 def get_verdict(queue_dir, branch, head_sha, verdicts=None):
@@ -279,22 +354,23 @@ def _check_redundant_snapshot(run_git, repo_root, main_branch, branch):
     return ("discard", [f"snapshot of {ROLLING_BRANCH}, zero unique lines"])
 
 
-def _check_conflicts(run_git, repo_root, main_branch, branch):
+def _check_conflicts(run_git, repo_root, main_branch, branch, past_limit=False):
     # `merge-tree --write-tree` exits 1 on conflicts, which _run_git raises on -- the detail carries the output.
     ok, out = _git_out(run_git, ["merge-tree", "--write-tree", "--name-only", f"origin/{main_branch}", f"origin/{branch}"], repo_root)
     if ok:
         return None
     files = sorted(set(_CONFLICT_RE.findall(out)))
     if not files:
-        return None  # no actual conflict markers found -- the check itself failed (not a real conflict) -- never report that as one
+        # No conflict markers: the check itself failed. Never report that as a conflict; past the behind limit say that it could not run.
+        return ("needs-work", [f"merge test with {main_branch} could not run"]) if past_limit else None
     return ("needs-work", ["conflicts with " + main_branch + " on: " + (", ".join(files))])
 
 
-def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reasons=()):
+def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reasons=(), past_limit=False):
     """(verdict|None, reasons). Never returns "merge". None means nothing decisive found (stays grey).
 
     Order matters: a branch already on master or a pure snapshot is a discard even if it would also conflict.
-    `extra_reasons` are warnings the caller already computed (stale-vs-master, sibling conflicts); they turn a
+    `extra_reasons` are warnings the caller already computed (sibling conflicts); they turn a
     quiet branch yellow but never override a discard.
     """
     for check in (_check_already_on_main, _check_redundant_snapshot):
@@ -309,7 +385,7 @@ def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reas
     inert = branch_redundancy.check_inert_additions(run_git, repo_root, main_branch, branch)
     if inert:
         reasons.extend(inert[1])
-    conflict = _check_conflicts(run_git, repo_root, main_branch, branch)
+    conflict = _check_conflicts(run_git, repo_root, main_branch, branch, past_limit)
     if conflict:
         reasons.extend(conflict[1])
     reasons.extend(r for r in extra_reasons if r)
@@ -374,12 +450,11 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
                 extra = []
                 if b.get("hubSiblingConflicts"):
                     extra.append("would conflict with unmerged hub sibling(s): " + ", ".join(b["hubSiblingConflicts"]))
-                if isinstance(b.get("behind"), int) and b["behind"] > 50:
-                    extra.append(f"stale vs {b.get('mainBranch', 'master')}: {b['behind']} commits behind")
+                past_limit = isinstance(b.get("behind"), int) and b["behind"] > BEHIND_LIMIT
                 verdict, reasons = branch_redundancy.merge_results(
-                    run_deterministic_checks(repo_root, b.get("mainBranch") or "master", branch, run_git, extra), alternatives.get(branch))
+                    run_deterministic_checks(repo_root, b.get("mainBranch") or "master", branch, run_git, extra, past_limit), alternatives.get(branch))
                 if verdict:
-                    unchanged = existing and existing.get("verdict") == verdict and existing.get("reasons") == reasons
+                    unchanged = existing and existing.get("verdict") == verdict and normalize_reasons(existing.get("reasons")) == normalize_reasons(reasons)
                     if not unchanged:
                         record, written = record_verdict(queue_dir, branch, sha, verdict, reasons, "deterministic")
                         if written:
@@ -396,6 +471,8 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
                 elif existing is not None:
                     clear_verdict(queue_dir, branch, sha)
                     verdicts = load_verdicts(queue_dir)
+                if past_limit and not verdict:
+                    b["reverify"] = REVERIFY_BEHIND_TEXT  # on the row: a clean branch has no stored verdict; branch_reverify.Reasons.of reads it
         except (ValueError, OSError, RuntimeError) as exc:
             logger.warning("Deterministic verdict check failed for %s (non-fatal): %s", branch, exc)
         b.update(get_verdict(queue_dir, branch, sha, verdicts))

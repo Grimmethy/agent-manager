@@ -211,3 +211,11 @@ test('the grounding module does not require review-task.js (no import cycle)', (
   const graph = buildGraph(path.join(__dirname, '..'));
   assert.equal(graph.all['src/review-grounding.js'].includes('src/review-task.js'), false);
 });
+
+test('split correction 6: review-grounding passes task to checkDraft, so a split create target is not flagged missing', () => {
+  const f = Fx.fixture();
+  clearRegistry();
+  const task = Fx.task({ id: 'rg-split', adhocResolution: 'decompose', subTaskProposals: ['Create src/new-piece.js with tests.'], implementResponse: 'Plan: see src/new-piece.js for the change.' });
+  const out = grounding.prepareFactCheck({ task, repoRoot: f.repoRoot, secondBrainDir: f.secondBrainDir, domainsPath: f.domainsPath, deepDiveCoveragePath: null, pipelineDir: f.pipelineDir, recordModelOutcome: () => {} });
+  assert.equal(out.factCheck.flags.some((x) => x.type === 'missing-file' && x.detail === 'src/new-piece.js'), false);
+});

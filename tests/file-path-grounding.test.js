@@ -34,6 +34,32 @@ test('isPathFound: returns false when path is not in results', () => {
   assert.equal(isPathFound('src/baz.js', ['src/foo.js', 'src/bar.py']), false);
 });
 
+test('isPathFound: exact match is preserved', () => {
+  assert.equal(isPathFound('src/foo.js', ['src/foo.js']), true);
+});
+
+test('isPathFound: bare basename cited, full repo-relative path found', () => {
+  assert.equal(isPathFound('foo.js', ['src/foo.js']), true);
+});
+
+test('isPathFound: full repo-relative path cited, bare basename found', () => {
+  assert.equal(isPathFound('src/foo.js', ['foo.js']), true);
+});
+
+test('isPathFound: same basename in a different directory does not match', () => {
+  assert.equal(isPathFound('other/foo.js', ['src/bar/foo.js']), false);
+  assert.equal(isPathFound('src/bar/foo.js', ['other/foo.js']), false);
+});
+
+test('isPathFound: suffix must sit on a / boundary', () => {
+  assert.equal(isPathFound('foo.js', ['src/xfoo.js']), false);
+});
+
+test('checkDraftGrounding: basename-only citation is grounded by full harness path', () => {
+  const unfound = checkDraftGrounding('Edit foo.js now', ['src/foo.js']);
+  assert.deepEqual(unfound, []);
+});
+
 test('checkDraftGrounding: returns unfound paths', () => {
   const draft = 'Edit src/foo.js and src/bar.py';
   const searchResults = ['src/foo.js'];
@@ -97,4 +123,16 @@ test('hasFabricatedFilePath: returns false when all paths found', () => {
     promptContext: { searchResults: ['src/foo.js'] },
   };
   assert.equal(hasFabricatedFilePath(task), false);
+});
+
+test('extractFilePaths: keeps a longer extension whole (.jsx, .json)', () => {
+  assert.deepEqual(extractFilePaths('Open src/foo.jsx and config/app.json'), ['src/foo.jsx', 'config/app.json']);
+});
+
+test('extractFilePaths: keeps hyphenated path segments whole', () => {
+  assert.deepEqual(extractFilePaths('Edit my-app/src/foo-bar.js now'), ['my-app/src/foo-bar.js']);
+});
+
+test('extractFilePaths: keeps backslash-separated paths whole', () => {
+  assert.deepEqual(extractFilePaths('Edit src\\foo.js now'), ['src\\foo.js']);
 });

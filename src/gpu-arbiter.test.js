@@ -2,6 +2,7 @@
 require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
+const { afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
@@ -17,8 +18,18 @@ function tmpInst() {
 
 // Run a snippet in a fresh node process (arb.acquire blocks synchronously, so in-process
 // contention tests need real children -- same shape as single-flight-lock.test.js).
+// Every child of this file goes through spawnChild. A test that fails before it stops its child leaves one that holds its lease for ever, and
+// the child's open pipes then keep this file running until the caller gives up (found 2026-12-24). So each test's children end with the test.
+const children = new Set();
+function spawnChild(args, opts) {
+  const cp = spawn(process.execPath, args, opts);
+  children.add(cp);
+  cp.on('exit', () => children.delete(cp));
+  return cp;
+}
+afterEach(() => { for (const cp of children) cp.kill('SIGKILL'); });   // only processes this file started itself
 function child(js) {
-  return spawn(process.execPath, ['-e', `const arb = require(${JSON.stringify(MOD)}); ${js}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+  return spawnChild( ['-e', `const arb = require(${JSON.stringify(MOD)}); ${js}`], { stdio: ['ignore', 'pipe', 'pipe'] });
 }
 function waitExit(cp) {
   return new Promise((res) => {
@@ -82,10 +93,11 @@ test('cancelBelow: marks a lower-class holder cancelRequested and SIGKILLs it', 
   const draft = child(`
     let cancelled = false;
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'w1', onCancel: () => { cancelled = true; } });
+    process.stdout.write('ready');
     // hold "forever" -- the parent will cancelBelow + kill us
     setInterval(() => {}, 1000);
   `);
-  await sleep(600); // acquire + become holder
+  await ready(draft);
   let live = arb.liveTickets(inst, 'm');
   assert.equal(live.length, 1);
   assert.equal(live[0].holding, true);
@@ -143,25 +155,58 @@ test('holdPlace: another pid at the same class waits behind the place; the place
   }
 });
 
+// Resolve once `predicate()` is true. It re-checks every 20 ms and has no limit of its own: the test runner's
+// per-test timeout is the only bound, so a machine under load only makes the test slower, not wrong.
+async function until(predicate) {
+  while (!predicate()) await sleep(20);
+}
+
 test('status: reports the holder and the waiting queue', async () => {
   const inst = tmpInst();
-  const holder = child(`
+  // The holder keeps the lock until its stdin closes, so how long the children take to start cannot
+  // change what status sees (a fixed sleep(400) before status() was a race under load).
+  const holder = spawnChild(['-e', `
+    const arb = require(${JSON.stringify(MOD)});
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv' });
-    setTimeout(() => { h.release(); process.exit(0); }, 1500);
-  `);
-  await sleep(400);
+    process.stdout.write('ready');
+    process.stdin.on('end', () => { h.release(); process.exit(0); });
+    process.stdin.resume();
+  `], { stdio: ['pipe', 'pipe', 'pipe'] });
+  await ready(holder);
   const waiter = child(`
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'w1' });
     setTimeout(() => { h.release(); process.exit(0); }, 200);
   `);
-  await sleep(400);
+  await until(() => arb.status(inst, 'm').waiting.some((w) => w.taskId === 'w1'));
 
   const st = arb.status(inst, 'm');
   assert.equal(st.holder && st.holder.cls, 'review');
   assert.equal(st.holder.taskId, 'rv');
   assert.ok(st.waiting.some((w) => w.cls === 'draft' && w.taskId === 'w1'), JSON.stringify(st));
 
+  holder.stdin.end();
   await Promise.all([waitExit(holder), waitExit(waiter)]);
+});
+
+test('acquire: the flock holder record names the class, phase and model of the ticket that holds it', async () => {
+  const inst = tmpInst();
+  const holder = spawnChild(['-e', `
+    const arb = require(${JSON.stringify(MOD)});
+    const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv', phase: 'verdict' });
+    process.stdout.write('ready');
+    process.stdin.on('end', () => { h.release(); process.exit(0); });
+    process.stdin.resume();
+  `], { stdio: ['pipe', 'pipe', 'pipe'] });
+  await ready(holder);
+  const sfl = require('./single-flight-lock.js');
+  const rec = JSON.parse(fs.readFileSync(`${sfl.lockFilePath(inst, 'm')}.holder`, 'utf8'));
+  assert.equal(rec.pid, holder.pid);
+  assert.equal(rec.cls, 'review');
+  assert.equal(rec.phase, 'verdict');
+  assert.equal(rec.model, 'm');
+  holder.stdin.end();
+  await waitExit(holder);
+  assert.equal(fs.existsSync(`${sfl.lockFilePath(inst, 'm')}.holder`), false, 'the record is removed on release');
 });
 
 test('status: lists a place ticket under reserved (with ownerPid) -- holder and waiting unchanged', () => {
@@ -365,14 +410,52 @@ test('acquire: a nested acquire inside a ticket this pid holds proceeds at once 
     }, 50);
   `);
   await ready(holder);
-  const place = child(`
+  // The place is released only after the holder reports its nested acquire (|inner: or |threw:) or exits, so a
+  // nested acquire that returns is shown to return while the place is still held. The check is an event order,
+  // not an elapsed-time comparison. A wrong wait makes the holder hit its 4 s lock timeout and print |threw:.
+  const place = spawnChild(['-e', `const arb = require(${JSON.stringify(MOD)});
     const p = arb.holdPlace(${JSON.stringify(inst)}, { cls: 'interactive', model: 'm', taskId: 'chat' });
-    setTimeout(() => { p.release(); process.exit(0); }, 3000);
-  `);
+    process.stdin.once('data', () => { p.release(); process.exit(0); });`], { stdio: ['pipe', 'pipe', 'pipe'] });
+  place.stdin.on('error', () => {});
+  let released = false;
+  const releasePlace = () => { if (!released) { released = true; place.stdin.end('release\n'); } };
+  holder.stdout.on('data', (d) => { if (/\|(inner|threw):/.test(String(d))) releasePlace(); });
+  holder.on('exit', releasePlace);
   const [res] = await Promise.all([waitExit(holder), waitExit(place)]);
-  const m = /\|inner:(\d+)/.exec(res.out);
-  assert.ok(m, `the nested acquire should succeed, got: ${res.out} ${res.err}`);
-  assert.ok(Number(m[1]) < 1500, `the nested acquire waited ${m[1]}ms behind the interactive place`);
+  assert.ok(/\|inner:\d+/.test(res.out) && !/\|threw:/.test(res.out), `the nested acquire should succeed while the place is held, got: ${res.out} ${res.err}`);
+});
+
+// A pid with no ticket of its own is not covered by the nested-acquire skip: it must still queue behind an interactive
+// place of another pid. Order is recorded in an append file. The place appends 'released' before it releases, so a
+// waiting acquire can only append 'inner' after 'released'. Residual gap (not closed here): a wrong skip that returns
+// between 'entering' and the release can still pass; a direct probe of the place lock would close that.
+test('acquire: a non-holder pid still waits behind an interactive place of another pid', async () => {
+  const inst = tmpInst();
+  const order = path.join(inst, 'order.log');
+  const onceOut = (cp, text) => new Promise((res, rej) => {
+    let s = ''; let err = '';
+    const f = (d) => { s += d; if (s.includes(text)) { cp.stdout.off('data', f); res(); } };
+    cp.stdout.on('data', f);
+    cp.stderr.on('data', (d) => { err += d; });
+    cp.once('exit', () => rej(new Error(`child exited before "${text}": ${err}`)));
+  });
+  const place = spawnChild(['-e', `const arb = require(${JSON.stringify(MOD)});
+    const fs = require('fs');
+    const p = arb.holdPlace(${JSON.stringify(inst)}, { cls: 'interactive', model: 'm', taskId: 'chat' });
+    process.stdout.write('placed');
+    process.stdin.once('data', () => { fs.appendFileSync(${JSON.stringify(order)}, 'released\\n'); p.release(); process.exit(0); });`], { stdio: ['pipe', 'pipe', 'pipe'] });
+  place.stdin.on('error', () => {});
+  await onceOut(place, 'placed');
+  const other = child(`const fs = require('fs');
+    process.stdout.write('entering');
+    const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'other' });
+    fs.appendFileSync(${JSON.stringify(order)}, 'inner\\n');
+    h.release(); process.exit(0);`);
+  await onceOut(other, 'entering');
+  place.stdin.end('release\n');
+  await Promise.all([waitExit(place), waitExit(other)]);
+  const lines = fs.readFileSync(order, 'utf8').trim().split('\n');
+  assert.deepEqual(lines, ['released', 'inner'], `the non-holder acquire ran before the place released: ${lines.join(' then ')}`);
 });
 
 // ---- unloadLane (rx580 site-yield FF-2, 2026-12-09) ----
@@ -391,7 +474,9 @@ test('unloadLane: unloads exactly the lane model on the lane endpoint with keep_
     assert.equal(ok, true);
     assert.equal(r.calls.length, 1);
     assert.equal(r.calls[0].url, 'http://100.96.112.78:11434/api/generate');
-    assert.deepEqual(r.calls[0].body, { model: 'qwen3-vl:8b-instruct', keep_alive: 0 });
+    assert.deepEqual(Object.keys(r.calls[0].body), ['model', 'keep_alive']);
+  assert.equal(r.calls[0].body.model, 'qwen3-vl:8b-instruct');
+  assert.equal(r.calls[0].body.keep_alive, 0);
   }
 });
 
@@ -426,11 +511,75 @@ test('unloadLane: the real HTTP call is refused inside a test run, so no test or
   assert.match(lines[0], /refused inside a test run/);
 });
 
-test('only the arbiter (and the existing reasoning bench) sends a model unload: no other module posts keep_alive 0', () => {
-  const dir = __dirname;
-  const senders = fs.readdirSync(dir)
+// Code-level senders of a model unload: non-test .js files in `dir` with a zero keep_alive value on a line that is code.
+// Comment-only lines (// , /*, *) are skipped, so documentation that quotes the call is not read as a sender.
+function unloadSenders(dir) {
+  const pat = /keep_alive['"]?\s*:\s*0\b/;
+  return fs.readdirSync(dir)
     .filter((f) => f.endsWith('.js') && !f.endsWith('.test.js'))
-    .filter((f) => /keep_alive['"]?\s*:\s*0\b/.test(fs.readFileSync(path.join(dir, f), 'utf8')))
+    .filter((f) => fs.readFileSync(path.join(dir, f), 'utf8').split('\n')
+      .some((line) => { const t = line.trim(); return !/^(\/\/|\/\*|\*)/.test(t) && pat.test(line); }))
     .sort();
-  assert.deepEqual(senders, ['gpu-arbiter.js', 'reasoning-bench.js']);
+}
+
+test('only the arbiter sends a model unload: no other module posts keep_alive 0 in code', () => {
+  assert.deepEqual(unloadSenders(__dirname), ['gpu-arbiter.js']);
+});
+
+test('unloadSenders: a comment-only mention is not a sender; a code-level unload outside the list is', () => {
+  const dir = tmpInst();
+  const unload = 'keep_' + 'alive: 0';
+  fs.writeFileSync(path.join(dir, 'doc-only.js'), `// posts {model, ${unload}} to Ollama\n/* ${unload} */\n * ${unload}\n`);
+  fs.writeFileSync(path.join(dir, 'rogue.js'), `const body = { model: 'm', ${unload} };\n`);
+  assert.deepEqual(unloadSenders(dir), ['rogue.js']);
+});
+
+test('acquire() passes its class rank to the flock queue, so the lock honours the same class order', () => {
+  const fs2 = require('fs'), os2 = require('os'), path2 = require('path');
+  const sflMod = require('./single-flight-lock.js');
+  const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'arbiter-rank-test-'));
+  const holder = sflMod.acquire(dir, undefined, { skipPriorityBackoff: true });   // the flock is taken: the arbiter call below waits in the queue
+  const code = `require(${JSON.stringify(path2.join(__dirname, 'gpu-arbiter.js'))}).acquire(${JSON.stringify(dir)}, { cls: 'review' }).release();`;
+  const child = spawnChild(['-e', code], { stdio: 'ignore' });
+  const qdir = sflMod.queueDirPath(dir, undefined);
+  const until = Date.now() + 10000;
+  let seen = null;
+  while (Date.now() < until && seen === null) {
+    try { const n = fs2.readdirSync(qdir)[0]; if (n) { const t = fs2.readFileSync(path2.join(qdir, n), 'utf8'); if (t !== '') seen = t; } } catch { /* not there yet */ }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+  sflMod.release(holder);
+  child.kill('SIGTERM');   // the child this test started itself
+  assert.equal(seen, '1');  // 'review' is rank 1
+});
+
+// ---- load gate + OOM-kill hold (2026-12-21) ----
+const memMb = (mb) => () => ({ availableMb: mb, swapFreeMb: null, swapTotalMb: null });
+
+test('checkLoadFits refuses a load when fake MemAvailable is below the model size, and names both numbers', () => {
+  const inst = tmpInst();
+  const r = arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', requiredMb: 17 * 1024, readMem: memMb(12 * 1024) });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /m:35b needs ~17\.0 GB to load, 12\.0 GB available/);
+  assert.equal(arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', requiredMb: 17 * 1024, readMem: memMb(20 * 1024) }).ok, true);
+  assert.equal(arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', requiredMb: 17 * 1024, readMem: () => null }).ok, true, 'unreadable meminfo fails open');
+});
+
+test('after recordLoadKill the gate refuses at equal memory, allows at more, and status shows the kill count', () => {
+  const inst = tmpInst();
+  const rec = arb.recordLoadKill({ instancesDir: inst, model: 'm:35b', memAvailableMb: 18 * 1024, at: '2026-12-17T19:04:31Z', detail: 'signal: killed' });
+  assert.equal(rec.killCount, 1);
+  const held = arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', readMem: memMb(18 * 1024) });
+  assert.equal(held.ok, false);
+  assert.match(held.reason, /killed at 2026-12-17T19:04:31Z with 18\.0 GB available \(kills: 1\)/);
+  assert.equal(arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', readMem: memMb(19 * 1024) }).ok, true);
+  const st = arb.status(inst, 'm:35b').loadGuard;
+  assert.equal(st.held, true);
+  assert.equal(st.killCount, 1);
+  assert.equal(st.lastKillAt, '2026-12-17T19:04:31Z');
+  assert.match(st.line, /^load held since 2026-12-17T19:04:31Z: .*\(kills 1\)$/);
+  arb.recordLoadSuccess({ instancesDir: inst, model: 'm:35b' });
+  const after = arb.status(inst, 'm:35b').loadGuard;
+  assert.equal(after.held, false);
+  assert.equal(after.killCount, 1, 'kill count kept as history');
 });

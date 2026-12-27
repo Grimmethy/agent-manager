@@ -308,8 +308,24 @@ class StoreAndStaleness(unittest.TestCase):
 
     def test_store_is_pruned_to_recent_shas(self):
         for i in range(bv._KEEP_SHAS + 3):
-            bv.record_verdict(self.q, "agent/x", f"sha{i}", "needs-work", [], "manual")
+            bv.record_verdict(self.q, "agent/x", f"sha{i}", "discard", [], "deterministic")
         self.assertEqual(len(bv.load_verdicts(self.q)["agent/x"]), bv._KEEP_SHAS)
+
+    def test_human_hold_on_oldest_head_survives_pruning(self):
+        bv.record_verdict(self.q, "agent/h", "old", "hold", ["waiting on hub"], "chat")
+        for i in range(bv._KEEP_SHAS + 3):
+            bv.record_verdict(self.q, "agent/h", f"sha{i}", "discard", [], "deterministic")
+        store = bv.load_verdicts(self.q)["agent/h"]
+        self.assertEqual(store["old"]["verdict"], "hold")
+        self.assertEqual(store["old"]["source"], "chat")
+        self.assertEqual(sum(1 for r in store.values() if r["source"] == "deterministic"), bv._KEEP_SHAS)
+
+    def test_deterministic_records_still_pruned_past_cap(self):
+        for i in range(bv._KEEP_SHAS + 3):
+            bv.record_verdict(self.q, "agent/d", f"sha{i}", "discard", [], "deterministic")
+        store = bv.load_verdicts(self.q)["agent/d"]
+        self.assertEqual(len(store), bv._KEEP_SHAS)
+        self.assertNotIn("sha0", store)
 
     def test_corrupt_store_reads_as_empty(self):
         (self.q / bv.STORE_NAME).write_text("{not json")
@@ -610,6 +626,89 @@ class Enrich(unittest.TestCase):
         b = [{"branch": "agent/unique", "taskId": "unique", "mainBranch": "master", "behind": 999}]  # would be yellow deterministically
         bv.enrich_branches_with_verdicts(fx.queue, fx.work, b, run_git)
         self.assertEqual((b[0]["verdict"], b[0]["source"]), ("merge", "manual"))
+
+    def _far_behind(self, conflict=False):
+        fx = self.fx
+        fx.branch_from_master("agent/far")
+        fx.write("shared.txt" if conflict else "far.txt", "branch side\n")
+        fx.commit("far")
+        fx.push("agent/far")
+        if conflict:
+            fx.write("shared.txt", "master side\n")
+            fx.commit("master moved")
+            git(["push", "origin", "master"], fx.work)
+        git(["fetch", "origin", "--prune"], fx.work)
+        (fx.queue / "done").mkdir()
+        (fx.queue / "done" / "far.json").write_text(json.dumps({"id": "far"}))
+
+    def _scan_far(self, behind, runner=run_git):
+        """One scan of agent/far; returns (row, marker as Reasons.of sees it)."""
+        import branch_reverify
+        seen, real = [], branch_reverify.annotate_reverify
+        def spy(branches, *a, **k):
+            seen.append(branches[0].get("reverify"))
+            return real(branches, *a, **k)
+        row = {"branch": "agent/far", "taskId": "far", "mainBranch": "master", "behind": behind}
+        with mock.patch.object(branch_reverify, "annotate_reverify", spy):
+            bv.enrich_branches_with_verdicts(self.fx.queue, self.fx.work, [row], runner)
+        return row, seen[0]
+
+    def _far_files(self):
+        return {str(p): p.read_bytes() for p in sorted(self.fx.queue.rglob("*")) if p.is_file() and p.suffix != ".lock"}
+
+    def test_age_alone_is_not_needs_work_and_sets_the_marker(self):
+        self._far_behind()
+        row, marker = self._scan_far(60)
+        self.assertIsNone(row["verdict"])
+        self.assertEqual(marker, bv.REVERIFY_BEHIND_TEXT)
+        self.assertIsNone(self._scan_far(50)[1])
+
+    def test_an_old_age_only_verdict_is_cleared_and_later_scans_write_nothing(self):
+        self._far_behind()
+        bv.record_verdict(self.fx.queue, "agent/far", self.fx.sha("agent/far"), "needs-work", ["stale vs master: 60 commits behind"], "deterministic")
+        self.assertIsNone(self._scan_far(60)[0]["verdict"])
+        before = self._far_files()
+        self._scan_far(61)
+        self.assertEqual(self._far_files(), before)
+
+    def test_a_conflict_past_the_limit_is_the_only_reason_and_is_recorded_once(self):
+        self._far_behind(conflict=True)
+        row, marker = self._scan_far(60)
+        self.assertEqual((row["verdict"], row["reasons"]), ("needs-work", ["conflicts with master on: shared.txt"]))
+        self.assertIsNone(marker)
+        before = self._far_files()
+        self._scan_far(61)
+        self.assertEqual(self._far_files(), before)
+
+    def test_a_merge_test_that_cannot_run_is_said_past_the_limit_only(self):
+        self._far_behind()
+        def broken(args, cwd):
+            if args[:1] == ["merge-tree"]:
+                raise RuntimeError("fatal: cannot read tree")
+            return run_git(args, cwd)
+        self.assertIsNone(self._scan_far(10, broken)[0]["verdict"])
+        row, marker = self._scan_far(60, broken)
+        self.assertEqual((row["verdict"], row["reasons"]), ("needs-work", ["merge test with master could not run"]))
+        self.assertIsNone(marker)
+
+    def test_a_clean_branch_past_the_limit_lands_in_needs_reverify_and_is_not_merge_ready(self):
+        self._far_behind()
+        row, _ = self._scan_far(60)
+        self.assertIsNone(row["verdict"])  # no worker merge verdict on this SHA: not merge-ready, not Ready to merge
+        self.assertEqual(row["reverify"]["reasons"], [bv.REVERIFY_BEHIND_TEXT])
+        self.assertNotIn("needs-work", json.dumps(bv.load_verdicts(self.fx.queue)))
+
+    def test_under_the_limit_a_clean_branch_carries_no_reverify(self):
+        self._far_behind()
+        row, _ = self._scan_far(50)
+        self.assertIsNone(row["verdict"])
+        self.assertNotIn("reverify", row)
+
+    def test_reasons_that_differ_only_in_a_count_compare_equal(self):
+        n = bv.normalize_reasons
+        self.assertEqual(n(["stale vs master: 152 commits behind"]), n(["stale vs master: 1 commit behind"]))
+        self.assertEqual(n(["verified 5 h ago, 3 commits behind master"]), n(["verified 9 days ago, 80 commits behind master"]))
+        self.assertNotEqual(n(["conflicts with master on: a.js"]), n(["conflicts with master on: b.js"]))
 
     def test_new_commit_makes_the_old_verdict_stale(self):
         fx = self.fx

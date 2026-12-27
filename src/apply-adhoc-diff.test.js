@@ -15,7 +15,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { applyAdhocDiff, renameSources, unquoteGitPath } = require('./apply-adhoc-diff.js');
+const { applyAdhocDiff, renameSources, unquoteGitPath, slugify } = require('./apply-adhoc-diff.js');
 
 // Queued hub members lead with `HUB#### · i/n · ` (hub-serial.js); most assertions here care about the piece's own title.
 const plain = (s) => String(s).replace(/^HUB\d{4,} · \d+\/\d+ · /, '');
@@ -261,13 +261,86 @@ test('applyAdhocDiff queues each sub-task and turns the parent into a coordinato
     assert.equal(q.promptContext.decomposedFrom, 'apply-test-decompose-1');
     assert.ok(q.promptContext.rawText.length > 0);
   }
-  // One hub = one chain (2026-09-20): every piece depends on the one before it, whether or not the model wrote an `after` for it.
+  // A proposal that gives dependency information is read as given: only piece three (after piece one) waits; pieces one and two start on their own.
   const first = queued.find((t) => plain(t.title) === 'Piece one');
   const second = queued.find((t) => plain(t.title) === 'Piece two');
   const third = queued.find((t) => plain(t.title) === 'Piece three');
   assert.equal(first.dependsOn, undefined);
-  assert.deepEqual(second.dependsOn, [first.id]);
-  assert.deepEqual(third.dependsOn, [second.id]);
+  assert.equal(second.dependsOn, undefined);
+  assert.deepEqual(third.dependsOn, [first.id]);
+});
+
+// 2026-12-24: a tests-only piece folded into its code piece leaves one surviving piece. That is one plain task, not a hub of one.
+test('single survivor: [code, tests-only] queues one plain task carrying the tests text, with no hub serial', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = {
+    id: 'apply-test-solo-1',
+    rawDiff: '',
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
+    subTaskProposals: [
+      { title: 'Add the widget parser', rawText: 'Parse widgets from the input.' },
+      { title: 'Add tests for the widget parser', rawText: 'Cover the empty input and the malformed widget cases.' },
+    ],
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+
+  assert.equal(result.hubSerial, null, 'a single surviving piece must take no hub serial');
+  assert.equal(result.hubLabel, null);
+  const queued = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].title, 'Add the widget parser', 'a plain title, no HUB prefix');
+  assert.match(queued[0].promptContext.rawText, /Cover the empty input and the malformed widget cases\./);
+  assert.match(result.reason, /Folded down to one task/);
+  assert.doesNotMatch(result.reason, /Decomposed into 1 sub-task/);
+});
+
+test('single survivor: [code, tests, fixtures/] queues one plain task carrying both the tests and the fixture text', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = {
+    id: 'apply-test-solo-2',
+    rawDiff: '',
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
+    subTaskProposals: [
+      { title: 'Add the widget parser', rawText: 'Parse widgets from the input.' },
+      { title: 'Add tests for the widget parser', rawText: 'Cover the empty input and the malformed widget cases.' },
+      { title: 'Add the widget fixtures', files: ['fixtures/widget.json'], rawText: 'Sample widget input for the parser.' },
+    ],
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+
+  assert.equal(result.hubSerial, null, 'a single surviving piece must take no hub serial');
+  const queued = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].title, 'Add the widget parser');
+  assert.match(queued[0].promptContext.rawText, /Cover the empty input and the malformed widget cases\./);
+  assert.match(queued[0].promptContext.rawText, /Sample widget input for the parser\./);
+  assert.match(result.reason, /Folded down to one task/);
+  assert.doesNotMatch(result.reason, /Decomposed into 1 sub-task/);
+});
+
+test('two surviving code pieces plus one tests piece still make a two-piece hub', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = {
+    id: 'apply-test-hub-2',
+    rawDiff: '',
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
+    subTaskProposals: [
+      { title: 'Add the widget parser', rawText: 'Parse widgets from the input.' },
+      { title: 'Add the widget renderer', rawText: 'Render parsed widgets.' },
+      { title: 'Add tests for the widget parser', rawText: 'Cover the empty input.' },
+    ],
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+
+  assert.match(result.hubLabel, /^HUB\d{4}$/, 'two surviving pieces keep the hub serial');
+  assert.equal(result.subTasks.length, 2);
+  assert.match(result.reason, /Decomposed into 2 sub-task\(s\), now coordinating/);
 });
 
 // premiumPriority propagation (2026-09-07, Grimmethy: "This decompose should be the
@@ -508,7 +581,7 @@ test('queueSubTasks: a split files separate tasks chained by dependsOn, with no 
   assert.equal(parent.decomposeHub, true);
 });
 
-test('queueSubTasks: EVERY piece of a hub joins one chain -- a proposal with no `after` is not left independent (PF function-length-fix-ac-2 nested hub)', () => {
+test('queueSubTasks: a piece with no `after` in a proposal that links others starts on its own; the wiring piece waits only for the piece it names', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   // The real shape: two independent creators and a wiring piece that only names the FIRST ("after piece 0").
   const subTasks = [
@@ -524,8 +597,8 @@ test('queueSubTasks: EVERY piece of a hub joins one chain -- a proposal with no 
   const [a, b, c] = subTasks.map((x) => t(x.title));
   assert.ok([a, b, c].every((x) => x.stacked === undefined), 'no shared branch');
   assert.equal(a.dependsOn, undefined);
-  assert.deepEqual(b.dependsOn, [id(a.title)], 'the unlinked middle piece now waits for the first');
-  assert.deepEqual(c.dependsOn, [id(b.title)], 'the wiring piece waits for BOTH creators, via the chain');
+  assert.equal(b.dependsOn, undefined, 'the unlinked middle piece does not wait for the first');
+  assert.deepEqual(c.dependsOn, [id(a.title)], 'the wiring piece waits for the creator it names');
 });
 
 test('queueSubTasks: a split whose tests piece folds into its code piece is ONE task, not a hub, and the tests text joins it', () => {
@@ -568,7 +641,7 @@ test('queueSubTasks: two real code pieces plus a tests piece still make a two-pi
   assert.equal(readQueuedAdhocTasks(pipelineDir).length, 2);
 });
 
-test('queueSubTasks: two independent `after` chains are still ONE chain, in proposal order', () => {
+test('queueSubTasks: two independent `after` chains stay two chains, each step waiting only for its own earlier step', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const subTasks = [
     { title: 'Chain1 Step A', rawText: 'a1' },
@@ -579,7 +652,10 @@ test('queueSubTasks: two independent `after` chains are still ONE chain, in prop
   queueSubTasks(subTasks, pipelineDir, 'parent-stack-3', {});
   const tasks = readQueuedAdhocTasks(pipelineDir);
   const order = subTasks.map((s) => tasks.find((x) => plain(x.title) === s.title));
-  for (let i = 1; i < order.length; i += 1) assert.deepEqual(order[i].dependsOn, [order[i - 1].id]);
+  assert.equal(order[0].dependsOn, undefined);
+  assert.deepEqual(order[1].dependsOn, [order[0].id]);
+  assert.equal(order[2].dependsOn, undefined, 'the second chain does not wait on the first');
+  assert.deepEqual(order[3].dependsOn, [order[2].id]);
 });
 
 test('queueSubTasks: a NESTED hub (the parent is itself a stacked piece) continues its parent\'s branch and takes its slot in the sequence', () => {
@@ -785,6 +861,19 @@ test('applyAdhocDiff lists owner-gated pieces in the result, and none when no pi
 
 const renameHeader = (from, to) => `diff --git a/${from} b/${to}\nsimilarity index 98%\nrename from ${from}\nrename to ${to}\nindex 1111111..2222222 100644\n--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-a\n+b\n`;
 
+test('slugify: lowercases and joins words with single hyphens', () => {
+  assert.equal(slugify('Hello, World!'), 'hello-world');
+  assert.equal(slugify('a/b.c'), 'a-b-c');
+});
+
+test('slugify: strips leading and trailing non-alphanumerics', () => {
+  assert.equal(slugify('  --Foo__Bar--  '), 'foo-bar');
+});
+
+test('slugify: collapses a run of separators into one hyphen', () => {
+  assert.equal(slugify('x  --  y'), 'x-y');
+});
+
 test('renameSources: the old path of each rename, in patch order, each once', () => {
   const diff = renameHeader('tests/a.test.js', 'src/a.test.js') + renameHeader('docs/x.md', 'docs/y.md') + renameHeader('tests/a.test.js', 'src/a2.test.js');
   assert.deepEqual(renameSources(diff), ['tests/a.test.js', 'docs/x.md']);
@@ -966,6 +1055,34 @@ test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimm
   assert.ok(run({}).every((q) => !('featureSlug' in q)));
   assert.ok(run({ featureSlug: '   ' }).every((q) => !('featureSlug' in q)));
   assert.ok(run({ featureSlug: 7 }).every((q) => !('featureSlug' in q)));
+});
+
+// Chain split (cutRequestIntoChain, request-path-check.js): paths the request names are carried into the step text, and the history says so.
+const chainRequest = 'Write the ledger reader.\nRead ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl {date, batch, merged} rows on one line.\n';
+test('a chain split carries a request path and its brace row format into the step text, with a history line', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-paths', rawDiff: '', adhocResolution: 'decompose', promptContext: { rawText: chainRequest },
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  const steps = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(steps.length, 1);
+  const line = steps[0].promptContext.rawText.split('\n').find((l) => l.includes('merge-batch-ledger.jsonl'));
+  assert.ok(line, 'step text names the path');
+  assert.match(line, /\{date, batch, merged\}/);
+  assert.ok(task.history.some((h) => h.includes('added ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl')));
+});
+
+test('a chain split with unreadable request text keeps its pieces and says the comparison did not run', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-unreadable', rawDiff: '', adhocResolution: 'decompose', promptContext: {},
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  assert.equal(readQueuedAdhocTasks(pipelineDir).length, 1);
+  assert.ok(task.history.some((h) => /did not run/.test(h)));
 });
 
 // 2026-12-03 (this task): empty-diff classification -- a draft that produced no diff
@@ -1208,4 +1325,186 @@ test('applyAdhocDiff reproduces HUB0122-02 scenario with test file', () => {
   // Should have both the sibling's comment AND the new test method
   assert.ok(finalContent.includes('by grill master'), 'sibling comment should survive');
   assert.ok(finalContent.includes('test_grill'), 'new test method should be applied');
+});
+
+// Parallel pieces: independent pieces get their own branch (no wait), `after` is read as given, a proposal with no dependency information still chains.
+function queueAndRead(subTasks, parentId) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const queued = queueSubTasks(subTasks, dir, parentId, {});
+  const byTitle = (title) => readQueuedAdhocTasks(dir).find((t) => plain(t.title) === title);
+  const idOf = (title) => queued.find((q) => plain(q.title) === title).id;
+  return { byTitle, idOf };
+}
+const sixPieces = () => [
+  { title: 'Foundation one', rawText: 'a' },
+  { title: 'Foundation two', rawText: 'b' },
+  { title: 'Use three', rawText: 'c', after: [0, 1] },
+  { title: 'Use four', rawText: 'd', after: [0, 1] },
+  { title: 'Use five', rawText: 'e', after: 1 },
+  { title: 'Use six', rawText: 'f', after: [0] },
+];
+
+test('queueSubTasks: pieces with no `after` start on their own, and a piece waits only for the pieces it names', () => {
+  const { byTitle, idOf } = queueAndRead(sixPieces(), 'parent-par-1');
+  assert.equal(byTitle('Foundation one').dependsOn, undefined);
+  assert.equal(byTitle('Foundation two').dependsOn, undefined, 'a foundation does not wait on the piece before it');
+  assert.deepEqual(byTitle('Use three').dependsOn, [idOf('Foundation one'), idOf('Foundation two')]);
+  assert.deepEqual(byTitle('Use four').dependsOn, [idOf('Foundation one'), idOf('Foundation two')]);
+  assert.deepEqual(byTitle('Use five').dependsOn, [idOf('Foundation two')]);
+  assert.deepEqual(byTitle('Use six').dependsOn, [idOf('Foundation one')]);
+  for (const t of ['Foundation one', 'Use three', 'Use six']) assert.equal(byTitle(t).stacked, undefined, 'every piece has its own branch');
+});
+
+test('queueSubTasks: a proposal that gives no dependency information at all still chains as before', () => {
+  const { byTitle, idOf } = queueAndRead([{ title: 'One', rawText: 'a' }, { title: 'Two', rawText: 'b' }, { title: 'Three', rawText: 'c' }], 'parent-par-2');
+  assert.equal(byTitle('One').dependsOn, undefined);
+  assert.deepEqual(byTitle('Two').dependsOn, [idOf('One')]);
+  assert.deepEqual(byTitle('Three').dependsOn, [idOf('Two')]);
+});
+
+test('queueSubTasks: two pieces naming the same file are linked, never parallel', () => {
+  const { byTitle, idOf } = queueAndRead([
+    { title: 'Base', rawText: 'a\nFiles: src/shared.js', files: ['src/shared.js'] },
+    { title: 'Side', rawText: 'b', after: 0, files: ['src/other.js'] },
+    { title: 'Same file', rawText: 'c', files: ['src/shared.js'] },
+  ], 'parent-par-3');
+  assert.equal(byTitle('Base').dependsOn, undefined, 'only the later piece waits, never the earlier one');
+  assert.equal(byTitle('Side').dependsOn.length, 1);
+  assert.deepEqual(byTitle('Same file').dependsOn, [idOf('Base')]);
+});
+
+test('queueSubTasks: a link to a piece that was refused or folded away is dropped, not left dangling', () => {
+  const { byTitle } = queueAndRead([
+    { title: 'Add the thing', rawText: 'a' },
+    { title: 'Add another thing', rawText: 'b', after: 5 },
+    { title: 'Add third thing', rawText: 'c', after: 0 },
+  ], 'parent-par-4');
+  assert.equal(byTitle('Add another thing').dependsOn, undefined);
+});
+
+test('queueSubTasks: an `after` that points at itself or a later piece is ignored, so a link can never make a cycle', () => {
+  const { byTitle, idOf } = queueAndRead([
+    { title: 'Add first', rawText: 'a', after: 1 },
+    { title: 'Add second', rawText: 'b', after: 1 },
+    { title: 'Add third', rawText: 'c', after: 0 },
+  ], 'parent-par-5');
+  assert.equal(byTitle('Add first').dependsOn, undefined);
+  assert.equal(byTitle('Add second').dependsOn, undefined);
+  assert.deepEqual(byTitle('Add third').dependsOn, [idOf('Add first')]);
+});
+
+// 2026-12-19 (adhoc-split-prerequisite-name): tests for the prerequisite line feature.
+// The dependent piece's text should name the prerequisite's file and export, so the lane
+// can locate the merged code without guessing from a description.
+test('discoverExportName finds the first named export in source', () => {
+  const { discoverExportName } = require('./apply-adhoc-diff.js');
+  assert.equal(discoverExportName('export function foo() {}'), 'foo');
+  assert.equal(discoverExportName('export const bar = 1;'), 'bar');
+  assert.equal(discoverExportName('export class Baz {}'), 'Baz');
+  assert.equal(discoverExportName('export async function qux() {}'), 'qux');
+  assert.equal(discoverExportName('module.exports = { quux, corge }'), 'quux');
+  assert.equal(discoverExportName('no exports here'), null);
+  assert.equal(discoverExportName(''), null);
+  assert.equal(discoverExportName(null), null);
+});
+
+test('prerequisiteLine builds the correct line for each case', () => {
+  const { prerequisiteLine } = require('./apply-adhoc-diff.js');
+  assert.equal(
+    prerequisiteLine({ file: 'src/foo.js', exportName: 'foo' }),
+    'Prerequisite: src/foo.js exports foo'
+  );
+  assert.equal(
+    prerequisiteLine({ file: 'src/bar.js', exportName: null }),
+    'Prerequisite: src/bar.js; export not found in the file, read it to find the function'
+  );
+  assert.equal(
+    prerequisiteLine({ file: null }),
+    'Prerequisite: no declared file on the earlier piece; find it from the task text'
+  );
+});
+
+test('queueSubTasks: a dependent piece with a declared file that exports gets the prerequisite line with file and export', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
+  fs.mkdirSync(adhocDir, { recursive: true });
+  
+  // Create a fixture file that exports a function
+  const fixtureFile = path.join(adhocDir, '..', 'src', 'writerStage.js');
+  fs.mkdirSync(path.dirname(fixtureFile), { recursive: true });
+  fs.writeFileSync(fixtureFile, 'export function writerStage() { return "stage"; }\n');
+  
+  const subTasks = [
+    { title: 'Define the stage mapper', rawText: 'Create src/writerStage.js with writerStage export.', files: ['src/writerStage.js'] },
+    { title: 'Use the stage mapper', rawText: 'Import and use writerStage.', after: 0, files: ['src/other.js'] },
+  ];
+  
+  queueSubTasks(subTasks, pipelineDir, 'parent-prereq-1', {});
+  
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const user = tasks.find((t) => plain(t.title) === 'Use the stage mapper');
+  
+  assert.ok(user, 'the dependent piece should be queued');
+  assert.match(
+    user.promptContext.rawText,
+    /Prerequisite: src\/writerStage\.js exports writerStage/,
+    'the dependent piece text should contain the prerequisite line with file and export'
+  );
+  
+  // Clean up
+  fs.unlinkSync(fixtureFile);
+  fs.rmdirSync(path.dirname(fixtureFile));
+});
+
+test('queueSubTasks: a dependent piece with a declared file that has no export gets the not-found line', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
+  fs.mkdirSync(adhocDir, { recursive: true });
+  
+  // Create a fixture file with NO exports at all
+  const fixtureFile = path.join(adhocDir, '..', 'src', 'noExport.js');
+  fs.mkdirSync(path.dirname(fixtureFile), { recursive: true });
+  fs.writeFileSync(fixtureFile, 'function helper() { return "helper"; }\nvar x = 1;\n');
+  
+  const subTasks = [
+    { title: 'Define a helper', rawText: 'Create src/noExport.js.', files: ['src/noExport.js'] },
+    { title: 'Use the helper', rawText: 'Import and use the helper.', after: 0, files: ['src/other.js'] },
+  ];
+  
+  queueSubTasks(subTasks, pipelineDir, 'parent-prereq-2', {});
+  
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const user = tasks.find((t) => plain(t.title) === 'Use the helper');
+  
+  assert.ok(user, 'the dependent piece should be queued');
+  assert.match(
+    user.promptContext.rawText,
+    /Prerequisite: src\/noExport\.js; export not found in the file, read it to find the function/,
+    'the dependent piece text should contain the not-found line'
+  );
+  
+  // Clean up
+  fs.unlinkSync(fixtureFile);
+  fs.rmdirSync(path.dirname(fixtureFile));
+});
+
+test('queueSubTasks: a dependent piece with no declared file gets the no-file line', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  
+  const subTasks = [
+    { title: 'Define something', rawText: 'Define it.', files: [] },
+    { title: 'Use it', rawText: 'Use it.', after: 0, files: ['src/other.js'] },
+  ];
+  
+  queueSubTasks(subTasks, pipelineDir, 'parent-prereq-3', {});
+  
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const user = tasks.find((t) => plain(t.title) === 'Use it');
+  
+  assert.ok(user, 'the dependent piece should be queued');
+  assert.match(
+    user.promptContext.rawText,
+    /Prerequisite: no declared file on the earlier piece; find it from the task text/,
+    'the dependent piece text should contain the no-file line'
+  );
 });

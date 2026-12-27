@@ -3982,13 +3982,41 @@ test('nextAdhocTask: the critical task or feature goes before premium; with noth
     const critical = require('./critical-state.js');
     const tasks = [{ id: 'premium-old', premiumPriority: true }, { id: 'plain-critical' }, { id: 'feature-piece', featureSlug: 'feature-a' }];
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
-    critical.setCritical({ type: 'task', id: 'plain-critical' }, dir);
+    critical.setCritical({ type: 'task', id: 'plain-critical', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'plain-critical');
-    critical.clearCritical(dir);
-    critical.setCritical({ type: 'feature', id: 'feature-a' }, dir);
+    for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id);
+    critical.setCritical({ type: 'feature', id: 'feature-a', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'feature-piece');
-    critical.clearCritical(dir);
+    for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
+  });
+});
+
+// FF-32: every listed critical item counts in this path, not only the first one.
+test('nextAdhocTask: a task covered only by the second critical item goes before a non-critical premium task', () => {
+  withRankMap(null, () => {
+    const dir = process.env.AGENT_MANAGER_INSTANCES_DIR;
+    const critical = require('./critical-state.js');
+    const tasks = [{ id: 'premium-old', premiumPriority: true }, { id: 'plain-other' }, { id: 'second-critical' }];
+    assert.equal(critical.setCritical({ type: 'task', id: 'not-queued-here', setBy: 'operator-ui' }, dir).ok, true);
+    assert.equal(critical.setCritical({ type: 'task', id: 'second-critical', setBy: 'operator-ui' }, dir).ok, true);
+    assert.equal(critical.readCriticalList(dir).length, 2);
+    try {
+      assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'second-critical');
+    } finally { for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id); }
+  });
+});
+
+test('nextAdhocTask: a task covered by the first critical item goes before one covered by the second, even a premium older one', () => {
+  withRankMap(null, () => {
+    const dir = process.env.AGENT_MANAGER_INSTANCES_DIR;
+    const critical = require('./critical-state.js');
+    const tasks = [{ id: 'x-second', premiumPriority: true }, { id: 'y-first' }];
+    assert.equal(critical.setCritical({ type: 'task', id: 'y-first', setBy: 'operator-ui' }, dir).ok, true);
+    assert.equal(critical.setCritical({ type: 'task', id: 'x-second', setBy: 'operator-ui' }, dir).ok, true);
+    try {
+      assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'y-first');
+    } finally { for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id); }
   });
 });
 
