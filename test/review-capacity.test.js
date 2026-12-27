@@ -89,6 +89,25 @@ test('a throwing result object falls back to failure', () => {
   assert.deepEqual(classifyReviewFailure(hostile), { kind: 'failure' });
 });
 
+test('numeric resetsAt is read as seconds below 1e12 and as milliseconds at or above it', () => {
+  const expected = '2001-09-09T01:46:40.000Z';
+  const sec = classifyReviewFailure({ status: 429, body: JSON.stringify({ error: { type: 'plan-limit', resetsAt: 1000000000 } }) });
+  assert.deepEqual(sec, { kind: 'capacity', resetsAt: expected });
+  const ms = classifyReviewFailure({ status: 429, body: JSON.stringify({ error: { type: 'plan-limit', resetsAt: 1000000000000 } }) });
+  assert.deepEqual(ms, { kind: 'capacity', resetsAt: expected });
+});
+
+test('a seconds value just under the 1e12 cut-over is still read as seconds', () => {
+  const out = classifyReviewFailure({ status: 429, body: JSON.stringify({ resetsAt: 999999999999 }) });
+  assert.equal(out.kind, 'capacity');
+  assert.equal(Date.parse(out.resetsAt), 999999999999000);
+});
+
+test('a top-level resetsAt takes precedence over a nested error.resetsAt', () => {
+  const body = JSON.stringify({ error: { resetsAt: FUTURE_ISO }, resetsAt: PAST_ISO });
+  assert.deepEqual(classifyReviewFailure({ status: 429, body }), { kind: 'capacity', resetsAt: PAST_ISO });
+});
+
 // ---- nextBackoffMs ----
 
 test('backoff starts at one minute and doubles per step', () => {
