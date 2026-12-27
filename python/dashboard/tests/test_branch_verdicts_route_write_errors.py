@@ -70,6 +70,65 @@ class BranchVerdictWriteErrorRoutes(EdgeBase):
         self.assertFalse(result["succeeded"])
         self.assertEqual(result["reason"], f"'{BRANCH}' is {NOT_LISTED}")
 
+    # Each test below covers one route branch the four tests above never reach. Each is a mock-only check (store_pending_verdict is patched).
+
+    def test_single_route_non_object_body_is_400_and_not_stored(self):
+        # Branch: the isinstance(body, dict) guard in the single route.
+        with mock.patch("branch_verdicts_pending.store_pending_verdict") as store:
+            resp = self.client.post(SINGLE_URL, json=[BODY])
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.get_json()["reason"], "body must be a JSON object")
+        store.assert_not_called()
+
+    def test_single_route_invalid_verdict_is_400_and_not_stored(self):
+        # Branch: bv.validate_verdict_body error return in the single route, before the pending path.
+        with mock.patch("branch_verdicts_pending.store_pending_verdict") as store:
+            resp = self.client.post(SINGLE_URL, json={**BODY, "verdict": "bogus"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(resp.get_json()["succeeded"])
+        self.assertTrue(resp.get_json()["reason"])
+        store.assert_not_called()
+
+    def test_single_route_unknown_project_is_404_and_not_stored(self):
+        # Branch: LookupError from branch_projects.resolve_scope maps to a 404 (no fallback to the active project).
+        with mock.patch("branch_projects.resolve_scope", side_effect=LookupError("unknown project")), \
+                mock.patch("branch_verdicts_pending.store_pending_verdict") as store:
+            resp = self.client.post(SINGLE_URL + "?project=nope", json=BODY)
+        self.assertEqual(resp.status_code, 404)
+        store.assert_not_called()
+
+    def test_single_route_stale_claimed_sha_on_origin_is_409_and_not_stored(self):
+        # Branch: origin probe finds a head that differs from the claimed sha -> 409 with headSha; nothing parked.
+        self.head = "b" * 40
+        with mock.patch("branch_verdicts_pending.store_pending_verdict") as store:
+            resp = self.client.post(SINGLE_URL, json={**BODY, "sha": "c" * 40})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.get_json()["headSha"], "b" * 40)
+        store.assert_not_called()
+
+    def test_single_route_listed_head_mismatch_reprobes_origin_and_parks(self):
+        # Branch: a claimed sha that differs from the listed headSha drops the listed match and answers from origin's head.
+        # Origin matches the claim, so the verdict is parked (200), not refused (409).
+        self.head = "e" * 40
+        listed = [{"branch": BRANCH, "headSha": "d" * 40}]
+        with mock.patch("app.list_unmerged_branches", return_value=listed), \
+                mock.patch("branch_verdicts_pending.store_pending_verdict") as store:
+            resp = self.client.post(SINGLE_URL, json={**BODY, "sha": "e" * 40})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["pending"])
+        store.assert_called_once()
+
+    def test_batch_route_stale_claimed_sha_on_origin_is_per_item_409_and_not_stored(self):
+        # Branch: batch origin probe with a claimed sha that differs from origin's head -> per-item refusal; nothing parked.
+        self.head = "b" * 40
+        with mock.patch("branch_verdicts_pending.store_pending_verdict") as store:
+            resp = self.client.post(BATCH_URL, json={"verdicts": [{"branch": BRANCH, **BODY, "sha": "c" * 40}]})
+        self.assertEqual(resp.status_code, 200)
+        result = resp.get_json()["results"][0]
+        self.assertFalse(result["succeeded"])
+        self.assertEqual(result["headSha"], "b" * 40)
+        store.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
