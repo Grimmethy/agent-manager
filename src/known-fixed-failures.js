@@ -159,7 +159,37 @@ function parkedOnEndpointOutageAndEndpointBack(task) {
   return !!m && endpointAnswersNow(m[1]);
 }
 
+// A build that a node drafted and that reached this queue before the node sent its work log (the node-package work log, 2026-12-26). It carries a
+// 'node-draft-received' history entry and no 'work log not stored' detail, and no work log file exists for it under queue/worklogs/.
+function arrivedFromNodeWithoutWorkLog(task) {
+  if (!task || typeof task.fromNode !== 'string' || !task.fromNode) return false;
+  const history = Array.isArray(task.history) ? task.history : [];
+  const received = history.filter((h) => h && h.stage === 'node-draft-received');
+  if (!received.length || received.some((h) => typeof h.detail === 'string' && /work log not stored/.test(h.detail))) return false;
+  try {
+    const path = require('path');
+    const fs = require('fs');
+    const { pipelineDir } = require('./config.js').getConfig();
+    return !fs.existsSync(path.join(pipelineDir, 'queue', 'worklogs', `${task.id}.json`));
+  } catch { return false; }
+}
+
+// Every non-empty failure line carries an ungrounded-field token somewhere in it (the block text puts the token mid-line), and there is at least one.
+function ungroundedFailureLinesOnly(task) {
+  const lines = failureText(task).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every((l) => /ungrounded-field: [A-Za-z_][A-Za-z0-9_]*/.test(l));
+}
+
 const KNOWN_FIXED = [
+  {
+    // 2026-12-26: a node-drafted build that arrived before the node sent its work log had no tool output for the gate to ground against, so the gate
+    // flagged names the run had really printed. Re-admits only those builds whose only failure is ungrounded-field; any other reason keeps them parked.
+    id: 'node-draft-ungrounded-field-before-work-log',
+    fixedIn: 'agent-manager (node packages carry the draft work log, 2026-12-26)',
+    description: 'an ungrounded-field block on a build a node drafted before it sent its work log, so the gate had no real printed output to ground the names against',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => ungroundedFailureLinesOnly(task) && arrivedFromNodeWithoutWorkLog(task),
+  },
   {
     id: 'wrong-block-whole-function-snippet',
     fixedIn: 'agent-manager #394',
