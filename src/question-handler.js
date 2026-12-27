@@ -26,7 +26,7 @@ const questions = require('./question.js');
 const { KINDS, NEVER_AUTO, classifyQuestion } = require('./grill/question-kinds.js');
 const { isTrusted, recordCheck } = require('./question-trust.js');
 const { ACTIONS, takeAction } = require('./manager-action.js');
-const { decideByRule } = require('./stall-rules.js');
+const { decideByRule, MODEL_STAGES } = require('./stall-rules.js');
 const { ruleFacts } = require('./stall-rule-facts.js');
 
 const OWNER = 'owner';
@@ -36,6 +36,10 @@ const DEVELOPER_ROLE = 'developer';
 const DEVELOPER_HOLDERS = ['dev-manager', 'ceo'];
 // The kinds a manager's answer may settle once trusted (FF-8): the question kinds that never need the owner. Computed, not typed.
 const TRUSTABLE = KINDS.filter((k) => !NEVER_AUTO.has(k));
+// The closed list a reply's kind comes from, as parseReply checks it. Read at each call: the owner-only kinds are in the chain's own file.
+function replyKinds() {
+  return { ownerOnly: [...readChain().ownerOnlyKinds], settled: [...TRUSTABLE], other: OTHER_KIND };
+}
 // FF-44: the "do" field the read run gives for a stalled task. The action names come from ACTIONS, not typed again.
 const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. Use "leave" when the task is fine and needs nothing: give the reason and the event that would make it stall again. For "file-fix" (a fault behind the stalled task, in another repo), also give "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix. Use "rewrite" when the same line was refused twice or two instructions cannot both be met: "text" is the whole new task text, and also give "acceptanceCriteria": the whole new list, and "dropped": [{"line": the old acceptance line or old text line word for word (a text line is one whole paragraph), "shownBy": "path:number" that shows it is wrong about the code}]. Keep every other old line word for word; a line about the owner is never dropped.';
 
@@ -418,10 +422,35 @@ function noneOf(response) {
   return obj.reason.trim();
 }
 
+const REQUEST_CHARS = 4000; // the part of the task's own text a small step sees, like CODE_CHARS for the code
+
+// What the small steps read about the stalled task: its fact sheet, its own text and the code its stop names. A part that cannot be read is named in the sheet; nothing here throws.
+async function stepFacts(stalled, project, ctx) {
+  try {
+    const find = ctx.find || require('./queue-owner.js').find;
+    const loc = await find(stalled.id, { pipelineDir: project.pipelineDir });
+    const rec = (loc && loc.data) || {};
+    const facts = require('./stall-facts.js').stallFacts(rec, { stage: loc && MODEL_STAGES.includes(loc.state) ? loc.state : stalled.stage, taskId: stalled.id }, {});
+    const lines = require('./stall-code-lines.js').codeLinesFor(facts, project.repoRoot);
+    const request = text(rec.promptContext && rec.promptContext.rawText).slice(0, REQUEST_CHARS);
+    return { sheet: { stage: facts.stage, stopText: facts.stopText, history: facts.history, acceptance: facts.acceptance, request, codeNotFound: lines.notFound, codeErrors: lines.errors }, code: lines.text };
+  } catch (e) {
+    return { sheet: { factsError: String((e && e.message) || e).slice(0, 200) }, code: '' };
+  }
+}
+
+// An attempt's history detail reads '<holder> (<model>) <action>: <text>'.
+function earlierAction(attempt) {
+  const m = String(attempt.detail || '').match(/^[\w-]+ \([^)]*\):? ([\w-]+): ([\s\S]*)$/);
+  return m ? { action: m[1], text: m[2] } : { action: '', text: '' };
+}
+
 // FF-9: the three small steps (cause, action, text), run by the lane's own provider through src/stall-steps.js. Required here, not at the top: stall-steps.js requires this module.
-async function smallSteps(task, stalled, attempts, provider, queueDir, label, ceo = false) {
+async function smallSteps(task, stalled, attempts, provider, project, ctx, label, ceo = false) {
   const { runSteps, STEPS } = require('./stall-steps.js');
-  const facts = { stalled: { id: stalled.id, stage: stalled.stage, reason: stalled.reason }, question: task.promptContext.rawText, tried: attempts.length ? triedText(attempts, stalled) : null };
+  const { sheet, code } = await stepFacts(stalled, project, ctx);
+  const facts = { stalled: { id: stalled.id, stage: stalled.stage, reason: stalled.reason }, question: task.promptContext.rawText, tried: attempts.length ? triedText(attempts, stalled) : null, ...sheet };
+  const about = { stage: sheet.stage || stalled.stage, stop: `${stalled.reason || ''}\n${sheet.stopText || ''}`, earlier: attempts.map(earlierAction) };
   const usages = []; // one place per call made, in the order of STEPS
   let noneReason = null; // FF-13: the CEO's 'none' reason, when its action step chose none
   const call = async (prompt) => {
@@ -436,7 +465,7 @@ async function smallSteps(task, stalled, attempts, provider, queueDir, label, ce
     }
     return result;
   };
-  const outcome = await runSteps(facts, { queueDir }, call);
+  const outcome = await runSteps(facts, code, call, about);
   const names = STEPS.map((s) => s.name);
   // Three good steps whose combined reply was refused name no step ('combine'): the last one did not give a usable text.
   const failed = noneReason !== null || !outcome.escalate ? null : names.includes(outcome.step) ? outcome.step : names[names.length - 1];
@@ -476,14 +505,19 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   if (q.holder === 'dev-manager' || q.holder === 'ceo') {
     const provider = ctx.provider || require('./model-provider.js').providerFor(task);
     const label = ctx.label || require('./model-provider.js').labelFor(task);
-    const small = await smallSteps(task, stalled, attempts, provider, queueDir, label, q.holder === 'ceo');
+    const small = await smallSteps(task, stalled, attempts, provider, project, ctx, label, q.holder === 'ceo');
     if (small.none) {
       // FF-13: the CEO's 'none' closes the question with its reason and changes nothing on the task.
       questions.decide(task, { action: 'answer', answer: JSON.stringify({ action: 'none', reason: text(small.none), evidence: `steps: ${label}` }) }, { by: `${q.holder} (steps: ${label})` });
       appendHistoryEvent(task, 'question-basis', `steps: ${label} | none: ${small.none}`.slice(0, 200));
       return outcomeOf(task, task.question.holder, 'answered');
     }
-    if (!small.escalate) return outcomeOf(task, q.holder, record(task, small, `steps: ${label}`));
+    if (!small.escalate) {
+      // The action the steps chose is carried out like the bigger model's, through the same gate. Owner-only kinds and 'up' keep the path below.
+      const wanted = small.action === 'answer' && !isOwnerOnly(small.kind) ? usableDo(small) : null;
+      if (wanted) return actOnStalled(task, stalled, small, wanted, ctx, project, `${q.holder} (steps: ${label})`);
+      return outcomeOf(task, q.holder, record(task, small, `steps: ${label}`));
+    }
     findings = Object.keys(small.found || {}).length ? small.found : null;
     missed = { taskId: stalled.id, step: small.step, model: label, reply: small.reply, reason: small.reason };
   }
@@ -631,4 +665,4 @@ async function handleQuestion(task, ctx = {}) {
 registerTaskSource(questions.SOURCE, { priority: 10, next: () => null, reportClass: 'benefit' });
 registerScriptHandler(questions.SOURCE, handleQuestion);
 
-module.exports = { handleQuestion, buildPrompt, fitChat, parseReply, rolePageOf, referencePages, settleMovedOn, settleStalledByRule };
+module.exports = { handleQuestion, buildPrompt, fitChat, parseReply, replyKinds, rolePageOf, referencePages, settleMovedOn, settleStalledByRule };

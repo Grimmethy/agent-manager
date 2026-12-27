@@ -110,14 +110,15 @@ test('a read that fails in the claude call still saves an entry, with no usage',
 // FF-10: every step of a stalled case is on the log with its step, model and result.
 const CAUSE = JSON.stringify({ kind: 'other', basis: 'the page says so' });
 const ACTION = JSON.stringify({ action: 'answer', reason: 'it can be settled here' });
-const TEXT = JSON.stringify({ answer: 'Use 7420.', evidence: 'src/q.js:1' });
+const TEXT = JSON.stringify({ answer: 'Use 7420.', evidence: 'the task reads: use the port' });
 
 // replies feed the lane's provider in order; an Error throws.
 async function runCase(replies, claude, extra = {}) {
   const task = stalledClaim();
+  const data = { history: [], promptContext: { rawText: 'The task reads: use the port 7420.' } };
   let i = 0;
   const provider = { call: async () => { const r = replies[i++]; if (r instanceof Error) throw r; return r; } };
-  await handleQuestion(task, { find: async () => ({ data: { history: [] }, state: 'pending', path: '' }), env: pages(), provider, label: 'lane-model', claude, projects: OPS, ruleFacts: () => ({}), ...extra });
+  await handleQuestion(task, { find: async () => ({ data, state: 'pending', path: '' }), env: pages(), provider, label: 'lane-model', claude, projects: OPS, ruleFacts: () => ({}), takeAction: async (o) => ({ ok: true, action: o.action }), actionRoutes: () => ({}), ...extra });
   return { task, calls: i, rows: task.question.usageLog.map((e) => [e.step, e.model, e.passed, 'usage' in e]) };
 }
 
@@ -135,9 +136,9 @@ test('an escalate at action, then the bigger read: the failed step says so and n
   assert.deepStrictEqual(rows, [['cause', 'lane-model', true, false], ['action', 'lane-model', false, false], ['bigger read', 'sonnet', true, true]]);
 });
 
-test('three steps whose combined reply is refused: the text step is marked failed, so the case does not read as settled', async () => {
+test('a kind that is not on the list is refused at the cause step, before another call is made', async () => {
   const { rows } = await runCase([{ response: JSON.stringify({ kind: 'no-such-kind', basis: 'b' }) }, { response: ACTION }, { response: TEXT }], claudeReturning(new Error('boom')));
-  assert.deepStrictEqual(rows.map((r) => [r[0], r[2]]), [['cause', true], ['action', true], ['text', false], ['bigger read', false]]);
+  assert.deepStrictEqual(rows.map((r) => [r[0], r[2]]), [['cause', false], ['bigger read', false]]);
 });
 
 test('a prompt over the limit makes no call and still gets its failed entry', async () => {
