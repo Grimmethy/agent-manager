@@ -138,6 +138,13 @@ async function answerNeedsClarification(pipelineDir, taskId, answer) {
   if (!trimmed) {
     return { ok: false, error: 'answer is required and must be non-empty' };
   }
+  // HUB1327 3/3: an un-park answer must say why the task is blocked (Reason:) and what
+  // to do next (Next action:). Checked before findAt, so a rejected answer touches no file.
+  const reasonLine = /^[ \t]*reason[ \t]*:[ \t]*(\S.*)$/im.exec(trimmed);
+  const nextLine = /^[ \t]*next[ \t]*action[ \t]*:[ \t]*(\S.*)$/im.exec(trimmed);
+  if (!reasonLine || !nextLine) {
+    return { ok: false, error: 'reason and nextAction are required' };
+  }
   const found = findAt(pipelineDir, 'needs-clarification', taskId);
   if (!found) return notFoundError(taskId, 'needs-clarification');
   const { path: srcPath, data } = found;

@@ -629,6 +629,10 @@ function renderDesignDecisionPicker(task) {
       </button>`).join('');
     html += `</div>`;
   }
+  html += `<div style="margin-top:10px"><strong>Reason (why it is blocked):</strong></div>`;
+  html += `<div style="margin-top:6px"><input id="clarify-answer-reason" type="text" style="width:100%;box-sizing:border-box" placeholder="e.g. the Files line points at a file that was moved"></div>`;
+  html += `<div style="margin-top:8px"><strong>Next action (what to do):</strong></div>`;
+  html += `<div style="margin-top:6px"><input id="clarify-answer-next" type="text" style="width:100%;box-sizing:border-box" placeholder="e.g. re-draft against graph_build.py"></div>`;
   html += `<div style="margin-top:10px"><strong>${nc.options && nc.options.length ? 'Other:' : 'Your answer:'}</strong></div>`;
   html += `<div style="margin-top:6px"><textarea id="clarify-answer-other" rows="3" style="width:100%;background:var(--panel);border:2px solid var(--border);color:var(--text);padding:6px 8px;border-radius:6px;font-family:inherit;font-size:13px" placeholder="Type your decision here -- this gets folded directly into the task's instructions, same as ending a Discuss session would."></textarea></div>`;
   html += `<div style="margin-top:8px"><button type="button" class="action" id="clarify-answer-submit-btn">Submit &amp; Send to Drafting</button> <button type="button" class="secondary" id="clarify-discuss-btn">Discuss instead</button> ${renderProviderToggle('clarify-discuss-provider')}</div>`;
@@ -813,6 +817,15 @@ async function clarifyDiscussEnd(taskId, sessionId, btn) {
   }
 }
 
+// HUB1327 3/3: answerNeedsClarification requires labeled Reason: and Next action: lines.
+// Prepend them from the two picker inputs; an empty input leaves its label blank and the
+// server gate returns the 'reason and nextAction are required' error, shown by the alert.
+function clarifyLabeledAnswer(text) {
+  const reason = (document.getElementById('clarify-answer-reason')?.value || '').trim();
+  const next = (document.getElementById('clarify-answer-next')?.value || '').trim();
+  return `Reason: ${reason}\nNext action: ${next}\n${text}`;
+}
+
 function wireClarificationPicker(taskId) {
   const selected = [];
   const renderSelected = () => {
@@ -857,14 +870,14 @@ function wireClarificationPicker(taskId) {
   if (discussBtn) discussBtn.onclick = () => clarifyDiscussStart(taskId);
   wireProviderToggle('clarify-discuss-provider');
   document.querySelectorAll('.clarify-answer-option-btn').forEach((btn) => {
-    btn.onclick = () => answerNeedsClarification(taskId, btn.dataset.answer);
+    btn.onclick = () => answerNeedsClarification(taskId, clarifyLabeledAnswer(btn.dataset.answer));
   });
   const answerSubmitBtn = document.getElementById('clarify-answer-submit-btn');
   if (answerSubmitBtn) {
     answerSubmitBtn.onclick = () => {
       const text = (document.getElementById('clarify-answer-other').value || '').trim();
       if (!text) { alert('Type an answer first, or click one of the options above.'); return; }
-      answerNeedsClarification(taskId, text);
+      answerNeedsClarification(taskId, clarifyLabeledAnswer(text));
     };
   }
   // Surface an existing (active or already-ended) discussion instead of leaving the

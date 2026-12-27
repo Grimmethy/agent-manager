@@ -27,6 +27,8 @@ const write = (dir, state, task) => fs.writeFileSync(
 const at = (dir, ...seg) => path.join(dir, 'queue', ...seg);
 const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const exists = (p) => fs.existsSync(p);
+// HUB1327 3/3: redirect HOME to a temp dir so nothing here reaches the real home or live state.
+process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-task-requeue-home-'));
 
 // --- requeueBlockedTask typed feedback (ordinary blocked task) ---------------------------
 
@@ -69,7 +71,7 @@ test('answerNeedsClarification: happy path -- appends answer, strips needsClarif
     id: 't1', needsClarification: { reason: 'design-decision' },
     promptContext: { rawText: 'original ask' }, history: [{ stage: 'implement-done', at: 'x' }],
   });
-  const result = await answerNeedsClarification(dir, 't1', 'go with option B');
+  const result = await answerNeedsClarification(dir, 't1', 'Reason: r\nNext action: n\ngo with option B');
   assert.equal(result.ok, true);
   assert.equal(result.id, 't1');
   assert.equal(exists(at(dir, 'needs-clarification', 't1.json')), false);
@@ -90,7 +92,7 @@ test('answerNeedsClarification: an answer with a Files: line replaces the earlie
     id: 't1', needsClarification: { reason: 'design-decision' },
     promptContext: { rawText: 'Part 2 of 3.\nFiles: python/build_graph.py\n\nTHIS PART: store specs.' }, history: [],
   });
-  const result = await answerNeedsClarification(dir, 't1', 'The file moved.\nFiles: python/graph_edge_resolution.py, python/graph_build.py');
+  const result = await answerNeedsClarification(dir, 't1', 'Reason: r\nNext action: n\nThe file moved.\nFiles: python/graph_edge_resolution.py, python/graph_build.py');
   assert.equal(result.ok, true);
   const moved = read(at(dir, 'adhoc', 't1.json'));
   assert.match(moved.promptContext.rawText, /^Files: python\/graph_edge_resolution\.py, python\/graph_build\.py$/m);
@@ -105,7 +107,7 @@ test('answerNeedsClarification: an answer with a Files: line replaces the earlie
 test('answerNeedsClarification: an answer with two Files: lines uses the last one', async () => {
   const dir = makePipeline();
   write(dir, 'needs-clarification', { id: 't1', promptContext: { rawText: 'ask\nFiles: old.py' }, history: [] });
-  await answerNeedsClarification(dir, 't1', 'first try\nFiles: a.py\nthen\nFiles: b.py, c.py');
+  await answerNeedsClarification(dir, 't1', 'Reason: r\nNext action: n\nfirst try\nFiles: a.py\nthen\nFiles: b.py, c.py');
   const moved = read(at(dir, 'adhoc', 't1.json'));
   const targets = declaredOf(moved);
   assert.ok(targets.includes('b.py') && targets.includes('c.py'));
@@ -116,7 +118,7 @@ test('answerNeedsClarification: an answer with two Files: lines uses the last on
 test('answerNeedsClarification: an answer with no Files: line leaves the task Files: line untouched and writes no files-line-replaced entry', async () => {
   const dir = makePipeline();
   write(dir, 'needs-clarification', { id: 't1', promptContext: { rawText: 'ask\nFiles: old.py' }, history: [] });
-  await answerNeedsClarification(dir, 't1', 'go with option B; the Files discussion is in prose only');
+  await answerNeedsClarification(dir, 't1', 'Reason: r\nNext action: n\ngo with option B; the Files discussion is in prose only');
   const moved = read(at(dir, 'adhoc', 't1.json'));
   assert.ok(declaredOf(moved).includes('old.py'));
   assert.equal(moved.history.some((h) => h.stage === 'files-line-replaced'), false);
@@ -125,7 +127,7 @@ test('answerNeedsClarification: an answer with no Files: line leaves the task Fi
 test('answerNeedsClarification: a task with no earlier Files: line gets none added to its own text', async () => {
   const dir = makePipeline();
   write(dir, 'needs-clarification', { id: 't1', promptContext: { rawText: 'ask without a files line' }, history: [] });
-  await answerNeedsClarification(dir, 't1', 'Files: new.py');
+  await answerNeedsClarification(dir, 't1', 'Reason: r\nNext action: n\nFiles: new.py');
   const moved = read(at(dir, 'adhoc', 't1.json'));
   assert.doesNotMatch(moved.promptContext.rawText.split('HUMAN DESIGN DECISION')[0], /Files:/);
   assert.equal(moved.history.some((h) => h.stage === 'files-line-replaced'), false);
@@ -136,7 +138,7 @@ test('extractDeclaredTargets on an answered task returns the corrected paths and
   write(dir, 'needs-clarification', {
     id: 't1', title: 'Store unresolved specs', promptContext: { rawText: 'Part 2 of 3.\nFiles: python/build_graph.py\n\nTHIS PART: store specs.' }, history: [],
   });
-  await answerNeedsClarification(dir, 't1', 'Files: python/graph_edge_resolution.py');
+  await answerNeedsClarification(dir, 't1', 'Reason: r\nNext action: n\nFiles: python/graph_edge_resolution.py');
   const moved = read(at(dir, 'adhoc', 't1.json'));
   const targets = extractDeclaredTargets(moved, '');
   assert.ok(targets.includes('python/graph_edge_resolution.py'));
@@ -151,6 +153,30 @@ test('replaceFilesLine: pure cases (same value, mid-line Files: text, case-insen
   assert.deepEqual(r.replaced, { old: 'x.js', new: 'y.js' });
 });
 
+test('answerNeedsClarification: an answer with no Reason: line is rejected with the exact error, source untouched', async () => {
+  const dir = makePipeline();
+  write(dir, 'needs-clarification', { id: 't1', promptContext: {} });
+  const result = await answerNeedsClarification(dir, 't1', 'Next action: do x\ngo with option B');
+  assert.deepEqual(result, { ok: false, error: 'reason and nextAction are required' });
+  assert.equal(exists(at(dir, 'needs-clarification', 't1.json')), true);
+  assert.equal(exists(at(dir, 'adhoc', 't1.json')), false);
+});
+
+test('answerNeedsClarification: an answer with no Next action: line is rejected with the exact error, source untouched', async () => {
+  const dir = makePipeline();
+  write(dir, 'needs-clarification', { id: 't1', promptContext: {} });
+  const result = await answerNeedsClarification(dir, 't1', 'Reason: blocked on a moved file\ngo with option B');
+  assert.deepEqual(result, { ok: false, error: 'reason and nextAction are required' });
+  assert.equal(exists(at(dir, 'needs-clarification', 't1.json')), true);
+  assert.equal(exists(at(dir, 'adhoc', 't1.json')), false);
+});
+
+test('answerNeedsClarification: the reason/nextAction gate runs before the task lookup (missing task + no labels gives the gate error)', async () => {
+  const dir = makePipeline();
+  const result = await answerNeedsClarification(dir, 'nope', 'go with option B');
+  assert.deepEqual(result, { ok: false, error: 'reason and nextAction are required' });
+});
+
 test('answerNeedsClarification: empty/whitespace-only answer is rejected, nothing touched', async () => {
   const dir = makePipeline();
   write(dir, 'needs-clarification', { id: 't1', promptContext: {} });
@@ -162,7 +188,7 @@ test('answerNeedsClarification: empty/whitespace-only answer is rejected, nothin
 
 test('answerNeedsClarification: missing task returns a clean error, not a throw', async () => {
   const dir = makePipeline();
-  const result = await answerNeedsClarification(dir, 'nope', 'x');
+  const result = await answerNeedsClarification(dir, 'nope', 'Reason: r\nNext action: n\nx');
   assert.equal(result.ok, false);
   assert.match(result.error, /read_task/);
 });
@@ -171,7 +197,7 @@ test('answerNeedsClarification: adhoc/ collision is refused, source left untouch
   const dir = makePipeline();
   write(dir, 'needs-clarification', { id: 't1', promptContext: {} });
   write(dir, 'adhoc', { id: 't1' });
-  const result = await answerNeedsClarification(dir, 't1', 'x');
+  const result = await answerNeedsClarification(dir, 't1', 'Reason: r\nNext action: n\nx');
   assert.equal(result.ok, false);
   assert.match(result.error, /already has a task in adhoc/);
   assert.equal(exists(at(dir, 'needs-clarification', 't1.json')), true);
