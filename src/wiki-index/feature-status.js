@@ -18,10 +18,10 @@ const fs = require('fs');
 const path = require('path');
 const state = require('./state.js');
 const { code, oneLine } = require('./render.js');
-const { emitFeatureCompleted, isCompletionTransition } = require('../post-op/completion-events.js');
+const { readPreviousStatus, writePreviousStatus, planTransitions } = require('./feature-status-state.js');
+const { emitFeatureCompleted, hasFeatureCompletedListener } = require('../post-op/completion-events.js');
 
-// The last derived status per feature, in memory only (lost on restart). Used to detect a transition to complete.
-const lastStatus = new Map();
+// Completion transitions come from the previous statuses in the state folder (src/wiki-index/feature-status-state.js), not from memory.
 
 const FEATURE_SLUG = 'doc/feature-status';
 // Rows on one section page: a longer list is split, so a page stays readable.
@@ -107,16 +107,22 @@ function writeFeatureStatus(options = {}) {
       const n = /^feature-status-(\d+)\.md$/.exec(f);
       if (n && Number(n[1]) > chunks.length) fs.rmSync(path.join(out, f), { force: true });
     }
-    // Completion transitions: emit only when a previous status is known, so a restart does not re-announce finished features.
-    for (const r of rows) {
-      const next = r.counts && r.counts.total > 0 && r.counts.done === r.counts.total ? 'complete' : 'open';
-      if (lastStatus.has(r.slug) && isCompletionTransition(lastStatus.get(r.slug), next)) emitFeatureCompleted(r.slug);
-      lastStatus.set(r.slug, next);
-    }
     // The system index links this page, so it is written again now that the page exists.
     const system = require('./system.js').writeSystemIndex(options.repos, { env });
     if (!system.ok) return { ok: false, reason: system.reason };
-    return { ok: true, features: rows.length, pages: chunks.length + 1, unknown, done: finished };
+    // Completion transitions come from the previous statuses on disk. The whole file is written before anything is announced, so a
+    // failed write announces nothing and the next run finds the same transitions again.
+    const previous = readPreviousStatus(state.stateDir(env));
+    const current = {};
+    for (const r of rows) current[r.slug] = r.counts && r.counts.total > 0 && r.counts.done === r.counts.total ? 'complete' : 'open';
+    const plan = planTransitions(previous.statuses, current, hasFeatureCompletedListener());
+    try {
+      writePreviousStatus(state.stateDir(env), plan.stored);
+    } catch (e) {
+      return { ok: false, reason: `the previous feature statuses were not written: ${e.message}` };
+    }
+    for (const slug of plan.announce) emitFeatureCompleted(slug);
+    return { ok: true, features: rows.length, pages: chunks.length + 1, unknown, done: finished, ...(previous.noPreviousStatus ? { noPreviousStatus: true } : {}) };
   } catch (e) {
     return { ok: false, reason: `the feature status page was not written: ${e.message}` };
   }
