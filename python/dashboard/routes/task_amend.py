@@ -299,7 +299,7 @@ def api_task_amend(state, task_id):
         if blocks_err:
             return jsonify({"ok": False, "error": blocks_err}), 400
 
-    from routes.task import api_task_requeue, _qdir_for_request
+    from routes.task import api_task_requeue, _qdir_for_request, _clean_slate_for_fresh_adhoc_attempt
     qdir, scope = _qdir_for_request(body)
     if qdir is None:
         qdir = _pipeline_queue_dir()
@@ -347,6 +347,10 @@ def api_task_amend(state, task_id):
         )
         if status != 200:
             return jsonify({"ok": False, "error": msg}), status
+    # A new rawText replaces the draft basis, so the stale plan fields from the old text are stripped too, with the same
+    # list the blocked path uses (one list, one helper). A text-free amend leaves them alone.
+    if raw_text and state in UNCLAIMED_STATES:
+        _clean_slate_for_fresh_adhoc_attempt(record)
     _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state, acceptance=acceptance_note)
     if blocks_ids is not None:
         old_blocks = record.get("blocks") or []
