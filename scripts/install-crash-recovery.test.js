@@ -58,6 +58,12 @@ test('crash-recover unit is a oneshot ordered after network-online with no Resta
   assert.ok(!k.some((l) => l.startsWith('Restart=')));
 });
 
+test('crash-recover unit stays active after boot and announces a clean shutdown on stop', () => {
+  const k = keys(unit(CRASH));
+  assert.ok(k.includes('RemainAfterExit=yes'));
+  assert.ok(k.some((l) => l.startsWith('ExecStop=') && l.includes('announce-shutdown.js')));
+});
+
 test('dashboard user unit restarts always, orders after network-online, no tailscaled dependency', () => {
   const text = unit(DASH);
   const k = keys(text);

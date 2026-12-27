@@ -18,6 +18,7 @@ const { findTaskAnywhere, QUEUE_STATES } = require('./task-anywhere.js');
 const { lineMatches } = require('./text-match.js');
 const { getConfig } = require('./config.js');
 const { postJson, postJsonStream } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const { ensureResident } = require('./model-resident.js');
 const gpuGuard = require('./gpu-guard.js');
 const { wrapWithSandbox } = require('./sandbox.js');
@@ -88,7 +89,7 @@ const { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFi
 const { isSecretLookingPath } = require('./accessible-roots.js');
 const { searchTasksAllProjects, taskSummary, formatTaskHistory, windowSectionText, readTaskTool, candidateTaskFiles, archivedTaskFiles, searchTasksTool, queueReviewedTaskTool, READ_TASK_SECTIONS, MAX_SEARCH_TASK_RESULTS } = require('./local-tool-task-tools.js');
 const { findHubByLabel } = require('./hub-label-lookup.js');
-const { withToolTimeout } = require('./tool-timeout-log.js');
+const { runToolHandler } = require('./tool-timeout-log.js');
 const { searchSearxng } = require('./search/searxng-client.js');
 const { fetchWeb } = require('./web-fetch.js');
 
@@ -522,7 +523,7 @@ const MODEL = process.env.LOCAL_MODEL;
 // agentic draft) takes a 'draft' arbiter ticket per model call (2026-12-08: it used to
 // keep the plain flock inside one whole-pass draft ticket, which starved interactive turns).
 const CHAT_IS_INTERACTIVE = !!process.env.AGENT_MANAGER_PRIORITY_HOLDER;
-function turnLock(instancesDir, fn) {
+function turnLock(instancesDir, fn) { if (/^claude[-:]/i.test(MODEL || '')) return fn();   // a Claude model has no local GPU to queue for: its turns take no local Ollama lock
   if (CHAT_IS_INTERACTIVE) {
     // lockKey = this process's Ollama ENDPOINT, the same key every worker draft on this GPU uses (draft-context.js): keyed by model name the chat never
     // shared a ticket dir or flock with the lane it is supposed to take over. The P40 lane is a different endpoint, so it is never touched.
@@ -557,7 +558,7 @@ function turnLock(instancesDir, fn) {
 // keeps the original 240s value unchanged.
 const IS_P40_ENDPOINT = !!process.env.AGENT_MANAGER_P40_OLLAMA_URL && OLLAMA_URL === process.env.AGENT_MANAGER_P40_OLLAMA_URL;
 // 2026-10-17: any lane marked `slow` in src/lanes.js (the P40, or a registry lane with "slow": true) gets the long request timeout too.
-const IS_SLOW_ENDPOINT = IS_P40_ENDPOINT || require('./lanes.js').isSlowEndpoint(OLLAMA_URL);
+const IS_SLOW_ENDPOINT = IS_P40_ENDPOINT || require('./lanes.js').isSlowEndpoint(OLLAMA_URL) || /^claude[-:]/i.test(MODEL || ''); // a Claude model answers only when the whole turn is done (2026-12-20)
 const P40_REQUEST_TIMEOUT_MS = 900_000;
 // The client's silence time (a setting, see client-silence.js): the socket timeout restarts on every byte, so a streaming endpoint is not cut off.
 const REQUEST_TIMEOUT_MS = require('./client-silence.js').resolveSilenceMs(process.env, IS_SLOW_ENDPOINT ? P40_REQUEST_TIMEOUT_MS : 240_000);
@@ -761,11 +762,17 @@ function withGrepDirsHint(tools) {
 
 // readOnlyRoots: sibling repos the implement pass may read but not write -- they are NOT in allowedRoots here (so write_file/edit_file refuse them) and run_bash
 // mounts them read-only.
-function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = []) {
+function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = [], options = {}) {
+  // Paths this drafting pass has written so far: run_bash uses them to name the covering test files when it refuses a whole-suite command.
+  const changedFiles = [];
+  const noteChanged = (p) => { if (typeof p === 'string' && p && !changedFiles.includes(p)) changedFiles.push(p); };
+  const runBash = (args) => runBashTool(allowedRoots, { command: args.command, readOnlyRoots, changedFiles, allowWholeSuite: options.allowWholeSuite === true });
+  // A drafting command ends itself only when stuck (runBashTool), so executeToolCalls puts no tool time limit on it: that limit would discard the result of a long test.
+  runBash.endsOnlyWhenStuck = true;
   return {
-    write_file: (args) => writeFileTool(allowedRoots, { path: args.path, content: args.content, readOnlyRoots }),
-    edit_file: (args) => editFileTool(allowedRoots, { path: args.path, find: args.find, replace: args.replace, readOnlyRoots }),
-    run_bash: (args) => runBashTool(allowedRoots, { command: args.command, readOnlyRoots }),
+    write_file: (args) => { noteChanged(args.path); return writeFileTool(allowedRoots, { path: args.path, content: args.content, readOnlyRoots }); },
+    edit_file: (args) => { noteChanged(args.path); return editFileTool(allowedRoots, { path: args.path, find: args.find, replace: args.replace, readOnlyRoots }); },
+    run_bash: runBash,
     queue_reviewed_task: (args) => queueReviewedTaskTool(pipelineDir, { title: args.title, description: args.description }),
   };
 }
@@ -1328,8 +1335,7 @@ async function executeToolCalls(assistantMessage, toolCalls, toolHandlers, messa
       result = { error: `unknown tool: ${name}. Available tools: ${Object.keys(toolHandlers).join(', ')}.` };
     } else {
       try {
-        const runWithTimeout = withToolTimeout({ tool: name, limitMs: REQUEST_TIMEOUT_MS, handler: () => handler(args) });
-        result = await runWithTimeout();
+        result = await runToolHandler({ tool: name, limitMs: REQUEST_TIMEOUT_MS, handler, args });
       } catch (e) {
         result = { error: `tool ${name} failed: ${e.message}` };
       }
@@ -1357,7 +1363,7 @@ function repeatedCallTail(log, n) {
   return !/^(edit_file|write_file)$/.test(String(tail[0] && tail[0].tool)) && tail.every((e) => key(e) === first);
 }
 
-async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0 }) {
+async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0, consumer, taskClass, allowWholeSuite = false, featureId = null }) {
   const { pipelineDir, repoRoot } = getConfig();
   // allowWrite=true (Chat panel only) checks its OWN kill switch, separate from
   // arch_discovery's -- see WRITE_TOOLS' own header for why these must stay independent.
@@ -1401,7 +1407,7 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   const toolHandlers = allowWrite
     ? {
       ...buildToolHandlers(readableRoots, pipelineDir, readOnlyRoots),
-      ...(isChatCaller ? buildChatToolHandlers(allowedRoots, pipelineDir, repoRoot) : buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots)),
+      ...(isChatCaller ? buildChatToolHandlers(allowedRoots, pipelineDir, repoRoot) : buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots, { allowWholeSuite })),
     }
     : buildToolHandlers(readableRoots, pipelineDir, readOnlyRoots);
   // 2026-08-24 -- caught live via the Chat panel's first real message: this loop's own
@@ -1421,6 +1427,8 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   // re-sent with growing history each turn) where session continuity pays most.
   const tokenFoldHeaders = { 'X-TokenFold-Session': `agent-manager-${process.env.AGENT_MANAGER_INSTANCE_ID || 'default'}` };
   if (source) tokenFoldHeaders['X-TokenFold-Scope'] = source;
+  // FF-1/1b: stamp who made these calls (consumer, task id, task class) for the gateway ledger.
+  Object.assign(tokenFoldHeaders, usageHeaders({ consumer, taskId, taskClass, source }));
 
   // 2026-08-26 (Chat panel, Grimmethy: "vastly improve the chat system... Open WebUI"
   // investigation) -- callers with real conversation history now pass a proper per-turn
@@ -1572,6 +1580,10 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
         messages, turns: trajectoryTurns, result: merged,
       }));
     } catch { /* best-effort -- see trajectory.js */ }
+    // Developer-case lane end (dry-run only, see developer-case-lane-end.js). One call per run, after writeTrajectory. Never throws.
+    try {
+      require('./developer-case-lane-end.js').developerLaneEnd({ taskId, stage, featureId, response: merged.response, turns: trajectoryTurns, pipelineDir });
+    } catch { /* best-effort */ }
     return merged;
   };
 
@@ -1757,8 +1769,10 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   // (accepting the narration as-is, exactly today's pre-fix behavior) rather than nudging
   // forever.
   let narrationNudges = 0;
+  let voluntaryStopNudged = false;   // a pass that stops with no edit and no RESOLUTION line is asked once to keep working before the forced summary offers it a way out
   const NARRATION_WITHOUT_TOOL_CALL_RE = /\b(let me|let's|i'll|i will|i'm going to|i am going to)\s+(check|verify|look\s+(at|into)|read|search|find|investigate|explore|examine|confirm|dig\s+into|see|grep|scan)\b/i;
   const MAX_NARRATION_NUDGES = 2;
+  const VOLUNTARY_STOP_NUDGE_MESSAGE = 'You ended your message without a RESOLUTION: line and without having edited or written any file. Your tools are still available. Keep working on the task: read what you need, make the edits and run the checks, then end with a RESOLUTION: line. Only if, after trying, the work really spans independent pieces, or needs a decision from the owner, say so with the matching RESOLUTION: line.';
   const NARRATION_NUDGE_MESSAGE = 'You just described taking an action ("let me check/look at/read/..." or similar) without actually calling the corresponding tool in this same turn. Either make the real tool call right now, or -- if you already have everything you need -- give your complete final answer now with no further hedging. Do not describe an action again without also calling it.';
 
   // CONTEXT-LOG compliance nudge (needs-clarification, adhoc-add-a-bounded-context-log-
@@ -1769,6 +1783,8 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   // narrationNudges' own budget -- the two correct unrelated omissions and neither should
   // starve the other's one chance.
   let contextLogNudgeFired = false;
+  // The first (nudged-away) reply, kept so a summary-only retry does not replace the answer the user already saw.
+  let contextLogEarlierAnswer = null;
   const CONTEXT_LOG_NUDGE_MESSAGE = 'You forgot the mandatory CONTEXT-LOG: block. Add it now, at the end of your response.';
 
   for (let turn = 0; turn < maxTurns; turn++) {
@@ -1905,6 +1921,7 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       if (contextLogSessionId && !contextLogNudgeFired && turn < maxTurns - 1
           && !content.includes('CONTEXT-LOG:')) {
         contextLogNudgeFired = true;
+        if (content.trim()) contextLogEarlierAnswer = content;
         // Preserve the first reply so the retry builds on the original answer instead
         // of discarding it -- the model already produced real work, keep it in context.
         if (content.trim()) {
@@ -1933,6 +1950,13 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       // near-empty one. Chat gets its own, much narrower safety net just below instead:
       // only a genuinely degenerate (empty or near-empty) final answer gets one retry,
       // and that retry never mentions RESOLUTION.
+      if (forceSummaryOnCap && !isChatCaller && !HAS_RESOLUTION_RE.test(content) && !voluntaryStopNudged && turn < maxTurns - 1
+          && !toolCallLog.some((c) => c.tool === 'write_file' || c.tool === 'edit_file')) {
+        voluntaryStopNudged = true;
+        if (content.trim()) messages.push({ role: 'assistant', content });
+        messages.push({ role: 'user', content: VOLUNTARY_STOP_NUDGE_MESSAGE });
+        continue;
+      }
       if (forceSummaryOnCap && !isChatCaller && !HAS_RESOLUTION_RE.test(content)) {
         // Keep the stopping message in the history: the forced turn says "Your last message ended without a RESOLUTION: line", and without this
         // push the model was shown two user messages in a row and no "last message" at all (seen in the 2026-12-03 premature-stop trajectories).
@@ -1950,7 +1974,14 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
           && content.trim().length < CHAT_DEGENERATE_ANSWER_MAX_LEN) {
         return runForcedSummaryTurn('degenerate');
       }
-      return withUsage({ response: content, toolCallLog, turnsUsed, toolsDisabled: false });
+      // Chat summary-only retry: when the final reply is only a CONTEXT-LOG block, store the
+      // earlier answer text followed by the block (withUsage extracts the block into the inbox).
+      let finalContent = content;
+      if (contextLogSessionId && contextLogEarlierAnswer && content.includes('CONTEXT-LOG:')
+          && !extractContextLog(content).cleanText.trim()) {
+        finalContent = `${contextLogEarlierAnswer.trim()}\n\n${content.trim()}`;
+      }
+      return withUsage({ response: finalContent, toolCallLog, turnsUsed, toolsDisabled: false });
     }
     const toolLogStart = toolCallLog.length;
     const execT0 = Date.now();
@@ -2002,7 +2033,7 @@ module.exports = {
   writeFileTool, editFileTool, runBashTool, WRITE_TOOLS, CHAT_TOOLS,
   buildToolHandlers, buildWriteToolHandlers, buildChatToolHandlers,
   readTaskTool, searchTasksTool, taskSummary, windowSectionText, boundWindow,
-  withApplyLock, APPLY_LOCK_PATH, ORIENT_TURN_LIMIT, resolveToolName, TURNS_LEFT_WARNING,
+  turnLock, withApplyLock, APPLY_LOCK_PATH, ORIENT_TURN_LIMIT, resolveToolName, TURNS_LEFT_WARNING,
   capBashOutput, MAX_BASH_OUTPUT_CHARS,
   estimateMessagesTokens, estimateContextTokens, RESERVED_RESPONSE_TOKENS, logContextAudit,
   IS_P40_ENDPOINT, IS_SLOW_ENDPOINT, P40_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS,

@@ -998,3 +998,74 @@ test('own-repos: a local clone reports its license from LICENSE, its last commit
   const text = fs.readFileSync(f.file, 'utf8');
   assert.match(text, /^- partcad https:\/\/github\.com\/partcad\/partcad \| label: use \| license: Apache-2\.0 \|/m);
 });
+
+// runDecision: the adopt-or-build step after a finished search. Every call passes a fake spawn.
+const { runDecision: runDecisionUnderTest } = require('../../scripts/feature-search.js');
+
+function fakeSpawn(result) {
+  const fn = (cmd, args, opts) => {
+    fn.calls.push({ cmd, args, opts });
+    if (result instanceof Error) throw result;
+    return result;
+  };
+  fn.calls = [];
+  return fn;
+}
+
+function stderrLines(fn) {
+  const orig = process.stderr.write;
+  const lines = [];
+  process.stderr.write = (s) => { lines.push(String(s)); return true; };
+  try { fn(); } finally { process.stderr.write = orig; }
+  return lines;
+}
+
+const DECISION_ROOT = '/x/feature-forge/features';
+
+describe('runDecision: the adopt-or-build step after a search', () => {
+  test('done starts the decision once with the fixed arguments, folder and limit', () => {
+    const sp = fakeSpawn({ status: 0 });
+    const lines = stderrLines(() => runDecisionUnderTest({ featuresRoot: DECISION_ROOT, status: 'done', spawn: sp }));
+    assert.equal(sp.calls.length, 1);
+    const c = sp.calls[0];
+    assert.equal(c.cmd, 'python3');
+    assert.deepEqual(c.args, ['-B', '-m', 'server.core.adopt_decide', '--backfill', '--root', path.resolve(DECISION_ROOT)]);
+    assert.equal(c.opts.cwd, path.dirname(path.resolve(DECISION_ROOT)));
+    assert.equal(c.opts.timeout, 120000);
+    assert.equal(c.opts.shell, false);
+    assert.deepEqual(lines, []);
+  });
+
+  test('failed and nothing-found start nothing', () => {
+    for (const status of ['failed', 'nothing-found']) {
+      const sp = fakeSpawn({ status: 0 });
+      stderrLines(() => runDecisionUnderTest({ featuresRoot: DECISION_ROOT, status, spawn: sp }));
+      assert.equal(sp.calls.length, 0, status);
+    }
+  });
+
+  test('a non-zero exit (missing module included) gives one stderr line and returns normally', () => {
+    let ret;
+    const lines = stderrLines(() => { ret = runDecisionUnderTest({ featuresRoot: DECISION_ROOT, status: 'done', spawn: fakeSpawn({ status: 1, signal: null }) }); });
+    assert.equal(ret, undefined);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^feature-search: decision not made: exit 1\n$/);
+  });
+
+  test('a timeout gives one stderr line', () => {
+    const err = Object.assign(new Error('spawnSync python3 ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    const lines = stderrLines(() => runDecisionUnderTest({ featuresRoot: DECISION_ROOT, status: 'done', spawn: fakeSpawn({ status: null, signal: 'SIGTERM', error: err }) }));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^feature-search: decision not made: timed out\n$/);
+  });
+
+  test('a missing interpreter gives one stderr line; a throwing spawn is caught', () => {
+    const err = Object.assign(new Error('spawnSync python3 ENOENT'), { code: 'ENOENT' });
+    const a = stderrLines(() => runDecisionUnderTest({ featuresRoot: DECISION_ROOT, status: 'done', spawn: fakeSpawn({ status: null, error: err }) }));
+    assert.equal(a.length, 1);
+    assert.match(a[0], /^feature-search: decision not made: python3 not found\n$/);
+    const b = stderrLines(() => runDecisionUnderTest({ featuresRoot: DECISION_ROOT, status: 'done', spawn: fakeSpawn(new Error('boom')) }));
+    assert.equal(b.length, 1);
+    assert.match(b[0], /^feature-search: decision not made: boom\n$/);
+  });
+});

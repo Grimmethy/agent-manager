@@ -1,5 +1,9 @@
 # Agent Manager crash recovery: a one-shot run at boot, ordered after the network is up.
 # Installed by scripts/install-crash-recovery.sh. The owner enables it; nothing here enables anything.
+# RemainAfterExit=yes keeps the unit active after the boot run, so ExecStop fires only when the system stops: it announces a clean
+# shutdown to the node registry (src/announce-shutdown.js), and nodes then do not SSH or Wake-on-LAN this machine. Because the unit is
+# ordered after network-online.target, it is stopped before the network goes down. The announcement never blocks the shutdown.
+# Optional settings (AGENT_MANAGER_NODE_ID, AGENT_MANAGER_NODE_TOKEN_FILE, AGENT_MANAGER_EVENT_URL) come from the EnvironmentFile below.
 [Unit]
 Description=Agent Manager crash recovery (runs once at boot)
 After=network-online.target
@@ -7,8 +11,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+RemainAfterExit=yes
 WorkingDirectory=@REPO@
+EnvironmentFile=-@REPO@/.crash-recover.env
 ExecStart=/usr/bin/env node scripts/crash-recover.js
+ExecStop=/usr/bin/env node src/announce-shutdown.js
 
 [Install]
 WantedBy=multi-user.target

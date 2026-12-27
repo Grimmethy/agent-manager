@@ -2,29 +2,7 @@
 
 const FileResolver = require('./file-resolver.js');
 
-// DismissalHistory: tracks plan rejections with structured events for audit and retry logic.
-class DismissalHistory {
-  constructor() {
-    this.events = [];
-  }
-
-  record({ taskId, bucket, reason, timestamp, resolution }) {
-    const event = { taskId, bucket, reason, timestamp, resolution };
-    this.events.push(event);
-    return event;
-  }
-
-  getEventsByTask(taskId) {
-    return this.events.filter(e => e.taskId === taskId);
-  }
-
-  getRecent(bucket, count = 10) {
-    return this.events
-      .filter(e => e.bucket === bucket)
-      .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
-      .slice(0, count);
-  }
-}
+const DismissalHistory = require('./dismissal-history.ts');
 
 // StalledTaskWorker: processes plans and handles retry logic for stalled tasks.
 // Resolves bare filenames (e.g. "downloader.py") against the repo to find exact paths.
@@ -32,6 +10,15 @@ class StalledTaskWorker {
   constructor({ repoRoot, dismissalHistory } = {}) {
     this.repoRoot = repoRoot;
     this.dismissalHistory = dismissalHistory || new DismissalHistory();
+    // Retry state per task: { taskId, attempts, finalState: 'retried' | 'stuck' | 'resolved' }
+    this.retryState = new Map();
+  }
+
+  _retryStateFor(taskId) {
+    if (!this.retryState.has(taskId)) {
+      this.retryState.set(taskId, { taskId, attempts: 0, finalState: null });
+    }
+    return this.retryState.get(taskId);
   }
 
   // Extract file references from plan text. Handles:
@@ -98,8 +85,9 @@ class StalledTaskWorker {
         // BUG FIX: Previously used fullPath as pattern AND replacement, producing
         // "src//tmp/.../src/config.js" when ref was "src/config.js"
         const escapedRef = ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regex = new RegExp(escapedRef, 'g');
-        resolvedPlan = resolvedPlan.replace(regex, fullPath);
+        // Anchor to path boundaries so 'config.ts' never rewrites inside 'myconfig.ts' or 'src/config.ts.bak'
+        const regex = new RegExp('(^|[^A-Za-z0-9_./-])' + escapedRef + '(?![A-Za-z0-9_./-])', 'g');
+        resolvedPlan = resolvedPlan.replace(regex, (m, lead) => lead + fullPath);
       }
     }
 
@@ -111,12 +99,14 @@ class StalledTaskWorker {
     if (!plan || typeof plan !== 'string') return null;
 
     // Check for truncation indicators
-    const isTruncated = (
-      plan.endsWith('...') ||
-      plan.endsWith('\n') ||
-      /list item \d+\.?\s*$/.test(plan) ||
-      /update\s+\d+\s+files?\s*$/.test(plan)
-    );
+    const trimmedPlan = plan.trimEnd();
+    const lastLine = trimmedPlan.split('\n').pop().trim().toUpperCase();
+    const hasClosingMarker = lastLine === 'END OF PLAN' || lastLine === 'PLAN COMPLETE';
+    const last = trimmedPlan.slice(-1);
+    const endsMidToken = /[A-Za-z0-9_]/.test(last) || last === '-' || last === '/';
+    const endsMidSentence = ['.', '!', '?', ')', ']'].indexOf(last) === -1 || trimmedPlan.endsWith('...');
+    // Single predicate: no closing marker AND ends mid-token or mid-sentence.
+    const isTruncated = !hasClosingMarker && (endsMidToken || endsMidSentence);
 
     if (!isTruncated) return null;
 
@@ -129,7 +119,8 @@ class StalledTaskWorker {
     if (unresolved.length === 0) return null;
 
     // Calculate modified retry conditions based on retry history
-    const retryCount = history.retryCount || 0;
+    const state = this._retryStateFor(history.taskId);
+    const retryCount = state.attempts;
     const maxRetries = history.maxRetries || 3;
     
     // If we've exceeded max retries, mark as truly stuck
@@ -145,8 +136,12 @@ class StalledTaskWorker {
           unresolvedRefs
         }
       });
+      state.finalState = 'stuck';
       return { stuck: true, dismissal };
     }
+
+    state.attempts += 1;
+    state.finalState = 'retried';
 
     // Modify conditions for this retry
     const modifiedConditions = this._calculateModifiedConditions(retryCount, unresolvedRefs);
@@ -168,7 +163,12 @@ class StalledTaskWorker {
     // Generate retry prompt with modified conditions
     const prompt = this._generateRetryPrompt(plan, unresolved, modifiedConditions);
 
-    return { prompt, dismissal, modifiedConditions };
+    // Options for the local-client call: trimmed context and the output-budget change.
+    const clientOptions = {
+      trimContext: modifiedConditions.contextTrimming !== 'none',
+      outputBudgetMultiplier: modifiedConditions.outputBudgetMultiplier,
+    };
+    return { prompt, dismissal, modifiedConditions, clientOptions };
   }
 
   // Calculate modified conditions for retry based on attempt number and unresolved refs.

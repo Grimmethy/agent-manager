@@ -11,40 +11,58 @@ const path = require('path');
 
 // Pattern to match symbol-absence claims in block reasons
 // Matches: "references a non-existent `X`", "does not exist", "non-existent", "missing method", etc.
-const SYMBOL_ABSENCE_PATTERN = /(?:references a non-existent|does not exist|non-existent|missing (?:method|function|symbol|class))\s+[`'"]?(\w+)[`'"]?/i;
+// Quoted name right after a phrase that names a symbol: 'references a non-existent `foo` method'.
+const SYMBOL_ABSENCE_PATTERN = /(?:references a non-existent|non-existent|missing (?:method|function|symbol|class|constant))\s+[`'"](\w+)[`'"]/i;
+// Keyword right before the name: 'the function `add` does not exist', 'function add does not exist'.
+const KEYWORD_NAME_ABSENT_PATTERN = /\b(?:method|function|symbol|class|constant)\s+[`'"]?(\w+)[`'"]?\s+(?:does not exist|doesn't exist|is missing)/i;
+// Name written as code before the absence phrase: 'parseThing() does not exist' (any name followed by ()),
+// or a quoted name that has an underscore or inner capital.
+const CODE_NAME_ABSENT_PATTERN = /(?:[`'"](\w+)[`'"]|\b(\w+)\(\))\s+(?:does not exist|doesn't exist)/i;
+// Ordinary words that must never be taken as a symbol name.
+const SYMBOL_STOP_WORDS = new Set(['in', 'and', 'or', 'on', 'the', 'is', 'a', 'an', 'of', 'to', 'for', 'it', 'this', 'that', 'file', 'files', 'path', 'paths', 'repo', 'test', 'tests']);
 
-// Extract symbol from a block reason string
-// "the method `bar` does not exist" names the symbol BEFORE the phrase.
-const SYMBOL_BEFORE_ABSENT_PATTERN = /(?:method|function|symbol|class)\s+[`'"]?(\w+)[`'"]?\s+(?:does not exist|doesn't exist|is missing)/i;
-
+// Extract the symbol a block reason claims is absent, or null when the reason names no code symbol.
+// A name is taken only when it is written as code: right after a keyword (function, method, class,
+// symbol, constant), quoted after a phrase that names a symbol, followed by () , or quoted with an
+// underscore or inner capital. Ordinary words (in, and, on, the, file, files) are never symbols.
 function extractSymbolFromClaim(blockReason) {
-  const before = String(blockReason || '').match(SYMBOL_BEFORE_ABSENT_PATTERN);
-  if (before) return before[1];
-  const match = String(blockReason || '').match(SYMBOL_ABSENCE_PATTERN);
-  if (!match) return null;
-  return match[1];
+  const text = String(blockReason || '');
+  const keyword = text.match(KEYWORD_NAME_ABSENT_PATTERN);
+  if (keyword && !SYMBOL_STOP_WORDS.has(keyword[1].toLowerCase())) return keyword[1];
+  const quoted = text.match(SYMBOL_ABSENCE_PATTERN);
+  if (quoted && !SYMBOL_STOP_WORDS.has(quoted[1].toLowerCase())) return quoted[1];
+  const code = text.match(CODE_NAME_ABSENT_PATTERN);
+  if (code) {
+    if (code[2] && !SYMBOL_STOP_WORDS.has(code[2].toLowerCase())) return code[2];
+    if (code[1] && /_|[a-z][A-Z]/.test(code[1]) && !SYMBOL_STOP_WORDS.has(code[1].toLowerCase())) return code[1];
+  }
+  return null;
 }
 
-// Run git grep to check if a symbol exists in the base branch
-function checkSymbolInBaseBranch(repoRoot, symbol, baseRef = 'origin/master') {
+// Source files searched for symbol definitions; docs and other file types never count as code.
+const CODE_FILE_PATHSPECS = ['*.js', '*.mjs', '*.cjs', '*.ts', '*.py', '*.sh'];
+
+// Run git grep to check if a symbol exists in the base branch.
+// Returns { status: 'found' | 'absent' | 'unknown', found, evidence, error? }.
+function checkSymbolInBaseBranch(repoRoot, symbol, baseRef = 'origin/master', execImpl = execFileSync) {
   try {
     // Definition match only: a bare mention of the name must not count as existence.
     const defPattern = `(\\b(def|function|func|fn|class|sub)\\s+${symbol}\\b|^\\s*(async\\s+)?${symbol}\\s*\\([^)]*\\)\\s*\\{)`;
-    const result = execFileSync('git', ['grep', '-n', '-E', defPattern, baseRef], {
+    const result = execImpl('git', ['grep', '-n', '-E', defPattern, baseRef, '--', ...CODE_FILE_PATHSPECS], {
       cwd: repoRoot,
       encoding: 'utf8',
       timeout: 5000, // 5 second timeout
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    // If git grep returns 0, the symbol was found
-    return { found: true, evidence: result.trim().split('\n').slice(0, 3) }; // Limit evidence to 3 lines
+    // git grep returned 0: the symbol was found in a code file
+    return { status: 'found', found: true, evidence: result.trim().split('\n').slice(0, 3) }; // Limit evidence to 3 lines
   } catch (err) {
     // git grep returns 1 if not found, 0 if found, >1 on error
     if (err.status === 1) {
-      return { found: false, evidence: [] };
+      return { status: 'absent', found: false, evidence: [] };
     }
-    // Other errors (timeout, git not available, etc.) - assume not found to be safe
-    return { found: false, evidence: [], error: err.message };
+    // Timeout, spawn error, or other failure: unknown, so the claim is kept
+    return { status: 'unknown', found: false, evidence: [], error: err.message };
   }
 }
 
@@ -65,7 +83,7 @@ function verifySymbolClaims(blockReasons, repoRoot, baseRef = 'origin/master') {
     // Check if symbol exists in base branch
     const checkResult = checkSymbolInBaseBranch(repoRoot, symbol, baseRef);
     
-    if (checkResult.found) {
+    if (checkResult.status === 'found') {
       // Symbol exists - drop this claim
       droppedClaims.push({
         originalReason: reason,

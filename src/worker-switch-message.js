@@ -7,7 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { switchDir, readPause } = require('./worker-switch.js');
+const { switchDir, readPause, nodePauseHolds } = require('./worker-switch.js');
 
 const OPERATOR_TEXT = 'switched off by the operator (Workers tab) -- claiming nothing until it is switched back on.';
 
@@ -38,6 +38,8 @@ function switchMessage(id, env = process.env, now = Date.now()) {
     }
     for (const scope of ['node', 'global']) {
       const marker = readPause(scope, env, now);
+      // a site-traffic node pause does not hold a cloud lane (worker-switch.js pauseHoldsLane): it is not this lane's reason
+      if (marker && scope === 'node' && !nodePauseHolds(id, env, now)) continue;
       if (marker) return pauseText(scope, marker);
     }
   } catch (e) {

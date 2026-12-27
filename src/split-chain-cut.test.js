@@ -11,7 +11,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const { applyAdhocDiff } = require('./apply-adhoc-diff.js');
-const { cutsIntoChain } = require('./split-chain.js');
+const { becomeLastStep, cutsIntoChain, linkPiece } = require('./split-chain.js');
 const { recordApplyOutcome } = require('./apply-task.js');
 const { isLeafTask } = require('./lib/task-leaf.js');
 
@@ -72,9 +72,11 @@ test('a split request is filed as ordinary tasks in order with its own record as
   }
 
   assert.equal(task.id, 'adhoc-the-request-1');
+  assert.equal(task.featureSlug, 'some-feature', 'the request keeps its feature');
+  assert.equal(task.premiumPriority, true, 'the request keeps its priority');
   assert.match(task.promptContext.rawText, /Remove it\./);
   assert.match(task.promptContext.rawText, /Step 3 of 3/);
-  assert.match(task.promptContext.rawText, /Build the whole thing\./);
+  assert.doesNotMatch(task.promptContext.rawText, /Build the whole thing\./, 'the whole request is not copied into the step');
   assert.equal(task.promptContext.raisedFrom, 'feature-forge:x/FF-1');
   for (const gone of ['planResponse', 'implementResponse', 'localVotes', 'localRejectCount', 'adhocResolution', 'subTaskProposals', 'status']) {
     assert.equal(task[gone], undefined, gone);
@@ -143,6 +145,29 @@ test('a brain-dump disposition step is left as filed and the step before it is t
   assert.doesNotMatch(task.promptContext.rawText.split('The whole request')[0], /brain-dump entry/);
 });
 
+test('the last step keeps only its own criteria, the whole-feature criteria move aside, and its text names the siblings out of scope', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({
+    acceptanceCriteria: ['whole feature works end to end'],
+    promptContext: { rawText: 'Build the whole thing.', raisedFrom: 'feature-forge:x/FF-1' },
+    planResponse: 'CRITERIA:\n- whole feature works end to end\n- step one line\n',
+    subTaskProposals: [
+      { title: 'Add the new thing', rawText: 'Add it.', covers: [] },
+      { title: 'Remove the old thing', rawText: 'Remove it.', covers: [2] },
+    ],
+  });
+  applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  const siblings = queued(pipelineDir).map((r) => r.id);
+  assert.equal(siblings.length, 1, 'only the first step is still a separate task');
+  assert.deepEqual(task.promptContext.acceptanceCriteria, ['step one line']);
+  assert.deepEqual(task.acceptanceCriteria, []);
+  assert.deepEqual(task.acceptanceCriteriaReplaced, ['whole feature works end to end']);
+  const rawText = task.promptContext.rawText;
+  for (const id of siblings) assert.ok(rawText.includes(id), `sibling ${id} is named`);
+  assert.equal(rawText.includes('Build the whole thing.'), false, 'the whole request is not in the step');
+  assert.equal(rawText.includes('whole feature works end to end'), false, 'the whole-feature criteria are not in the step text');
+});
+
 test('each step gets the parent acceptance lines its Covers line names as its own stated acceptance, the last step (the request itself) too', (t) => {
   const { repoDir, pipelineDir } = dirs(t);
   const task = request({
@@ -160,10 +185,52 @@ test('each step gets the parent acceptance lines its Covers line names as its ow
   assert.deepEqual(task.promptContext.acceptanceCriteria, ['chips show on the page', 'rows have names']);
 });
 
+test('becomeLastStep moves the prompt-level criteria aside when the request has no top-level criteria', () => {
+  const task = { id: 'r', status: 'approved', promptContext: { rawText: 'Whole.', acceptanceCriteria: ['whole line'] } };
+  const piece = { promptContext: { rawText: 'Step text.\nFiles: src/a.js', acceptanceCriteria: ['own line'] }, acceptanceCriteria: ['own line'] };
+  becomeLastStep(task, piece, ['adhoc-s1']);
+  assert.deepEqual(task.acceptanceCriteriaReplaced, ['whole line']);
+  assert.deepEqual(task.promptContext.acceptanceCriteria, ['own line']);
+  assert.equal(task.status, undefined);
+});
+
+test('becomeLastStep flags a step with no acceptance lines as a plan gap, and names no siblings as none named', () => {
+  const task = { id: 'r', promptContext: { rawText: 'Whole.' } };
+  becomeLastStep(task, { promptContext: { rawText: 'Step.' } });
+  assert.match(task.promptContext.rawText, /Plan gap:/);
+  assert.match(task.promptContext.rawText, /: none named\./);
+  assert.deepEqual(task.promptContext.acceptanceCriteria, []);
+
+  const task2 = { id: 'r2', promptContext: { rawText: 'Whole.' } };
+  becomeLastStep(task2, { promptContext: { rawText: 'Step.', acceptanceCriteria: ['own'] } }, ['adhoc-a', 'adhoc-b']);
+  assert.doesNotMatch(task2.promptContext.rawText, /Plan gap:/);
+  assert.match(task2.promptContext.rawText, /adhoc-a, adhoc-b\./);
+});
+
+test('a closing Files line stays last in a step, and linkPiece sets the dependency and the step note', () => {
+  const task = { id: 'r', promptContext: { rawText: 'Whole.' } };
+  becomeLastStep(task, { promptContext: { rawText: 'Do it.\nFiles: src/a.js', acceptanceCriteria: ['own'] } }, ['adhoc-a']);
+  assert.equal(task.promptContext.rawText.trimEnd().split('\n').at(-1), 'Files: src/a.js');
+
+  const rec = { promptContext: { rawText: 'Do it.\nFiles: src/a.js' } };
+  assert.equal(linkPiece(rec, { nested: false, step: 2, steps: 3, prevId: 'adhoc-prev' }), true);
+  assert.deepEqual(rec.dependsOn, ['adhoc-prev']);
+  assert.match(rec.promptContext.rawText, /Step 2 of 3 of a chain/);
+  assert.equal(rec.promptContext.rawText.trimEnd().split('\n').at(-1), 'Files: src/a.js');
+});
+
+test('linkPiece in nested mode stacks the record on the shared branch and leaves its text alone', () => {
+  const rec = { promptContext: { rawText: 'Do it.' } };
+  assert.equal(linkPiece(rec, { nested: true, branch: 'b', seq: 1, total: 2, step: 1, steps: 2, prevId: null }), false);
+  assert.deepEqual(rec.stacked, { branch: 'b', seq: 1, total: 2 });
+  assert.equal(rec.promptContext.rawText, 'Do it.');
+  assert.equal(rec.dependsOn, undefined);
+});
+
 test('a split without Covers lines files its steps with no stated acceptance, as before', (t) => {
   const { repoDir, pipelineDir } = dirs(t);
   const task = request({ planResponse: 'CRITERIA:\n- a line\n' });
   applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
   for (const s of queued(pipelineDir)) assert.equal(s.promptContext.acceptanceCriteria, undefined);
-  assert.equal(task.promptContext.acceptanceCriteria, undefined);
+  assert.deepEqual(task.promptContext.acceptanceCriteria, [], 'the last step gets an empty list, never the parent list');
 });

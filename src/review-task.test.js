@@ -3374,3 +3374,75 @@ test('text contradiction: a refusal in the plan that shares no distinctive word 
   const t = taskWith({ planResponse: 'PLAN\n1. Create the helper module.\nThe tests do not need fixtures.\n2. Add tests.' });
   assert.equal(detectTextContradiction(t, HUB1086_REASON), null);
 });
+
+// --- checkBlockSymbols (symbol-absence claim check on blocks) ---
+// A deterministic block (reviewProvider 'deterministic-*') carries its own reason, which can be
+// raw test output, so it stays a block. A block from the model votes is still corrected.
+const { checkBlockSymbols } = require('./review-task.js');
+const BLOCK_SYMBOLS_REASON = 'the function add does not exist here';
+
+function makeRepoWithAdd() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-block-symbols-'));
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { stdio: 'pipe' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(dir, 'lib.js'), 'function add(a, b) {\n  return a + b;\n}\n');
+  git('add', 'lib.js');
+  git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'init');
+  git('update-ref', 'refs/remotes/origin/master', 'HEAD');
+  return dir;
+}
+
+test('checkBlockSymbols: a deterministic block whose reason names an existing function stays blocked with its reason', () => {
+  const dir = makeRepoWithAdd();
+  try {
+    const task = { reviewProvider: 'deterministic-executed-verification', blockedReason: BLOCK_SYMBOLS_REASON };
+    const result = { succeeded: true, verdict: 'blocked', blockedReason: BLOCK_SYMBOLS_REASON };
+    checkBlockSymbols(task, result, dir);
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(task.blockedReason, BLOCK_SYMBOLS_REASON);
+    assert.equal(task.droppedClaims, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkBlockSymbols: the same words from a voted block are still dropped and the task is approved', () => {
+  const dir = makeRepoWithAdd();
+  try {
+    const task = { reviewProvider: 'local', blockedReason: BLOCK_SYMBOLS_REASON };
+    const result = { succeeded: true, verdict: 'blocked', blockedReason: BLOCK_SYMBOLS_REASON };
+    checkBlockSymbols(task, result, dir);
+    assert.equal(result.verdict, 'approved');
+    assert.equal(task.blockedReason, undefined);
+    assert.equal(task.droppedClaims.length, 1);
+    assert.equal(task.droppedClaims[0].symbol, 'add');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Fake verifier: a claim that mentions 'add' is disproved by the base ref, anything else is kept.
+function verifyDisprovesAdd(claims) {
+  return {
+    verifiedReasons: claims.filter((c) => !/\badd\b/.test(c)),
+    droppedClaims: claims.filter((c) => /\badd\b/.test(c)).map((c) => ({ originalReason: c, symbol: 'add' })),
+  };
+}
+
+test('checkBlockSymbols: a two-point refusal with one disproved claim stays blocked with the other point as its reason', () => {
+  const joined = '[spec] the function add does not exist here; the plan forbids timers';
+  const task = { reviewProvider: 'local', blockedReason: joined };
+  const result = { succeeded: true, verdict: 'blocked', blockedReason: joined, blockedReasons: ['the function add does not exist here', 'the plan forbids timers'] };
+  checkBlockSymbols(task, result, '/unused', verifyDisprovesAdd);
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(task.blockedReason, '[spec] the plan forbids timers');
+  assert.equal(task.droppedClaims.length, 1);
+});
+
+test('checkBlockSymbols: a refusal whose only point is a disproved claim is approved', () => {
+  const task = { reviewProvider: 'local', blockedReason: 'the function add does not exist here' };
+  const result = { succeeded: true, verdict: 'blocked', blockedReason: 'the function add does not exist here', blockedReasons: ['the function add does not exist here'] };
+  checkBlockSymbols(task, result, '/unused', verifyDisprovesAdd);
+  assert.equal(result.verdict, 'approved');
+  assert.equal(task.blockedReason, undefined);
+});

@@ -287,6 +287,14 @@ function isRuntimePath(target, text, repoRoot = '') {
   return runtimeHits > 0 && repoHits === 0;
 }
 
+// A short name the plan path stage (local-draft.js runPlanPathStage) already resolved to one tracked file: that answer stands here too. The newest entry
+// for the name counts; anything but a correction to a file that exists leaves the name unresolved.
+function correctedPath(task, claimedPath, repoRoot) {
+  const rows = Array.isArray(task && task.planPathResolutions) ? task.planPathResolutions : [];
+  const last = rows.filter((r) => r && r.path === claimedPath).pop();
+  return last && last.action === 'corrected' && typeof last.to === 'string' && fs.existsSync(path.join(repoRoot, last.to)) ? last.to : null;
+}
+
 function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef = null) {
   let targets = [];
   try { targets = extractDeclaredTargets(task, planText); } catch { targets = []; }
@@ -309,6 +317,7 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
 
   if (!targets.length || !repoRoot) return { blocked: false };
 
+  targets = [...new Set(targets.map((t) => correctedPath(task, t, repoRoot) || t))];
   const checked = checkFilePaths(targets.join(', '), repoRoot, extraRoots);
   
   // 2026-11-08: categorize targets by type, using resolvedPath when available
@@ -342,6 +351,7 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   const missing = checked.filter((entry) => {
     if (entry.exists !== false) return false;
     if (existsOnBranch(existsAtRef, entry.claimedPath)) return false;
+    if (isNotARepoFileName(entry)) return false;
     // Explicit type 'create' exempts the target
     if (explicitTypes.get(entry.claimedPath) === 'create') return false;
     // Explicit "create / mark-as-create" syntax exempts the target
@@ -395,6 +405,13 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
     blocked: true,
     reason: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback + (hasHumanDecision(task) ? HUMAN_DECISION_HINT : ''),
     missing: paths,
+    // Records, per missing path, which resolution was attempted, so a stuck block is distinguishable from an unattempted one.
+    attempted: resolvedMissing.map((e) => ({
+      path: e.effectivePath,
+      createIntent: false,
+      correction: Array.isArray(e.candidates) && e.candidates.length > 1 ? 'ambiguous:' + e.candidates.length : 'none',
+      revisionCount,
+    })),
     targetSummary: { create: createPaths, modify: modifyPaths },
   };
 }
@@ -404,6 +421,16 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
 // Appended AFTER the comma-joined path list so consumers that match only the prefix (src/lib/gate-readmit.js PLAN_TARGET_REASON_RE) are unaffected.
 const HUMAN_DECISION_HINT = ' -- a human decision exists on this task: answer it again with a "Files:" line naming the real paths to correct the target';
 const hasHumanDecision = (task) => /HUMAN DESIGN DECISION/.test((task && task.promptContext && task.promptContext.rawText) || '');
+
+// 2026-12-23: two kinds of bare name that are no repo file. A product name spelled with its capital (Node.js), and a .json name that no tracked file carries: the pipeline's data files
+// (branch-verdicts.json, dispatch-queue.json) live outside the repo. Replayed over 122 past blocks: every path with a folder and every bare code file name is still a missing target.
+const PRODUCT_NAME_RE = /^(Node|Next|Nuxt|Vue|React|Express|Three|Chart|Backbone|Ember)\.js$/;
+const REPO_JSON_RE = /^(package|package-lock|tsconfig|jsconfig|composer|deno|manifest)\.json$/;
+function isNotARepoFileName(entry) {
+  const name = String((entry && entry.claimedPath) || '');
+  if (name.includes('/') || entry.resolvedPath || (Array.isArray(entry.candidates) && entry.candidates.length > 0)) return false;
+  return PRODUCT_NAME_RE.test(name) || (/^[\w-]+(\.[\w-]+)*\.json$/.test(name) && !REPO_JSON_RE.test(name));
+}
 
 const taskTextOf = (task) => `${(task && task.title) || ''}\n${(task && task.promptContext && task.promptContext.rawText) || ''}`;
 

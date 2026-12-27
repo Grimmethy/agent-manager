@@ -40,6 +40,81 @@ function setup(extra = {}) {
   return t;
 }
 
+function writeActivity(t, lines) {
+  const file = path.join(path.dirname(t.recentFile), 'activity.txt');
+  fs.writeFileSync(file, lines);
+  t.env.AGENT_MANAGER_SITE_ACTIVITY_FILE = file;
+  return file;
+}
+const iso = (ms) => new Date(ms).toISOString();
+
+test('many connections and no recent account time gives no pause', async () => {
+  const t = setup();
+  writeActivity(t, `${iso(T0 - 60 * MIN)} acct-a\n`);
+  t.ss = `${BUSY_SS}ESTAB 0 0 192.168.40.83:3002 192.168.40.21:51235\nESTAB 0 0 192.168.40.83:3010 192.168.40.22:51236\n`;
+  const r = await t.pass();
+  assert.equal(r.action, 'none');
+  assert.equal(t.marker(), null);
+});
+
+test('a recent account time with no connection pauses, with the count and no account id', async () => {
+  const t = setup();
+  writeActivity(t, `${iso(T0 - 1000)} acct-secret-42\n${iso(T0 - 2000)} acct-secret-43\n`);
+  t.ss = IDLE_SS;
+  const r = await t.pass();
+  assert.equal(r.action, 'paused');
+  assert.equal(t.marker().source, 'site-traffic');
+  assert.equal(t.marker().reason, 'signed-in account active (2 accounts)');
+});
+
+test('the pause ends after the idle window, counted from the newest account time', async () => {
+  const t = setup();
+  writeActivity(t, `${iso(T0)} acct-a\n`);
+  t.ss = IDLE_SS;
+  assert.equal((await t.pass()).action, 'paused');
+  t.at(4 * MIN + 59 * 1000);
+  assert.equal((await t.pass()).action, 'paused', 'still inside the idle window');
+  t.at(5 * MIN);
+  assert.equal((await t.pass()).action, 'resumed');
+  assert.equal(t.marker(), null);
+});
+
+test('a missing or broken activity file falls back to counting connections, and says so once', async () => {
+  const t = setup();
+  t.env.AGENT_MANAGER_SITE_ACTIVITY_FILE = path.join(path.dirname(t.recentFile), 'missing.txt');
+  t.ss = BUSY_SS;
+  assert.equal((await t.pass()).action, 'paused');
+  assert.equal(t.marker().reason, 'site in use');
+  t.at(1 * MIN);
+  await t.pass();
+  assert.equal(t.logs.filter((l) => l.startsWith('activity file missing')).length, 1);
+  const u = setup();
+  writeActivity(u, 'garbage\n');
+  u.ss = BUSY_SS;
+  assert.equal((await u.pass()).action, 'paused');
+  assert.ok(u.logs.includes('activity file no valid lines, counting connections'));
+});
+
+test('the load backstop still pauses with an activity file', async () => {
+  const t = setup();
+  writeActivity(t, `${iso(T0 - 60 * MIN)} acct-a\n`);
+  t.load = 9;
+  assert.equal((await t.pass()).action, 'backstop');
+  assert.equal(t.marker().source, 'site-backstop');
+});
+
+test('no logged line or pause reason carries an account id', async () => {
+  const t = setup();
+  writeActivity(t, `${iso(T0 - 1000)} acct-secret-42\n`);
+  t.ss = IDLE_SS;
+  await t.pass();
+  t.at(1 * MIN);
+  await t.pass();
+  assert.ok(!t.logs.some((l) => l.includes('acct-secret-42')), 'no log line carries the account id');
+  assert.ok(!String(t.marker().reason).includes('acct-secret-42'), 'no pause reason carries the account id');
+  assert.ok(t.logs.includes('reading the activity file'));
+});
+
 test('the site ports are 8080, 3002, 3010 and 3001 and a pause lasts 10 minutes unless refreshed', () => {
   assert.deepEqual(SITE_PORTS, [8080, 3002, 3010, 3001]);
   assert.equal(PAUSE_TTL_MIN, 10);
@@ -221,7 +296,7 @@ test('no traffic: the pause stays for 5 minutes, is cleared at exactly 5, and on
   t.at(5 * MIN);
   assert.equal((await t.pass()).action, 'resumed');
   assert.equal(t.marker(), null);
-  assert.deepEqual(t.logs.map((l) => l.split(':')[0]), ['paused', 'resumed']);
+  assert.deepEqual(t.logs.filter((l) => /^(paused|resumed)/.test(l)).map((l) => l.split(':')[0]), ['paused', 'resumed']);
 });
 
 test('the idle wait follows AGENT_MANAGER_SITE_IDLE_MIN and restarts with every burst of traffic', async () => {
@@ -375,8 +450,8 @@ test('steady traffic logs one line, not one per pass', async () => {
   const t = setup();
   t.ss = BUSY_SS;
   for (let i = 0; i < 10; i += 1) { t.at(i * 10 * 1000); await t.pass(); }
-  assert.equal(t.logs.length, 1);
-  assert.match(t.logs[0], /^paused: site in use \(1 sockets: 192\.168\.40\.20:51234->8080 lan\)$/);
+  assert.equal(t.logs.filter((l) => !l.startsWith('no activity file set')).length, 1);
+  assert.match(t.logs.filter((l) => !l.startsWith('no activity file set'))[0], /^paused: site in use \(1 sockets: 192\.168\.40\.20:51234->8080 lan\)$/);
 });
 
 test('a graceful stop clears the pause this monitor set but leaves anyone else\'s', async () => {
@@ -425,8 +500,8 @@ test('--once prints exactly one JSON line on stdout and sends the state-change l
   assert.equal(code, 0);
   assert.equal(out.length, 1);
   assert.equal(JSON.parse(out[0]).action, 'paused');
-  assert.equal(err.length, 1);
-  assert.match(err[0], /^\[site-traffic\] \d{4}-\d\d-\d\dT[\d:.]+Z paused: site in use \(1 sockets: 192\.168\.40\.20:51234->8080 lan\)$/);
+  assert.equal(err.filter((l) => !l.includes('no activity file set')).length, 1);
+  assert.match(err.filter((l) => !l.includes('no activity file set'))[0], /^\[site-traffic\] \d{4}-\d\d-\d\dT[\d:.]+Z paused: site in use \(1 sockets: 192\.168\.40\.20:51234->8080 lan\)$/);
   assert.equal(readPause('node', env, Date.now()).source, 'site-traffic');
 });
 
@@ -437,7 +512,7 @@ test('--once with an idle site prints the result and logs nothing', async () => 
   const err = [];
   await main(['--once'], env, { out: (s) => out.push(s), err: (s) => err.push(s), runSs: async () => IDLE_SS });
   assert.equal(JSON.parse(out[0]).action, 'none');
-  assert.equal(err.length, 0);
+  assert.equal(err.filter((l) => !l.includes('no activity file set')).length, 0);
 });
 
 test('two site-traffic pauses are recorded in the recent list with their durations and peers, and --recent prints them', async () => {
@@ -475,7 +550,7 @@ test('a loopback probe inside its window is ignored and is not named in the paus
   t.ss = `${TUNNEL_SS}ESTAB 0 0 192.168.40.83:8080 192.168.40.20:51234\n`;
   t.markerAt = T0 - 1000;
   assert.equal((await t.pass()).sockets, 1);
-  assert.deepEqual(t.logs, ['paused: site in use (1 sockets: 192.168.40.20:51234->8080 lan)']);
+  assert.deepEqual(t.logs.filter((l) => !l.startsWith('no activity file set')), ['paused: site in use (1 sockets: 192.168.40.20:51234->8080 lan)']);
 });
 
 test('classifyPeer: tailnet is 100.64.0.0 to 100.127.255.255, other 100.x is other, and the other classes', () => {

@@ -614,3 +614,33 @@ test('planTargetGuard: plan that both reads and edits same target still blocked'
   );
   assert.equal(r.blocked, true);
 });
+
+test('a product name and a bare data file name are no missing target; a path with a folder, a code file and a repo .json still are (2026-12-23)', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-target-names-'));
+  fs.mkdirSync(path.join(repo, 'src')); fs.writeFileSync(path.join(repo, 'src', 'real.js'), '//\n');
+  const guard = (name) => planTargetGuard({ title: 't', revisionCount: 1, promptContext: { rawText: '' } }, `Edit \`src/real.js\`. Edit \`${name}\` to change it.`, repo);
+  for (const name of ['Node.js', 'branch-verdicts.json', 'dispatch-queue.json']) assert.equal(guard(name).blocked, false, name);
+  for (const name of ['src/Missing.js', 'missing.js', 'node.js', 'src/branch-verdicts.json', 'package.json', 'build_graph.py']) assert.equal(guard(name).blocked, true, name);
+});
+
+test('a short name the plan path stage corrected to one file is not blocked as ambiguous; without that correction, or with a newer ambiguous one, it is', () => {
+  const fsx = require('node:fs');
+  const px = require('node:path');
+  const { execFileSync } = require('node:child_process');
+  const { planTargetGuard: guard } = require('./plan-target-guard.js');
+  const root = fsx.mkdtempSync(px.join(require('node:os').tmpdir(), 'ptg-short-'));
+  try {
+    for (const d of ['src', 'bin']) { fsx.mkdirSync(px.join(root, d)); fsx.writeFileSync(px.join(root, d, 'nw-tick.js'), '1;\n'); }
+    execFileSync('git', ['init', '-q'], { cwd: root }); execFileSync('git', ['add', '.'], { cwd: root });
+    const plan = '# PLAN: pick order in nw-tick.js\n\n1. Edit `src/nw-tick.js`: add the state.\n2. Edit `nw-tick.js`: report the count.\n';
+    const run = (rows) => guard({ id: 't', title: 'pick order in nw-tick.js', revisionCount: 1, promptContext: { rawText: 'x' }, planPathResolutions: rows }, plan, root);
+    const fixed = { path: 'nw-tick.js', action: 'corrected', from: 'nw-tick.js', to: 'src/nw-tick.js' };
+    const open = { path: 'nw-tick.js', action: 'ambiguous', candidates: ['bin/nw-tick.js', 'src/nw-tick.js'] };
+    assert.equal(run([open, fixed]).blocked, false);
+    assert.deepEqual(run([fixed]).targetSummary && run([fixed]).targetSummary.modify, run([fixed]).targetSummary && ['src/nw-tick.js']);
+    assert.equal(run([]).blocked, true);
+    assert.equal(run([fixed, open]).blocked, true);
+    assert.match(run([{ ...fixed, to: 'src/gone.js' }]).reason, /nw-tick\.js => /);
+    assert.equal(run([{ ...fixed, action: 'existing' }]).blocked, true);
+  } finally { fsx.rmSync(root, { recursive: true, force: true }); }
+});

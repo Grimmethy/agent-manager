@@ -207,6 +207,15 @@ if [[ ${#files[@]} -eq 0 ]]; then
   exit 0
 fi
 
+# Critical-first (FF-19): critical records are applied before the rest; with nothing critical the order is unchanged.
+# src/apply-order.js reads the critical list through src/critical-state.js. If it fails, the filename order is kept.
+if [[ ${#files[@]} -gt 1 ]]; then
+  ordered_files="$(node "${REPO_DIR}/src/apply-order.js" --order "${files[@]}")" || ordered_files=""
+  if [[ -n "$ordered_files" ]]; then
+    mapfile -t files <<< "$ordered_files"
+  fi
+fi
+
 mkdir -p "$DONE_DIR" "$BLOCKED_DIR" "$AWAITING_CONFIRM_DIR" "$COORDINATING_DIR"
 
 # 2026-09-18 (brain-dump bd-1789602146764): defense-in-depth backstop, on top of the real

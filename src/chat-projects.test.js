@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { listProjects, resolveProject, projectForText } = require('./chat-projects.js');
+const { listProjects, resolveProject, projectForText, baseBranchFor } = require('./chat-projects.js');
 
 function fixture(entries) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-projects-'));
@@ -80,4 +80,39 @@ test('projectForText: null for no paths, unregistered paths, or paths from more 
   assert.equal(projectForText(`${a}/x and ${b}/y`, list), null);
   assert.equal(projectForText(undefined, list), null);
   assert.equal(projectForText(`${a}/x`, []), null);
+});
+
+test('listProjects: baseBranch is kept only when it is a non-empty string', () => {
+  const { dir, registryPath } = fixture([]);
+  const a = mk(dir, 'alpha'), b = mk(dir, 'beta'), c = mk(dir, 'gamma'), d = mk(dir, 'delta');
+  fs.writeFileSync(registryPath, JSON.stringify([
+    { label: 'alpha', repoRoot: a, baseBranch: 'develop' },
+    { label: 'beta', repoRoot: b, baseBranch: '' },
+    { label: 'gamma', repoRoot: c, baseBranch: 42 },
+    { label: 'delta', repoRoot: d },
+  ]));
+  const list = listProjects({ registryPath, activeRepoRoot: a });
+  assert.equal(list[0].baseBranch, 'develop');
+  for (const p of list.slice(1)) assert.equal('baseBranch' in p, false);
+});
+
+test('baseBranchFor: the matching entry value, or undefined', () => {
+  const { dir, registryPath } = fixture([]);
+  const a = mk(dir, 'alpha'), b = mk(dir, 'beta');
+  fs.writeFileSync(registryPath, JSON.stringify([{ label: 'alpha', repoRoot: a, baseBranch: 'develop' }, { label: 'beta', repoRoot: b }]));
+  const prev = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+  process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = registryPath;
+  try {
+    assert.equal(baseBranchFor(a), 'develop');
+    assert.equal(baseBranchFor(b), undefined);
+    assert.equal(baseBranchFor(path.join(dir, 'nope')), undefined);
+    assert.equal(baseBranchFor(undefined), undefined);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH; else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prev;
+  }
+});
+
+test('module exports: the four existing functions plus baseBranchFor', () => {
+  const mod = require('./chat-projects.js');
+  assert.deepEqual(Object.keys(mod).sort(), ['baseBranchFor', 'listProjects', 'pipelineFor', 'projectForText', 'resolveProject']);
 });

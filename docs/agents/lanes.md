@@ -21,7 +21,7 @@ that the thing to remove.)
 2. Add an entry to `lanes.json`:
 
    ```json
-   { "gpu": "rx580", "ollamaUrl": "http://100.96.112.78:11434", "model": "qwen3-vl:8b-instruct",
+   { "gpu": "rx580", "ollamaUrl": "http://192.0.2.10:11434", "model": "qwen3-vl:8b-instruct",
      "taskClasses": ["brain_dump_sort", "change_review"] }
    ```
 3. **Wait one watchdog tick** (`ORC_TICK_SECS`, 60 s). `src/dead-process-check.js` starts every defined lane and `reviewer-<gpu>` that has no heartbeat
@@ -50,6 +50,18 @@ that the thing to remove.)
 | `reviewer` | no | `true` also runs a **review daemon** on this lane's GPU (`reviewer-<gpu>`, `scripts/review-runner.sh`), so its three CONFIRM/DENY votes go to this lane's Ollama instead of queueing behind the host GPU. Default `false`. The host lane always has the plain `reviewer`; the legacy P40 lane (not in the registry) opts in with `AGENT_MANAGER_P40_REVIEWER=true` in `agent-manager.env`. Needs a pipeline restart. See "Review daemons" below |
 | `provider` | no | `ollama` (default), `cloud` or `script`. A **cloud lane** points at the cloud-providers gateway instead of a GPU and takes an optional `taskClasses` allowlist (see the `taskClasses` row; absent = any task source); it also requires `preempt` `never`, cannot have `reviewer: true`, and ignores `numCtx` / `numBatch`. Billing is the subscription adapter only (`claude-subscription` provider, no API key); the dial (`src/cloud-dial.js`) controls how many cloud lanes run. See `docs/agents/cloud-lane.md` A **script lane** (`script`, 2026-11-02) runs a script handler instead of a model: it is bounded like a cloud lane (non-empty `taskClasses`, `preempt` `never`, no reviewer, `numCtx`/`numBatch` ignored), `model` is optional (default `script`), and `ollamaUrl` is the service the script talks to; it is never health-probed, Forge-leased or offered to chat. |
 | `slow` | no | `true` for a categorically slower endpoint (the P40 is the model case): longer per-call timeout ceiling and watchdog zombie threshold, so a slow-but-alive lane is not killed mid-call. Default `false` |
+
+## Preliminary size check and Haiku lanes
+
+The preliminary size check runs before a draft and may split a too-large task. It is decided per lane by the lane's `model`:
+
+- **Haiku-family lanes skip it.** A lane whose model starts with `AGENT_MANAGER_SIZE_CHECK_SKIP_MODEL_PREFIX` (default `claude-haiku`) drafts the task whole. The match is a prefix match on the model string, not a substring or lane-name match, so a local model whose name merely contains "haiku" is still checked.
+- **Local lanes keep the check.**
+- **`AGENT_MANAGER_PRELIMINARY_DECOMPOSE=false`** still turns the check off for every lane.
+- **The split after a failed or too-large attempt still applies** to Haiku lanes. The skip covers only the preliminary check, so a redo after a rejected split still runs.
+- **Every skip is recorded** in `pipeline-history.log` as a `size-check-skipped` event with fields `taskId`, `laneId`, `model` and `reason`.
+
+The decision lives in `src/lib/size-check-policy.js` (`decideSizeCheck`). Until the draft gate calls it, the preliminary check still follows only the global switch, so this describes the target behavior.
 
 ## Behaviours worth knowing
 
@@ -154,7 +166,7 @@ the gpu-arbiter: a reviewer vote takes no arbiter ticket, so an arbiter place ti
 A lease may now be **scoped to some cards**, so a plugin that reserves one card (a KaggleForge eval on the P40) does not pause the lanes on the others:
 
 ```json
-{ "holder": "kaggleforge", "family": "forge", "owner": "KAG-gemma-dev-0009", "endpoints": ["http://192.168.122.29:11434"],
+{ "holder": "kaggleforge", "family": "forge", "owner": "KAG-gemma-dev-0009", "endpoints": ["http://192.0.2.20:11434"],
   "acquiredAt": "2026-10-18T09:00:00Z", "refreshedAt": "2026-10-18T09:00:20Z" }
 ```
 
@@ -181,7 +193,7 @@ logs `answers again`. `AGENT_MANAGER_ENDPOINT_PROBE=off` disables it. Before thi
 fail: 540 failed ticks in 12 h and six tasks parked in `blocked/`. Tasks parked that way earlier are requeued once by the known-fixed entry `lane-endpoint-outage-parked`
 (`src/known-fixed-failures.js`), and only when the endpoint they name answers.
 
-**Finding the cause (the RX 580 on grimm).** `~/.local/state/agent-manager/logs/worker-rx580.log`, then `curl http://100.96.112.78:11434/api/version`, `tailscale ping grimm-linux`,
+**Finding the cause (the RX 580 on grimm).** `~/.local/state/agent-manager/logs/worker-rx580.log`, then `curl http://192.0.2.10:11434/api/version`, `tailscale ping grimm-linux`,
 and over `ssh grimm`: `systemctl status ollama`, `systemctl --failed`, `journalctl -k -b 0 | grep ntfs`. The 2026-10-23 cause: grimm hard-reset, `/workspace` (NTFS, the models'
 disk) came back dirty, `ntfs3` refused to mount it (`volume is dirty and "force" flag is not set`), and `ollama.service` (`RequiresMountsFor=/workspace`) never started.
 

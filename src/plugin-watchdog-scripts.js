@@ -9,6 +9,10 @@
 // timers), so a plugin that needs "check something cheap every tick, act only on a change" registers here instead of starting its own timer.
 // A script must do one cheap edge check and return fast; anything slow starts a detached singleton (see scripts/lib/start-singleton-bg.sh).
 //
+// A bin/*-trigger.js with no watchdogScripts launch line is not listed here, so this watchdog never runs it.
+// A per-entry watchdogScriptsOff map of script to {reason, since} marks a trigger as deliberately off (reason says why, since says when).
+// No code reads watchdogScriptsOff yet; a later step wires it in, so treat the map as a planned switch until then.
+//
 // Interim: the event that would make this unnecessary is the queue-events journal (ADR-0024 S1, not built).
 //
 // Pure listing logic below; the CLI prints one "<plugin>\t<absolute script path>" line per script (what the shell helper reads), or --json.

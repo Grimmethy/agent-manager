@@ -23,7 +23,7 @@ function setup(t, withExtra) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const main = path.join(dir, 'main');
   const pool = path.join(dir, 'pool');
-  const env = { HOME: dir, AGENT_MANAGER_NODES_DIR: path.join(dir, 'nodes'), AGENT_MANAGER_PIPELINE_DIR: main };
+  const env = { HOME: dir, AGENT_MANAGER_NODES_DIR: path.join(dir, 'nodes'), AGENT_MANAGER_PIPELINE_DIR: main, AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(dir, 'projects.json') };
   if (withExtra) env.AGENT_MANAGER_NODE_PIPELINE_DIRS = ' ' + pool + ' ,, ';
   const { token } = registerNode({ id: 'grimm', address: '', cores: 4, ramGb: 15, concurrencyCap: 2 }, env);
   fs.mkdirSync(path.join(pool, 'queue', 'adhoc'), { recursive: true });
@@ -54,7 +54,7 @@ async function withServer(s, fn) {
 
 test('nodePipelineDirs splits on commas, trims and drops empty entries', () => {
   assert.deepEqual(nodePipelineDirs({ AGENT_MANAGER_NODE_PIPELINE_DIRS: ' /a , ,/b,' }), ['/a', '/b']);
-  assert.deepEqual(nodePipelineDirs({}), []);
+  assert.deepEqual(nodePipelineDirs({ AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(os.tmpdir(), 'no-such-projects-registry-' + process.pid + '.json') }), []);
 });
 
 test('findOriginal searches the extra pipelines after the main one, and the main one wins', (t) => {
@@ -78,10 +78,11 @@ test('a draft whose original sits in a node pipeline is filed in the main pipeli
     assert.deepEqual(r.json, { ok: true, taskId: ID });
   });
   assert.equal(fs.existsSync(s.original), false);
-  const draft = JSON.parse(fs.readFileSync(path.join(s.main, 'queue', 'review', ID + '.json'), 'utf8'));
+  // The draft is filed in the pipeline the original sat in (pipelineOfOriginal), not the intake's own pipeline.
+  const draft = JSON.parse(fs.readFileSync(path.join(s.pool, 'queue', 'review', ID + '.json'), 'utf8'));
   assert.equal(draft.fromNode, 'grimm');
   assert.equal('leasedTo' in draft, false);
-  assert.equal(fs.existsSync(path.join(s.pool, 'queue', 'review')), false);
+  assert.equal(fs.existsSync(path.join(s.main, 'queue', 'review')), false);
   assert.equal(leaseFor(ID, s.env).state, 'returned');
 });
 

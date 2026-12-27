@@ -61,10 +61,10 @@ test('move: clash with a different record quarantines the incoming one and keeps
 
   assert.equal(res.moved, false);
   assert.equal(res.reason, 'clash');
-  // Incoming record is quarantined under queue/clash/, removed from review/.
+  // Incoming record is copied to queue/clash/; the source is left in review/ (never deleted on a clash).
   assert.ok(res.quarantine && res.quarantine.startsWith(path.join(pipelineDir, 'queue', 'clash')));
   assert.equal(readRecord(res.quarantine).title, 'incoming');
-  assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'review', 'T3.json')), false);
+  assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'review', 'T3.json')), true);
   // Existing destination is not overwritten; a clash history line is appended to it.
   const dest = readRecord(destFile);
   assert.equal(dest.title, 'existing');

@@ -32,6 +32,8 @@ const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dep
 const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
 const { accountProposals } = require('./lib/proposal-accounting.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { checkRequestPaths } = require('./request-path-check.js');
+const { extractAnchors } = require('./decompose-anchor.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
@@ -123,6 +125,42 @@ function parseGitApplyError({ stderr, patch }) {
 const CODE_TASK_RE = /\b(?:add|create|edit|fix|implement|write|change|modify|update|replace|remove|delete|introduce|insert|extract|rename)\b[^.]{0,80}?\b([\w./-]+\.(?:js|ts|py|ps1|sh|rs|go|java|c|cpp|h|hpp|css|json|yaml|yml|toml))\b/i;
 const FILES_LINE_RE = /^\s*(?:files?|targets?|scope)\s*[:=]\s*(.+)/im;
 
+// 2026-12-19 (adhoc-split-prerequisite-name): discovers the first named export in a source file's text.
+// Returns the export name (string) or null if no export is found. This is a matcher, not a cap -- it
+// does not validate that the export is actually used or that the file is well-formed.
+function discoverExportName(source) {
+  if (!source || typeof source !== 'string') return null;
+  // Match: export function NAME, export const NAME, export class NAME, export async function NAME
+  const exportRe = /export\s+(?:function|const|class|async\s+function)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/;
+  const match = exportRe.exec(source);
+  if (match && match[1]) return match[1];
+  // Match: module.exports = { NAME, ... } or module.exports.NAME
+  const moduleExportRe = /module\.exports\s*=\s*\{([^}]+)\}/;
+  const moduleMatch = moduleExportRe.exec(source);
+  if (moduleMatch) {
+    const keys = moduleMatch[1].split(',').map((k) => k.trim()).filter(Boolean);
+    if (keys.length) return keys[0];
+  }
+  return null;
+}
+
+// 2026-12-19 (adhoc-split-prerequisite-name): builds the prerequisite line for a dependent piece.
+// The line names the prerequisite's file and (if found) its exported symbol, so the lane can locate
+// the merged code without guessing from a description.
+// Returns one of three forms:
+//   - "Prerequisite: <file> exports <exportName>" (file exists, export found)
+//   - "Prerequisite: <file>; export not found in the file, read it to find the function" (file exists, no export)
+//   - "Prerequisite: no declared file on the earlier piece; find it from the task text" (no file declared)
+function prerequisiteLine({ file, exportName }) {
+  if (!file) {
+    return 'Prerequisite: no declared file on the earlier piece; find it from the task text';
+  }
+  if (exportName) {
+    return `Prerequisite: ${file} exports ${exportName}`;
+  }
+  return `Prerequisite: ${file}; export not found in the file, read it to find the function`;
+}
+
 function taskExpectsCodeChanges(task) {
   if (!task) return false;
   const rawText = (task.rawText || task.title || task.implementResponse || '').toString();
@@ -174,6 +212,12 @@ function referencesFileAsCode(text, basename) {
   return re.test(String(text));
 }
 
+// The earlier pieces a proposal says it builds on: `after` as one index or a list of indices, read as given (anything else is no link).
+function afterIndices(sub) {
+  const raw = sub ? sub.after : undefined;
+  return (Array.isArray(raw) ? raw : [raw]).filter((n) => Number.isInteger(n));
+}
+
 function inferMissingAfterLinks(subTasks) {
   // Keyed on the file's BASENAME, not its full path -- a wiring sub-task typically
   // `require()`s/`import`s the module by a relative path ("./draft-file-guard.js"), while
@@ -187,7 +231,7 @@ function inferMissingAfterLinks(subTasks) {
     if (!createdBy.has(basename)) createdBy.set(basename, i);
   });
   return subTasks.map((sub, i) => {
-    if (Number.isInteger(sub.after)) return sub; // the model already made this call -- leave it
+    if (afterIndices(sub).length) return sub; // the model already made this call -- leave it
     for (const [basename, j] of createdBy) {
       if (j < i && typeof sub.rawText === 'string' && referencesFileAsCode(sub.rawText, basename)) {
         return { ...sub, after: j };
@@ -295,10 +339,10 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   // `after` indices name positions in the ORIGINAL proposal list; re-map them onto the admitted list.
   // A link to a refused piece is dropped -- that piece is never queued, so there is nothing to wait on.
   const remappedRaw = admittedRaw.map((sub) => {
-    if (!Number.isInteger(sub.after)) return sub;
-    const mapped = admittedFromRaw.get(sub.after);
+    if (!afterIndices(sub).length) return sub;
+    const mapped = afterIndices(sub).map((n) => admittedFromRaw.get(n)).filter((n) => n !== undefined);
     const { after, ...rest } = sub;
-    return mapped === undefined ? rest : { ...rest, after: mapped };
+    return mapped.length ? { ...rest, after: Array.isArray(after) ? mapped : mapped[0] } : rest;
   });
   const subTasks = inferMissingAfterLinks(remappedRaw);
   const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
@@ -370,9 +414,31 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   const chainTotal = (nested ? (Number(nested.total) || firstSeq) - 1 : 0) + survivingIndices.length;
   const seqOf = new Map();
   const prevOf = new Map();
+  // Independent pieces (parallel pieces): when the proposal gives any dependency information, each piece waits only for the pieces it names in
+  // `after` (all of them merged), plus any earlier piece that names the same file. A piece naming none starts its own branch from main. A proposal with
+  // no dependency information at all, and a nested split on a hub's shared branch, keep the chain above.
+  const depsOf = new Map(); // surviving index -> surviving indices it waits for
+  const independent = !nested && survivingIndices.some((i) => afterIndices(subTasks[i]).length > 0);
+  if (independent) {
+    const filesOf = (i) => validProposalFiles(filesWithFolded(subTasks[i], testsFoldedInto.get(i))) || [];
+    survivingIndices.forEach((i) => {
+      const deps = new Set();
+      for (const a of afterIndices(subTasks[i])) {
+        let target = a;
+        while (foldTargets.has(target)) target = foldTargets.get(target);
+        if (target >= 0 && target < i) deps.add(target);
+      }
+      const mine = filesOf(i);
+      for (const j of survivingIndices.filter((n) => n < i)) {
+        if (filesOf(j).some((f) => mine.includes(f))) deps.add(j);
+      }
+      depsOf.set(i, [...deps]);
+    });
+  }
   survivingIndices.forEach((i, k) => {
     seqOf.set(i, firstSeq + k);
-    if (k > 0) prevOf.set(i, survivingIndices[k - 1]);
+    if (independent) { if (depsOf.get(i).length) prevOf.set(i, depsOf.get(i)[0]); }
+    else if (k > 0) prevOf.set(i, survivingIndices[k - 1]);
   });
 
   // Test-dependency edges (src/lib/test-dependencies.js): a "tests" child is linked to the
@@ -443,7 +509,45 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     // The piece's declared scope as the gate-readable `Files:` line (proposal-files.js); never added when the text already has one.
     const declared = validProposalFiles(filesWithFolded(sub, testsFoldedInto.get(i)));
     if (declared && !/^Files:/im.test(record.promptContext.rawText)) record.promptContext.rawText += `\nFiles: ${declared.join(', ')}`;
+    // 2026-12-19 (adhoc-split-prerequisite-name): name the prerequisite's file and export in the dependent piece's text, so the lane can locate the merged code.
+    const depIndices = depsOf.get(i) || [];
+    if (depIndices.length) {
+      const prereqLines = [];
+      depIndices.forEach((j) => {
+        // Get the file from the earlier piece's declared files
+        const earlierFiles = validProposalFiles(filesWithFolded(subTasks[j], testsFoldedInto.get(j))) || [];
+        const file = earlierFiles[0]; // Use the first declared file
+        if (!file) {
+          prereqLines.push(prerequisiteLine({ file: null }));
+          return;
+        }
+        // Try to read the file from the checkout
+        const filePath = path.join(pipelineDir, 'queue', 'adhoc', '..', file);
+        let exportName = null;
+        try {
+          if (fs.existsSync(filePath)) {
+            const source = fs.readFileSync(filePath, 'utf8');
+            exportName = discoverExportName(source);
+          }
+        } catch (e) {
+          // File read failed, leave exportName as null
+        }
+        prereqLines.push(prerequisiteLine({ file, exportName }));
+      });
+      if (prereqLines.length) {
+        record.promptContext.rawText += `\n\nPrerequisites:\n${prereqLines.join('\n')}`;
+      }
+    }
+    // Decompose citations survive file edits as a text anchor (decompose-anchor.js), never as a bare line number: the anchor is read from the
+    // final rawText, after the Files:/Prerequisites: appends, and a piece with no extractable span gets no anchor at all.
+    const pieceAnchors = extractAnchors(String(record.promptContext.rawText || ''));
+    if (pieceAnchors.length) record.promptContext.anchor = pieceAnchors[0];
     if (chained && linkPiece(record, { nested, branch: chainBranch, seq: seqOf.get(i), total: chainTotal, step: survivingIndices.indexOf(i) + 1, steps: survivingIndices.length, prevId: prevOf.has(i) ? ids[prevOf.get(i)] : null })) markSeparate(parentTask);
+    if (independent) {
+      // Every prerequisite, plus a tests-child's sibling; none when the piece is independent.
+      const waits = [...new Set([...(depsOf.get(i) || []).map((j) => ids[j]), ...(testDep ? [testDep] : [])])];
+      if (waits.length) record.dependsOn = waits; else delete record.dependsOn;
+    }
     const extra = extraCriteria.get(i);
     if (extra && extra.length) record.acceptanceCriteria = extra;
     // The first step of a plain chain waits for whatever the request itself waited for.
@@ -481,14 +585,8 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     const targetTitle = targetSub && targetSub.title ? targetSub.title : 'unknown';
     folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
   });
-  testsFoldedInto.forEach((targets, i) => {
-    const sub = subTasks[i];
-    if (!sub || !sub.title) return;
-    for (const t of Array.isArray(targets) ? targets : [targets]) {
-      const targetTitle = t && t.title ? t.title : 'unknown';
-      folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
-    }
-  });
+  // Tests-only folds are already in foldTargets (mergeTestsOnlyFolds), so the loop above records
+  // each one under its own title. Iterating testsFoldedInto here logged the kept code piece instead.
   queued.folds = folds;
 
   // Record dropped proposals (refused, verification-folded, tests-folded) in pipeline history.
@@ -547,7 +645,9 @@ function buildDecomposedPlan(task, pipelineDir) {
   // every child reaches done/. See recordApplyOutcome + apply-task.sh for the routing.
   return {
     coordinating: true,
-    reason: `Decomposed into ${queued.length} sub-task(s), now coordinating: ${queued.map((t) => t.title).join('; ')}`,
+    reason: queued.length === 1
+      ? `Folded down to one task (no hub): ${queued[0].title}`
+      : `Decomposed into ${queued.length} sub-task(s), now coordinating: ${queued.map((t) => t.title).join('; ')}`,
     subTasks: queued.map((t) => ({ id: t.id, title: t.title, status: 'pending' })),
     hubSerial: queued.hubSerial,
     hubLabel: queued.hubLabel,
@@ -561,14 +661,20 @@ function buildDecomposedPlan(task, pipelineDir) {
 
 // Files a split request as a chain with no hub (split-chain.js): every step but the last as a new task, the request itself as the last one.
 function cutRequestIntoChain(task, subTasks, pipelineDir) {
-  const queued = queueSubTasks(subTasks, pipelineDir, task.id, task, { plain: true });
+  // Paths the request names that no step carries are copied into the step they belong to (request-path-check.js). The request text is read here,
+  // before becomeLastStep replaces the record's promptContext.
+  const requestText = task.promptContext && task.promptContext.rawText;
+  const checked = checkRequestPaths(requestText, subTasks.map((s) => ({ text: s.rawText, Files: s.Files })));
+  task.history = [...(Array.isArray(task.history) ? task.history : []), ...checked.history];
+  const checkedSubTasks = subTasks.map((s, i) => ({ ...s, rawText: checked.pieces[i].text }));
+  const queued = queueSubTasks(checkedSubTasks, pipelineDir, task.id, task, { plain: true });
   // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
   const fileOf = (id) => path.join(pipelineDir, 'queue', 'adhoc', `${id}.json`);
   const last = [...queued].reverse().find((t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc');
   if (!last) return { skipped: true, reason: 'no proposed step is code work -- nothing left for this task to do' };
   const piece = JSON.parse(fs.readFileSync(fileOf(last.id), 'utf8'));
   fs.rmSync(fileOf(last.id));
-  becomeLastStep(task, piece);
+  becomeLastStep(task, piece, queued.map((t) => t.id).filter((id) => id !== last.id));
   // Steps that wait on the owner are listed on this record, where a hub would have listed them; its own is under its own id.
   const ownerGates = (queued.ownerGates || []).map((g) => (g.id === last.id ? { ...g, id: task.id } : g));
   if (ownerGates.length) task.ownerGates = ownerGates;
@@ -811,4 +917,5 @@ function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
   }
 }
 
-module.exports = { applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, isVerificationOnlySubTask, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply };
+module.exports = {
+  afterIndices, applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, isVerificationOnlySubTask, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply, discoverExportName, prerequisiteLine };

@@ -146,6 +146,34 @@ test('coverage: a numbered item no piece covers is refused and named in the reas
   assert.ok(r.reason.includes('third want here'));
 });
 
+test('coverage rule 3: a failure state named by no piece blocks, and the reason names it', () => {
+  const taskText = 'Build it.\nFailure states:\n- disk full\n- network down';
+  const r = checkDecompositionCoverage(taskText, [{ title: 'a', rawText: 'Handle disk full by stopping.' }]);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('"network down"'));
+  assert.ok(!r.reason.includes('"disk full"'));
+});
+
+test('coverage rule 3: pieces that hold every failure state pass', () => {
+  const taskText = 'Build it.\nFailure states:\n- disk full\n- network down';
+  const pieces = [{ title: 'a', rawText: 'Handle disk full.' }, { title: 'b', rawText: 'Handle network down.' }];
+  assert.equal(checkDecompositionCoverage(taskText, pieces), null);
+});
+
+test('coverage rule 3: "Failure states: none (pure function)" passes', () => {
+  assert.equal(checkDecompositionCoverage('Build it.\nFailure states: none (pure function)', [{ title: 'a', rawText: 'Do it.' }]), null);
+});
+
+test('coverage rule 3: a live-check line no piece holds blocks and is named', () => {
+  const r = checkDecompositionCoverage('Build it.\nLive check: run the importer against a sample feed', [{ title: 'a', rawText: 'Build the importer.' }]);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('"run the importer against a sample feed"'));
+});
+
+test('coverage rule 3: a request with neither line is unchanged', () => {
+  assert.equal(checkDecompositionCoverage('Build it.', [{ title: 'a', rawText: 'Do it.' }]), null);
+});
+
 test('coverage: pieces that all say "do not edit any file" are refused', () => {
   const taskText = '1. first want\n2. second want';
   const pieces = [{ title: 'a', rawText: 'do not edit any file', covers: [1, 2] }, { title: 'b', rawText: 'do not edit any file', covers: [] }];
