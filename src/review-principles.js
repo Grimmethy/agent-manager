@@ -16,6 +16,7 @@ const os = require('os');
 const { isTestFile } = require('./plan-principles.js');
 const path = require('path');
 const { loadPrinciples } = require('./principles.js');
+const { findErrorPaths } = require('./principle-error-path.js');
 
 const SKILL_REL = path.join('skills', 'principles', 'SKILL.md');
 
@@ -250,6 +251,37 @@ function hasDirectModelCall(diff) {
          /\bhttp\s*\.\s*(?:get|post|put|delete)\s*\(\s*['"]https?:\/\/.*(?:openai|anthropic|ollama)/i.test(diff);
 }
 
+// P-4 (step 1 of 2): the error paths a diff adds, outside tests and whole-line comments, each need a response and a route (findErrorPaths decides).
+// Returns one problem per failing record; an empty list passes.
+function nonTestDiff(rawDiff) {
+  const out = [];
+  let skip = false;
+  for (const line of String(rawDiff || '').split('\n')) {
+    const h = line.match(/^diff --git a\/(.+?) b\/(.+?)$/);
+    if (h) skip = isTestFile(h[2]);
+    if (skip) continue;
+    out.push(/^\+\s*(?:\/\/|\*|\/\*)/.test(line) ? '+' : line);
+  }
+  return out.join('\n');
+}
+
+function errorPathProblems(rawDiff) {
+  const raw = String(rawDiff || '');
+  const text = /^diff --git /m.test(raw) ? nonTestDiff(raw) : 'diff --git a/x.js b/x.js\n@@ -0,0 +1 @@\n' + raw.split('\n').map((l) => '+' + l).join('\n');
+  const problems = [];
+  for (const r of findErrorPaths(text)) {
+    if (r.skipped) {
+      problems.push(`${r.reason} (${r.text.trim()}), so its error paths cannot be checked`);
+      continue;
+    }
+    const where = `${r.file}:${r.line}`;
+    if (!r.hasResponse && !r.hasRoute) problems.push(`no response and no route at ${where}`);
+    else if (!r.hasResponse) problems.push(`no response at ${where}`);
+    else if (!r.hasRoute) problems.push(`no route at ${where}`);
+  }
+  return problems;
+}
+
 // Run the review check for a specific principle against the diff.
 function runPrincipleCheck(principle, rawDiff, changedFiles) {
   // A real diff is scanned for what it adds outside tests (context, removed lines and test fixtures never trigger a principle); plain text is scanned as given.
@@ -265,11 +297,13 @@ function runPrincipleCheck(principle, rawDiff, changedFiles) {
         return { passed: false, reason: `P-2 ${principle.reviewCheck}: diff introduces new non-Rust module` };
       }
       return { passed: true };
-    case 'P-4':
-      if (hasNewErrorPath(rawDiff)) {
-        return { passed: false, reason: `P-4 ${principle.reviewCheck}: diff introduces new error path` };
+    case 'P-4': {
+      const problems = errorPathProblems(rawDiff);
+      if (problems.length) {
+        return { passed: false, reason: `P-4 ${principle.reviewCheck}: ${problems.join('; ')}` };
       }
       return { passed: true };
+    }
     case 'P-5':
       if (hasNewStateFile(diff, changedFiles)) {
         return { passed: false, reason: `P-5 ${principle.reviewCheck}: diff introduces new state file/ledger` };
