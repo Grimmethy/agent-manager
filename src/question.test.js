@@ -340,6 +340,13 @@ test('a question filed with no kind is marked with the kind its words give, and 
   assert.throws(() => questions.answerQuestion(r.id, { holder: 'dev-manager', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind \(money\)/);
 });
 
+test('a question given a kind a role may settle is filed as the owner-only kind its words name', () => {
+  const box = sandbox();
+  const r = ask(box, { kind: 'naming', title: 'May I delete the old folder', body: 'May I delete the old folder?' });
+  assert.strictEqual(box.read('pending', r.id).question.kind, 'deletion');
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'dev-manager', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind \(deletion\)/);
+});
+
 test('a deletion question filed with no kind refuses a role answer as owner-only', () => {
   const box = sandbox();
   const r = ask(box, { title: 'May I delete the old folder', body: 'May I delete the old folder?' });
