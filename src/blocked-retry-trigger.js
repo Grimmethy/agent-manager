@@ -52,25 +52,44 @@ async function drain({ waitForChangeFn, runFn, logFn = () => {}, projects, envFo
     st.status = 'idle';
   }
 
-  function request(name) {
+  // Projects whose event arrived at any time; the start list skips these (their event run already covers them).
+  const eventSeen = new Set();
+
+  // Starts a run for name now (its state must be idle). Returns the job promise; runLoop never rejects.
+  function start(name) {
     const st = state.get(name);
-    if (!st) return;
-    if (st.status === 'running') { st.pending = true; return; }
     st.status = 'running';
     const job = runLoop(name, st).finally(() => inflight.delete(job));
     inflight.add(job);
+    return job;
   }
 
+  function request(name) {
+    const st = state.get(name);
+    if (!st) return;
+    eventSeen.add(name);
+    if (st.status === 'running') { st.pending = true; return; }
+    start(name);
+  }
+
+  // waitForChangeFn is called FIRST, before any start run, so no event during the start phase is lost.
+  // Its failure is caught here and handled after the start runs.
+  const watcher = (async () => waitForChangeFn((name) => request(name)))()
+    .then(() => null, (err) => ({ err }));
+
+  // Start runs: one project after another, in projects-list order. The next one starts when the previous one has ended,
+  // also when it failed (runLoop logs that failure with the project name). A project whose event already arrived is skipped.
   for (const p of projects) {
-    if (hasBlockedFiles(p.pipelineDir)) request(p.name);
+    if (eventSeen.has(p.name)) continue;
+    if (!hasBlockedFiles(p.pipelineDir)) continue;
+    await start(p.name);
   }
 
-  try {
-    await waitForChangeFn((name) => request(name));
-  } catch (err) {
-    logFn(`blocked-retry: watcher failed: ${errText(err)}`);
+  const failed = await watcher;
+  if (failed) {
+    logFn(`blocked-retry: watcher failed: ${errText(failed.err)}`);
     await Promise.all([...inflight]);
-    throw err;
+    throw failed.err;
   }
   await Promise.all([...inflight]);
 }
@@ -90,14 +109,20 @@ function envTokensFor(pipelineDir, instancesDir) {
   return String(r.stdout).split('\n').filter((l) => l !== '');
 }
 
-function fsWatchWaiter(projects) {
+function fsWatchWaiter(projects, { watch = (d, l) => fs.watch(d, l), exists = (f) => fs.existsSync(f) } = {}) {
   return (onEvent) => new Promise((_resolve, reject) => {
     const watchers = [];
     try {
       for (const p of projects) {
         const dir = path.join(p.pipelineDir, BLOCKED_SUBDIR);
         if (!fs.existsSync(dir)) continue;
-        const w = fs.watch(dir, () => onEvent(p.name));
+        const w = watch(dir, (eventType, filename) => {
+          // Only a rename of a .json that exists now starts a run. An in-place rewrite (change) and a removal (rename, file gone) do not.
+          if (eventType !== 'rename') return;
+          if (typeof filename !== 'string' || !filename.endsWith('.json')) return;
+          if (!exists(path.join(dir, filename))) return;
+          onEvent(p.name);
+        });
         w.on('error', reject);
         watchers.push(w);
       }
@@ -155,7 +180,7 @@ async function cliMain(argv) {
   }
 }
 
-module.exports = { drain, hasBlockedFiles };
+module.exports = { drain, hasBlockedFiles, fsWatchWaiter };
 
 if (require.main === module) {
   cliMain(process.argv.slice(2)).then((code) => { process.exitCode = code; });
