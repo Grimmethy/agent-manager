@@ -33,14 +33,14 @@ test('configured node sends its own token from its tokenFile', async () => {
     fs.writeFileSync(perNodeFile, 'per-node-token\n');
     fs.writeFileSync(sharedFile, 'shared-token\n');
     fs.writeFileSync(cfgFile, JSON.stringify({
-      nodes: { 'node-a': { stampedOnly: false, dispatch: 'http://127.0.0.1', pipelineDirs: [], tokenFile: perNodeFile } },
+      nodes: { 'node-a': { stampedOnly: false, dispatch: 'http://127.0.0.1', pipelineDirs: [], tokenFile: perNodeFile, heartbeatTimeoutSec: 90, heartbeatIntervalSec: 5 } },
     }));
     const { server, seen, port } = await startFakeRegistry();
     try {
       const env = {
         AGENT_MANAGER_INTAKE_PORT: String(port),
         AGENT_MANAGER_LENDER_TOKEN_FILE: sharedFile,
-        AGENT_MANAGER_NODES_CONFIG: cfgFile,
+        NODES_CONFIG_FILE: cfgFile,
       };
       const askNode = makeAskNode({ env, readRegistry: () => ({ 'node-a': { address: '127.0.0.1' } }) });
       const answer = await askNode('node-a', 'T-1');
@@ -70,7 +70,7 @@ test('unconfigured node sends the shared token', async () => {
       const env = {
         AGENT_MANAGER_INTAKE_PORT: String(port),
         AGENT_MANAGER_LENDER_TOKEN_FILE: sharedFile,
-        AGENT_MANAGER_NODES_CONFIG: cfgFile,
+        NODES_CONFIG_FILE: cfgFile,
       };
       const askNode = makeAskNode({ env, readRegistry: () => ({ 'node-a': { address: '127.0.0.1' } }) });
       const answer = await askNode('node-a', 'T-1');
