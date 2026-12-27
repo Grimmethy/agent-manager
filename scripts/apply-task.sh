@@ -132,6 +132,21 @@ move_task_file_locked() {
   fi
 }
 
+# claim_done_task <task id> <source> <done dst>: the record claim for queue/done. Runs scripts/apply-claim.js (placeNoClobber, so two
+# applies of one record leave one copy in done/). Returns 0 only when this run won the claim; a loser (already-claimed) or an error
+# returns 1 and the caller must not run its follow-on work (hub refresh, applied line).
+claim_done_task() {
+  local tid="$1" src="$2" dst="$3" rc=0
+  node "${REPO_DIR}/scripts/apply-claim.js" "$src" "$dst" >/dev/null || rc=$?
+  if (( rc == 0 )); then return 0; fi
+  if (( rc == 3 )); then
+    printf '[apply-task] %s: already claimed by another apply -- not moved\n' "$tid" >&2
+  else
+    printf '[apply-task] %s: done claim failed (exit %s) -- not moved\n' "$tid" "$rc" >&2
+  fi
+  return 1
+}
+
 # The task id is the record's own `id` field, never its file name: a record can sit in
 # approved/ under any name (e.g. zz.task.json), and done/blocked/awaiting-confirm/coordinating
 # must file it as <id>.json or the coordinator sweep (findTaskRecordById) never finds it.
@@ -357,9 +372,10 @@ if [[ ${#direct_files[@]} -gt 0 ]]; then
         move_task_file_locked "$btid" "$bpath" "${AWAITING_CONFIRM_DIR}/${btid}.json"
         printf '[apply-task] %s: awaiting human confirmation (triage batch) -- %s\n' "$btid" "$bnote"
       elif [[ "$bok" == "1" ]]; then
-        move_task_file_locked "$btid" "$bpath" "${DONE_DIR}/${btid}.json"
-        node "${REPO_DIR}/src/hub-done-refresh.js" "$PIPELINE_DIR" "${DONE_DIR}/${btid}.json" 2>/dev/null || true # a piece reaching done/ refreshes its hub record now, not on the next sweep
-        printf '[apply-task] %s: applied (triage batch) -- %s\n' "$btid" "$bnote"
+        if claim_done_task "$btid" "$bpath" "${DONE_DIR}/${btid}.json"; then
+          node "${REPO_DIR}/src/hub-done-refresh.js" "$PIPELINE_DIR" "${DONE_DIR}/${btid}.json" 2>/dev/null || true # a piece reaching done/ refreshes its hub record now, not on the next sweep
+          printf '[apply-task] %s: applied (triage batch) -- %s\n' "$btid" "$bnote"
+        fi
       else
         ensure_blocked_reason "$bpath" "$bnote" "$batch_stderr"
         move_task_file_locked "$btid" "$bpath" "${BLOCKED_DIR}/${btid}.json"
@@ -407,9 +423,10 @@ for file in "${other_files[@]}"; do
     move_task_file_locked "$task_id" "$file" "${AWAITING_CONFIRM_DIR}/${task_id}.json"
     printf '[apply-task] %s: awaiting human confirmation (delete in batch) -> %s\n' "$task_id" "$result"
   elif [[ "$succeeded" == "true" ]]; then
-    move_task_file_locked "$task_id" "$file" "${DONE_DIR}/${task_id}.json"
-    node "${REPO_DIR}/src/hub-done-refresh.js" "$PIPELINE_DIR" "${DONE_DIR}/${task_id}.json" 2>/dev/null || true # a piece reaching done/ refreshes its hub record now, not on the next sweep
-    printf '[apply-task] %s: applied -> %s\n' "$task_id" "$result"
+    if claim_done_task "$task_id" "$file" "${DONE_DIR}/${task_id}.json"; then
+      node "${REPO_DIR}/src/hub-done-refresh.js" "$PIPELINE_DIR" "${DONE_DIR}/${task_id}.json" 2>/dev/null || true # a piece reaching done/ refreshes its hub record now, not on the next sweep
+      printf '[apply-task] %s: applied -> %s\n' "$task_id" "$result"
+    fi
   else
     ensure_blocked_reason "$file" "apply failed" "$apply_stderr"
     move_task_file_locked "$task_id" "$file" "${BLOCKED_DIR}/${task_id}.json"

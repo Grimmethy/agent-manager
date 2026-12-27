@@ -67,6 +67,11 @@ LOG_DIR="${LOG_DIR:-$HOME_LOGS}"                                                
 
 # Infinite polling loop same structure as all daemon scripts: bash 'while : do ... sleep' pattern matches what PowerShell does via while(true){ ... Start-Sleep -Seconds TICK } form in each .ps1 file.
 STARTED_AT="$(date -u '+%FT%T.%NZ' 2>/dev/null)"
+# Start-time backfill (duplicate records, HUB0001-12 class): once per real runner start, never per borrowed --once tick. scripts/reconcile-all.js
+# writes only stale reason markers and never moves a record; a failure is logged and the runner still starts.
+if ! "$ONCE"; then
+  node "${SCRIPT_DIR}/reconcile-all.js" "$PIPELINE_DIR" >>"$LOG_FILE" 2>&1 || printf '[review-%s] duplicate backfill exited non-zero -- continuing\n' "$INSTANCE_ID" >>"$LOG_FILE"
+fi
 
 # Per-item claim (2026-10-18, a second review daemon on the P40): this loop lists queue/review/ and used to review every file it saw, which is fine for ONE
 # daemon and double-reviews with two (the single-flight lock below is keyed by Ollama endpoint, so the 3090 and the P40 reviewer do not serialize against each
