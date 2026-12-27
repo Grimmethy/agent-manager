@@ -78,4 +78,15 @@ describe('captureWorktreeDiff', () => {
     );
     assert.strictEqual(fs.existsSync(outFile), false);
   });
+
+  it('rejects a missing, non-finite or non-positive timeoutMs before running git', () => {
+    for (const timeoutMs of [undefined, NaN, Infinity, 0, -5]) {
+      const outFile = path.join(tmpRoot, `invalid-timeout-${String(timeoutMs)}.diff`);
+      assert.throws(
+        () => captureWorktreeDiff({ worktree: repo, revArgs: [], outFile, timeoutMs }),
+        /timeoutMs must be a positive number/
+      );
+      assert.strictEqual(fs.existsSync(outFile), false);
+    }
+  });
 });
