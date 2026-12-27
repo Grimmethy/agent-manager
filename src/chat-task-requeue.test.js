@@ -28,6 +28,39 @@ const at = (dir, ...seg) => path.join(dir, 'queue', ...seg);
 const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const exists = (p) => fs.existsSync(p);
 
+// --- requeueBlockedTask typed feedback (ordinary blocked task) ---------------------------
+
+test('requeueBlockedTask: an ordinary blocked task with feedback keeps the text in priorRejectionFeedback and the requeued history entry', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 'f1', { state: 'blocked', feedback: 'use the existing helper' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'f1.json'));
+  assert.deepEqual(moved.priorRejectionFeedback, ['use the existing helper']);
+  const entry = moved.history.find((h) => h.stage === 'requeued');
+  assert.equal(entry.requeueFeedback, 'use the existing helper');
+});
+
+test('requeueBlockedTask: typed feedback is appended to an earlier priorRejectionFeedback list', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f2', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [], priorRejectionFeedback: ['earlier note'] });
+  const result = await requeueBlockedTask(dir, dir, 'f2', { state: 'blocked', feedback: 'new note' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'f2.json'));
+  assert.deepEqual(moved.priorRejectionFeedback, ['earlier note', 'new note']);
+});
+
+test('requeueBlockedTask: an ordinary blocked task without feedback gets no priorRejectionFeedback (record unchanged)', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f3', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 'f3', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'f3.json'));
+  assert.equal('priorRejectionFeedback' in moved, false);
+  const entry = moved.history.find((h) => h.stage === 'requeued');
+  assert.equal('requeueFeedback' in entry, false);
+});
+
 // --- answerNeedsClarification -----------------------------------------------------------
 
 test('answerNeedsClarification: happy path -- appends answer, strips needsClarification, moves to adhoc/, logs history', async () => {

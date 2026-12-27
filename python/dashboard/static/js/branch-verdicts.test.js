@@ -175,6 +175,15 @@ test('re-verify: a merge branch with reverify reasons is its own bucket, after R
   assert.equal(BRANCH_VERDICT_FILTERS.find((f) => f.key === 'reverify').label, 'Needs re-verify');
 });
 
+test('re-verify: a branch with no verdict that carries the fresh-check reason is in Needs re-verify, not Ready to merge or unverified', () => {
+  const marked = B(null, { reverify: { reasons: ["behind master past the limit; needs a fresh check on today's master"] } });
+  assert.equal(branchVerdictKey(marked), 'reverify');
+  assert.equal(branchVerdictKey(B(null)), 'unverified');
+  assert.equal(branchVerdictKey(B(null, { reverify: { reasons: [] } })), 'unverified');
+  assert.equal(filterBranchesByVerdict([marked, B('merge')], 'merge').length, 1);
+  assert.equal(filterBranchesByVerdict([marked, B('merge')], 'reverify').length, 1);
+});
+
 test('re-verify: the chip counts exclude flagged branches and the new bucket counts them', () => {
   const list = [B('merge'), B('merge'), RV(), RV(), RV(), B('needs-work')];
   const html = branchVerdictFilterBarHtml(list, 'all');

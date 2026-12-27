@@ -128,6 +128,32 @@ class SwitchedOffTest(unittest.TestCase):
             self.assertNotIn("switchedOff", client.get("/api/cloud-meter").get_json())
 
 
+class SeveralCloudLanesTest(unittest.TestCase):
+    """A switched-off cloud lane must not hide a later cloud lane that is running."""
+    OFF_FIRST = {"id": "worker-cloud", "gpu": "cloud", "cloud": True, "provider": "cloud", "env": {"OLLAMA_URL": "http://127.0.0.1:7450/"}}
+    RUNNING_LATER = {"id": "worker-cloud3", "gpu": "cloud", "cloud": True, "provider": "cloud", "env": {"OLLAMA_URL": "http://127.0.0.1:7452/"}}
+
+    def test_first_cloud_lane_off_and_later_one_on_reads_the_running_lane(self):
+        calls = []
+
+        def fetch(url, timeout):
+            calls.append(url)
+            return dict(METER)
+
+        out = cloud_meter.build_cloud_meter([self.OFF_FIRST, self.RUNNING_LATER], fetch, disabled=lambda: {"worker-cloud"})
+        self.assertEqual(calls, ["http://127.0.0.1:7452/meter"])
+        self.assertNotIn("switchedOff", out)
+        self.assertEqual((out["available"], out["laneId"], out["monthToDate"]["calls"]), (True, "worker-cloud3", 3))
+
+    def test_every_cloud_lane_off_keeps_switched_off(self):
+        def refuse(url, timeout):
+            raise ConnectionRefusedError("[Errno 111] Connection refused")
+
+        out = cloud_meter.build_cloud_meter([self.OFF_FIRST, self.RUNNING_LATER], refuse, disabled=lambda: {"worker-cloud", "worker-cloud3"})
+        self.assertIs(out.get("switchedOff"), True)
+        self.assertEqual((out["available"], out["laneId"]), (False, "worker-cloud"))
+
+
 class CloudMeterRouteTest(unittest.TestCase):
     def setUp(self):
         self.client = app.app.test_client()

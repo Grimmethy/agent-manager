@@ -6,7 +6,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { drainStep, finishDrain, readLaneStatuses, workerUnits } = require('./node-code-drain.js');
+const { drainStep, finishDrain, readLanes, readLaneStatuses, workerUnits } = require('./node-code-drain.js');
 const { PENDING_FILE } = require('./node-code-restart.js');
 
 const NEW_SHA = `aaaaaaaa${'b'.repeat(32)}`;
@@ -124,12 +124,16 @@ test('in-flight draft waits even when every lane is idle', () => {
   });
 });
 
-test('idle and disabled lanes with no draft return ready', () => {
+test('idle lanes with no draft are restarted at the second heartbeat, then the node is ready', () => {
   withDir((dir) => {
     writeRecord(dir);
-    const f = fakes({ lanes: ['idle', 'disabled'], draft: false });
-    assert.strictEqual(drainStep({ pipelineDir: dir, env: {}, now: NOW, ...f }), 'ready');
-    assert.strictEqual(f.calls.clearPause, 0);
+    const f = fakes({ draft: false });
+    const restarts = [];
+    const run = (cmd, args) => { restarts.push(args[2]); return ''; };
+    const step = () => drainStep({ pipelineDir: dir, env: {}, now: NOW, ...f, lanes: () => [{ laneId: 'worker-a', status: 'idle' }], laneIds: () => ['worker-a'], run });
+    assert.strictEqual(step(), 'waiting');
+    assert.strictEqual(step(), 'ready');
+    assert.deepStrictEqual(restarts, ['am-node-pull.service', 'am-node-worker-a.service']);
   });
 });
 
@@ -174,6 +178,64 @@ test('readLaneStatuses ignores non-heartbeat JSON and the pending record', () =>
     fs.writeFileSync(path.join(instances, 'worker-1.json'), JSON.stringify({ status: 'idle' }));
     fs.writeFileSync(path.join(instances, 'other.json'), JSON.stringify({ foo: 1 }));
     assert.deepStrictEqual(readLaneStatuses(dir), ['idle']);
+  });
+});
+
+test('lane name in the stuck notice comes from laneId, then instanceId, then the file name', () => {
+  withDir((dir) => {
+    writeRecord(dir, { since: new Date(NOW - 31 * 60 * 1000).toISOString() });
+    const instances = path.join(dir, 'instances');
+    fs.writeFileSync(path.join(instances, 'file-a.json'), JSON.stringify({ status: 'busy', laneId: 'lane-alpha' }));
+    fs.writeFileSync(path.join(instances, 'file-b.json'), JSON.stringify({ status: 'busy', instanceId: 'inst-beta' }));
+    fs.writeFileSync(path.join(instances, 'file-c.json'), JSON.stringify({ status: 'busy' }));
+    const notices = [];
+    const result = drainStep({
+      pipelineDir: dir,
+      env: {},
+      now: NOW,
+      drafts: () => false,
+      notify: (message) => {
+        notices.push(message);
+        return { sent: true };
+      },
+    });
+    assert.strictEqual(result, 'stuck');
+    assert.strictEqual(notices.length, 1);
+    assert.ok(notices[0].text.includes('lane-alpha: busy'), notices[0].text);
+    assert.ok(notices[0].text.includes('inst-beta: busy'), notices[0].text);
+    assert.ok(notices[0].text.includes('file-c: busy'), notices[0].text);
+    assert.ok(!notices[0].text.includes('file-a: busy'), notices[0].text);
+    assert.ok(!notices[0].text.includes('file-b: busy'), notices[0].text);
+  });
+});
+
+test('readLaneStatuses reports disabled for a gone owner and keeps working for a live one', () => {
+  withDir((dir) => {
+    const instances = path.join(dir, 'instances');
+    fs.mkdirSync(instances, { recursive: true });
+    fs.writeFileSync(path.join(instances, 'gone-lane.json'), JSON.stringify({ status: 'working', pid: 4242, laneId: 'gone' }));
+    fs.writeFileSync(path.join(instances, 'live-lane.json'), JSON.stringify({ status: 'working', pid: 4343, laneId: 'live', lastHeartbeat: '2026-11-16T11:59:00.000Z' }));
+    const reader = {
+      readStat: (pid) => {
+        if (pid === 4242) {
+          const e = new Error('no such process');
+          e.code = 'ENOENT';
+          throw e;
+        }
+        return { startTicks: 0 };
+      },
+      readBootTime: () => 0,
+      readCmdline: () => '',
+    };
+    assert.deepStrictEqual(readLaneStatuses(dir, reader).sort(), ['disabled', 'working']);
+    const onlyLive = fs.mkdtempSync(path.join(os.tmpdir(), 'node-code-drain-live-'));
+    try {
+      fs.mkdirSync(path.join(onlyLive, 'instances'));
+      fs.writeFileSync(path.join(onlyLive, 'instances', 'live-lane.json'), JSON.stringify({ status: 'working', pid: 4343, laneId: 'live', lastHeartbeat: '2026-11-16T11:59:00.000Z' }));
+      assert.deepStrictEqual(readLaneStatuses(onlyLive, reader), ['working']);
+    } finally {
+      fs.rmSync(onlyLive, { recursive: true, force: true });
+    }
   });
 });
 
@@ -449,8 +511,9 @@ test('readLaneStatuses reports a lane whose process is gone as disabled, however
 
 test('readLaneStatuses never touches a live lane, even with a very old heartbeat', () => {
   withDir((dir) => {
-    writeBeat(dir, 'worker-live.json', { status: 'working', pid: process.pid, lastHeartbeat: '2020-01-01T00:00:00.000Z' });
-    assert.deepStrictEqual(readLaneStatuses(dir), ['working']);
+    writeBeat(dir, 'worker-live.json', { status: 'working', pid: 4242, lastHeartbeat: '2020-01-01T00:00:00.000Z' });
+    const proc = procTable({ 4242: { startMs: Date.parse('2019-12-31T00:00:00.000Z') } });
+    assert.deepStrictEqual(readLaneStatuses(dir, proc), ['working']);
   });
 });
 
@@ -474,7 +537,9 @@ test('a drain blocked only by a dead lane heartbeat becomes ready', () => {
     writeBeat(dir, 'worker-gone.json', { status: 'working', pid: 2 ** 22 + 777 });
     writeBeat(dir, 'worker-idle.json', { status: 'idle', pid: process.pid });
     const f = fakes({ draft: false });
-    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify }), 'ready');
+    const step = () => drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, laneIds: () => ['worker-gone', 'worker-idle'], run: () => '' });
+    assert.strictEqual(step(), 'waiting');
+    assert.strictEqual(step(), 'ready');
   });
 });
 
@@ -488,6 +553,96 @@ test('isPidAlive counts a process we may not signal (EPERM) as alive and any oth
   } finally {
     process.kill = real;
   }
+});
+
+// --- lane owner check (checkLaneOwner) through an injected process table: reused pid, live lane, stuck notice ---
+const BOOT_SEC = Date.parse('2026-11-01T00:00:00.000Z') / 1000;
+
+// A fake /proc: table maps pid -> { startMs, cmd }. A pid not in the table reads as ENOENT (the process has exited).
+function procTable(table) {
+  const gone = (pid) => {
+    const e = new Error(`no /proc/${pid}`);
+    e.code = 'ENOENT';
+    return e;
+  };
+  return {
+    readStat: (pid) => {
+      if (!table[pid]) throw gone(pid);
+      return { startTicks: (table[pid].startMs / 1000 - BOOT_SEC) * 100 };
+    },
+    readCmdline: (pid) => {
+      if (!table[pid]) throw gone(pid);
+      return table[pid].cmd || '';
+    },
+    readBootTime: () => BOOT_SEC,
+  };
+}
+
+test('a lane whose pid was reused by a later process does not block the drain', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    writeBeat(dir, 'worker-reused.json', { status: 'working', pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    const proc = procTable({ 4242: { startMs: NOW - 30000 } });
+    assert.deepStrictEqual(readLaneStatuses(dir, proc), ['disabled']);
+    const f = fakes({ draft: false });
+    const step = () => drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc, laneIds: () => ['worker-reused'], run: () => '' });
+    assert.strictEqual(step(), 'waiting');
+    assert.strictEqual(step(), 'ready');
+  });
+});
+
+test('a live lane whose process started before its heartbeat holds the drain at waiting', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    writeBeat(dir, 'worker-live.json', { status: 'working', pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    const proc = procTable({ 4242: { startMs: NOW - 3600000 } });
+    assert.deepStrictEqual(readLaneStatuses(dir, proc), ['working']);
+    const f = fakes({ draft: false });
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc }), 'waiting');
+  });
+});
+
+test('the stuck notice names the blocking lane and its status', () => {
+  withDir((dir) => {
+    writeRecord(dir, { since: new Date(NOW - 31 * 60 * 1000).toISOString() });
+    writeBeat(dir, 'worker-stuck.json', { status: 'working', pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    const proc = procTable({ 4242: { startMs: NOW - 3600000 } });
+    const f = fakes({ draft: false });
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify, procReader: proc }), 'stuck');
+    assert.strictEqual(f.calls.notify.length, 1);
+    assert.match(f.calls.notify[0].text, /worker-stuck: working/);
+  });
+});
+
+// Lane names: laneId, then instanceId, then the file name (laneIdOf). Each step is pinned so a swapped type check is caught.
+test('readLanes names a lane by its laneId, not by its file name', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    writeBeat(dir, 'worker-file.json', { status: 'working', laneId: 'lane-alpha', pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    const proc = procTable({ 4242: { startMs: NOW - 3600000 } });
+    assert.deepStrictEqual(readLanes(dir, proc), [{ laneId: 'lane-alpha', status: 'working' }]);
+  });
+});
+
+test('readLanes falls back to instanceId when there is no string laneId', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    writeBeat(dir, 'worker-file.json', { status: 'busy', instanceId: 'inst-beta', pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    writeBeat(dir, 'worker-numeric.json', { status: 'busy', laneId: 7, instanceId: 'inst-gamma', pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    const proc = procTable({ 4242: { startMs: NOW - 3600000 } });
+    const lanes = readLanes(dir, proc);
+    assert.deepStrictEqual(lanes.find((l) => l.status === 'busy' && l.laneId === 'inst-beta'), { laneId: 'inst-beta', status: 'busy' });
+    assert.deepStrictEqual(lanes.find((l) => l.laneId === 'inst-gamma'), { laneId: 'inst-gamma', status: 'busy' });
+  });
+});
+
+test('readLanes falls back to the file name when laneId and instanceId are not strings', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    writeBeat(dir, 'worker-plain.json', { status: 'working', laneId: 7, instanceId: 9, pid: 4242, lastHeartbeat: new Date(NOW - 60000).toISOString() });
+    const proc = procTable({ 4242: { startMs: NOW - 3600000 } });
+    assert.deepStrictEqual(readLanes(dir, proc), [{ laneId: 'worker-plain', status: 'working' }]);
+  });
 });
 
 // --- finishDrain records restartAttemptedAt on the rollback marker through the REAL rollback module (carried): the wiring no test covered ---
@@ -550,5 +705,45 @@ test('a rollback marker that cannot be written (best effort) never stops the res
     const f = finishFakes({ pause: { source: 'code-sync' } });
     assert.strictEqual(finishDrain({ pipelineDir: dir, env: onEnv(), now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
     assert.strictEqual(f.calls.run.length, 2);
+  });
+});
+
+// Lane-free rule for a held lane (laneDraftBusy): a missing drafting folder is empty, so the lane is free and its unit restarts.
+// A folder that holds a task keeps the lane busy: it is not restarted and the drain waits.
+function heldLaneDrain(dir, runs) {
+  return drainStep({
+    pipelineDir: dir,
+    env: {},
+    now: NOW,
+    laneIds: () => [],
+    lanes: () => [{ laneId: 'worker-alpha', status: 'idle' }],
+    pauses: { readPause: () => null, setPause: () => null, clearPause: () => true },
+    notify: () => ({ sent: true }),
+    run: (cmd, args) => {
+      runs.push([cmd, ...args]);
+      return '';
+    },
+  });
+}
+
+test('a held lane with no drafting folder is free and its unit is restarted', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false, pipeline: false, lanesLeft: ['worker-alpha'] });
+    const runs = [];
+    assert.strictEqual(heldLaneDrain(dir, runs), 'ready');
+    assert.deepStrictEqual(runs, [['systemctl', '--user', 'restart', 'am-node-worker-alpha.service']]);
+    assert.strictEqual(readRecordFile(dir).restartAttempted, true);
+  });
+});
+
+test('a held lane whose drafting folder holds a task waits and is not restarted', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false, pipeline: false, lanesLeft: ['worker-alpha'] });
+    fs.mkdirSync(path.join(dir, 'queue', 'drafting', 'worker-alpha'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'queue', 'drafting', 'worker-alpha', 'task.md'), 'draft');
+    const runs = [];
+    assert.strictEqual(heldLaneDrain(dir, runs), 'waiting');
+    assert.deepStrictEqual(runs, []);
+    assert.deepStrictEqual(readRecordFile(dir).lanesLeft, ['worker-alpha']);
   });
 });

@@ -98,7 +98,11 @@ function applyDirectToMainBatch(tasks, { repoRoot, pipelineDir, secondBrainDir, 
   }
   const state = { enteredTriageBranch: false };
   try {
-    return applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner, state });
+    const out = applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner, state });
+    // A failed return to the start branch is reported on the result (and was logged by the wrapper), so it lands in the task history.
+    const stuck = typeof gitRunner.checkoutStuck === 'function' ? gitRunner.checkoutStuck() : null;
+    if (stuck && out && typeof out === 'object') out.checkoutStuck = stuck;
+    return out;
   } finally {
     if (state.enteredTriageBranch) {
       try { gitRunner.checkoutMain(); } catch { /* the next apply resets anyway */ }

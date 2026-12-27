@@ -469,11 +469,19 @@ const reviewItem = (dir, id, premium, mtimeSecsAgo = 0) => {
   fs.writeFileSync(p, JSON.stringify({ id, domain: 'default', source: 'trouble_log', title: id, status: 'needs-review', promptContext: {}, planResponse: 'p', implementResponse: 'i', ...(premium ? { premiumPriority: true } : {}) }));
   if (mtimeSecsAgo) { const t = new Date(Date.now() - mtimeSecsAgo * 1000); fs.utimesSync(p, t, t); }
 };
+// The reviewer claims nothing while its model server does not answer (checkOllamaReachable), so these tests give it a stand-in: GET answers, every model call is refused with 500.
+let fakeModelUrl = '';
+const fakeModel = require('http').createServer((req, res) => { req.resume(); res.writeHead(req.method === 'GET' ? 200 : 500, { 'content-type': 'application/json' }); res.end('{"models":[]}'); });
+test.before(() => new Promise((resolve) => { fakeModel.listen(0, '127.0.0.1', () => { fakeModelUrl = `http://127.0.0.1:${fakeModel.address().port}`; resolve(); }); }));
+test.after(() => { fakeModel.closeAllConnections(); fakeModel.close(); });
 // The reviewer's "reviewing <file>" lines go to stderr; capture the daemon's (and its borrowed children's) output in the sandbox.
 const spawnReviewer = (sb, extra = {}) => {
   const out = path.join(sb.root, 'reviewer.out');
+  // The real host's memory pressure must not pause the sandbox reviewer (as in local-worker-dispatch.test.js).
+  const marker = path.join(sb.root, 'mem-pressure.json');
+  fs.writeFileSync(marker, JSON.stringify({ state: 'ok', seq: 1, at: new Date().toISOString() }));
   const fd = fs.openSync(out, 'a');
-  const child = guardLane(spawn('bash', [path.join(__dirname, 'review-runner.sh'), 'review-x'], { detached: true, stdio: ['ignore', fd, fd], env: homeEnv(sb, extra) }));
+  const child = guardLane(spawn('bash', [path.join(__dirname, 'review-runner.sh'), 'review-x'], { detached: true, stdio: ['ignore', fd, fd], env: homeEnv(sb, { OLLAMA_URL: fakeModelUrl, MODEL_URL: fakeModelUrl, AGENT_MANAGER_MEM_PRESSURE_MARKER: marker, ...extra }) }));
   fs.closeSync(fd);
   return { child, reviewed: () => { try { return [...fs.readFileSync(out, 'utf8').matchAll(/\] reviewing (\S+\.json)/g)].map((m) => m[1]); } catch { return []; } } };
 };
@@ -489,6 +497,20 @@ test('premium reach (reviewer): a reviewer with a REGULAR home review reviews a 
     assert.equal(reviewed()[0], 'c-premium.json', 'the first item reviewed was C\'s premium item, not the older home regular one');
     const ev = events.find((e) => e.role === 'reviewer');
     assert.equal(ev.project, 'C');
+  } finally { stop(child); }
+});
+
+test('premium reach (reviewer): a premium review that arrives while the home list is being worked is taken before the rest of that list', async () => {
+  const sb = sandbox({ nonPool: true });
+  const home = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+  home.forEach((id, n) => reviewItem(sb.A, id, false, 600 - n * 10));
+  const { child, reviewed } = spawnReviewer(sb);
+  try {
+    assert.ok(await waitFor(() => reviewed().length > 0, 60000), 'the first home item is under review');
+    reviewItem(sb.C, 'c-premium', true);
+    assert.ok(await waitFor(() => reviewed().includes('c-premium.json'), 120000), `reviewed: ${reviewed()}`);
+    const before = new Set(reviewed().slice(0, reviewed().indexOf('c-premium.json')));
+    assert.ok(before.size < home.length, `the premium item came before the end of the home list: ${reviewed()}`);
   } finally { stop(child); }
 });
 

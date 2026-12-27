@@ -477,7 +477,11 @@ def patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record=None):
     background refresh redoes it. Merge/discard still call after_action() because a card can disappear.
 
     Returns None on success, an error string on failure (the verdict was still recorded; only the cache patch failed).
+    scope None is the active (home) project: its list is app's own cache, patched by app.patch_home_verdict_cache with the same refusals.
     """
+    if scope is None:
+        import app  # lazy: the home project's list lives in app.py
+        return app.patch_home_verdict_cache(branch, verdict, reasons, head_sha, record)
     with _lock:
         cache = dict(_state["cache"])
     entry = cache.get(scope["repoRoot"])

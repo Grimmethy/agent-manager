@@ -103,10 +103,13 @@ function releaseSignalsForRecord(record) {
 
 // The rule itself is read-only and lives in dependency-release.js (every other reader uses it). This adds the one write: a merge found only by the
 // commit trailer is stamped on the done record, so the dashboard and every later check agree.
-function isDependencySatisfied(pipelineDir, depId) {
+// `cache`: optional Map passed by callers that check many dependencies (nextAdhocLikeTask), so the merged redo records are read once per pass instead of once per dependency.
+// The cache dies with the call -- never kept across passes.
+function isDependencySatisfied(pipelineDir, depId, cache) {
   const state = dependencyState(pipelineDir, depId, {
     releaseSignals: releaseSignalsForRecord,
     repoRoot: () => { try { return getConfig().repoRoot || null; } catch { return null; } },
+    cache,
   });
   const data = state.record;
   if (state.via === 'trailer' && !data.mergedAt) {
@@ -325,6 +328,7 @@ function nextAdhocLikeTask({ dir, sourceOverride, onlyId }) {
   // across the whole scan.
   const hubKeyCache = new Map();
   const featureSlugCache = new Map(); // hub id -> featureSlug or null (FF-1/1e)
+  const dependencyCache = new Map(); // dep id -> mergedRedoRecords result (one pass over many deps)
   const criticalList = readCriticalList(pipelineDir);   // every critical item in list order, read once per pick (src/critical-state.js)
   const files = entries
     .filter((e) => e.isFile() && e.name.endsWith('.json') && (!onlyId || e.name === `${onlyId}.json`))
@@ -379,9 +383,11 @@ function nextAdhocLikeTask({ dir, sourceOverride, onlyId }) {
     // this candidate -- do NOT block the whole lane on it -- if any declared dependency
     // hasn't been merged yet. Oldest-first mtime ordering means a later, unblocked
     // candidate still gets picked up this same call instead of the lane sitting idle
-    // behind one that genuinely can't proceed yet.
+    // behind one that genuinely can't proceed yet. The `dependencyCache` shares one scan of
+    // mergedRedoRecords across all dependencies in this pass, so the archive is read once
+    // instead of once per dependency.
     if (Array.isArray(parsed.dependsOn) && parsed.dependsOn.length > 0) {
-      const unmet = parsed.dependsOn.filter((depId) => !isDependencySatisfied(pipelineDir, depId));
+      const unmet = parsed.dependsOn.filter((depId) => !isDependencySatisfied(pipelineDir, depId, dependencyCache));
       if (unmet.length > 0) continue;
     }
     // prerequisiteHubs (hub-prerequisites.js): the piece needs files only another open hub's unmerged branch has, so it waits for that hub's MERGE.

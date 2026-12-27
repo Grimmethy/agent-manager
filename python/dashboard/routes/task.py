@@ -21,7 +21,18 @@ task_bp = Blueprint("task-bp", __name__)
 # Valid reasonCode values for a manual archive (api_task_archive's optional body key). Omitted -> stamped 'MANUAL'.
 VALID_ARCHIVE_REASONS = ['STALLED', 'MODEL_FAILURE', 'INFRA_ERROR', 'BUDGET_EXHAUSTED', 'MANUAL']
 REQUEUE_FEEDBACK_MAX_CHARS = 2000
+# Requester identity recorded on a priorCorrections mark (same literal the acceptance override uses).
+REQUEUE_CORRECTION_BY = "operator terminal"
 _REQUEUE_FEEDBACK_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _caller_name(body):
+    # Who asked for this change: the body's optional "caller" key (a person, session, overseer, hub worker or carry).
+    # A missing, empty or non-string value is stored as "unknown"; the request is never refused over it (P-4).
+    raw = body.get("caller") if isinstance(body, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "unknown"
 
 
 def _clean_requeue_feedback(raw):
@@ -35,7 +46,8 @@ def _is_apply_only_failure(task):
     
     A carried task whose apply failed keeps its rawDiff across requeue only when:
     - The failure was at apply stage (blockedStage == 'apply')
-    - The record carried a reviewed diff (localVerdict == 'approved' with 2+ votes)
+    - The record carried a reviewed diff (localVerdict 'approved' with 2+ votes, or the review's
+      'Confident majority APPROVE ...' text with 2+ votes whose verdict is APPROVE)
     - The task has a rawDiff field
     
     Otherwise the rawDiff was cleared and the task went to pending/drafting, losing
@@ -45,13 +57,19 @@ def _is_apply_only_failure(task):
         return False
     if task.get('blockedStage') != 'apply':
         return False
-    # Check if this is an approved record (localVerdict 'approved' with 2+ real votes)
-    if task.get('localVerdict') != 'approved':
-        return False
     local_votes = task.get('localVotes', [])
-    if not isinstance(local_votes, list) or len(local_votes) < 2:
+    if not isinstance(local_votes, list):
         return False
-    return True
+    verdict = task.get('localVerdict')
+    # Legacy exact shape: localVerdict 'approved' with two or more votes.
+    if verdict == 'approved':
+        return len(local_votes) >= 2
+    # The shape the review really writes: 'Confident majority APPROVE (votes: N/M real) ...'
+    # with at least two votes whose verdict is APPROVE. Any other verdict text is not approved.
+    if not isinstance(verdict, str) or not verdict.startswith('Confident majority APPROVE'):
+        return False
+    approve_votes = [v for v in local_votes if isinstance(v, dict) and v.get('verdict') == 'APPROVE']
+    return len(approve_votes) >= 2
 
 
 def _registered_project_entry(value, registry):
@@ -941,6 +959,44 @@ def _shared_branch_siblings(qdir, branch, task_id):
         return {"siblings": [], "error": str(e)[:120]}
 
 
+# Manual requeue sites in this module that say "manually requeued from" (decisions recorded 2026-12-26, HUB redo-split piece):
+#   - api_task_requeue, the 'requeued' history note on the fresh pending record: CHANGED. The redo fields are set on the fresh record here,
+#     by _rejected_split_reasons below (the same rule as isRejectedSplit in src/chat-task-requeue.js).
+#   - api_task_requeue, the _is_apply_only_failure branch (approved/ return): UNCHANGED. It keeps the diff and returns to approved/, so it is not a
+#     fresh-record build and must not gain redoSplit.
+#   - _record_manual_requeue telemetry calls: UNCHANGED. They record the event and build no record.
+# The 'via Chat' requeue in src/chat-task-requeue.js gets the same rule in its own file.
+def _rejected_split_reasons(record, state):
+    """The reviewers' REJECT reasons for a rejected split that should be split again, or None when the record does not qualify.
+    Python port of isRejectedSplit (src/chat-task-requeue.js) with isReviewRejection (src/lib/reject-retry-check.js) and isLeafTask (src/lib/task-leaf.js). Keep them in step.
+    Qualifies: blocked/ or needs-clarification/, adhocResolution 'decompose', blockedStage 'review' with no reviewInconclusive, no drafted diff,
+    not a leaf (promptContext.decomposedFrom or rescopedFromDecompose), and not a one-file-fix shape. The shape is read from the record's own
+    stamped `shape` (the pipeline stamps it in the size gate), not re-classified here, so this port does not carry task-shape.js's regexes.
+    Reasons are untruncated and de-duplicated, in the order blockedReason then priorRejectionFeedback."""
+    if state not in ("blocked", "needs-clarification") or not isinstance(record, dict):
+        return None
+    if record.get("adhocResolution") != "decompose":
+        return None
+    if record.get("blockedStage") != "review" or record.get("reviewInconclusive"):
+        return None
+    raw_diff = record.get("rawDiff")
+    if isinstance(raw_diff, str) and raw_diff.strip():
+        return None
+    ctx = record.get("promptContext") or {}
+    if ctx.get("decomposedFrom") or record.get("rescopedFromDecompose"):
+        return None
+    shape = record.get("shape") or {}
+    if isinstance(shape, dict) and shape.get("class") == "one-file-fix":
+        return None
+    prior = record.get("priorRejectionFeedback")
+    candidates = [record.get("blockedReason")] + (list(prior) if isinstance(prior, list) else [])
+    reasons = []
+    for r in candidates:
+        if isinstance(r, str) and r and r not in reasons:
+            reasons.append(r)
+    return reasons or None
+
+
 def _enqueue_dispatch(task_id, qdir, record, event):
     """FF-11: the task just became claimable in qdir's project; give it its dispatch entry (dispatch_enqueue.py, started in the background).
     Never fails the route: the task file is already written."""
@@ -1209,6 +1265,7 @@ def api_task_requeue(state, task_id):
         "stage": "requeued",
         "at": now_iso,
         "note": f"manually requeued from {state}/",
+        "caller": _caller_name(_requeue_body),
         # The exact fields a fresh rebuild used to drop silently -- carried into the log
         # entry itself so they're never lost even though the rebuilt task below won't
         # carry them forward as live working state.
@@ -1251,6 +1308,15 @@ def api_task_requeue(state, task_id):
         fresh["premiumSetBy"] = data["premiumSetBy"]
     if "premiumSetAt" in data:
         fresh["premiumSetAt"] = data["premiumSetAt"]
+    # Feature Forge link (FF-1/1e): without it a requeued task loses its feature and ranks as unranked.
+    if "featureSlug" in data:
+        fresh["featureSlug"] = data["featureSlug"]
+    if "kind" in data:
+        fresh["kind"] = data["kind"]
+    if "blocks" in data:
+        fresh["blocks"] = data["blocks"]
+    if "severity" in data:
+        fresh["severity"] = data["severity"]
     # Acceptance-criteria replacement record (acceptance_override.py): top-level, never in promptContext,
     # so the old list is kept on the record without reaching the reviewer or the planner.
     if "acceptanceCriteriaReplaced" in data:
@@ -1269,19 +1335,35 @@ def api_task_requeue(state, task_id):
     if "premiumSetAt" in current_src:
         fresh["premiumSetAt"] = current_src["premiumSetAt"]
     if requeue_feedback is not None:
-        # Array of strings: absent -> [feedback]; list -> appended; legacy non-empty string -> wrapped first. Readers are unchanged.
-        prior = data.get("priorRejectionFeedback")
-        if isinstance(prior, list):
-            prior_list = list(prior)
-        elif isinstance(prior, str) and prior:
-            prior_list = [prior]
+        if state == "blocked":
+            # A person's correction on a blocked requeue is a mark, not a rejection reason the lane must not repeat.
+            # `by`: the route has no per-request identity (no session user, no body field); the only identity it
+            # uses is the literal "operator terminal" passed to the acceptance override, so reuse that.
+            # The lane reader of priorCorrections arrives in a later step; the text also stays in the requeued history event.
+            corrections = data.get("priorCorrections")
+            corrections = list(corrections) if isinstance(corrections, list) else []
+            corrections.append({"text": requeue_feedback, "by": REQUEUE_CORRECTION_BY, "at": now_iso})
+            fresh["priorCorrections"] = corrections
         else:
-            prior_list = []
-        fresh["priorRejectionFeedback"] = prior_list + [requeue_feedback]
+            # Array of strings: absent -> [feedback]; list -> appended; legacy non-empty string -> wrapped first. Readers are unchanged.
+            prior = data.get("priorRejectionFeedback")
+            if isinstance(prior, list):
+                prior_list = list(prior)
+            elif isinstance(prior, str) and prior:
+                prior_list = [prior]
+            else:
+                prior_list = []
+            fresh["priorRejectionFeedback"] = prior_list + [requeue_feedback]
         for ev in reversed(fresh.get("history") or []):
             if isinstance(ev, dict) and ev.get("stage") == "requeued":
                 ev["requeueFeedback"] = requeue_feedback
                 break
+    # A rejected split is redone with the reviewers' reasons (src/lib/draft-context.js reads redoSplit), not built whole. The typed feedback was
+    # already cleaned and capped (2000 chars) by _clean_requeue_feedback at the top of this route, so it is appended as-is after the reasons.
+    redo_reasons = _rejected_split_reasons(data, state)
+    if redo_reasons:
+        fresh["redoSplit"] = True
+        fresh["priorRejectionFeedback"] = redo_reasons + ([requeue_feedback] if requeue_feedback else [])
     dest.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"manually requeued from {state}/", requeue_writer="operator-manual",
@@ -1348,6 +1430,21 @@ def replace_files_line(raw_text, answer):
     if old == new:
         return text, None
     return text[:earlier.start()] + f"Files: {new}" + text[earlier.end():], {"old": old, "new": new}
+
+
+DELIVERABLE_MOVED_STAGE = "deliverable-moved"
+_MOVED_DELIVERABLE_RE = re.compile(r"queue\s+(?P<what>.+?)\s+separately\s+in\s+(?P<repo>[\w.\-/]+)", re.IGNORECASE)
+
+
+def find_moved_deliverables(answer, registry):
+    """List of {"what", "repo", "resolved"} for each 'queue <what> separately in <repo>' phrase in the answer.
+    resolved is True only when the repo matches a registered project (_registered_project_entry); unknown repos are kept with resolved False."""
+    moved = []
+    for line in (answer or "").splitlines():
+        for m in _MOVED_DELIVERABLE_RE.finditer(line):
+            repo = m.group("repo")
+            moved.append({"what": m.group("what").strip(), "repo": repo, "resolved": _registered_project_entry(repo, registry) is not None})
+    return moved
 
 
 @task_bp.route("/api/task/needs-clarification/<task_id>/answer", methods=["POST"])
@@ -1426,6 +1523,7 @@ def api_task_answer_clarification(task_id):
         })
     data.setdefault("history", []).append({
         "stage": "needs-clarification-resolved", "at": datetime.now(timezone.utc).isoformat(),
+        "caller": _caller_name(body),
         "detail": "Answered directly from the dashboard's multiple-choice/Other picker -- requeued to adhoc/ for a fresh draft pass.",
     })
 

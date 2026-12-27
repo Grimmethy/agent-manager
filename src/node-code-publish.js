@@ -15,13 +15,18 @@ const GIT_TIMEOUT_MS = 25000;
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const SHA_RE = /^[0-9a-f]{40}$/;
 
-function defaultRun(args, cwd) {
-  return execFileSync('git', args, {
-    cwd: cwd || undefined,
-    encoding: 'utf8',
-    timeout: GIT_TIMEOUT_MS,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+// Returns the git runner for one publish: timeoutMs reaches every git call it makes. exec is injectable for tests.
+function makeDefaultRun(timeoutMs, exec) {
+  const timeout = timeoutMs === undefined ? GIT_TIMEOUT_MS : timeoutMs;
+  const execFn = exec || execFileSync;
+  return function run(args, cwd) {
+    return execFn('git', args, {
+      cwd: cwd || undefined,
+      encoding: 'utf8',
+      timeout,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  };
 }
 
 function checkName(label, value) {
@@ -36,7 +41,7 @@ function buildBundle(options) {
   const outDir = opts.outDir;
   const repo = opts.repo === undefined ? 'agent-manager' : opts.repo;
   const branch = opts.branch === undefined ? 'master' : opts.branch;
-  const run = opts.run || defaultRun;
+  const run = opts.run || makeDefaultRun(opts.timeoutMs, opts.exec);
   const fs = opts.fs || nodeFs;
   const now = opts.now || Date.now;
 
@@ -138,7 +143,7 @@ function publishCode(options) {
   const opts = options || {};
   const repo = opts.repo === undefined ? 'agent-manager' : opts.repo;
   const branch = opts.branch === undefined ? 'master' : opts.branch;
-  const run = opts.run || defaultRun;
+  const run = opts.run || makeDefaultRun(opts.timeoutMs, opts.exec);
   const fs = opts.fs || nodeFs;
   if (!opts.repoDir || typeof opts.repoDir !== 'string') throw new Error('node-code-publish: repoDir is required');
   checkName('repo', repo);

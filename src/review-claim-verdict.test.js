@@ -89,6 +89,53 @@ test('a reason that names no covering file and no title is kept', () => {
   assert.equal(r.votes.length, 1);
 });
 
+test('a second finding in the same reason keeps the vote, even when it names the test', () => {
+  const file = 'a.test.js';
+  const claim = CLAIM(`test 'parses input' fails; the draft also edits docs/readme.md`);
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', claim]]), executedVerification: PASS([file]), testTexts: { [file]: `test('parses input', () => {});` } });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+});
+
+test('prose that holds a short test title is kept', () => {
+  const file = 'a.test.js';
+  const claim = CLAIM('the reader parses the file, so the empty input case is never reached');
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', claim]]), executedVerification: PASS([file]), testTexts: { [file]: `test('parses', () => {});` } });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+});
+
+test('Acceptance test 2 is not read as test number 2', () => {
+  const file = 'a.test.js';
+  const text = `test('first', () => {});\ntest('second', () => {});`;
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('Acceptance test 2 fails')]]), executedVerification: PASS([file]), testTexts: { [file]: text } });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+});
+
+test('test 2 fails on a passed run is dropped and names the second title', () => {
+  const file = 'a.test.js';
+  const text = `test('first', () => {});\ntest('second', () => {});`;
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('test 2 fails')]]), executedVerification: PASS([file]), testTexts: { [file]: text } });
+  assert.equal(r.dropped.length, 1);
+  assert.equal(r.dropped[0].by, 'second');
+  assert.equal(r.votes.length, 0);
+});
+
+test('an unreadable base file (not ENOENT) is left out, so a claim about it is kept', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-verdict-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'a.test.js')); // a directory: reading it fails with EISDIR, not ENOENT
+    const texts = c.testTextsFor({ tests: { ran: ['a.test.js'] } }, dir, '');
+    assert.deepEqual(texts, {});
+    const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('parses input fails')]]), executedVerification: PASS(['a.test.js']), testTexts: texts });
+    assert.equal(r.dropped.length, 0);
+    assert.equal(r.votes.length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('testTextsFor reads the base file and adds the diff lines; a missing file is left out', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-verdict-'));
   try {
@@ -114,6 +161,13 @@ test('finishedDiffLines gives the passed, failed and not-run forms, and the base
   assert.ok(failed.some((l) => /failed test\(s\): 1$/.test(l)));
   const notRun = c.finishedDiffLines(undefined);
   assert.ok(notRun.some((l) => /^not run: /.test(l)));
+});
+
+test('verdictOf: a covering test pass is basis tests, a confirmed command is basis command, otherwise inconclusive with a reason', () => {
+  assert.deepEqual(c.verdictOf(PASS(['a.test.js'])), { verdict: 'passed', basis: 'tests' });
+  assert.deepEqual(c.verdictOf({ ran: true, result: 'inconclusive', tests: { ran: [], passed: false }, commands: [{ exitCode: 0 }] }), { verdict: 'passed', basis: 'command' });
+  assert.deepEqual(c.verdictOf({ ran: true, result: 'inconclusive', tests: { ran: [], passed: null }, commands: [] }), { verdict: 'inconclusive', basis: 'inconclusive', reason: 'noTestRan' });
+  assert.deepEqual(c.verdictOf(undefined), { verdict: 'inconclusive', basis: 'inconclusive', reason: 'notRun' });
 });
 
 test('buildVerdictPrompt puts the finished-diff block above the grounding source for passed, failed and not-run', () => {

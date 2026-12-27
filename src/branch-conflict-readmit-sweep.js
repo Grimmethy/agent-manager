@@ -146,9 +146,9 @@ function priorVerdictFor(task, branch, sha, files, mainBranch, nowIso, attempt) 
 // { pipelineDir, repoRoot, mainBranch?, now?, dryRun?, git?, requeue?, fetch?, modeOverride? } -> Promise<summary>
 async function sweepBranchConflicts({
   pipelineDir, repoRoot, mainBranch = 'main', now = Date.now(), dryRun = false,
-  git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs,
+  git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs, allowHumanPrioritised = false,
 } = {}) {
-  const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], requeued: [], exhausted: [], cleared: [], errors: 0, journal: { events: journalOn(env), fullScan: false, mergeRun: false, pendingRun: false, idle: false, corrections: 0 } };
+  const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], requeued: [], exhausted: [], cleared: [], skipped: [], errors: 0, journal: { events: journalOn(env), fullScan: false, mergeRun: false, pendingRun: false, idle: false, corrections: 0 } };
   if (summary.mode === 'off' || !pipelineDir || !repoRoot) return summary;
   const live = summary.mode === 'on' && !dryRun;
   const queueDir = path.join(pipelineDir, 'queue');
@@ -249,10 +249,12 @@ async function sweepBranchConflicts({
   for (const name of names) {
     const filePath = path.join(doneDir, name);
     const task = readJson(filePath, fsImpl);
-    if (!eligibleTask(task)) continue;
+    if (!eligibleTask(task, { allowHumanPrioritised })) continue;
     const branch = appliedBranch(task);
     if (!branch) continue;
-    candidates.push({ name, filePath, task, branch });
+    const pv = task.promptContext && task.promptContext.priorVerdict;
+    const attempts = pv && pv.kind === 'main-moved' ? Number(pv.attempt) || 1 : 0;
+    candidates.push({ name, filePath, id: task.id, branch, attempts });   // the whole record is not kept: the requeue re-reads it
   }
   if (!candidates.length) {
     if (Object.keys(state).length) writeJson(statePath, nextState);
@@ -261,14 +263,14 @@ async function sweepBranchConflicts({
   }
   if (fetch) git(repoRoot, ['fetch', '-q', 'origin']);
 
-  for (const { name, filePath, task, branch } of candidates) {
+  for (const { name, filePath, id, branch, attempts } of candidates) {
     try {
       const head = git(repoRoot, ['rev-parse', '--verify', `origin/${branch}`]);
       if (head.code !== 0) continue;                       // branch gone: reconcile's business, not ours
       const sha = String(head.out).trim();
       const ahead = git(repoRoot, ['rev-list', '--count', `origin/${mainBranch}..origin/${branch}`]);
       if (ahead.code !== 0 || !(parseInt(ahead.out, 10) > 0)) continue;   // merged or empty
-      const shared = liveSiblingsOnBranch({ pipelineDir, branch, selfId: task.id, ...(summary.journal.events ? { snapshot: getSnapshot() } : {}) });
+      const shared = liveSiblingsOnBranch({ pipelineDir, branch, selfId: id, ...(summary.journal.events ? { snapshot: getSnapshot() } : {}) });
       if (shared.error || shared.siblings.length) continue;
 
       summary.checked += 1;
@@ -278,32 +280,40 @@ async function sweepBranchConflicts({
 
       const prev = state[branch];
       const firstSeenAt = prev && prev.sha === sha ? prev.firstSeenAt : nowIso;
-      nextState[branch] = { sha, firstSeenAt, files: c.files, taskId: task.id };
+      nextState[branch] = { sha, firstSeenAt, files: c.files, taskId: id };
       if (!prev || prev.sha !== sha) {
-        summary.observed.push({ id: task.id, branch });
-        if (reconcile && !mergeEvent) missedMerges.push(task.id);   // found by the safety-net scan alone: main moved without an announcement
+        summary.observed.push({ id, branch });
+        if (reconcile && !mergeEvent) missedMerges.push(id);   // found by the safety-net scan alone: main moved without an announcement
         continue;
       }
-      if (now - Date.parse(firstSeenAt) < SETTLE_MS) { summary.settling.push({ id: task.id, branch }); continue; }
+      if (now - Date.parse(firstSeenAt) < SETTLE_MS) { summary.settling.push({ id, branch }); continue; }
 
-      const pv = task.promptContext && task.promptContext.priorVerdict;
-      const attempts = pv && pv.kind === 'main-moved' ? Number(pv.attempt) || 1 : 0;
       if (attempts >= MAX_ATTEMPTS) {
-        summary.exhausted.push({ id: task.id, branch, files: c.files });
+        summary.exhausted.push({ id, branch, files: c.files });
         continue;
       }
-      const entry = { id: task.id, branch, files: c.files };
+      const entry = { id, branch, files: c.files };
       if (!live) { summary.requeued.push({ ...entry, dryRun: true }); continue; }
 
-      task.promptContext = task.promptContext && typeof task.promptContext === 'object' ? task.promptContext : {};
-      task.promptContext.priorVerdict = priorVerdictFor(task, branch, sha, c.files, mainBranch, nowIso, attempts + 1);
-      task.history = Array.isArray(task.history) ? task.history : [];
-      task.history.push({ stage: 'conflict-readmit', at: nowIso, detail: `${branch} conflicts with ${mainBranch} on ${c.files.slice(0, MAX_FILES_LISTED).join(', ')}; requeued for a redraft against current ${mainBranch}` });
-      writeJson(filePath, task);
-      const res = await requeue(pipelineDir, repoRoot, task.id, { state: 'done', force: true });
+      // Re-read the record (the pre-pass kept only id, branch and attempts). Skip, and never write, when it is gone, unreadable, no longer eligible or on another branch.
+      const fresh = readJson(filePath, fsImpl);
+      const skip = !fresh ? (fsImpl.existsSync(filePath) ? 'unreadable' : 'gone')
+        : (fresh.id !== id || !eligibleTask(fresh, { allowHumanPrioritised })) ? 'not-eligible'
+        : appliedBranch(fresh) !== branch ? 'branch-changed' : null;
+      if (skip) {
+        summary.skipped.push({ id, branch, reason: skip });
+        console.error(`[branch-conflict-readmit] ${id}: skipped before requeue (${skip})`);
+        continue;
+      }
+      fresh.promptContext = fresh.promptContext && typeof fresh.promptContext === 'object' ? fresh.promptContext : {};
+      fresh.promptContext.priorVerdict = priorVerdictFor(fresh, branch, sha, c.files, mainBranch, nowIso, attempts + 1);
+      fresh.history = Array.isArray(fresh.history) ? fresh.history : [];
+      fresh.history.push({ stage: 'conflict-readmit', at: nowIso, detail: `${branch} conflicts with ${mainBranch} on ${c.files.slice(0, MAX_FILES_LISTED).join(', ')}; requeued for a redraft against current ${mainBranch}` });
+      writeJson(filePath, fresh);
+      const res = await requeue(pipelineDir, repoRoot, id, { state: 'done', force: true });
       if (!res || res.ok !== true) {
         summary.errors += 1;
-        console.error(`[branch-conflict-readmit] ${task.id}: requeue failed: ${res && res.error}`);
+        console.error(`[branch-conflict-readmit] ${id}: requeue failed: ${res && res.error}`);
         continue;
       }
       delete nextState[branch];
@@ -312,7 +322,7 @@ async function sweepBranchConflicts({
       snapshot = null;                                       // the requeued task is now a live sibling on its branch: a stale snapshot would hide that
     } catch (e) {
       summary.errors += 1;
-      console.error(`[branch-conflict-readmit] ${task && task.id || name}: ${e.message}`);
+      console.error(`[branch-conflict-readmit] ${id || name}: ${e.message}`);
     }
   }
 

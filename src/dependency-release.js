@@ -47,11 +47,26 @@ function isEmptyImplementedNoop(record) {
   return isSilentNoop(record);
 }
 
+// An 'abandoned' mark on a record whose history shows its code WAS applied to a branch, with no mergedAt and no later 'branch-verdict' whose
+// detail says discard, is a wrong mark (2026-12-24: step 1 of a chain released four dependents while its code was still an unmerged branch).
+// Such a record does not release. A shared-hub piece (stacked.branch) is exempt here, so it keeps releasing its dependents as before.
+function appliedThenAbandonedWithoutDiscard(record) {
+  if (!record || record.terminalDisposition !== 'abandoned' || record.mergedAt) return false;
+  if (record.stacked && record.stacked.branch) return false;
+  const history = Array.isArray(record.history) ? record.history : [];
+  let lastApplied = -1;
+  history.forEach((entry, i) => { if (entry && entry.stage === 'applied') lastApplied = i; });
+  if (lastApplied === -1) return false;
+  const discarded = history.some((entry, i) => i > lastApplied && entry && entry.stage === 'branch-verdict' && typeof entry.detail === 'string' && /discard/i.test(entry.detail));
+  return !discarded;
+}
+
 function defaultReleaseSignals(record) {
   // 'applied-direct' commits straight to main (directToMain sources) -- the code is
   // already there just as surely as a 'merged' mergedAt stamp says it is.
   if (record && (record.mergedAt || record.terminalDisposition === 'applied-direct')) return true;
   if (isEmptyImplementedNoop(record)) return false;
+  if (appliedThenAbandonedWithoutDiscard(record)) return false;
   if (record && NO_CODE_COMING_DISPOSITIONS.has(record.terminalDisposition)) return true;
   // Stacked file-decompose child (file-decompose-to-hub.js `mode: 'stacked'`): the whole
   // stack commits onto ONE shared branch and merges to main as a single unit later, so a

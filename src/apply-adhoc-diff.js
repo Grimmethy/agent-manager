@@ -32,6 +32,8 @@ const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dep
 const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
 const { accountProposals } = require('./lib/proposal-accounting.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { checkRequestPaths } = require('./request-path-check.js');
+const { extractAnchors } = require('./decompose-anchor.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
@@ -589,6 +591,10 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
         record.promptContext.rawText += `\n\nPrerequisites:\n${prereqLines.join('\n')}`;
       }
     }
+    // Decompose citations survive file edits as a text anchor (decompose-anchor.js), never as a bare line number: the anchor is read from the
+    // final rawText, after the Files:/Prerequisites: appends, and a piece with no extractable span gets no anchor at all.
+    const pieceAnchors = extractAnchors(String(record.promptContext.rawText || ''));
+    if (pieceAnchors.length) record.promptContext.anchor = pieceAnchors[0];
     if (chained && linkPiece(record, { nested, branch: chainBranch, seq: seqOf.get(i), total: chainTotal, step: survivingIndices.indexOf(i) + 1, steps: survivingIndices.length, prevId: prevOf.has(i) ? ids[prevOf.get(i)] : null })) markSeparate(parentTask);
     if (independent) {
       // Every prerequisite, plus a tests-child's sibling; none when the piece is independent.
@@ -638,14 +644,8 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     const targetTitle = targetSub && targetSub.title ? targetSub.title : 'unknown';
     folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
   });
-  testsFoldedInto.forEach((targets, i) => {
-    const sub = subTasks[i];
-    if (!sub || !sub.title) return;
-    for (const t of Array.isArray(targets) ? targets : [targets]) {
-      const targetTitle = t && t.title ? t.title : 'unknown';
-      folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
-    }
-  });
+  // Tests-only folds are already in foldTargets (mergeTestsOnlyFolds), so the loop above records
+  // each one under its own title. Iterating testsFoldedInto here logged the kept code piece instead.
   queued.folds = folds;
 
   // Record dropped proposals (refused, verification-folded, tests-folded) in pipeline history.
@@ -704,7 +704,9 @@ function buildDecomposedPlan(task, pipelineDir) {
   // every child reaches done/. See recordApplyOutcome + apply-task.sh for the routing.
   return {
     coordinating: true,
-    reason: `Decomposed into ${queued.length} sub-task(s), now coordinating: ${queued.map((t) => t.title).join('; ')}`,
+    reason: queued.length === 1
+      ? `Folded down to one task (no hub): ${queued[0].title}`
+      : `Decomposed into ${queued.length} sub-task(s), now coordinating: ${queued.map((t) => t.title).join('; ')}`,
     subTasks: queued.map((t) => ({ id: t.id, title: t.title, status: 'pending' })),
     hubSerial: queued.hubSerial,
     hubLabel: queued.hubLabel,
@@ -719,14 +721,20 @@ function buildDecomposedPlan(task, pipelineDir) {
 
 // Files a split request as a chain with no hub (split-chain.js): every step but the last as a new task, the request itself as the last one.
 function cutRequestIntoChain(task, subTasks, pipelineDir) {
-  const queued = queueSubTasks(subTasks, pipelineDir, task.id, task, { plain: true });
+  // Paths the request names that no step carries are copied into the step they belong to (request-path-check.js). The request text is read here,
+  // before becomeLastStep replaces the record's promptContext.
+  const requestText = task.promptContext && task.promptContext.rawText;
+  const checked = checkRequestPaths(requestText, subTasks.map((s) => ({ text: s.rawText, Files: s.Files })));
+  task.history = [...(Array.isArray(task.history) ? task.history : []), ...checked.history];
+  const checkedSubTasks = subTasks.map((s, i) => ({ ...s, rawText: checked.pieces[i].text }));
+  const queued = queueSubTasks(checkedSubTasks, pipelineDir, task.id, task, { plain: true });
   // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
   const fileOf = (id) => path.join(pipelineDir, 'queue', 'adhoc', `${id}.json`);
   const last = [...queued].reverse().find((t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc');
   if (!last) return { skipped: true, reason: 'no proposed step is code work -- nothing left for this task to do' };
   const piece = JSON.parse(fs.readFileSync(fileOf(last.id), 'utf8'));
   fs.rmSync(fileOf(last.id));
-  becomeLastStep(task, piece);
+  becomeLastStep(task, piece, queued.map((t) => t.id).filter((id) => id !== last.id));
   // Steps that wait on the owner are listed on this record, where a hub would have listed them; its own is under its own id.
   const ownerGates = (queued.ownerGates || []).map((g) => (g.id === last.id ? { ...g, id: task.id } : g));
   if (ownerGates.length) task.ownerGates = ownerGates;

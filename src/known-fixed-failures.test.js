@@ -8,6 +8,43 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { KNOWN_FIXED, _setEndpointProbe, entryAppliesToScope } = require('./known-fixed-failures.js');
 
+test('stale-snippet-partial-anchor: a declared file path that escapes the repo root is never read, so the grounding check fails closed', () => {
+  const e = KNOWN_FIXED.find((x) => x.id === 'stale-snippet-partial-anchor');
+  assert.ok(e, 'entry registered');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const pathMod = require('node:path');
+  const cfg = require('./config.js');
+  const realGet = cfg.getConfig;
+  const base = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'kff-contain-'));
+  const root = pathMod.join(base, 'repo');
+  fs.mkdirSync(root);
+  const body = 'Problem:\nThe `realTarget` function has a bug.';
+  const content = 'function realTarget() {\n  return 1;\n}\n';
+  fs.writeFileSync(pathMod.join(base, 'outside.js'), content);
+  fs.writeFileSync(pathMod.join(root, 'inside.js'), content);
+  try {
+    cfg.getConfig = () => ({ repoRoot: root });
+    const task = (p) => ({ blockedReason: 'could not find a reliable anchor for the declared file', promptContext: { body, fetchedFiles: [{ path: p, anchorConfidence: 'none' }] } });
+    assert.equal(e.applies(task('inside.js')), true, 'control: an in-repo file with the same content re-admits');
+    assert.equal(e.applies(task('../outside.js')), false, 'an escaping path is not read');
+  } finally {
+    cfg.getConfig = realGet;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('failureText: an entry reads the recorded failure from needsClarification.openQuestions and .reason as well as blockedReason', () => {
+  const e = KNOWN_FIXED.find((x) => x.id === 'revision-commentary-replaced-draft');
+  assert.ok(e, 'entry registered');
+  const phrase = 'consists entirely of meta-commentary';
+  assert.equal(e.applies({ blockedReason: phrase }), true, 'blockedReason');
+  assert.equal(e.applies({ needsClarification: { reason: phrase } }), true, 'reason only');
+  assert.equal(e.applies({ needsClarification: { openQuestions: phrase } }), true, 'openQuestions only');
+  assert.equal(e.applies({ needsClarification: { reason: 'design-decision', openQuestions: 'Which DB?' } }), false, 'no source carries the phrase');
+  assert.equal(e.applies({}), false);
+});
+
 const entry = KNOWN_FIXED.find((e) => e.id === 'ungrounded-field-new-env-var');
 const BLOCK = (name) => `Deterministic gate: draft cites a value that appears nowhere in its real grounding source -- ungrounded-field: ${name}. This fact-check flag is high-precision`;
 const DIFF = (lines) => ['Summary', '', '=== DIFF ===', 'diff --git a/src/a.js b/src/a.js', '@@ -1 +1,2 @@', ...lines].join('\n');
@@ -302,4 +339,53 @@ test('ungrounded-cited-name-correction-attempt: re-admits a task whose recorded 
   assert.equal(e.applies({ source: 'deep_dive', blockedReason: dotted.replace('Ungrounded draft: ', '') }), false, 'only the harness block message, not the same words elsewhere');
   assert.equal(e.applies({}), false);
   assert.equal(e.applies(null), false);
+});
+
+// --- draft-infra-outage-requeue-exhausted (2026-12-24) ----------------------------------------------------------
+const OUTAGE_REASON = 'draft call failed on an apparent infra outage that did not clear even after 3 attempts (1 requeue round)';
+const outageEntry = KNOWN_FIXED.find((e) => e.id === 'draft-infra-outage-requeue-exhausted');
+
+test('draft-infra-outage-requeue-exhausted: (a) applies to the outage-killed record shape only in blocked/ and needs-clarification/', () => {
+  assert.ok(outageEntry, 'entry registered');
+  assert.deepEqual(outageEntry.dirs, ['blocked', 'needs-clarification']);
+  assert.equal(outageEntry.applies({ source: 'deep_dive', blockedReason: OUTAGE_REASON }), true);
+  assert.equal(outageEntry.applies({ source: 'deep_dive', blockedReason: 'draft call failed 3 times in a row' }), false, 'a real drafting failure is not an outage');
+  assert.equal(outageEntry.applies({ source: 'deep_dive', blockedReason: 'Ungrounded draft: fabricated file path(s): src/nope.js' }), false);
+  assert.equal(outageEntry.applies({ source: 'deep_dive', priorRejectionFeedback: [OUTAGE_REASON] }), false, 'the blockedReason must carry it, not feedback text');
+  assert.equal(outageEntry.applies({}), false);
+});
+
+test('draft-infra-outage-requeue-exhausted: (b) with every registry entry present, only the new entry matches an outage record', () => {
+  const rec = { source: 'deep_dive', blockedReason: OUTAGE_REASON };
+  const hits = KNOWN_FIXED.filter((e) => { try { return !!e.applies(rec); } catch { return false; } }).map((e) => e.id);
+  assert.deepEqual(hits, ['draft-infra-outage-requeue-exhausted']);
+});
+
+test('draft-infra-outage-requeue-exhausted: (c) live sweep requeues the outage record once and a second sweep requeues nothing', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const pathMod = require('node:path');
+  const { sweepKnownFixedFailures } = require('./fix-signature-sweep.js');
+  const root = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'kff-outage-'));
+  try {
+    const queue = pathMod.join(root, 'queue');
+    for (const d of ['blocked', 'pending', 'done']) fs.mkdirSync(pathMod.join(queue, d), { recursive: true });
+    const id = 'outage-victim-1';
+    const rec = { id, domain: 'pipeline', source: 'deep_dive', title: 'T', status: 'blocked', blockedReason: OUTAGE_REASON, history: [{ stage: 'blocked', at: '2020-01-01T00:00:00.000Z' }] };
+    fs.writeFileSync(pathMod.join(queue, 'blocked', `${id}.json`), JSON.stringify(rec));
+    const now = new Date();
+    const first = await sweepKnownFixedFailures({ pipelineDir: root, entries: KNOWN_FIXED, now });
+    const hits = first.requeued.filter((r) => r.id === id);
+    assert.equal(hits.length, 1, 'requeued exactly once');
+    assert.equal(hits[0].entry, 'draft-infra-outage-requeue-exhausted');
+    assert.equal(first.requeued.length, 1, 'no other entry requeued anything');
+    assert.equal(fs.existsSync(pathMod.join(queue, 'blocked', `${id}.json`)), false, 'left blocked/');
+    const moved = JSON.parse(fs.readFileSync(pathMod.join(queue, 'pending', `${id}.json`), 'utf8'));
+    assert.equal(moved.status, 'pending');
+    assert.ok(moved.requeuedForFixes.includes('draft-infra-outage-requeue-exhausted'));
+    const second = await sweepKnownFixedFailures({ pipelineDir: root, entries: KNOWN_FIXED, now });
+    assert.equal(second.requeued.length, 0, 'second sweep is a no-op');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

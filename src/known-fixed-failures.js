@@ -494,6 +494,16 @@ const KNOWN_FIXED = [
       try { return require('./review-call-failure.js').classifyReviewFailure(t, '').counts === false; } catch { return false; }
     },
   },
+  {
+    // 2026-12-24: a draft call that hit an apparent infra outage and did not clear after its retries was parked in blocked/ or needs-clarification/ and never
+    // retried on its own. The sweep requeues it once to pending/ (the outage is gone), guarded by requeuedForFixes so it is never requeued twice for this entry.
+    id: 'draft-infra-outage-requeue-exhausted',
+    fixedIn: 'agent-manager (infra-outage draft failures are requeued once the lane is healthy again, 2026-12-24)',
+    description: 'a draft call failed on an apparent infra outage that did not clear after its retries, so the task was parked without a real drafting failure',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => !!task && typeof task.blockedReason === 'string'
+      && /^draft call failed on an apparent infra outage that did not clear even after/.test(task.blockedReason),
+  },
 ];
 
 // Pure helper: does this entry apply to the given scope? Defaults to 'parked' when the entry has no appliesScope.

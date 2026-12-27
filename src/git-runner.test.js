@@ -418,6 +418,31 @@ test('fetchBranch never throws for an unknown branch', () => {
   assert.doesNotThrow(() => runner.fetchBranch('agent/decompose-does-not-exist'));
 });
 
+test('fetchBranch returns null and logs one [git-runner] line when the fetch fails', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  const realError = console.error;
+  const lines = [];
+  console.error = (...args) => lines.push(args.join(' '));
+  let got;
+  try {
+    got = runner.fetchBranch('agent/decompose-does-not-exist');
+  } finally {
+    console.error = realError;
+  }
+  assert.equal(got, null);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^\[git-runner\] fetchBranch\(agent\/decompose-does-not-exist\) failed:/);
+});
+
+test('fetchBranch returns the fetch output (not null) when the fetch succeeds', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  const got = runner.fetchBranch('main');
+  assert.notEqual(got, null);
+  assert.equal(typeof got, 'string');
+});
+
 // --- prepareStackedBranch (2026-09-08) --------------------------------------------------
 // Grimmethy: "harden it properly with tests" -- root-caused live: the OLD apply-task.js
 // logic trusted branchExists(name) (LOCAL-only) as proof a stacked branch was safe to
@@ -890,8 +915,10 @@ test('retryPushAfterRebase: a non-conflicting push rejection recovers via fetch+
 
   assert.equal(runner.retryPushAfterRebase('agent/triage-queue'), true);
   assert.equal(git(['status', '--porcelain'], repoDir).trim(), '', 'rebase left a clean tree');
-  assert.ok(fs.existsSync(path.join(repoDir, 'other-entry.txt')), 'their entry is present');
-  assert.ok(fs.existsSync(path.join(repoDir, 'my-entry.txt')), 'my entry is present');
+  // The helper returns an agent/ start to main, so the entries are checked on the branch itself, not the working tree.
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir).trim(), 'main', 'returned to main after the push');
+  assert.ok(git(['show', 'agent/triage-queue:other-entry.txt'], repoDir).includes('someone else'), 'their entry is present on the branch');
+  assert.ok(git(['show', 'agent/triage-queue:my-entry.txt'], repoDir).includes('my batch'), 'my entry is present on the branch');
   const remoteTip = git(['ls-remote', bareDir, 'refs/heads/agent/triage-queue'], repoDir).trim().split(/\s+/)[0];
   assert.equal(remoteTip, git(['rev-parse', 'agent/triage-queue'], repoDir).trim(), 'the rebased commit actually landed on origin');
   assert.notEqual(remoteTip, myTip, 'the commit was rebased onto a new base, so its own SHA changed');

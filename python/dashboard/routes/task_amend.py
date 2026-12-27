@@ -65,7 +65,7 @@ def _files_line(files):
     return "Files: " + ", ".join(files)
 
 
-def _apply_amendment(record, raw_text, files, reason, from_state=None):
+def _apply_amendment(record, raw_text, files, reason, from_state=None, acceptance=None):
     pc = record.setdefault("promptContext", {})
     text = pc.get("rawText", "")
     if raw_text:
@@ -79,9 +79,11 @@ def _apply_amendment(record, raw_text, files, reason, from_state=None):
     record.pop("priorRejectionFeedback", None)
     record["localRejectCount"] = 0
     history = record.setdefault("history", [])
-    event = {"stage": "amended", "reason": reason, "files": files or None}
+    event = {"stage": "amended", "at": datetime.now(timezone.utc).isoformat(), "reason": reason, "files": files or None}
     if from_state:
         event["from"] = from_state
+    if acceptance:
+        event["acceptance"] = acceptance
     history.append(event)
     return record
 
@@ -104,6 +106,52 @@ def _find_lane_holding(qdir: Path, task_id: str):
     except OSError:
         return None
     return None
+
+
+def _nodes_dir() -> Path:
+    # Same resolution as src/node-registry.js nodesDir(): AGENT_MANAGER_NODES_DIR, else $HOME/.local/state/agent-manager/nodes.
+    override = os.environ.get("AGENT_MANAGER_NODES_DIR", "").strip()
+    if override:
+        return Path(override)
+    home = os.environ.get("HOME") or str(Path.home())
+    return Path(home) / ".local" / "state" / "agent-manager" / "nodes"
+
+
+def _node_holding(record, task_id):
+    """Return (node_id, None) when a node holds the task, (None, "unreadable") when the lease ledger cannot be read,
+    and (None, None) when no node holds it. Read only.
+
+    A record stamped leasedTo holds it. Otherwise a row for task_id in leases.json holds it while its state is 'lent'
+    and its expiresAt is in the future. An unreadable ledger is a refusal, never read as an empty ledger (P-4).
+    """
+    leased = record.get("leasedTo")
+    if leased:
+        return str(leased), None
+    ledger = _nodes_dir() / "leases.json"
+    if not ledger.exists():
+        return None, None
+    try:
+        data = json.loads(ledger.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, "unreadable"
+    if not isinstance(data, dict):
+        return None, "unreadable"
+    row = data.get(task_id)
+    if row is None:
+        return None, None
+    if not isinstance(row, dict) or not row.get("nodeId"):
+        return None, "unreadable"
+    if row.get("state") != "lent":
+        return None, None
+    try:
+        expires = datetime.fromisoformat(str(row.get("expiresAt")).replace("Z", "+00:00"))
+    except ValueError:
+        return None, "unreadable"
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if expires > datetime.now(timezone.utc):
+        return str(row["nodeId"]), None
+    return None, None
 
 
 def amend_pending_criteria(task_id: str, operator_id: str, correction_text: str, qdir: Path):
@@ -263,8 +311,30 @@ def api_task_amend(state, task_id):
         return jsonify({"ok": False, "error": f"no task '{task_id}' in {state}"}), 404
     original = record_file.read_bytes()
     record = json.loads(original.decode("utf-8"))
+    # A stored acceptance list is kept by a text-only amend and replaced by one that carries acceptanceCriteria.
+    stored_list = (record.get("promptContext") or {}).get("acceptanceCriteria")
+    had_stored_list = isinstance(stored_list, list) and len(stored_list) > 0
+    acceptance_note = None
+    if had_stored_list:
+        if "acceptanceCriteria" in body:
+            acceptance_note = "acceptance list replaced"
+        elif raw_text:
+            acceptance_note = "acceptance list kept"
+    kept_fields = {}
+    if acceptance_note == "acceptance list kept":
+        kept_fields = {
+            "acceptanceKept": stored_list,
+            "acceptanceKeptNote": "This acceptance list was kept as it was; it still decides what review and planning check. Send acceptanceCriteria to replace it.",
+        }
     if state in UNCLAIMED_STATES and record.get("claimedBy"):
         return jsonify({"ok": False, "error": f"task '{task_id}' is claimed by {record['claimedBy']}; amend only applies to unclaimed tasks"}), 400
+    # A node holding the task is drafting it: an amend written now would be overwritten when that draft comes back.
+    # Refused before any write. An unreadable lease ledger is refused too, not read as empty (P-4).
+    holder, ledger_problem = _node_holding(record, task_id)
+    if ledger_problem:
+        return jsonify({"ok": False, "error": f"the node lease ledger at {_nodes_dir() / 'leases.json'} cannot be read, so the amend is refused; send the change again once it can be read."}), 409
+    if holder:
+        return jsonify({"ok": False, "error": f"task {task_id} is leased to node {holder}; the node is drafting it and an amend now would be lost when the draft comes back. Wait for the draft to come back, then send the change again."}), 409
     # In blocked and needs-clarification the requeue view below applies the new list, once.
     if state in UNCLAIMED_STATES and "acceptanceCriteria" in body:
         from acceptance_override import apply_acceptance_override
@@ -277,7 +347,7 @@ def api_task_amend(state, task_id):
         )
         if status != 200:
             return jsonify({"ok": False, "error": msg}), status
-    _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state)
+    _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state, acceptance=acceptance_note)
     if blocks_ids is not None:
         old_blocks = record.get("blocks") or []
         record["blocks"] = blocks_ids
@@ -300,7 +370,9 @@ def api_task_amend(state, task_id):
     # An unclaimed pending/adhoc task is already where a requeue would put it (the requeue view refuses it with 409
     # "already has a task in <state>/" after the text was written, so a caller read the 409 as a failed amend, friction 2503).
     if state in UNCLAIMED_STATES:
-        return jsonify({"ok": True, "id": task_id, "amended": True, "state": state}), 200
+        payload = {"ok": True, "id": task_id, "amended": True, "state": state}
+        payload.update(kept_fields)
+        return jsonify(payload), 200
 
     # Delegate the requeue to the existing view (same request context; it honors ?project= like this route).
     # A requeue that is refused must leave the record as it was: put the original bytes back, then answer with the refusal.
@@ -312,6 +384,11 @@ def api_task_amend(state, task_id):
         raise
     if response.status_code >= 400:
         _restore_record(record_file, amended, original)
+    elif kept_fields:
+        data = response.get_json(silent=True)
+        if isinstance(data, dict):
+            data.update(kept_fields)
+            response = make_response(jsonify(data), response.status_code)
     return response
 
 

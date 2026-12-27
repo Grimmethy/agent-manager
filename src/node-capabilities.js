@@ -12,7 +12,7 @@
 //
 // Pure functions, no side effects. Safe to call from the drain loop.
 
-const { loadNodes } = require('./node-registry');
+const { loadNodes, reviewCapableMode } = require('./node-registry');
 
 const KNOWN_KEYS = ['reviewCapable'];
 
@@ -43,6 +43,12 @@ function isMergeCapable(nodeId, env = process.env) {
   return caps.mergeCapable === 'true';
 }
 
+// The review-capability mode for a node read from the given registry object: 'off' or 'shadow'. Delegates to reviewCapableMode in node-registry.js,
+// which is the single place that interprets the stored reviewCapable value.
+function nodeReviewMode(nodeId, registry) {
+  return reviewCapableMode(registry, nodeId);
+}
+
 // Returns the list of known capability keys the registry accepts. Exposed for
 // tests and for nodes that want to validate their own heartbeat payloads.
 function knownCapabilityKeys() {
@@ -53,5 +59,6 @@ module.exports = {
   nodeCapabilities,
   isReviewCapable,
   isMergeCapable,
+  nodeReviewMode,
   knownCapabilityKeys,
 };

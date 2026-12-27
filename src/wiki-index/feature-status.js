@@ -18,6 +18,10 @@ const fs = require('fs');
 const path = require('path');
 const state = require('./state.js');
 const { code, oneLine } = require('./render.js');
+const { readPreviousStatus, writePreviousStatus, planTransitions } = require('./feature-status-state.js');
+const { emitFeatureCompleted, hasFeatureCompletedListener } = require('../post-op/completion-events.js');
+
+// Completion transitions come from the previous statuses in the state folder (src/wiki-index/feature-status-state.js), not from memory.
 
 const FEATURE_SLUG = 'doc/feature-status';
 // Rows on one section page: a longer list is split, so a page stays readable.
@@ -106,7 +110,19 @@ function writeFeatureStatus(options = {}) {
     // The system index links this page, so it is written again now that the page exists.
     const system = require('./system.js').writeSystemIndex(options.repos, { env });
     if (!system.ok) return { ok: false, reason: system.reason };
-    return { ok: true, features: rows.length, pages: chunks.length + 1, unknown, done: finished };
+    // Completion transitions come from the previous statuses on disk. The whole file is written before anything is announced, so a
+    // failed write announces nothing and the next run finds the same transitions again.
+    const previous = readPreviousStatus(state.stateDir(env));
+    const current = {};
+    for (const r of rows) current[r.slug] = r.counts && r.counts.total > 0 && r.counts.done === r.counts.total ? 'complete' : 'open';
+    const plan = planTransitions(previous.statuses, current, hasFeatureCompletedListener());
+    try {
+      writePreviousStatus(state.stateDir(env), plan.stored);
+    } catch (e) {
+      return { ok: false, reason: `the previous feature statuses were not written: ${e.message}` };
+    }
+    for (const slug of plan.announce) emitFeatureCompleted(slug);
+    return { ok: true, features: rows.length, pages: chunks.length + 1, unknown, done: finished, ...(previous.noPreviousStatus ? { noPreviousStatus: true } : {}) };
   } catch (e) {
     return { ok: false, reason: `the feature status page was not written: ${e.message}` };
   }

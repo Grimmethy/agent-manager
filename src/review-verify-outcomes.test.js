@@ -8,7 +8,10 @@ const assert = require('node:assert/strict');
 process.env.AGENT_MANAGER_REPO_ROOT = process.env.AGENT_MANAGER_REPO_ROOT || require('node:os').tmpdir();
 process.env.AGENT_MANAGER_PIPELINE_DIR = process.env.AGENT_MANAGER_PIPELINE_DIR || require('node:os').tmpdir();
 const { verifyDiff } = require('./review-verify.js');
-const { makeDeps, TEST_FILE, RAW_DIFF } = require('./review-verify-fixture.js');
+const { makeDeps, longName, TEST_FILE, RAW_DIFF } = require('./review-verify-fixture.js');
+
+// review-verify.js MAX_OUTPUT_CHARS (not exported): the stored-text limit the reason text uses. Kept in step by hand.
+const MAX_OUTPUT_CHARS = 4000;
 
 function run(mode, id) {
   const { deps } = makeDeps(mode);
@@ -65,4 +68,24 @@ test('(3) an error in the middle of the test step: inconclusive and tests null',
   assert.equal(r.tests, null);
   assert.equal(r.outcome, 'tool-error');
   assert.match(r.evidence, /test runner died mid-step/);
+});
+
+test('a long name of a failing test: the record holds the cut name, the regression is still recognised', () => {
+  const r = run('fail-long-name', 'long');
+  assert.equal(r.status, 'failed');
+  assert.equal(r.tests.failures.length, 1);
+  const stored = r.tests.failures[0];
+  // the kept part is cut to the limit; the marker says how much was dropped, as for the reason text
+  assert.equal(stored.indexOf('\n[Gate output truncated'), MAX_OUTPUT_CHARS);
+  assert.ok(stored.slice(0, stored.indexOf('\n[Gate output truncated')).length <= MAX_OUTPUT_CHARS);
+  assert.ok(stored.startsWith(longName('A').slice(0, MAX_OUTPUT_CHARS)));
+  assert.ok(stored.length < longName('A').length);
+});
+
+test('two long names that differ only at the end are not taken for one: the regression is still recognised', () => {
+  const r = run('fail-long-name-b', 'longb');
+  assert.equal(r.status, 'failed');
+  assert.ok(!r.tests.preexisting || r.tests.preexisting.length === 0);
+  assert.equal(r.tests.failures.length, 1);
+  assert.ok(r.tests.failures[0].startsWith(longName('B').slice(0, MAX_OUTPUT_CHARS)));
 });

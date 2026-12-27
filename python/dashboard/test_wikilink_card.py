@@ -139,6 +139,25 @@ class WikilinkCardRoutes(unittest.TestCase):
             self.assertEqual(self.client.post("/api/wikilink-card/batch", data="id=b1").status_code, 400)
         self.assertEqual(self.calls, [])
 
+    def test_a_skipped_copy_shows_its_node_repo_and_reason(self):
+        skipped = [{"nodeId": "n1", "repo": "alpha", "reason": "dirty checkout"}]
+        card, rows = self._drawn(repos=[], skipped=skipped)
+        self.assertEqual(card, "card attention")
+        line = [r for r in rows if r.startswith("Skipped:")]
+        self.assertEqual(line, ["Skipped: node n1, repo alpha: dirty checkout"])
+
+    def test_a_skipped_reason_is_shown_as_text_not_markup(self):
+        skipped = [{"nodeId": "n1", "repo": "alpha", "reason": "<script>x</script>"}]
+        _, rows = self._drawn(repos=[], skipped=skipped)
+        self.assertIn("Skipped: node n1, repo alpha: <script>x</script>", rows)
+        page = self.client.get("/wikilink-card").get_data(as_text=True)
+        self.assertNotIn("innerHTML", page)
+
+    def test_no_skipped_rows_draws_no_skipped_line(self):
+        for extra in ({}, {"skipped": []}):
+            _, rows = self._drawn(repos=[], **extra)
+            self.assertEqual([r for r in rows if r.startswith("Skipped:")], [])
+
     def test_the_dashboard_registers_the_routes(self):
         source = (Path(wikilink_card.__file__).resolve().parents[1] / "app.py").read_text()
         self.assertIn("app.register_blueprint(wikilink_card_bp)", source)

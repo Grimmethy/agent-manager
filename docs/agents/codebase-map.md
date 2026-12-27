@@ -192,6 +192,14 @@ about," verified to still exist as of this writing.
 - `src/concepts.js` — the Concept Chart registry (`createConcept`, `recordConceptResearch`, `getConceptTimeline`), backed by concepts.json (gitignored pipeline-generated state, present on a live host, not in the repo — same category as `queue/`).
 - `SecondBrain/Research/*.md` — the human-readable writeup a concept's row points at.
 
+**Developer investigates failed task** (chain of 8 steps, this step is the codebase-map recording)
+- `src/developer-case-log.js` — append-only NDJSON log, one line per developer case. Entry fields: `at`, `type`, `taskId`, `featureId`, `level`, `causeClass`, `action`, `outcome`. Logs to `<pipelineDir>/instances/developer-case-audit.log`. On by default; `AGENT_MANAGER_DEVELOPER_CASES=off` (or `0`/`false`) disables. CLI `node src/developer-case-log.js [days] [--json]`.
+- `src/developer-case-route.js` — pure router mapping one ended developer turn to one action (`developer`, `mechanical-retry`, `archive`, `pass-up`, `dedup-link`, `send-back`); `routeAndLog` writes one entry per routed case to the NDJSON log. Key format `taskId|causeClass|attempt`. Levels: `feature-developer`, `general-developer`, `design-gap`.
+- `src/developer-case-queue.js` — in-memory queue: `enqueue(caseInput)`, `claimNext()`, `release(claim)`. Feature-developer cases gated per featureId; general-developer cases keyed by shared fault `causeClass|module` (one opens). No I/O, no model call.
+- `src/developer-turn.js` — runs one read-only developer case through `src/local-tool-client.js` `runPlanWithTools`; returns one handoff (`link-dependsOn`, `rewrite-split`, `add-file-or-tool`, `fix-pipeline-fault`, `archive`, `design-gap`, `send-back`) or null. Never writes files.
+- `src/developer-case-apply.js` — acts on one handoff via `requeueBlockedTask`/`withdrawTask` from `src/chat-task-requeue.js`. Archive gated on settled dependsOn + non-empty reason. Every action logged once.
+- Sweep note: searched `src/chat-task-requeue.js` for existing retry logic — no match, hence the new modules.
+
 ## CLI tools
 
 One-line entries for scripts that are entry points in their own right, not just called from elsewhere.

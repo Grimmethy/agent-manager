@@ -11,7 +11,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## other
 
 - `test/search/adapters/huggingface.test.js` -- Unit tests for the Hugging Face search adapter, checking result mapping, license extraction, error handling, and retry classification with stubbed fetch.
-- `test/search/adapters/npm.test.js` -- Tests the npm search adapter, covering result mapping, empty and missing-license cases, error handling, and retry classification.
+- `test/search/adapters/npm.test.js`
 - `test/search/adapters/own-repos.test.js` -- Test file for the own-repos search adapter, checking SPDX license extraction, repo listing, and last-commit-date reading.
 - `test/search/adapters/pypi.test.js` -- Unit tests for the PyPI search adapter, checking candidate-name derivation, 404 fallback, rate-limit and network error handling, and response parsing.
 - `test/search/adapters/scouted-leads.test.js` -- Unit tests for the scoutedLeads adapter, checking that it loads and validates lead files correctly and handles missing, malformed, or empty input.

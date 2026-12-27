@@ -1398,6 +1398,9 @@ test('not-run widening: not run, not checked and unverified list lines are found
   assert.equal(couldNotCheckLines('Acceptance:\n1. x -- y -- not run\n2. x -- not checked yet\n3. unverified: parser\n').length, 3);
   assert.equal(couldNotCheckLines('Acceptance:\n1. not run: needs network\n').length, 0);
   assert.equal(couldNotCheckLines('Some text: not run here, no list marker\n').length, 0);
+assert.equal(couldNotCheckLines('Acceptance:\n1. the server list shows held rows -- node --test x.test.js -- could not check -- no time\n').length, 1);
+assert.equal(couldNotCheckLines('Acceptance:\n1. run the check -- node --test x.test.js -- could not check -- no network\n').length, 0);
+assert.equal(couldNotCheckLines('Acceptance:\n1. live dashboard row shows -- not run -- no time\n2. server list -- unverified\n').length, 2);
 });
 
 test('fails-before route: the follow-up note and the implement prompt name git show HEAD and never a git write', () => {
@@ -1405,7 +1408,7 @@ test('fails-before route: the follow-up note and the implement prompt name git s
   const note = checkFollowUpNote({ acceptanceCriteria: ['a'] }, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- node --test x.test.js -- not run\n', toolCallLog: [] });
   assert.match(note, /git show HEAD:/);
   assert.match(note, /new, empty temp folder/);
-  assert.doesNotMatch(note, /revert|checkout|stash|commit|branch/i);
+  assert.doesNotMatch(note, /revert|checkout|stash|\bcommit\b|branch/i);
   const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
   assert.match(text, /git show HEAD:/);
   assert.match(text, /new, empty temp folder/);
@@ -1438,6 +1441,19 @@ test('checkFollowUpNote: a finished draft with a FAIL acceptance line gets a not
   assert.ok(note.includes('FAIL as literally worded'), 'note should quote the FAIL line');
   assert.ok(note.includes('not met'), 'note should say "not met"');
   assert.doesNotMatch(note, /change a FAIL to a PASS/);
+});
+
+test('checkFollowUpNote: every follow-up note says the uncommitted diff is this task\'s own first-pass work', () => {
+  const { checkFollowUpNote } = freshModule();
+  const acc = { acceptanceCriteria: ['a'] };
+  const notMet = checkFollowUpNote(acc, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the stub -- ran x -- FAIL as literally worded\n', toolCallLog: [] });
+  const couldNot = checkFollowUpNote(acc, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- node --test x.test.js -- not run\n', toolCallLog: [] });
+  const stale = checkFollowUpNote(acc, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- ran x -- PASS\n', toolCallLog: [{ tool: 'run_bash' }, { tool: 'edit_file' }] });
+  for (const note of [notMet, couldNot, stale]) {
+    assert.ok(note.length > 0, 'expected a follow-up note');
+    assert.ok(note.includes('whole `git diff HEAD` plus new files'), 'note should cover the whole diff');
+    assert.ok(note.includes("this task's own work from the first pass"), 'note should say the uncommitted changes are the first pass\'s own work');
+  }
 });
 
 test('checkFollowUpNote: a finished draft whose only FAIL is expected gets no note', () => {
@@ -1606,4 +1622,39 @@ test('ask-back: a needs-human-decision tagged missing-prerequisite makes one mod
   const { calls, res } = await askBackRun([askAns(mp), askAns(ASK_IMPLEMENTED)]);
   assert.equal(calls.length, 1, 'exactly one model call');
   assert.ok(JSON.stringify(res).includes('from an earlier piece'), 'parked with the first question');
+});
+
+// --- mutant-check gap: pin the exact return value and the edit/run classification ---
+test('could-not-check: the returned line is trimmed and keeps its list marker', () => {
+  const { couldNotCheckLines } = freshModule();
+  const out = couldNotCheckLines('Acceptance:\n  1. the check -- node --test x.test.js -- could not check -- no time\n');
+  assert.equal(out.length, 1);
+  assert.equal(out[0], '1. the check -- node --test x.test.js -- could not check -- no time');
+});
+
+test('could-not-check: empty or missing text yields no lines', () => {
+  const { couldNotCheckLines } = freshModule();
+  assert.deepEqual(couldNotCheckLines(''), []);
+  assert.deepEqual(couldNotCheckLines(undefined), []);
+});
+
+test('editedAfterLastRun: write_file counts as an edit, and a write after the last run is seen', () => {
+  const { editedAfterLastRun } = freshModule();
+  assert.equal(editedAfterLastRun([{ tool: 'write_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'run_bash' }, { tool: 'write_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'write_file' }, { tool: 'run_bash' }]), false);
+});
+
+test('editedAfterLastRun: a read-only tool is neither an edit nor a run', () => {
+  const { editedAfterLastRun } = freshModule();
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'read_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'run_bash' }]), false);
+  assert.equal(editedAfterLastRun([]), false);
+  assert.equal(editedAfterLastRun(undefined), false);
+});
+
+test('editedAfterLastRun: null entries in the log are skipped', () => {
+  const { editedAfterLastRun } = freshModule();
+  assert.equal(editedAfterLastRun([null, { tool: 'edit_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, null, { tool: 'run_bash' }]), false);
 });

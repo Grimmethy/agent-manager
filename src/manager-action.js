@@ -1,13 +1,22 @@
 'use strict';
 
-// FF-39: the dev manager's five critical-stall actions. Each is carried out through a route that is injected by the caller and recorded
+// FF-39: the dev manager's critical-stall actions. FF-47 adds file-fix: file one premium, red fix task in the repo that owns the fault, naming the stalled task it blocks, after a dedupe-gate search (see src/manager-action-routes.js). Each is carried out through a route that is injected by the caller and recorded
 // on the task's history with who did it and why. This module never edits a queue file: routes do the work, appendHistory records it.
 // The closed list below is the only limit. Anything else is refused by name, and so is every ownerOnlyKinds entry in src/chain.json.
 
 const { readChain, isOwnerOnly } = require('./chain');
 
-const ACTIONS = ['answer', 'correction', 'pin', 'give-to-idle-lane', 'premium'];
+const ACTIONS = ['answer', 'correction', 'pin', 'give-to-idle-lane', 'premium', 'file-fix', 'leave', 'rewrite'];
 const REFUSED_NAMES = ['merge', 'discard', 'archive', 'add-critical', 'clear-critical', 'switch-lane-on'];
+
+// rewrite: a check-word line needs a replacement that names the same file; an owner line is never dropped or reworded.
+const CHECK_WORDS = /(test|check|refuse|safe|guard|permission|secret|owner)/i;
+const OWNER = /\bowner\b/i;
+const SHOWN_BY = /^[^\s:]+:\d+$/;
+function namesFile(line, file) {
+  const esc = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\w./-])${esc}(?![\\w/-]|\\.\\w)`).test(line);
+}
 
 // Refusal counts keyed on task id plus action, so one refused case does not hide another task's case.
 const refusalCounts = new Map();
@@ -23,7 +32,7 @@ function bumpRefusal(taskId, action) {
 // routes: { answer, correction, pin, 'give-to-idle-lane', premium } each (task, { reason, by }) => { ok, reason? } (or throws),
 //         appendHistory(taskId, event, fields), and optionally readChain() for tests.
 // Returns { ok, action, result } on success, or { ok: false, refusedBy, reason } on any refusal or error.
-async function takeAction({ task, action, reason, by } = {}, routes = {}) {
+async function takeAction({ task, action, reason, by, text, acceptanceCriteria, dropped } = {}, routes = {}) {
   if (!task || !task.id) return { ok: false, refusedBy: 'input', reason: 'task is required' };
   const taskId = task.id;
   const base = { action, reason, by };
@@ -54,6 +63,69 @@ async function takeAction({ task, action, reason, by } = {}, routes = {}) {
   const kind = task.question && task.question.kind;
   if (kind && isOwnerOnly(kind, chain)) return refuse('owner-only', `owner-only:${kind}`);
 
+  // leave: nothing changes on the task and no route runs. The reason was required by (a); the ledger line is the only write.
+  if (action === 'leave') {
+    try {
+      await record('manager-action-left-alone', { result: 'left-alone' });
+    } catch (err) {
+      return { ok: false, refusedBy: 'error', reason: err.message };
+    }
+    return { ok: true, action, result: { reason } };
+  }
+  // premium on a task that is already premium is refused, and the refusal names leave.
+  if (action === 'premium' && task.premiumPriority === true) {
+    return refuse('premium-already-set', 'premium is already set: use leave with a reason');
+  }
+
+  // rewrite: replaces the text and acceptance list. Every refusal happens before any history write or route call.
+  if (action === 'rewrite') {
+    if (typeof text !== 'string' || !text.trim() || !Array.isArray(acceptanceCriteria) || acceptanceCriteria.length === 0) {
+      return refuse('input', 'text and a non-empty acceptanceCriteria are required');
+    }
+    const pc = task.promptContext || {};
+    const oldText = typeof pc.rawText === 'string' ? pc.rawText : '';
+    const oldList = Array.isArray(pc.acceptanceCriteria) ? pc.acceptanceCriteria : [];
+    const drops = Array.isArray(dropped) ? dropped : [];
+    // Every owner or check-word line of the old text must survive word for word in the new text.
+    const newLines = text.split('\n').map((l) => l.trim());
+    for (const raw of oldText.split('\n')) {
+      const line = raw.trim();
+      if (!line || !(OWNER.test(line) || CHECK_WORDS.test(line))) continue;
+      if (!newLines.includes(line)) return refuse('text-drop', `text-drop: ${JSON.stringify(line)}`);
+    }
+    const missing = oldList.filter((line) => !acceptanceCriteria.includes(line));
+    // An owner acceptance line is never dropped or reworded, even when a replacement names the same file.
+    const ownerLost = missing.find((line) => OWNER.test(line));
+    if (ownerLost !== undefined) return refuse('owner-line', `owner-line: ${JSON.stringify(ownerLost)}`);
+    for (const line of missing) {
+      const entry = drops.find((d) => d && d.line === line);
+      if (!entry || typeof entry.shownBy !== 'string' || !SHOWN_BY.test(entry.shownBy)) {
+        return refuse('unlisted-drop', `unlisted-drop: ${JSON.stringify(line)}`);
+      }
+      if (CHECK_WORDS.test(line)) {
+        const file = entry.shownBy.split(':')[0];
+        if (!acceptanceCriteria.some((l) => namesFile(l, file))) {
+          return refuse('drops-check', `drops-check: ${JSON.stringify(line)}`);
+        }
+      }
+    }
+    try {
+      await record('manager-action-rewrite-old', { result: 'ok', old: { text: oldText, acceptanceCriteria: oldList, dropped: drops } });
+    } catch (err) {
+      return { ok: false, refusedBy: 'error', reason: err.message };
+    }
+    let result;
+    try {
+      result = await routes.rewrite(task, { reason, rawText: text, acceptanceCriteria });
+    } catch (err) {
+      await record('manager-action-error', { result: 'error', error: err.message });
+      return { ok: false, refusedBy: 'error', reason: err.message };
+    }
+    if (!result || result.ok !== true) return refuse('route', (result && result.reason) || 'rewrite: route refused');
+    await record('manager-action', { result: 'ok' });
+    return { ok: true, action, result };
+  }
+
   // (e) the injected route carries out the action.
   const route = routes[action];
   if (typeof route !== 'function') return refuse('route', `${action}: no route injected`);
@@ -64,6 +136,8 @@ async function takeAction({ task, action, reason, by } = {}, routes = {}) {
     await record('manager-action-error', { result: 'error', error: err.message });
     return { ok: false, refusedBy: 'error', reason: err.message };
   }
+  // A movedOn result is the route's own answer, not a refusal: it goes back to the caller unchanged, with its folder and text. No history line here.
+  if (result && result.movedOn === true) return result;
   // A route that refuses returns its reason to the caller in this same call.
   if (!result || result.ok !== true) {
     return refuse('route', (result && result.reason) || `${action}: route refused`);

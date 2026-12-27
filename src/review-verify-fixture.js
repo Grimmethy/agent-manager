@@ -11,6 +11,11 @@ const path = require('node:path');
 const TEST_FILE = 'src/a.test.js';
 const RAW_DIFF = 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-x\n+y\n';
 
+// A test name far longer than the record limit; the two tags differ only at the very end.
+function longName(tag) {
+  return 'parses input ' + 'x'.repeat(20000) + ' ' + tag;
+}
+
 function makeDeps(mode) {
   let applied = false;
   let diffRuns = 0;
@@ -33,6 +38,14 @@ function makeDeps(mode) {
     run: ({ bin, args }) => {
       calls.push({ bin, args, applied });
       if (bin === 'node' && args[0] === '--check') return { ran: true, exitCode: 0, timedOut: false, output: '', fullOutput: '', missingModules: [] };
+      if (mode === 'fail-long-name' && applied) {
+        const out = `not ok 1 - ${longName('A')}\n`;
+        return { ran: true, exitCode: 1, timedOut: false, output: out, fullOutput: out, missingModules: [] };
+      }
+      if (mode === 'fail-long-name-b') {
+        const out = `not ok 1 - ${longName(applied ? 'B' : 'A')}\n`;
+        return { ran: true, exitCode: 1, timedOut: false, output: out, fullOutput: out, missingModules: [] };
+      }
       if (mode === 'throw-mid-test' && applied) throw new Error('boom: test runner died mid-step');
       if (applied && mode === 'fail-with-diff') {
         const out = 'not ok 1 - parses input\n';
@@ -51,4 +64,4 @@ function makeDeps(mode) {
   return { deps, calls };
 }
 
-module.exports = { makeDeps, TEST_FILE, RAW_DIFF };
+module.exports = { makeDeps, longName, TEST_FILE, RAW_DIFF };

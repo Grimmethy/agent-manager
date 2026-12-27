@@ -26,6 +26,29 @@ const createDiff = (p) => `diff --git a/${p} b/${p}\nnew file mode 100644\nindex
 const deleteDiff = (p) => `diff --git a/${p} b/${p}\ndeleted file mode 100644\nindex abc1234..0000000\n--- a/${p}\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n`;
 const adhoc = (rawText, planResponse) => ({ source: 'manual', promptContext: { rawText }, planResponse });
 
+// 2026-12-24: a research task with no Files: line whose acceptance criteria name one document. The criteria declare that document as its target, so a diff that creates
+// exactly it is the deliverable; a criterion naming a code file as changed keeps the task refused with a docs-only diff.
+test('criteria-declared doc: a docs-only diff creating the document named in the criteria (no Files: line) PASSES', () => {
+  const t = adhoc(
+    'Write the research note comparing mixture-of-experts benchmarking approaches.',
+    '# PLAN\nWrite the note.\n## CRITERIA:\n'
+      + '- docs/research/mixture-of-experts-benchmarking.md exists and compares the routing strategies.\n'
+      + '- The note cites its sources.',
+  );
+  assert.equal(adhocDiffSubstanceProblem(t, createDiff('docs/research/mixture-of-experts-benchmarking.md')), null);
+});
+
+test('criteria-declared doc: the same docs-only diff is REFUSED when a criterion names src/x.js as changed', () => {
+  const t = adhoc(
+    'Write the research note comparing mixture-of-experts benchmarking approaches.',
+    '# PLAN\nWrite the note and change the code.\n## CRITERIA:\n'
+      + '- docs/research/mixture-of-experts-benchmarking.md exists and compares the routing strategies.\n'
+      + '- src/x.js is changed to record the routing counter.',
+  );
+  const p = adhocDiffSubstanceProblem(t, createDiff('docs/research/mixture-of-experts-benchmarking.md'));
+  assert.equal(p.code, 'docs-only');
+});
+
 test('parseChangedFiles classifies create / edit / delete', () => {
   const d = createDiff('a.js') + editDiff('b/c.py') + deleteDiff('d.txt');
   assert.deepEqual(parseChangedFiles(d), [

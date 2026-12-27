@@ -117,6 +117,27 @@ function copyPythonVenv(repoRoot, worktreeDir, { run = execFileSync, env = proce
   }
 }
 
+// Whether a repo has a Python virtual environment to give a draft (<repoRoot>/.venv/bin/python exists). Never throws.
+function repoHasPython(repoRoot) {
+  try { return fs.statSync(path.join(repoRoot || '', '.venv', 'bin', 'python')).isFile(); } catch { return false; }
+}
+
+// What a worktree's virtual environment can do: <worktree>/.venv/bin/python plus whether `import unittest` and `import pytest` succeed in it, each run
+// through the injected `run` with a short timeout (no real interpreter in tests). A failed import (nonzero exit) is just false for that runner; any other
+// throw means the probe itself broke, so the result is { present:false }. Never throws.
+const VENV_PROBE_TIMEOUT_MS = 10_000;
+function describeWorktreeVenv(worktreeDir, { run = execFileSync } = {}) {
+  try {
+    const python = path.join(worktreeDir || '', '.venv', 'bin', 'python');
+    if (!fs.statSync(python).isFile()) return { present: false };
+    const importable = (mod) => {
+      try { run(python, ['-c', `import ${mod}`], { cwd: worktreeDir, stdio: 'ignore', timeout: VENV_PROBE_TIMEOUT_MS }); return true; }
+      catch (e) { if (e && (typeof e.status === 'number' || e.signal)) return false; throw e; }
+    };
+    return { present: true, python, runners: { unittest: importable('unittest'), pytest: importable('pytest') } };
+  } catch { return { present: false }; }
+}
+
 // A NESTED package's node_modules (TaxHarvest/frontend/node_modules). copyNodeModules above only knows <repoRoot>/node_modules, so a monorepo's packages had no
 // dependencies in the review sandbox and their tests could not run. Copied on demand (the review does it only for a package with covering tests to run): a
 // per-draft copy of a 400 MB frontend tree would be paid by every task. Same safety rules as copyNodeModules: gitignored, under the size cap, private copy,
@@ -220,4 +241,4 @@ function filterCriteriaForSandbox({ criteria, source, repoRoot, env = process.en
   return dropToolchainCriteria(list);
 }
 
-module.exports = { planNodeModules, sandboxHasToolchain, copyNodeModules, copyPythonVenv, copyPackageNodeModules, dropToolchainCriteria, filterCriteriaForSandbox, isJsProject, externalDependencyLinks, codeBindPaths, CODE_ENTRIES, TOOLCHAIN_CRITERION_RE };
+module.exports = { planNodeModules, sandboxHasToolchain, copyNodeModules, copyPythonVenv, repoHasPython, describeWorktreeVenv, copyPackageNodeModules, dropToolchainCriteria, filterCriteriaForSandbox, isJsProject, externalDependencyLinks, codeBindPaths, CODE_ENTRIES, TOOLCHAIN_CRITERION_RE };

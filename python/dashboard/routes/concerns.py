@@ -11,6 +11,7 @@ accepted only from a page this dashboard served (the browser's Origin names this
 """
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -27,7 +28,8 @@ _RESPONSE_QUEUE_CLI = _PACKAGE_ROOT / "src" / "response-queue-cli.js"
 _TIMEOUT_S = 25
 _OWNER = "owner"
 # A question in one of these states cannot be changed now; the page shows why.
-_CONFLICTS = ("question: not open to change", "question: already answered", "question: already closed")
+_CONFLICTS = ("question: not open to change", "question: already answered", "question: already closed", "question: held by", "question: owner-only kind")
+_ROLE_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
 def _run(*args, cli=None, what="concern", pipeline_dir=None):
@@ -111,7 +113,7 @@ def questions_page():
 
 @concerns_bp.route("/api/questions", methods=["GET"])
 def questions_list():
-    return jsonify({"questions": _question("list")})
+    return jsonify({"questions": _question("list"), "cases": _question("cases")})
 
 
 def _response_queue():
@@ -158,6 +160,43 @@ def questions_up(question_id):
     _require_dashboard_page()
     data = _body()
     return _change("up", question_id, {"reason": data.get("reason"), "recommendation": data.get("recommendation")})
+
+
+def role_holder_from_body(profession, item_slug):
+    """The holder a chat's Developer answers as: (holder, None), or (None, (status, message)) when the body is refused.
+    Only profession 'developer' passes; an empty itemSlug is the general developer, a slug is developer:<slug>."""
+    if profession != "developer":
+        return None, (403, "only a developer may answer or pass up here")
+    if item_slug is None or item_slug == "":
+        return "developer", None
+    if not isinstance(item_slug, str) or not _ROLE_SLUG.match(item_slug):
+        return None, (400, "itemSlug is not a valid slug")
+    return f"developer:{item_slug}", None
+
+
+def _role_request(command, question_id, fields_from):
+    """A chat's Developer acts on a question it holds. Token first, then the body; 'by', 'role' and 'holder' from the body are never read."""
+    from routes.internal_chat import _require_internal_token
+    _require_internal_token()
+    data = _body()
+    holder, refusal = role_holder_from_body(data.get("profession"), data.get("itemSlug"))
+    if refusal:
+        abort(refusal[0], description=refusal[1])
+    chat_id = data.get("chatId")
+    if not isinstance(chat_id, str) or not chat_id.strip():
+        abort(400, description="chatId is required")
+    record = _question(command, json.dumps({**fields_from(data), "id": question_id, "holder": holder, "chatId": chat_id}))
+    return jsonify({"id": record["id"], "state": record["question"]["state"], "holder": record["question"]["holder"]})
+
+
+@concerns_bp.route("/api/questions/<question_id>/role-answer", methods=["POST"])
+def role_answer(question_id):
+    return _role_request("answer", question_id, lambda data: {"text": data.get("text")})
+
+
+@concerns_bp.route("/api/questions/<question_id>/role-pass-up", methods=["POST"])
+def role_pass_up(question_id):
+    return _role_request("up", question_id, lambda data: {})
 
 
 @concerns_bp.route("/api/questions/<question_id>/close", methods=["POST"])

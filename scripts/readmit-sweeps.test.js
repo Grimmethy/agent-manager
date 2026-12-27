@@ -18,6 +18,13 @@ const HOME_PIPE = '/pipe/home';
 
 function tmpDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'readmit-sweeps-')); }
 function waitMs(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+const LIMIT_MS = 60000;   // a sweep that never starts fails its test after this long
+// Waits until pred() holds, re-checking every 200 ms, up to LIMIT_MS. On timeout the test fails and prints the sweep lines it last saw.
+function waitFor(log, pred, what) {
+  const end = Date.now() + LIMIT_MS;
+  while (!pred() && Date.now() < end) waitMs(200);
+  assert.ok(pred(), `${what} not seen within ${LIMIT_MS} ms; calls seen: ${JSON.stringify(readCalls(log))}`);
+}
 
 function readCalls(log) {
   return fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : [];
@@ -33,6 +40,7 @@ function makeSrc({ conflictExit = 0, sleepMs = 0 } = {}) {
   fs.mkdirSync(src);
   const log = path.join(dir, 'calls.log');
   const L = JSON.stringify(log);
+  const E = JSON.stringify(dir);
   const files = {
     'pool-projects.js': `const fs = require('fs'); const a = process.argv.slice(2);
 if (a[0] === '--all') { fs.appendFileSync(${L}, 'pool-all\\n'); if (!process.env.POOL_EMPTY) console.log(['/pipe/A', '/pipe/B'].join('\\n')); }
@@ -48,10 +56,11 @@ process.stdout.write(answer + '\\n');`,
     'branch-conflict-readmit-sweep.js': `const fs = require('fs');
 fs.appendFileSync(${L}, 'conflict ' + (process.env.POOL_MARK || 'ACTIVE') + ' readmit=' + (process.env.AGENT_MANAGER_CONFLICT_READMIT || '-') + '\\n');
 console.log('checked 0');
-setTimeout(() => process.exit(${conflictExit}), ${sleepMs});`,
+setTimeout(() => { fs.writeFileSync(${E} + '/ended-conflict', ''); process.exit(${conflictExit}); }, ${sleepMs});`,
     'branch-defect-readmit-sweep.js': `const fs = require('fs');
 fs.appendFileSync(${L}, 'defect ' + (process.env.POOL_MARK || 'ACTIVE') + '\\n');
-console.log('checked 1');`,
+console.log('checked 1');
+fs.writeFileSync(${E} + '/ended-defect', '');`,
   };
   for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(src, name), body);
   return { dir, src, log };
@@ -137,7 +146,7 @@ test('no AGENT_MANAGER_PIPELINE_DIR and no AGENT_MANAGER_REPO_ROOT: one line on 
 });
 
 test('under start_singleton_bg a slow sweep does not block the caller, and a second start while the first runs starts nothing', () => {
-  const made = makeSrc({ sleepMs: 2000 });
+  const made = makeSrc({ sleepMs: 8000 });
   const lock = path.join(made.dir, 'readmit.lock');
   const out = path.join(made.dir, 'readmit.log');
   const env = scrubbedEnv({ src: made.src, vars: { AGENT_MANAGER_SWEEP_POOL: 'false' } });
@@ -147,9 +156,8 @@ test('under start_singleton_bg a slow sweep does not block the caller, and a sec
   const r = spawnSync('bash', ['-c', script], { env, encoding: 'utf8', timeout: 20000 });
   const took = Date.now() - t0;
   assert.equal(r.status, 0, r.stderr);
-  assert.ok(took < 2000, `two starts returned in ${took} ms while the conflict stub sleeps 2 s`);
-  const deadline = Date.now() + 15000;   // the first node start can be slow under nice/ionice: poll for the output, do not guess a delay
-  while (sweeps(readCalls(made.log)).length < 2 && Date.now() < deadline) waitMs(200);
-  waitMs(1000);                          // a second copy, if one had started, would show up here
+  assert.ok(took < 8000, `two starts returned in ${took} ms while the conflict stub sleeps 8 s`);
+  waitFor(made.log, () => sweeps(readCalls(made.log)).length >= 2, 'the conflict and defect sweeps');
+  waitFor(made.log, () => fs.existsSync(path.join(made.dir, 'ended-conflict')) && fs.existsSync(path.join(made.dir, 'ended-defect')), 'the first copy ended');
   assert.deepEqual(sweeps(readCalls(made.log)), ['conflict ACTIVE', 'defect ACTIVE'], 'one run only, no second copy');
 });

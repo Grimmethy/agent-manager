@@ -9,9 +9,20 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { makeWokRecover, buildMagicPacket, readState, WOK_MAC, MAX_PACKETS, NOTIFY_TITLE } = require('./wok-recover.js');
+const { makeWokRecover, buildMagicPacket, readState, MAX_PACKETS, NOTIFY_TITLE } = require('./wok-recover.js');
+const { afterEach } = require('node:test');
 
-function harness({ sshOk = false, portOpen = false, wakeFails = false } = {}) {
+// Documentation address, never a real machine. The wake setting is restored after each test.
+const TEST_MAC = '00:11:22:33:44:55';
+const savedWakeMac = process.env.AGENT_MANAGER_WAKE_MAC;
+afterEach(() => {
+  if (savedWakeMac === undefined) delete process.env.AGENT_MANAGER_WAKE_MAC;
+  else process.env.AGENT_MANAGER_WAKE_MAC = savedWakeMac;
+});
+
+function harness({ sshOk = false, portOpen = false, wakeFails = false, mac = TEST_MAC } = {}) {
+  if (mac === null) delete process.env.AGENT_MANAGER_WAKE_MAC;
+  else process.env.AGENT_MANAGER_WAKE_MAC = mac;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wok-recover-'));
   const stateFile = path.join(dir, 'wok-wake.json');
   const calls = { ssh: 0, probe: 0, packets: [], notify: [] };
@@ -30,10 +41,10 @@ function harness({ sshOk = false, portOpen = false, wakeFails = false } = {}) {
 }
 
 test('buildMagicPacket is 102 bytes: six 0xFF, then the MAC 16 times', () => {
-  const p = buildMagicPacket(WOK_MAC);
+  const p = buildMagicPacket(TEST_MAC);
   assert.equal(p.length, 102);
   assert.deepEqual([...p.subarray(0, 6)], [255, 255, 255, 255, 255, 255]);
-  const mac = Buffer.from('a8a159913efa', 'hex');
+  const mac = Buffer.from('001122334455', 'hex');
   for (let i = 0; i < 16; i += 1) {
     assert.deepEqual(p.subarray(6 + i * 6, 12 + i * 6), mac);
   }
@@ -97,4 +108,38 @@ test('reset clears the count, so a new episode starts again from zero', async ()
   for (let i = 0; i < 2; i += 1) await recovery.recover();
   assert.equal(h.calls.packets.length, 5);
   assert.equal(h.calls.notify.length, 0);
+});
+
+test('the packet sent is built from the AGENT_MANAGER_WAKE_MAC setting', async () => {
+  const h = harness({ mac: TEST_MAC });
+  const recovery = makeWokRecover(h.deps);
+  const r = await recovery.recover();
+  assert.equal(r.action, 'woke');
+  const mac = Buffer.from('001122334455', 'hex');
+  const expected = Buffer.concat([Buffer.alloc(6, 0xff), ...Array.from({ length: 16 }, () => mac)]);
+  assert.equal(h.calls.packets.length, 1);
+  assert.deepEqual(h.calls.packets[0], expected);
+});
+
+test('an unset AGENT_MANAGER_WAKE_MAC sends no packet and raises the not-set message once across two recover() calls', async () => {
+  const h = harness({ mac: null });
+  const recovery = makeWokRecover(h.deps);
+  const first = await recovery.recover();
+  const second = await recovery.recover();
+  assert.equal(first.action, 'wake-mac-unset');
+  assert.equal(second.action, 'wake-mac-unset');
+  assert.equal(h.calls.packets.length, 0);
+  assert.equal(h.calls.notify.length, 1);
+  assert.match(h.calls.notify[0].text, /AGENT_MANAGER_WAKE_MAC is not set/);
+  assert.equal(h.calls.ssh, 2);
+});
+
+test('a malformed AGENT_MANAGER_WAKE_MAC sends no packet and names the bad value', async () => {
+  const h = harness({ mac: 'not-a-mac' });
+  const recovery = makeWokRecover(h.deps);
+  const r = await recovery.recover();
+  assert.equal(r.action, 'wake-mac-malformed');
+  assert.equal(h.calls.packets.length, 0);
+  assert.equal(h.calls.notify.length, 1);
+  assert.match(h.calls.notify[0].text, /not-a-mac/);
 });

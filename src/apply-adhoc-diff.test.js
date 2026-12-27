@@ -270,6 +270,79 @@ test('applyAdhocDiff queues each sub-task and turns the parent into a coordinato
   assert.deepEqual(third.dependsOn, [first.id]);
 });
 
+// 2026-12-24: a tests-only piece folded into its code piece leaves one surviving piece. That is one plain task, not a hub of one.
+test('single survivor: [code, tests-only] queues one plain task carrying the tests text, with no hub serial', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = {
+    id: 'apply-test-solo-1',
+    rawDiff: '',
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
+    subTaskProposals: [
+      { title: 'Add the widget parser', rawText: 'Parse widgets from the input.' },
+      { title: 'Add tests for the widget parser', rawText: 'Cover the empty input and the malformed widget cases.' },
+    ],
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+
+  assert.equal(result.hubSerial, null, 'a single surviving piece must take no hub serial');
+  assert.equal(result.hubLabel, null);
+  const queued = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].title, 'Add the widget parser', 'a plain title, no HUB prefix');
+  assert.match(queued[0].promptContext.rawText, /Cover the empty input and the malformed widget cases\./);
+  assert.match(result.reason, /Folded down to one task/);
+  assert.doesNotMatch(result.reason, /Decomposed into 1 sub-task/);
+});
+
+test('single survivor: [code, tests, fixtures/] queues one plain task carrying both the tests and the fixture text', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = {
+    id: 'apply-test-solo-2',
+    rawDiff: '',
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
+    subTaskProposals: [
+      { title: 'Add the widget parser', rawText: 'Parse widgets from the input.' },
+      { title: 'Add tests for the widget parser', rawText: 'Cover the empty input and the malformed widget cases.' },
+      { title: 'Add the widget fixtures', files: ['fixtures/widget.json'], rawText: 'Sample widget input for the parser.' },
+    ],
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+
+  assert.equal(result.hubSerial, null, 'a single surviving piece must take no hub serial');
+  const queued = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].title, 'Add the widget parser');
+  assert.match(queued[0].promptContext.rawText, /Cover the empty input and the malformed widget cases\./);
+  assert.match(queued[0].promptContext.rawText, /Sample widget input for the parser\./);
+  assert.match(result.reason, /Folded down to one task/);
+  assert.doesNotMatch(result.reason, /Decomposed into 1 sub-task/);
+});
+
+test('two surviving code pieces plus one tests piece still make a two-piece hub', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = {
+    id: 'apply-test-hub-2',
+    rawDiff: '',
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
+    subTaskProposals: [
+      { title: 'Add the widget parser', rawText: 'Parse widgets from the input.' },
+      { title: 'Add the widget renderer', rawText: 'Render parsed widgets.' },
+      { title: 'Add tests for the widget parser', rawText: 'Cover the empty input.' },
+    ],
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+
+  assert.match(result.hubLabel, /^HUB\d{4}$/, 'two surviving pieces keep the hub serial');
+  assert.equal(result.subTasks.length, 2);
+  assert.match(result.reason, /Decomposed into 2 sub-task\(s\), now coordinating/);
+});
+
 // premiumPriority propagation (2026-09-07, Grimmethy: "This decompose should be the
 // absolute highest priority job and we need a way to make sure it stays that way until
 // completion" -- confirmed live: the real task this was built for hit exactly this gap,
@@ -969,6 +1042,34 @@ test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimm
   assert.ok(run({}).every((q) => !('featureSlug' in q)));
   assert.ok(run({ featureSlug: '   ' }).every((q) => !('featureSlug' in q)));
   assert.ok(run({ featureSlug: 7 }).every((q) => !('featureSlug' in q)));
+});
+
+// Chain split (cutRequestIntoChain, request-path-check.js): paths the request names are carried into the step text, and the history says so.
+const chainRequest = 'Write the ledger reader.\nRead ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl {date, batch, merged} rows on one line.\n';
+test('a chain split carries a request path and its brace row format into the step text, with a history line', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-paths', rawDiff: '', adhocResolution: 'decompose', promptContext: { rawText: chainRequest },
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  const steps = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(steps.length, 1);
+  const line = steps[0].promptContext.rawText.split('\n').find((l) => l.includes('merge-batch-ledger.jsonl'));
+  assert.ok(line, 'step text names the path');
+  assert.match(line, /\{date, batch, merged\}/);
+  assert.ok(task.history.some((h) => h.includes('added ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl')));
+});
+
+test('a chain split with unreadable request text keeps its pieces and says the comparison did not run', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-unreadable', rawDiff: '', adhocResolution: 'decompose', promptContext: {},
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  assert.equal(readQueuedAdhocTasks(pipelineDir).length, 1);
+  assert.ok(task.history.some((h) => /did not run/.test(h)));
 });
 
 // 2026-12-03 (this task): empty-diff classification -- a draft that produced no diff

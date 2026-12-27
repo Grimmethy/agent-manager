@@ -1,6 +1,6 @@
 'use strict';
 
-const { exitAliasLines } = require('./exit-alias.js');
+const { exitAliasName, exitAliasLines, exitAliasNameFromCommand } = require('./exit-alias.js');
 
 // Reads the same field the exit_code= line uses, and nothing else.
 function exitOf(call) {
@@ -38,9 +38,17 @@ function recordedToolOutputText(draftAttempts) {
         const lines = [];
         if (result.exitCode !== undefined && result.exitCode !== null) {
           lines.push(`  tool=${tool} exit_code=${result.exitCode}`);
-          // Alias token derives from the raw tier stage only (not the 'unknown' default, not the tool name).
-          for (const line of exitAliasLines({ stage: tier.stage, toolCallLog: [call] }, exitOf)) {
-            lines.push(`  ${line}`);
+          // Stage-based alias keeps its existing output. A stage-less (or 'unknown') run falls back
+          // to the alias derived from the executed command, never from the tool name.
+          if (exitAliasName(tier.stage) !== null) {
+            for (const line of exitAliasLines({ stage: tier.stage, toolCallLog: [call] }, exitOf)) {
+              lines.push(`  ${line}`);
+            }
+          } else {
+            const cmdAlias = exitAliasNameFromCommand(call);
+            if (cmdAlias !== null) {
+              lines.push(`  ${cmdAlias}=${result.exitCode}`);
+            }
           }
         }
         if (result.stdout && typeof result.stdout === 'string' && result.stdout.trim()) {

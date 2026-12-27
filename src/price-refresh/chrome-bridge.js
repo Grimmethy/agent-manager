@@ -109,7 +109,7 @@ function createCDPClient(webSocketUrl) {
     const path = url.pathname + url.search;
 
     let messageHandlers = [];
-    let pending = null;
+    const pending = new Map();
     let messageId = 1;
     let closed = false;
     let socket = null;
@@ -134,11 +134,14 @@ function createCDPClient(webSocketUrl) {
     });
 
     socket.on('data', (chunk) => {
+      let incoming = chunk;
       if (!headersReceived) {
         const str = chunk.toString();
         if (str.includes('101 Switching Protocols')) {
           headersReceived = true;
-          buffer = Buffer.alloc(0);
+          // Keep only the bytes after the HTTP header terminator; the rest is frames.
+          const headerEnd = chunk.indexOf('\r\n\r\n');
+          incoming = headerEnd >= 0 ? chunk.slice(headerEnd + 4) : Buffer.alloc(0);
           // Resolve with the client API once upgrade succeeds
           resolve({
             send(method, params = {}) {
@@ -147,15 +150,18 @@ function createCDPClient(webSocketUrl) {
               }
               return new Promise((res, rej) => {
                 const id = messageId++;
+                pending.set(id, { resolve: res, reject: rej });
                 const frame = Buffer.from(
                   JSON.stringify({ id, method, params }),
                 );
                 const header = Buffer.from([0x81, frame.length]);
                 const sendBuffer = Buffer.concat([header, frame]);
                 socket.write(sendBuffer, (err) => {
-                  if (err) rej(err);
+                  if (err) {
+                    pending.delete(id);
+                    rej(err);
+                  }
                 });
-                pending = { resolve: res, reject: rej };
               });
             },
             onMessage(handler) {
@@ -179,7 +185,7 @@ function createCDPClient(webSocketUrl) {
         }
       }
 
-      buffer = Buffer.concat([buffer, chunk]);
+      buffer = Buffer.concat([buffer, incoming]);
 
       // Process complete WebSocket frames
       while (buffer.length > 0) {
@@ -210,6 +216,7 @@ function createCDPClient(webSocketUrl) {
         if (buffer.length < offset + payloadLength) break;
 
         const payload = buffer.slice(offset, offset + payloadLength);
+        const maskKey = masked ? buffer.slice(offset - 4, offset) : null;
         buffer = buffer.slice(offset + payloadLength);
 
         if (opcode === 0x08) {
@@ -220,19 +227,28 @@ function createCDPClient(webSocketUrl) {
           // Ping - send pong
           const pong = Buffer.from([0x88, payloadLength]);
           socket.write(pong);
-        } else if (opcode === 0x01 && masked) {
-          // Text frame with masking
-          const maskKey = buffer.slice(offset - 4, offset);
-          const unmasked = Buffer.alloc(payloadLength);
-          for (let i = 0; i < payloadLength; i++) {
-            unmasked[i] = payload[i] ^ maskKey[i % 4];
+        } else if (opcode === 0x01) {
+          // Text frame. Server frames are unmasked; unmask only when the mask bit is set.
+          let data = payload;
+          if (masked) {
+            data = Buffer.alloc(payloadLength);
+            for (let i = 0; i < payloadLength; i++) {
+              data[i] = payload[i] ^ maskKey[i % 4];
+            }
           }
 
           try {
-            const msg = JSON.parse(unmasked.toString());
-            if (msg.id && pending && msg.id === pending.id) {
-              pending.resolve(msg.result || {});
-              pending = null;
+            const msg = JSON.parse(data.toString());
+            if (typeof msg.id === 'number' && pending.has(msg.id)) {
+              const entry = pending.get(msg.id);
+              pending.delete(msg.id);
+              if (msg.error) {
+                entry.reject(
+                  new Error(`ChromeBridge: CDP error: ${msg.error.message || JSON.stringify(msg.error)}`),
+                );
+              } else {
+                entry.resolve(msg.result || {});
+              }
             } else if (msg.method) {
               for (const handler of messageHandlers) {
                 handler(msg.method, msg.params || {});
@@ -247,10 +263,10 @@ function createCDPClient(webSocketUrl) {
 
     socket.on('error', reject);
     socket.on('close', () => {
-      if (pending) {
-        pending.resolve(null);
-        pending = null;
+      for (const entry of pending.values()) {
+        entry.resolve(null);
       }
+      pending.clear();
       closed = true;
     });
   });

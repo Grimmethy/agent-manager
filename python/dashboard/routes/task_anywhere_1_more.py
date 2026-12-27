@@ -289,15 +289,24 @@ def api_task_depends_on(task_id):
     if not data:
         abort(500, description="could not read the task file")
 
-    # Verify the target task (the one being depended on) actually exists.
-    other_target = _find_live_task_file(qdir, other)
-    if not other_target:
-        abort(400, description=f"task '{other}' not found")
+    # Membership in this task's own dependsOn decides whether the other record must still exist.
+    # Removing an id that is listed needs no record for it (an archived or done step has none),
+    # so it is always allowed. Adding an id, or removing an id that is not listed, still needs the record.
+    listed = data.get("dependsOn")
+    listed = listed if isinstance(listed, list) else []
+    in_list = other in [str(d).strip() for d in listed]
+    if not (remove and in_list):
+        other_target = _find_live_task_file(qdir, other)
+        if not other_target:
+            abort(400, description=f"task '{other}' not found")
+    if remove and not in_list:
+        # Removing an absent id changes nothing: no edit and no history line.
+        return jsonify({"id": task_id, "dependsOn": listed})
 
     # The one dependsOn edit (dependency_move.edit_depends_on): the re-file move on archive / hub retire makes the same edit.
     from dependency_move import edit_depends_on
     depends_on = edit_depends_on(target, data, remove=[other] if remove else [], add=[] if remove else [other],
-                                 detail=f"{'removed' if remove else 'added'} depends-on: {other}")
+                                 detail=f"removed dependsOn {other}" if remove else f"added depends-on: {other}")
     return jsonify({"id": task_id, "dependsOn": depends_on})
 
 

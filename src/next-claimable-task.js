@@ -469,8 +469,14 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
 // directly (it claims as many pending items as fit in one tick, not just one); this
 // exists for callers/tests that only care about "what would this instance claim next."
 function pickNextPendingTask(pendingDir, instanceId) {
-  const [first] = pickClaimableTasks(pendingDir, instanceId);
-  return first || null;
+  // FF-26: the claim order goes through the manager's dependency-aware pick (src/manager-assign.js).
+  const { pickAssignment } = require('./manager-assign.js');
+  const rankedPending = pickClaimableTasks(pendingDir, instanceId).map((name) => {
+    const { task } = readTaskSafe(path.join(pendingDir, name));
+    return { taskId: name.replace(/\.json$/, ''), dependsOn: (task && task.dependsOn) || [] };
+  });
+  const pick = pickAssignment({ pipelineDir: path.join(pendingDir, '..', '..'), freeLane: instanceId, rankedPending });
+  return pick ? `${pick.taskId}.json` : null;
 }
 
 // The Workers tab's "assign a task to this worker" dropdown (2026-09-06/07, Grimmethy:
