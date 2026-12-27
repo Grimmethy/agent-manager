@@ -57,6 +57,19 @@ class TestGroupPieceBranches(unittest.TestCase):
         grouped = hpb.group_piece_branches(branches)
         self.assertEqual(grouped, {"hub-1": ["agent/piece-a"]})
 
+    def test_group_piece_branches_skips_empty_or_none_hub_id(self):
+        """A hub with an empty or None id is not a piece of any hub."""
+        branches = [
+            {"branch": "agent/empty-id", "hub": {"id": ""}},
+            {"branch": "agent/none-id", "hub": {"id": None}},
+        ]
+        self.assertEqual(hpb.group_piece_branches(branches), {})
+
+    def test_group_piece_branches_skips_hub_dict_without_id_key(self):
+        """A hub dict with no id key is skipped rather than raising KeyError."""
+        branches = [{"branch": "agent/named", "hub": {"name": "x"}}]
+        self.assertEqual(hpb.group_piece_branches(branches), {})
+
 
 # -- aggregate_hub_verdict ---------------------------------------------------
 
@@ -98,6 +111,10 @@ class TestAggregateHubVerdict(unittest.TestCase):
         """Empty list (no pieces) -> pass."""
         self.assertEqual(hpb.aggregate_hub_verdict([]), "pass")
 
+    def test_aggregate_hub_verdict_empty_string_is_fail(self):
+        """An empty-string verdict is not a missing verdict; it counts as a failing piece."""
+        self.assertEqual(hpb.aggregate_hub_verdict(["", "merge"]), "fail")
+
 
 # -- piece_ready_to_merge ----------------------------------------------------
 
@@ -117,6 +134,26 @@ class TestPieceReadyToMerge(unittest.TestCase):
         """Failing verdict -> NOT ready regardless of conflicts."""
         branch = _branch("agent/piece-a", hub_id="hub-1")
         self.assertFalse(hpb.piece_ready_to_merge(branch, own_verdict_passes=False))
+
+    def test_piece_ready_to_merge_false_when_own_verdict_fails(self):
+        """Failing own verdict with no conflicts -> bool False."""
+        branch = _branch("agent/x")
+        self.assertIs(hpb.piece_ready_to_merge(branch, own_verdict_passes=False), False)
+
+    def test_piece_ready_to_merge_false_with_sibling_conflicts(self):
+        """Passing verdict with non-empty sibling conflicts -> bool False."""
+        branch = _branch("agent/x", conflicts=["agent/y"])
+        self.assertIs(hpb.piece_ready_to_merge(branch, own_verdict_passes=True), False)
+
+    def test_piece_ready_to_merge_true_without_conflicts_key(self):
+        """Passing verdict and no conflicts key at all -> bool True."""
+        branch = _branch("agent/x")
+        self.assertIs(hpb.piece_ready_to_merge(branch, own_verdict_passes=True), True)
+
+    def test_piece_ready_to_merge_returns_bool_for_none_verdict(self):
+        """A None verdict -> bool False, not None."""
+        branch = _branch("agent/x")
+        self.assertIs(hpb.piece_ready_to_merge(branch, own_verdict_passes=None), False)
 
     def test_piece_ready_to_merge_no_hub_field(self):
         """Branch without hub field has no hubSiblingConflicts key -> treated as empty."""
