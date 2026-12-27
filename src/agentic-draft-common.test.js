@@ -1185,6 +1185,74 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: missing-prerequis
   });
 });
 
+test('buildInfraErrorDetail: a successful last call is a result with a note, never an error', () => {
+  const { buildInfraErrorDetail } = require('./agentic-draft-common.js');
+  const ok = buildInfraErrorDetail({ toolCallLog: [{ tool: 'list_directory', args: { path: 'x' }, result: ['README.md'] }], finalText: 'listing', lane: null, sandbox: null });
+  assert.equal(ok.toolFailed, false);
+  assert.equal(ok.error, '');
+  assert.match(ok.result, /README\.md/);
+  assert.equal(ok.note, 'the last tool call succeeded');
+  const bad = buildInfraErrorDetail({ toolCallLog: [{ tool: 'read_file', args: { path: 'x' }, result: { error: 'path is not inside any accessible repo' } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(bad.toolFailed, true);
+  assert.match(bad.error, /not inside any accessible repo/);
+  assert.equal(bad.result, undefined);
+});
+
+for (const [label, message] of [
+  ['not inside any accessible repo', 'path is not inside any accessible repo, refusing to read: example-repo/src/x.js'],
+  ['is not an accessible repo', 'root is not an accessible repo: /example/root (call list_roots)'],
+  ['refusing to read', 'refusing to read: example-repo/src/x.js'],
+  ['call list_roots', 'unknown path; call list_roots to see the accessible roots'],
+]) {
+  test(`infra-error tag with a refusal (${label}) reaches the missing-target route, not the retry`, () => {
+    withRealRepo((wt) => {
+      const task = { id: 'refusal-' + label.replace(/\W+/g, '-') };
+      const out = resolveAgenticDraft(task, {
+        result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe read failed.', toolCallLog: [{ tool: 'read_file', args: { path: 'example-repo/src/x.js' }, result: { error: message } }] },
+        worktreeDir: wt,
+      });
+      assert.equal(out.needsClarification, true);
+      assert.equal(out.blockedStage, 'needs-clarification');
+      assert.match(out.blockedReason, /misdirected/);
+      assert.match(task.blockedReason, /accessible|refusing|list_roots/);
+      assert.equal(task.infraErrorRetry, undefined);
+      assert.notEqual(task.retryableDraftBlock, true);
+      assert.ok((task.history || []).some((h) => /misdirected-target-detected/.test(JSON.stringify(h))));
+    });
+  });
+}
+
+test('a genuine thrown tool error still takes the infra retry path, unchanged', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-thrown-1' };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe build tool crashed.', toolCallLog: [{ tool: 'run_bash', args: { command: 'npm run build' }, error: 'spawn ETIMEDOUT' }] },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, undefined);
+    assert.equal(task.infraErrorRetry, true);
+    assert.equal(task.infraErrorBefore, true);
+    assert.equal(task.retryableDraftBlock, true);
+  });
+});
+
+test('infra-error tag with a successful README-only listing and no missing-target signal -> needs-clarification with the final text, not requeued', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-readme-1' };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe checkout holds only README.md, so the module cannot be built here.', toolCallLog: [{ tool: 'list_directory', args: { path: 'example-repo' }, result: ['README.md'] }] },
+      worktreeDir: wt,
+    });
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.match(task.blockedReason, /holds only README\.md/);
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.notEqual(task.retryableDraftBlock, true);
+    assert.ok((task.history || []).some((h) => /tagged infra-error but no tool call failed/.test(JSON.stringify(h))));
+  });
+});
+
 test('BLOCKER_TYPE_RE knows missing-prerequisite, and infra-attribution does not read it as infra-error', () => {
   const { BLOCKER_TYPE_RE } = require('./agentic-draft-common.js');
   assert.equal(BLOCKER_TYPE_RE.exec('BLOCKER-TYPE: missing-prerequisite\nx')[1], 'missing-prerequisite');
@@ -1268,7 +1336,7 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with 
   });
 });
 
-test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error, every logged call succeeded, last run_bash printed "not ok 3" -> no infraErrorRetry, the run output reaches the next attempt', () => {
+test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error, every logged call succeeded, last run_bash printed "not ok 3" -> needs-clarification with the final text, not requeued', () => {
   withRealRepo((wt) => {
     const task = { id: 'nofail-1' };
     const out = resolveAgenticDraft(task, {
@@ -1283,12 +1351,13 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error, ever
       worktreeDir: wt,
     });
     assert.equal(out.blocked, true);
-    assert.equal(out.needsClarification, undefined);
-    assert.equal(out.blockedReason, 'the build stopped and named the environment, but no tool failed');
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.match(task.blockedReason, /no tool call failed/);
     assert.equal(task.infraErrorRetry, undefined);
     assert.equal(task.infraErrorBefore, undefined);
-    assert.equal(task.retryableDraftBlock, true);
-    assert.match(task.infraErrorNote, /not ok 3/);
+    assert.notEqual(task.retryableDraftBlock, true);
+    assert.match(JSON.stringify(task.infraErrorDetail), /not ok 3/);
   });
 });
 
@@ -1392,7 +1461,7 @@ test('resolveAgenticDraft: infra-error after a refused tool call (not in the rep
   });
 });
 
-test('resolveAgenticDraft: infra-error with a successful last tool call -> no infraErrorRetry, the no-failure reason and the report reach the next attempt', () => {
+test('resolveAgenticDraft: infra-error with a successful last tool call -> needs-clarification with the final text, not requeued', () => {
   withRealRepo((wt) => {
     const task = { id: 'infra-no-failure-1' };
     const out = resolveAgenticDraft(task, {
@@ -1404,13 +1473,13 @@ test('resolveAgenticDraft: infra-error with a successful last tool call -> no in
       worktreeDir: wt,
     });
     assert.equal(out.blocked, true);
-    assert.equal(task.retryableDraftBlock, true);
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.notEqual(task.retryableDraftBlock, true);
     assert.equal(task.infraErrorRetry, undefined);
     assert.equal(task.infraErrorBefore, undefined);
-    assert.equal(out.blockedReason, 'the build stopped and named the environment, but no tool failed');
-    assert.match(task.infraErrorNote, /The search found nothing/);
-    const ev = task.history.find((e) => e.stage === 'blocked');
-    assert.ok(ev && /no tool failed/.test(ev.detail));
+    assert.match(task.blockedReason, /The search found nothing/);
+    assert.ok((task.history || []).some((h) => /tagged infra-error but no tool call failed/.test(JSON.stringify(h))));
   });
 });
 
