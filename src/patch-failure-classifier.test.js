@@ -66,3 +66,83 @@ test('malformed_hunk is unchanged for a diff with no file sections', () => {
   assert.strictEqual(result.classification, 'malformed_hunk');
   assert.strictEqual(result.detail, 'patch has no parseable file sections -- the diff format is corrupted');
 });
+
+test('missing_file names a single absent patch target', () => {
+  const diff = [
+    'diff --git a/src/gone.js b/src/gone.js',
+    '--- a/src/gone.js',
+    '+++ b/src/gone.js',
+    '@@ -1,1 +1,1 @@',
+    ' one',
+    '-two',
+    '+three',
+    '',
+  ].join('\n');
+  withRepo({}, (repoRoot) => {
+    const result = classifyPatchFailure({ rawDiff: diff, blockedReason: '', repoRoot });
+    assert.strictEqual(result.classification, 'missing_file');
+    assert.strictEqual(result.detail, 'patch references src/gone.js which does not exist in the repo');
+  });
+});
+
+test('missing_file skips a present file and names the later absent file', () => {
+  const diff = [
+    'diff --git a/src/present.js b/src/present.js',
+    '--- a/src/present.js',
+    '+++ b/src/present.js',
+    '@@ -1,1 +1,1 @@',
+    ' one',
+    'diff --git a/src/gone-second.js b/src/gone-second.js',
+    '--- a/src/gone-second.js',
+    '+++ b/src/gone-second.js',
+    '@@ -1,1 +1,1 @@',
+    ' one',
+    '',
+  ].join('\n');
+  withRepo({ 'src/present.js': 'one\n' }, (repoRoot) => {
+    const result = classifyPatchFailure({ rawDiff: diff, blockedReason: '', repoRoot });
+    assert.strictEqual(result.classification, 'missing_file');
+    assert.strictEqual(result.detail, 'patch references src/gone-second.js which does not exist in the repo');
+  });
+});
+
+test('a file the patch creates is not reported as missing', () => {
+  const diff = [
+    'diff --git a/src/new.js b/src/new.js',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/src/new.js',
+    '@@ -0,0 +1,1 @@',
+    '+export const x = 1;',
+    '',
+  ].join('\n');
+  withRepo({}, (repoRoot) => {
+    const result = classifyPatchFailure({ rawDiff: diff, blockedReason: '', repoRoot });
+    assert.notStrictEqual(result.classification, 'missing_file', result.detail);
+  });
+});
+
+test('a null rawDiff is malformed_hunk, not a throw', () => {
+  const result = classifyPatchFailure({ rawDiff: null, blockedReason: '', repoRoot: os.tmpdir() });
+  assert.strictEqual(result.classification, 'malformed_hunk');
+  assert.strictEqual(result.detail, 'patch has no parseable file sections -- the diff format is corrupted');
+});
+
+test('conflicting_edit on line 1 reports a detail ending in :1', () => {
+  const diff = [
+    'diff --git a/src/target.js b/src/target.js',
+    '--- a/src/target.js',
+    '+++ b/src/target.js',
+    '@@ -1,2 +1,2 @@',
+    ' alpha',
+    '-gamma',
+    '+delta',
+    ' beta',
+    '',
+  ].join('\n');
+  withRepo({ 'src/target.js': '+changed by another task\ntwo\nthree\n' }, (repoRoot) => {
+    const result = classifyPatchFailure({ rawDiff: diff, blockedReason: '', repoRoot });
+    assert.strictEqual(result.classification, 'conflicting_edit');
+    assert.ok(result.detail.endsWith('src/target.js:1'), result.detail);
+  });
+});
