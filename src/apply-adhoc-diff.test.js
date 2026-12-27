@@ -15,7 +15,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { applyAdhocDiff, renameSources, unquoteGitPath } = require('./apply-adhoc-diff.js');
+const { applyAdhocDiff, renameSources, unquoteGitPath, slugify } = require('./apply-adhoc-diff.js');
 
 // Queued hub members lead with `HUB#### · i/n · ` (hub-serial.js); most assertions here care about the piece's own title.
 const plain = (s) => String(s).replace(/^HUB\d{4,} · \d+\/\d+ · /, '');
@@ -860,6 +860,19 @@ test('applyAdhocDiff lists owner-gated pieces in the result, and none when no pi
 // ---- a rename in a task diff must delete the old path too (2026-11-04, HUB0321: apply staged only the new name `git apply --numstat` lists, so the moved file stayed behind) ----
 
 const renameHeader = (from, to) => `diff --git a/${from} b/${to}\nsimilarity index 98%\nrename from ${from}\nrename to ${to}\nindex 1111111..2222222 100644\n--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-a\n+b\n`;
+
+test('slugify: lowercases and joins words with single hyphens', () => {
+  assert.equal(slugify('Hello, World!'), 'hello-world');
+  assert.equal(slugify('a/b.c'), 'a-b-c');
+});
+
+test('slugify: strips leading and trailing non-alphanumerics', () => {
+  assert.equal(slugify('  --Foo__Bar--  '), 'foo-bar');
+});
+
+test('slugify: collapses a run of separators into one hyphen', () => {
+  assert.equal(slugify('x  --  y'), 'x-y');
+});
 
 test('renameSources: the old path of each rename, in patch order, each once', () => {
   const diff = renameHeader('tests/a.test.js', 'src/a.test.js') + renameHeader('docs/x.md', 'docs/y.md') + renameHeader('tests/a.test.js', 'src/a2.test.js');
