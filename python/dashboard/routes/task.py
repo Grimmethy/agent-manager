@@ -1526,6 +1526,15 @@ def api_task_answer_clarification(task_id):
         "caller": _caller_name(body),
         "detail": "Answered directly from the dashboard's multiple-choice/Other picker -- requeued to adhoc/ for a fresh draft pass.",
     })
+    # Work the answer moved to another repo: record each one on the history (append-only) so it is filed or named as unfiled.
+    moved = find_moved_deliverables(answer, read_project_registry())
+    for m in moved:
+        suffix = " (not filed: follow-up needed)" if m["resolved"] else " (repo not registered: nobody has filed it)"
+        data["history"].append({
+            "stage": DELIVERABLE_MOVED_STAGE, "at": datetime.now(timezone.utc).isoformat(),
+            "detail": f"{m['what']} -> {m['repo']}" + suffix,
+        })
+    data["promptContext"]["movedDeliverables"] = moved
 
     adhoc_dir = qdir / "adhoc"
     adhoc_dir.mkdir(parents=True, exist_ok=True)
@@ -1537,7 +1546,7 @@ def api_task_answer_clarification(task_id):
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"needs-clarification answered from the picker: {answer[:200]}", requeue_writer="operator-manual", pipeline_dir=scope["pipelineDir"] if scope else None)
     _enqueue_dispatch(task_id, qdir, data, "needs-clarification answered")
-    return jsonify({"id": task_id, "answered": True})
+    return jsonify({"id": task_id, "answered": True, "movedDeliverables": moved})
 
 
 @task_bp.route("/api/task/needs-clarification/<task_id>/done", methods=["POST"])
