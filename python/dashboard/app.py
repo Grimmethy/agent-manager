@@ -3681,6 +3681,7 @@ from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
 from routes.failures import failures_bp  # noqa: E402
 from routes.concerns import concerns_bp  # noqa: E402
+from routes.post_op import post_op_bp  # noqa: E402
 from routes.ceo_rules import ceo_rules_bp  # noqa: E402
 from routes.schedule import schedule_bp; from routes.nav_usage import nav_usage_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
@@ -3714,6 +3715,7 @@ app.register_blueprint(plugin_proxy_bp)
 app.register_blueprint(unlaunched_workers_bp)
 app.register_blueprint(failures_bp)
 app.register_blueprint(concerns_bp)
+app.register_blueprint(post_op_bp)
 app.register_blueprint(ceo_rules_bp)
 app.register_blueprint(schedule_bp); app.register_blueprint(nav_usage_bp)
 app.register_blueprint(lane_idle_bp)
