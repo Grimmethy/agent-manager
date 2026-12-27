@@ -1067,6 +1067,9 @@ function applyPlanAcceptanceCriteria(task) {
   }
   task.acceptanceCriteria = ac.criteria;
   task.acceptanceCriteriaSource = ac.source;
+  if (Array.isArray(ac.replaced) && ac.replaced.length) {
+    task.replacedCriteria = ac.replaced;
+  }
 }
 
 // The P- answers a person wrote in the task text: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
