@@ -707,3 +707,35 @@ test('task_stalled: an urgent task held by a node that is still working on it an
   assert.deepStrictEqual(sent, []);
 });
 
+
+// --- host-pause guard (rx580 FF-3): the lane guard in dispatchClaimNext ---
+test('host-pause guard: a lane with no node is never host-paused and claims even when hostPause would say paused', () => {
+  writeQueue([entry(['node'], { taskId: 'hp-no-node' })]);
+  let calls = 0;
+  const got = dispatchClaimNext('worker-hp1', 'node', { ...opts(), laneLookup: () => ({}), hostPause: () => { calls += 1; return { node: 'x' }; } });
+  assert.strictEqual(got && got.taskId, 'hp-no-node');
+  assert.strictEqual(calls, 0);
+});
+
+test('host-pause guard: a lane with a node claims when that node is not paused', () => {
+  writeQueue([entry(['node'], { taskId: 'hp-free' })]);
+  let asked = null;
+  const got = dispatchClaimNext('worker-hp2', 'node', { ...opts(), laneLookup: () => ({ node: 'n1' }), hostPause: (id) => { asked = id; return null; } });
+  assert.strictEqual(got && got.taskId, 'hp-free');
+  assert.strictEqual(asked, 'n1');
+});
+
+test('host-pause guard: a lane whose node is paused claims nothing and the queue is untouched', () => {
+  writeQueue([entry(['node'], { taskId: 'hp-paused' })]);
+  const got = dispatchClaimNext('worker-hp3', 'node', { ...opts(), laneLookup: () => ({ node: 'n1' }), hostPause: () => ({ node: 'n1' }) });
+  assert.strictEqual(got, null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});
+
+test('host-pause guard: no lane at all is not host-paused', () => {
+  writeQueue([entry(['node'], { taskId: 'hp-nolane' })]);
+  let calls = 0;
+  const got = dispatchClaimNext('worker-hp4', 'node', { ...opts(), laneLookup: () => undefined, hostPause: () => { calls += 1; return { node: 'x' }; } });
+  assert.strictEqual(got && got.taskId, 'hp-nolane');
+  assert.strictEqual(calls, 0);
+});
