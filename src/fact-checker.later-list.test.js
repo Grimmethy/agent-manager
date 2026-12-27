@@ -31,6 +31,20 @@ test('an unreadable line adds no later name', () => {
   }
 });
 
+test('a later name on a var line is declared', () => {
+  assert.ok(extractNewlyDeclaredIdentifiers(diff('+var a=0,MADE_UP_VAR=1;')).has('MADE_UP_VAR'), 'MADE_UP_VAR should be declared');
+});
+
+test('a later name after a call with commas is declared and the call argument is not', () => {
+  const found = extractNewlyDeclaredIdentifiers(diff('+let a = f(1, 2), NAME_X=3;'));
+  assert.ok(found.has('NAME_X'), 'NAME_X should be declared');
+  assert.equal(found.has('2'), false, 'a call argument is not a declared name');
+});
+
+test('a made-up name inside a template literal on a const line stays undeclared', () => {
+  assert.equal(extractNewlyDeclaredIdentifiers(diff('+const a = `x, MADE_UP_T=1`;')).has('MADE_UP_T'), false, 'MADE_UP_T is inside a template literal');
+});
+
 test('the five regression lines add no later name', () => {
   const lines = [
     '+const q = `UPDATE t SET ${on ? `a=1, FCV_CUR=2` : ""} WHERE id=1`;',
