@@ -304,3 +304,10 @@ test('a whitespace-only diff never reaches the verify or provider path', () => {
     assert.equal(task.reviewProvider, undefined);
   } finally { fx.cleanup(); }
 });
+
+test('a failed status with an early failure line blocks, and the reason keeps that line', () => {
+  const raw = 'not ok 1 - early\n' + 'y'.repeat(3000) + '\nnot ok 2 - late\n';
+  const { result } = Fx.run(Fx.task(), { status: 'failed', reasons: ['tests failed'], tests: { ran: ['a.test.js'], passed: false, failures: [], raw }, commands: [] });
+  assert.equal(result.verdict, 'blocked');
+  assert.ok(result.blockedReason.includes('not ok 1 - early'), 'the early failure line is kept');
+});

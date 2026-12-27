@@ -15,7 +15,7 @@ const { spawnSync } = require('node:child_process');
 const { boxed, isolationError, BOX_ARGS } = require('./test-box.js');
 const { clearBwrapPathCache, isolationFailure } = require('./sandbox.js');
 const { runSandboxed, verifyDiff } = require('./review-verify.js');
-const { runTestsOnBase, runExecutedVerificationStage } = require('./review-executed-verification.js');
+const { runExecutedVerificationStage } = require('./review-executed-verification.js');
 const { runScopedTests } = require('./scoped-test-runner.js');
 const { runAcceptanceCommand } = require('./acceptance-command-gate.js');
 const { runBranchCheck, defaultExec } = require('./branch-check-runner.js');
@@ -181,25 +181,6 @@ test('the scoped test gate runs boxed; without isolation or without the program 
     assert.ok(said.some((m) => /no covering test was run/.test(m) && WHY.test(m)), said.join('\n'));
     assert.deepStrictEqual(lines(log), []);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('the review\'s run of failing tests on the base is boxed; without isolation it throws, so nothing is excused', async () => {
-  const dir = scratch();
-  const log = path.join(dir, 'seen.log');
-  put(dir, 'src/a.js', 'module.exports = 1;\n');
-  put(dir, 'src/a.test.js', nsTest(log));
-  const context = process.env.NODE_TEST_CONTEXT;
-  delete process.env.NODE_TEST_CONTEXT;
-  try {
-    assert.deepStrictEqual(runTestsOnBase(dir, [{ file: 'src/a.test.js', name: 'ns' }]), []);
-    assertBoxed(log);
-    fs.rmSync(log);
-    await noUnshare(() => assert.throws(() => runTestsOnBase(dir, [{ file: 'src/a.test.js', name: 'ns' }]), WHY));
-    assert.deepStrictEqual(lines(log), []);
-  } finally {
-    if (context !== undefined) process.env.NODE_TEST_CONTEXT = context;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 test('a failed status always blocks and never mentions base differential', async () => {
