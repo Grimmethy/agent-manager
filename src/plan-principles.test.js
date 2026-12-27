@@ -376,6 +376,13 @@ test('P-2: the prompt tells the planner to name the language and why', () => {
   assert.match(block, /the P-2 line must name the language and why.*P-2: JavaScript, because this repo is JavaScript/);
 });
 
+test('P-2: the language line appears only when P-2 is a loaded principle', () => {
+  const withP2 = buildPrinciplesPromptBlock(parsePrinciplesFile('## P-2 One source of truth\nPlan question: Where does this state live?\n'));
+  const withoutP2 = buildPrinciplesPromptBlock(parsePrinciplesFile('## P-5 Visible\nPlan question: What shows?\n'));
+  assert.match(withP2, /the P-2 line must name the language and why/);
+  assert.doesNotMatch(withoutP2, /the P-2 line must name the language and why/);
+});
+
 test('P-2: a plan creating a new .js module without a P-2 line gets one, once, before review; no model call', async () => {
   fs.writeFileSync(path.join(dir, 'package.json'), '{}');
   const { task, prompts } = await draft([NEW_JS_PLAN]);
