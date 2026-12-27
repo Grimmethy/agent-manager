@@ -158,3 +158,42 @@ test('readJsonResult: an unreadable (not missing) record reports its error as a 
   assert.equal(r.error, expected);
   assert.deepEqual(readJsonResult(path.join(d, 'queue', 'done', 'missing.json')), { kind: 'missing' });
 });
+
+test('scanForAbandoned on a missing done dir reports ok:false with error and doneDir, keeps scannedAtMs, and creates no dir', () => {
+  const d = pipeline();
+  const missing = path.join(d, 'queue', 'no-such-done');
+  const st = loadState(d);
+  const before = st.scannedAtMs;
+  const r = scanForAbandoned(missing, st);
+  assert.equal(r.ok, false);
+  assert.ok(r.error);
+  assert.equal(r.doneDir, missing);
+  assert.equal(st.scannedAtMs, before);
+  assert.equal(fs.existsSync(missing), false);
+});
+
+test('readJsonResult: malformed JSON is kind unreadable with error set, and warns naming the path as (parse-error)', () => {
+  const d = pipeline();
+  const bad = path.join(d, 'queue', 'done', 'bad.json');
+  fs.writeFileSync(bad, '{not json');
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...a) => warnings.push(a.join(' '));
+  let r;
+  try { r = readJsonResult(bad); } finally { console.warn = origWarn; }
+  assert.equal(r.kind, 'unreadable');
+  assert.equal(typeof r.error, 'string');
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes(bad));
+  assert.ok(warnings[0].includes('(parse-error)'));
+});
+
+test('a corrupt abandoned-recheck-state.json is left byte-for-byte in place by a recheck run', () => {
+  const d = pipeline();
+  const sp = path.join(d, 'queue', 'abandoned-recheck-state.json');
+  fs.writeFileSync(sp, '{corrupt');
+  const origWarn = console.warn;
+  console.warn = () => {};
+  try { run(d, gitFor()); } finally { console.warn = origWarn; }
+  assert.equal(fs.readFileSync(sp, 'utf8'), '{corrupt');
+});
