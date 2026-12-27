@@ -93,6 +93,20 @@ test('blocked stall returns null (ff-53 record 1e4bf2)', () => {
   assert.equal(decideByRule(BLOCKED), null);
 });
 
+test('blocked stall returns null even when movedSinceStall and claimed are true', () => {
+  assert.equal(decideByRule({ ...BLOCKED, movedSinceStall: true, claimed: true }), null);
+});
+
+test('needs-clarification stall returns null even when movedSinceStall and claimed are true', () => {
+  assert.equal(decideByRule({ ...NEEDS_CLARIFICATION, movedSinceStall: true, claimed: true }), null);
+});
+
+test('ordinary non-model stage keeps the moved-or-claimed rule', () => {
+  const r = decideByRule({ ...MOVED, stage: 'unclaimed' });
+  assert.ok(r);
+  assert.equal(r.rule, 'moved-or-claimed');
+});
+
 test('needs-clarification stall returns null', () => {
   assert.equal(decideByRule(NEEDS_CLARIFICATION), null);
 });
