@@ -206,6 +206,20 @@ function runSandboxed({ worktreeDir, bin, args, timeoutMs, pythonBin, mainRepoRo
   }
 }
 
+// Detects a run in which no test actually executed. Returns { noTestRan: true, reason } on detection, or null otherwise.
+// A pytest-style run whose interpreter has no pytest answers with only the interpreter's own 'No module named pytest' line (anchored, so a real FAILED run that mentions it is not misread).
+// Exit 5 counts as no test ran only when the output says so in words.
+function classifyNoTestRan(r, args) {
+  if (!r || typeof r.exitCode !== 'number') return null;
+  const raw = String(r.fullOutput || r.output || '');
+  const out = raw.toLowerCase();
+  const mod = args && args.includes('-m') ? args[args.indexOf('-m') + 1] : null;
+  if (mod === 'pytest' && r.exitCode !== 0 && /^(?:\S*python\S*:\s*|ModuleNotFoundError:\s*)no module named ['"]?pytest['"]?\s*$/i.test(raw.trim())) return { noTestRan: true, reason: 'pytest is not installed for this python' };
+  if (r.exitCode !== 5) return null;
+  if (!out.includes('no tests ran') && !out.includes('no test ran')) return null;
+  return { noTestRan: true, reason: `no tests ran (${mod || 'python'})` };
+}
+
 // The worktree's node_modules is a PRIVATE COPY (copyNodeModules), so a relative link to a sibling checkout dangles there. Point each such link at its real
 // target (absolute). Only symlinks inside the worktree copy are touched -- never the host's node_modules -- and the copy is skipped unless it really lives
 // inside the worktree. Advisory: any error leaves verification exactly as it was. Returns the names relinked.
@@ -882,7 +896,17 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
           if (!r.ran) { result.tests = null; break; }
           result.tests.ran.push(file);
           if (r.timedOut) { result.tests.timedOut = true; if (result.tests.passed !== false) result.tests.passed = null; (result.tests.timedOutFiles = result.tests.timedOutFiles || []).push(file); continue; }
-          if (r.exitCode !== 0) { result.tests.passed = false; failedSuites.push({ s: one, names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] }); }
+          if (r.exitCode !== 0) {
+            const noTestRan = classifyNoTestRan(r, one.buildArgs(one.files));
+            if (noTestRan) {
+              result.tests.ran = result.tests.ran.filter((f) => f !== file);   // a file that ran no test is not in `ran`
+              (result.tests.couldNotRun = result.tests.couldNotRun || []).push({ file, runner: s.label, reason: noTestRan.reason });
+              if (result.tests.passed !== false) result.tests.passed = null;   // never a pass; a real failure of another file stays a failure
+            } else {
+              result.tests.passed = false;
+              failedSuites.push({ s: one, names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] });
+            }
+          }
         }
         if (!result.tests) break;
       }
@@ -931,7 +955,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
           if (!r.ran) continue;
           result.tests.dependents = [...(result.tests.dependents || []), file];
           if (r.timedOut) { result.tests.dependentsUnverified = [...(result.tests.dependentsUnverified || []), file]; continue; }
-          if (r.exitCode !== 0) failedSuites.push({ s: one, dependent: true, names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] });   // result.tests.passed is only touched once the failure is attributed to the diff
+          if (r.exitCode !== 0) failedSuites.push({ s: one, dependent: true, exitCode: r.exitCode, args: one.buildArgs(one.files), names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] });   // result.tests.passed is only touched once the failure is attributed to the diff
         }
       }
     }
@@ -967,6 +991,11 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         if (result.tests && failedSuites.some((f) => !f.dependent)) result.tests.passed = null;
       } else {
         for (const f of failedSuites) {
+          const noTestRan = classifyNoTestRan({ exitCode: f.exitCode, fullOutput: f.raw }, f.args);
+          if (noTestRan) {
+            unverifiedOrUnattributable(f, `covering ${f.s.label} tests (${f.s.files.join(', ')}) could not run: ${noTestRan.reason}`);
+            continue;
+          }
           const unresolved = f.s.label === 'js' ? sandboxUnresolvedDependency(f.missing, repoRoot) : f.s.label === 'py' ? pythonSandboxUnresolvedDependency(f.missing, repoRoot, d.pyProbe(py, repoRoot)) : null;
           if (unresolved) {
             unverifiedOrUnattributable(f, `covering ${f.s.label} tests (${f.s.files.join(', ')}) could not run: sandbox cannot resolve ${unresolved} (present on the host, missing in the review sandbox), so the failure says nothing about the diff`);
@@ -1055,6 +1084,10 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
       return inconclusive(unverified.length
         ? `covering tests timed out after ${Math.round(TEST_TIMEOUT_MS / 1000)}s or the review budget (${unverified.length} file(s) unverified, not a failure: ${unverified.join(', ')})`
         : 'a check timed out, which is not a failure');
+    }
+    // A covering file that could not run (no test ran, or pytest missing) is never a pass: the reviewers get the file, runner and reason.
+    if (result.tests && result.tests.couldNotRun && result.tests.couldNotRun.length) {
+      return inconclusive(result.tests.couldNotRun.map((c) => `covering ${c.runner} tests could not run on ${c.file}: ${c.reason}`).join('; '));
     }
     const confirmed = (result.tests && result.tests.passed === true) || result.commands.some((c) => c.outcome === 'confirmed');
     if (!confirmed) return inconclusive('no covering tests and no runnable acceptance commands were found');

@@ -210,3 +210,50 @@ describe('verifyDiff: a Python module missing only in the review sandbox', () =>
     assert.equal(r.status, 'failed');
   });
 });
+
+describe('verifyDiff: a covering file that runs no test is inconclusive, never passed', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { verifyDiff } = require('./review-verify.js');
+  const PY_DIFF = 'diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n';
+
+  function noTestDeps({ runner, fileText, out, code }) {
+    let applied = false;
+    return {
+      resolvePy: () => 'python3',
+      prepare: (_repoRoot, _main, worktreeDir) => {
+        fs.mkdirSync(path.join(worktreeDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(worktreeDir, 'src', 'a.py'), 'x = 2\n');
+        fs.writeFileSync(path.join(worktreeDir, 'src', 'test_a.py'), fileText);
+        return { ok: true };
+      },
+      relink: () => [],
+      precheck: { check: () => ({ ok: true }) },
+      applyDiff: () => { applied = true; return { applied: true }; },
+      unapplyDiff: () => { applied = false; return { applied: true }; },
+      cleanup: () => {},
+      findTests: () => ({ js: [], py: ['src/test_a.py'] }),
+      pyProbe: () => false,
+      run: ({ bin, args }) => {
+        if (bin !== 'python' || !(args || []).includes(runner)) return { ran: true, exitCode: 0, timedOut: false, output: '', fullOutput: '', missingModules: [] };
+        return { ran: true, exitCode: code, timedOut: false, output: out, fullOutput: out, missingModules: [] };
+      },
+    };
+  }
+
+  it('pytest exit 5 with no tests ran is inconclusive, naming file, runner and reason', () => {
+    const r = verifyDiff({ taskId: `nt-pytest-${process.pid}`, rawDiff: PY_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps: noTestDeps({ runner: 'pytest', fileText: 'import pytest\n', out: 'no tests ran\n', code: 5 }) });
+    assert.equal(r.status, 'inconclusive');
+    const text = r.reasons.join('\n');
+    assert.ok(text.includes('src/test_a.py'), text);
+    assert.ok(text.includes('no tests ran (pytest)'), text);
+    assert.notEqual(r.tests.passed, true);
+  });
+
+  it('unittest NO TESTS RAN is inconclusive, not failed', () => {
+    const r = verifyDiff({ taskId: `nt-unittest-${process.pid}`, rawDiff: PY_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps: noTestDeps({ runner: 'unittest', fileText: 'import unittest\n', out: 'NO TESTS RAN\n', code: 5 }) });
+    assert.equal(r.status, 'inconclusive');
+    assert.ok(r.reasons.join('\n').includes('no tests ran (unittest)'), `reasons: ${r.reasons.join(' | ')}`);
+  });
+});
