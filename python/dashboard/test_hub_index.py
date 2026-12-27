@@ -93,6 +93,17 @@ class Lookup(Tree):
         self.assertIsNone(self.find("agent/x"))
         self.assertIsNone(hub_index.lookup(self.q / "nowhere", "agent/x", [], read_json))
 
+    def test_a_branch_or_task_id_that_is_only_a_substring_of_a_stored_value_does_not_match(self):
+        self.put("coordinating/a.json", self.hub("A", branch="agent/t-2", subs=["T-10"]))
+        self.assertIsNone(self.find("agent/t"))
+        self.assertIsNone(self.find("agent/x", ["T-1"]))
+        self.assertEqual(self.find("agent/t-2"), ("A", "coordinating"))
+
+    def test_a_hub_with_no_branch_and_no_sub_tasks_matches_no_branch(self):
+        self.put("coordinating/a.json", self.hub("A"))
+        self.assertIsNone(self.find("agent/t"))
+        self.assertIsNone(self.find("agent/x", ["T-1"]))
+
     def test_a_sub_task_that_is_not_an_object_and_an_unhashable_id_do_not_break_the_index(self):
         self.put("coordinating/a.json", {"id": "A", "subTasks": ["str", 5, {"id": ["list"]}, {"id": "A-1"}]})
         self.assertEqual(self.find("agent/x", ["A-1"]), ("A", "coordinating"))
