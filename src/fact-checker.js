@@ -31,8 +31,21 @@ const { isNamedServiceUrl } = require('./lib/fact-checker-urls.js');
 const PATH_EXT_RE = /[A-Za-z0-9_.\-/\\]+\.(?:js|jsx|ts|tsx|rs|py|sh|json|md|csv)\b(?!\s*:\s*\d)(?!\()/g;
 const RELATIONSHIP_RE = /`([^`]+)`\s+(?:imports?|calls?|reads?\s+from|uses?)\s+`?([A-Za-z0-9_.]+)`?/gi;
 
+// A unified diff's header lines name a path with git's `a/` or `b/` prefix (`diff --git a/X b/X`, `--- a/X`, `+++ b/X`).
+// Left as-is, the prefixed tokens `a/X` and `b/X` were checked as separate files and flagged missing-file even when X
+// is a file the diff creates. Only those header lines are rewritten; ordinary prose like `a/real.js` is not touched.
+function stripDiffHeaderPrefixes(text) {
+  return String(text || '').split('\n').map((line) => {
+    const header = /^diff --git a\/(\S+) b\/(\S+)(\s*)$/.exec(line);
+    if (header) return `diff --git ${header[1]} ${header[2]}${header[3]}`;
+    const side = /^(--- |\+\+\+ )[ab]\/(\S+)(\s*)$/.exec(line);
+    if (side) return `${side[1]}${side[2]}${side[3]}`;
+    return line;
+  }).join('\n');
+}
+
 function extractFilePaths(text) {
-  const matches = text.match(PATH_EXT_RE) || [];
+  const matches = stripDiffHeaderPrefixes(text).match(PATH_EXT_RE) || [];
   return [...new Set(matches)];
 }
 

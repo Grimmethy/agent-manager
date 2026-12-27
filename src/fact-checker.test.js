@@ -177,6 +177,28 @@ test('extractFilePaths does not truncate a file:line token to its bare path', ()
   assert.deepEqual(extractFilePaths('see src/agentic-draft-common.js:310 for detail'), []);
 });
 
+test('extractFilePaths drops the a/ and b/ prefixes from a created file\'s diff header, leaving one path', () => {
+  const diff = ['diff --git a/src/new.test.js b/src/new.test.js', 'new file mode 100644', '--- /dev/null', '+++ b/src/new.test.js'].join('\n');
+  assert.deepEqual(extractFilePaths(diff), ['src/new.test.js']);
+  assert.deepEqual(checkFilePaths(diff, makeRepo(), ['src']).map((c) => c.claimedPath), ['src/new.test.js']);
+});
+
+test('a diff that modifies a missing file gives one missing path, with no a/ or b/ prefix', () => {
+  const repoRoot = makeRepo();
+  const diff = ['diff --git a/src/missing.js b/src/missing.js', '--- a/src/missing.js', '+++ b/src/missing.js', '@@ -1 +1 @@', '-x', '+y'].join('\n');
+  const checks = checkFilePaths(diff, repoRoot, ['src']);
+  assert.deepEqual(checks.filter((c) => !c.exists).map((c) => c.claimedPath), ['src/missing.js']);
+});
+
+test('ordinary prose naming a/real.js still resolves an existing a/real.js', () => {
+  const repoRoot = makeRepo();
+  fs.mkdirSync(path.join(repoRoot, 'a'), { recursive: true });
+  fs.writeFileSync(path.join(repoRoot, 'a', 'real.js'), '// x');
+  const [check] = checkFilePaths('See a/real.js for details.', repoRoot, ['src']);
+  assert.equal(check.claimedPath, 'a/real.js');
+  assert.equal(check.exists, true);
+});
+
 test('extractFilePaths still extracts a bare path with no line suffix', () => {
   assert.deepEqual(extractFilePaths('see src/real-file.js for detail'), ['src/real-file.js']);
 });
