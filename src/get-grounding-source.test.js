@@ -715,6 +715,20 @@ test('CLI end-to-end: adhoc TEST_EXIT in a non-rawText field is still in the gro
   assert.match(stdout, /The TEST_EXIT field is missing from the exit handler/);
 });
 
+test('tiersOfCurrentAttempt: a node tier is judged by receivedAt, not at', () => {
+  const history = [
+    { stage: 'draft-started', at: '2026-12-26T10:00:00Z' },
+    { stage: 'node-draft-received', at: '2026-12-26T16:20:06Z' },
+  ];
+  const tiers = [
+    { n: 'old-local', at: '2026-12-26T10:30:00Z', finalMessage: 'OLD_ATTEMPT_TEXT' },
+    { n: 'node-late-received', at: '2026-12-26T16:00:00Z', receivedAt: '2026-12-26T16:20:06Z', finalMessage: 'NODE_LABEL_PRESENT' },
+  ];
+  const kept = tiersOfCurrentAttempt(tiers, history);
+  assert.deepEqual(kept.map((t) => t.n), ['node-late-received'], 'node tier kept by receivedAt; older tier with no receivedAt dropped');
+  assert.equal(kept[0].finalMessage, 'NODE_LABEL_PRESENT');
+});
+
 test('tiersOfCurrentAttempt: a draft handed in by a node drops the older attempts made here, and a later draft here counts again', () => {
   const tiers = [{ n: 'old1', at: '2026-12-26T07:31:47Z' }, { n: 'old2', at: '2026-12-26T16:03:22Z' }, { n: 'new', at: '2026-12-26T17:10:00Z' }];
   const received = { stage: 'node-draft-received', at: '2026-12-26T16:20:06Z' };
