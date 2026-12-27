@@ -1115,17 +1115,29 @@ def _git_error_response(exc):
     return jsonify({"succeeded": False, "reason": str(exc)}), 500
 
 
-def _queue_merge_behind_apply(context, branch):
-    """Busy apply lock: queue the merge; the worker blocks on the lock and runs it when the apply ends. 202 {status, merge_id}."""
+def _post_merge_steps(context, branch, repo_root, qdir):
+    """(label, fn) of what every landed merge still needs, the one that ran in its request and the one that was queued: both run this list."""
+    return (
+        ("syncing the dashboard checkout", lambda: _apply_post_merge_side_effects(context)),
+        ("stamping the task record", lambda: _record_merge_in_task_file(branch, context["main_branch"], qdir)),
+        ("closing the task log", lambda: _record_merge_in_task_log(repo_root, branch, context["main_branch"], qdir)),
+    )
+
+
+def _queue_merge_behind_apply(context, branch, repo_root, qdir):
+    """Busy apply lock: queue the merge; the worker blocks on the lock and runs it when the apply ends. 202 {status, merge_id}.
+
+    2026-12-27: the queued merge left the task record without mergedAt (30 of 113 merges that day), so its dependents waited hours for the reconcile sweep."""
     import merge_queue
     from app import logger
 
     def _queued_merge():
         result = _run_merge_under_lock(context)  # the worker holds the lock
-        try:
-            _apply_post_merge_side_effects(context)
-        except Exception:
-            logger.warning("Non-fatal: post-merge side effects failed for queued merge of %r", branch, exc_info=True)
+        for label, fn in _post_merge_steps(context, branch, repo_root, qdir):
+            try:
+                _guarded_post_merge_step(label, [], fn)
+            except Exception:
+                logger.warning("Non-fatal: %s failed for queued merge of %r", label, branch, exc_info=True)
         return result
 
     return jsonify({"status": "queued", "merge_id": merge_queue.enqueue(_queued_merge)}), 202
@@ -1207,7 +1219,7 @@ def api_git_merge_branch(branch):
         return _git_error_response(e)
 
     if _apply_lock_busy():
-        return _queue_merge_behind_apply(context, branch)
+        return _queue_merge_behind_apply(context, branch, repo_root, scope["qdir"] if scope else None)
 
     try:
         _t_merge = time.monotonic()
@@ -1224,11 +1236,7 @@ def api_git_merge_branch(branch):
     # failure becomes a warning, and the later steps still run (the task record must be stamped even when the live-checkout sync was too slow).
     warnings = []
     qdir = scope["qdir"] if scope else None
-    steps = (
-        ("syncing the dashboard checkout", lambda: _apply_post_merge_side_effects(context)),
-        ("stamping the task record", lambda: _record_merge_in_task_file(branch, context["main_branch"], qdir)),
-        ("closing the task log", lambda: _record_merge_in_task_log(repo_root, branch, context["main_branch"], qdir)),
-    )
+    steps = _post_merge_steps(context, branch, repo_root, qdir)
     results, secs = [], []
     for label, fn in steps:
         try:
