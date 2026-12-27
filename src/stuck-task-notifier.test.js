@@ -333,3 +333,35 @@ test('notify failure does not mark task as seen', async () => {
   const seen = JSON.parse(fs.readFileSync(seenPath, 'utf8'));
   assert.equal(seen.entries[seenKey(queueDir, 'fail', stat.mtimeMs)], undefined);
 });
+
+test('FF-41: scanOnce calls the loop reader once per call', async () => {
+  const dir = tmpDir('loops-once');
+  const queueDir = path.join(dir, 'queue');
+  const seenPath = path.join(dir, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  let calls = 0;
+  await scanOnce({
+    queueDirs: [queueDir], seenPath, notifyFn: makeNotifyFn(), readTask: (f) => fs.readFileSync(f, 'utf8'),
+    homeDir: dir, logFn: () => {}, readLoops: () => { calls += 1; return []; }, wakeForLoops: () => [],
+  });
+  assert.equal(calls, 1);
+});
+
+test('FF-41: a throwing loop reader does not stop the stalled-task notices', async () => {
+  const dir = tmpDir('loops-throw');
+  const queueDir = path.join(dir, 'queue');
+  const seenPath = path.join(dir, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  premiumBlocked(queueDir, 'a');
+  const notifyFn = makeNotifyFn();
+  const logged = [];
+  const result = await scanOnce({
+    queueDirs: [queueDir], seenPath, notifyFn, readTask: (f) => fs.readFileSync(f, 'utf8'),
+    homeDir: dir, logFn: (l) => logged.push(l),
+    readLoops: () => { throw new Error('ledger unreadable'); }, wakeForLoops: () => [],
+  });
+  assert.equal(result.notified, 1);
+  assert.equal(notifyFn.calls.length, 1);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /ledger unreadable/);
+});
