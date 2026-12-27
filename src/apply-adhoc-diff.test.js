@@ -1044,6 +1044,34 @@ test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimm
   assert.ok(run({ featureSlug: 7 }).every((q) => !('featureSlug' in q)));
 });
 
+// Chain split (cutRequestIntoChain, request-path-check.js): paths the request names are carried into the step text, and the history says so.
+const chainRequest = 'Write the ledger reader.\nRead ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl {date, batch, merged} rows on one line.\n';
+test('a chain split carries a request path and its brace row format into the step text, with a history line', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-paths', rawDiff: '', adhocResolution: 'decompose', promptContext: { rawText: chainRequest },
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  const steps = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(steps.length, 1);
+  const line = steps[0].promptContext.rawText.split('\n').find((l) => l.includes('merge-batch-ledger.jsonl'));
+  assert.ok(line, 'step text names the path');
+  assert.match(line, /\{date, batch, merged\}/);
+  assert.ok(task.history.some((h) => h.includes('added ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl')));
+});
+
+test('a chain split with unreadable request text keeps its pieces and says the comparison did not run', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-unreadable', rawDiff: '', adhocResolution: 'decompose', promptContext: {},
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  assert.equal(readQueuedAdhocTasks(pipelineDir).length, 1);
+  assert.ok(task.history.some((h) => /did not run/.test(h)));
+});
+
 // 2026-12-03 (this task): empty-diff classification -- a draft that produced no diff
 // must be blocked when the task itself names files to change, but kept as noop when the
 // task text signals no code is expected.

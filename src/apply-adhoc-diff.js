@@ -32,6 +32,7 @@ const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dep
 const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
 const { accountProposals } = require('./lib/proposal-accounting.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { checkRequestPaths } = require('./request-path-check.js');
 const { extractAnchors } = require('./decompose-anchor.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 
@@ -660,7 +661,13 @@ function buildDecomposedPlan(task, pipelineDir) {
 
 // Files a split request as a chain with no hub (split-chain.js): every step but the last as a new task, the request itself as the last one.
 function cutRequestIntoChain(task, subTasks, pipelineDir) {
-  const queued = queueSubTasks(subTasks, pipelineDir, task.id, task, { plain: true });
+  // Paths the request names that no step carries are copied into the step they belong to (request-path-check.js). The request text is read here,
+  // before becomeLastStep replaces the record's promptContext.
+  const requestText = task.promptContext && task.promptContext.rawText;
+  const checked = checkRequestPaths(requestText, subTasks.map((s) => ({ text: s.rawText, Files: s.Files })));
+  task.history = [...(Array.isArray(task.history) ? task.history : []), ...checked.history];
+  const checkedSubTasks = subTasks.map((s, i) => ({ ...s, rawText: checked.pieces[i].text }));
+  const queued = queueSubTasks(checkedSubTasks, pipelineDir, task.id, task, { plain: true });
   // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
   const fileOf = (id) => path.join(pipelineDir, 'queue', 'adhoc', `${id}.json`);
   const last = [...queued].reverse().find((t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc');
