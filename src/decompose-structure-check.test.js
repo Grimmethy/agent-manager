@@ -4,6 +4,17 @@ const { test, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { runDecomposeStructureCheck, checkDecompositionCoverage, REQUIRED_PREFIX, HUB_PIECE_PREFIX } = require('./decompose-structure-check.js');
 
+const LANG_PROFILE = { language: { extensions: ['js'], folders: ['src/'] } };
+test('runLanguageCheck: a mid-sentence decompose quote does not beat a final anchored implemented verdict', () => {
+  const text = 'I will avoid writing If RESOLUTION: decompose here.\nRESOLUTION: implemented';
+  assert.equal(runDecomposeStructureCheck({}, text, { repoProfile: LANG_PROFILE }), null);
+});
+test('runLanguageCheck: a decompose pieces array after the verdict line is validated from the tail', () => {
+  const text = 'RESOLUTION: decompose\n[{"title":"p1","rawText":"Files:\\n- src/a.py"}]';
+  const v = runDecomposeStructureCheck({}, text, { repoProfile: LANG_PROFILE });
+  assert.ok(v && v.verdict === 'blocked' && v.reason.includes('Extension ".py"'), JSON.stringify(v));
+});
+
 const KEY = 'AGENT_MANAGER_DECOMPOSE_STRUCTURE_CHECK';
 const saved = process.env[KEY];
 afterEach(() => {
