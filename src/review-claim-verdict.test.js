@@ -188,3 +188,22 @@ test('buildVerdictPrompt puts the finished-diff block above the grounding source
   const notRun = buildVerdictPrompt({ ...base }, { flags: [] }, 'GROUNDING');
   assert.ok(notRun.includes('not run: '));
 });
+
+test('a reason that runs a test title into a fails-word with no space is kept whole', () => {
+  const file = 'a.test.js';
+  const testTexts = { [file]: "test('parses', () => {});" };
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('parsesfails')]]), executedVerification: PASS([file]), testTexts });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+  assert.equal(r.needNewVote, false);
+});
+
+test('the same title followed by a space and a fails-word is dropped', () => {
+  const file = 'a.test.js';
+  const testTexts = { [file]: "test('parses', () => {});" };
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('parses fails')]]), executedVerification: PASS([file]), testTexts });
+  assert.equal(r.dropped.length, 1);
+  assert.equal(r.dropped[0].by, 'parses');
+  assert.equal(r.votes.length, 0);
+  assert.equal(r.needNewVote, true);
+});
