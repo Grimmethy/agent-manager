@@ -236,3 +236,61 @@ test('recordRepro: task without executedVerification returns null and makes no h
   assert.equal(out, null);
   assert.equal(events.length, 0);
 });
+
+// --- executed-verification helpers (src/review-executed-verification.js), called directly with in-memory objects ---
+const { extractTaskDiff, summariseSyntax, EV_MAX_ITEMS } = require('./review-executed-verification.js');
+const DIFF_TEXT = 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-a\n+b\n';
+
+test('extractTaskDiff: null for a missing task, a non-object, a missing, non-string or whitespace-only rawDiff', () => {
+  assert.equal(extractTaskDiff(null), null);
+  assert.equal(extractTaskDiff('task'), null);
+  assert.equal(extractTaskDiff({ source: 'performance_fix' }), null);
+  assert.equal(extractTaskDiff({ source: 'performance_fix', rawDiff: 5 }), null);
+  assert.equal(extractTaskDiff({ source: 'performance_fix', rawDiff: ' \n\t ' }), null);
+});
+
+test('extractTaskDiff: a non-adhoc task with a real diff returns that diff unchanged', () => {
+  assert.equal(extractTaskDiff({ source: 'performance_fix', rawDiff: DIFF_TEXT }), DIFF_TEXT);
+});
+
+test('extractTaskDiff: an adhoc task returns its diff only when adhocResolution is implemented', () => {
+  assert.equal(extractTaskDiff({ source: 'adhoc', adhocResolution: 'implemented', rawDiff: DIFF_TEXT }), DIFF_TEXT);
+  assert.equal(extractTaskDiff({ source: 'adhoc', adhocResolution: 'failed', rawDiff: DIFF_TEXT }), null);
+  assert.equal(extractTaskDiff({ source: 'adhoc', rawDiff: DIFF_TEXT }), null);
+});
+
+test('summariseSyntax: checked is the array length, or 0 when checked is not an array', () => {
+  assert.equal(summariseSyntax({ checked: [1, 2, 3] }).checked, 3);
+  assert.equal(summariseSyntax({ checked: 'x' }).checked, 0);
+  assert.equal(summariseSyntax({}).checked, 0);
+  assert.deepEqual(summariseSyntax({}), { checked: 0, failed: [], preexisting: [], skipped: [] });
+});
+
+test('summariseSyntax: the list caps are EV_MAX_ITEMS (6); seven failed entries come back as six', () => {
+  assert.equal(EV_MAX_ITEMS, 6);
+  const seven = Array.from({ length: 7 }, (_, i) => `f${i}`);
+  const out = summariseSyntax({ failed: seven });
+  assert.equal(out.failed.length, 6);
+  assert.deepEqual(out.failed, seven.slice(0, 6));
+  assert.equal(summariseSyntax({ preexisting: seven }).preexisting.length, 6);
+});
+
+test('summariseSyntax: a 160-character failed entry is kept whole, a 161-character one is cut to 160', () => {
+  assert.equal(summariseSyntax({ failed: ['a'.repeat(160)] }).failed[0], 'a'.repeat(160));
+  assert.equal(summariseSyntax({ failed: ['b'.repeat(161)] }).failed[0], 'b'.repeat(160));
+  assert.equal(summariseSyntax({ preexisting: ['c'.repeat(161)] }).preexisting[0], 'c'.repeat(160));
+});
+
+test('summariseSyntax: skipped entries keep file (160) and reason (120) as strings, and the list is capped at 6', () => {
+  const out = summariseSyntax({ skipped: [{ file: 'f'.repeat(161), reason: 'r'.repeat(121) }] });
+  assert.equal(out.skipped[0].file, 'f'.repeat(160));
+  assert.equal(out.skipped[0].reason, 'r'.repeat(120));
+  assert.deepEqual(summariseSyntax({ skipped: [null] }).skipped, [{ file: '', reason: '' }]);
+  const seven = Array.from({ length: 7 }, (_, i) => ({ file: `x${i}.js`, reason: 'why' }));
+  assert.equal(summariseSyntax({ skipped: seven }).skipped.length, 6);
+});
+
+test('extractTaskDiff: a non-object (a function carrying rawDiff) is still null', () => {
+  const f = Object.assign(() => {}, { source: 'performance_fix', rawDiff: DIFF_TEXT });
+  assert.equal(extractTaskDiff(f), null);
+});
