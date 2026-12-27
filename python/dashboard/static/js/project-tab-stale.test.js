@@ -53,6 +53,35 @@ test('with no other tab chosen the project page is drawn as before', async () =>
 
 // The page's follow-up loaders run in this order; whichever one the person leaves during, the next must not run.
 const ORDER = ['loadProjectHistory', 'renderProjectOptions', 'refreshPipelineStatus', 'refreshProjectStatus'];
+// The apply-copy line in the toggles row: one element, three variants, set from the status without needing #pipeline-panel.
+function applyCopyCtx() {
+  const { ctx } = load();
+  const el = { textContent: '' };
+  ctx.document.getElementById = (id) => (id === 'pipeline-apply-copy' ? el : null);
+  return { ctx, el };
+}
+
+test('apply-copy line: in-place and no applyRepoRoot shows the default line', () => {
+  const { ctx, el } = applyCopyCtx();
+  ctx.renderApplyCopyLine({ applyMode: 'in-place' });
+  assert.equal(el.textContent, 'Apply copy: this checkout (the default). For its own copy, set applyMode to dedicated for this project in projects.json.');
+  const absent = applyCopyCtx();
+  absent.ctx.renderApplyCopyLine({});
+  assert.equal(absent.el.textContent, 'Apply copy: this checkout (the default). For its own copy, set applyMode to dedicated for this project in projects.json.');
+});
+
+test('apply-copy line: dedicated and no applyRepoRoot shows its own clone', () => {
+  const { ctx, el } = applyCopyCtx();
+  ctx.renderApplyCopyLine({ applyMode: 'dedicated', applyRepoRoot: '' });
+  assert.equal(el.textContent, 'Apply copy: its own clone (applyMode: dedicated).');
+});
+
+test('apply-copy line: a set applyRepoRoot is shown exactly as supplied', () => {
+  const { ctx, el } = applyCopyCtx();
+  ctx.renderApplyCopyLine({ applyMode: 'dedicated', applyRepoRoot: '/srv/<b>clone</b>' });
+  assert.equal(el.textContent, '/srv/<b>clone</b>');
+});
+
 for (let k = 0; k < ORDER.length - 1; k += 1) {
   test(`switching away during ${ORDER[k]} stops ${ORDER[k + 1]}`, async () => {
     const { ctx, pending } = load();
