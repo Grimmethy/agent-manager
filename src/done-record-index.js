@@ -86,8 +86,8 @@ function factsOf(task, file) {
   };
 }
 
-function defaultRead(filePath) {
-  try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { return null; }
+function defaultRead(filePath, fsImpl = fs) {
+  try { return JSON.parse(fsImpl.readFileSync(filePath, 'utf8')); } catch { return null; }
 }
 
 // One index file per done folder: a hash of the folder's absolute path inside indexDir.
@@ -130,9 +130,10 @@ function writeIndex(indexPath, body, log) {
 // The facts of every record in doneDir (file names sorted). A record is parsed only when it is new or its path, size, mtime or ctime changed;
 // an entry whose file is gone is dropped. indexDir '' or null: no index at all (every record is read, nothing is logged).
 // `read(path)` returns the parsed record or null; the default reads the file. `log(line)` takes the one-line reason when the index is unusable.
-function loadDoneFacts(doneDir, { indexDir = null, read = defaultRead, log = (line) => console.error(line) } = {}) {
+function loadDoneFacts(doneDir, { indexDir = null, read = null, log = (line) => console.error(line), fs: fsImpl = fs } = {}) {
+  const readRecord = read || ((p) => defaultRead(p, fsImpl));
   let names;
-  try { names = fs.readdirSync(doneDir).filter((n) => n.endsWith('.json')).sort(); } catch { return []; }
+  try { names = fsImpl.readdirSync(doneDir).filter((n) => n.endsWith('.json')).sort(); } catch { return []; }
   const indexPath = indexDir ? indexFileFor(indexDir, doneDir) : null;
   const previous = indexPath ? readIndex(indexPath, log) : null;
   const entries = {};
@@ -141,12 +142,12 @@ function loadDoneFacts(doneDir, { indexDir = null, read = defaultRead, log = (li
   for (const name of names) {
     const filePath = path.join(doneDir, name);
     let st;
-    try { st = fs.statSync(filePath); } catch { continue; }
+    try { st = fsImpl.statSync(filePath); } catch { continue; }
     const key = { path: filePath, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
     const prev = previous && previous[name];
     if (prev && sameKey(prev.key, key) && prev.facts) { entries[name] = prev; facts.push(prev.facts); continue; }
     changed = true;
-    const task = read(filePath);
+    const task = readRecord(filePath);
     if (!task || typeof task !== 'object') continue;
     const f = factsOf(task, name);
     entries[name] = { key, facts: f };
