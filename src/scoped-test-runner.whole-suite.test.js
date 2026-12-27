@@ -232,6 +232,26 @@ test('rule C: a narrow node-intake pattern stays allowed', () => {
   assert.equal(scoped.isWholeSuiteCommand('node --test src/node-intake*.test.js'), false);
 });
 
+// Quote handling in splitShellSegments: a ; after a closed quote still splits, and a quote-closing backslash is not an escape.
+test("quote handling: a ; after a closed single-quoted word still splits", () => {
+  assert.equal(scoped.isWholeSuiteCommand("echo 'a' ; npm test"), true);
+});
+test('quote handling: a ; after a closed double-quoted word still splits', () => {
+  assert.equal(scoped.isWholeSuiteCommand('echo "a" ; npm test'), true);
+});
+test("quote handling: a backslash before a closing single quote does not escape it", () => {
+  assert.equal(scoped.isWholeSuiteCommand("echo 'a\\' ; npm test"), true);
+});
+
+// Empty and leading-separator commands: an empty segment is skipped, not treated as a whole-suite run or as the end of the check.
+test('empty command is not a whole-suite run', () => {
+  assert.equal(scoped.isWholeSuiteCommand(''), false);
+  assert.equal(scoped.isWholeSuiteCommand('   '), false);
+});
+test('a leading separator before npm test still flags the whole suite', () => {
+  assert.equal(scoped.isWholeSuiteCommand('  ; npm test'), true);
+});
+
 // Rule D: never refused.
 const RULE_D = [
   'npm test -- src/x.test.js',
