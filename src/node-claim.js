@@ -622,4 +622,4 @@ function claimNamed(taskArg, opts = {}) {
   return { task: lent, reason: null, lease: stamped.lease, repo: { root: repoRoot, remoteUrl }, skipped, heldSkips: 0 };
 }
 
-module.exports = { claimNext, claimNamed, isLendable, MAX_DISPATCH_TRIES, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom };
+module.exports = { claimNext, claimNamed, isLendable, MAX_DISPATCH_TRIES, findDispatchRecord, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom };
