@@ -43,7 +43,7 @@ def memo_for(repo_root, main_branch, run_git, memo):
 
     def get(root, base_sha, head_sha, kind, compute, final=lambda value: True, extra=''):
         facts = table.get(head_sha) if head_sha else None
-        if facts is None or kind not in ('ahead', 'behind', 'trailers'):
+        if facts is None or kind not in ('ahead', 'behind', 'trailers', 'candidates'):
             return memo(root, base_sha, head_sha, kind, compute, final=final, extra=extra)
         if kind == 'ahead':
             return facts[0]

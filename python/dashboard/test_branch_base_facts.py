@@ -137,6 +137,18 @@ class MemoForTests(unittest.TestCase):
         self.assertEqual(get(ROOT, 'base', 'broken', 'ahead', lambda: 99), 99)
 
 
+class CandidatesKindTests(unittest.TestCase):
+    def test_candidates_is_kept_under_the_ahead_count_like_trailers(self):
+        git = FakeGit(table='head 2 0\n')
+        memo = DictMemo()
+        get = branch_base_facts.memo_for(ROOT, MAIN, git, memo)
+        first = get(ROOT, 'base1', 'head', 'candidates', lambda: 5)
+        second = get(ROOT, 'base2', 'head', 'candidates', lambda: self.fail('compute called'))
+        self.assertEqual((first, second), (5, 5))
+        self.assertEqual(memo.computed, ['candidates'])
+        self.assertEqual(get(ROOT, 'base1', 'unknown', 'candidates', lambda: 7), 7)
+
+
 class EnrichRevParseTests(unittest.TestCase):
     def _run(self, branches, listing):
         calls = []
