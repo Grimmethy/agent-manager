@@ -26,7 +26,7 @@ function makeRegistry(env, nodeId, reviewCapable) {
     JSON.stringify({ id: nodeId, address: '127.0.0.1', capabilities: { reviewCapable } })
   );
   fs.writeFileSync(
-    path.join(env.AGENT_MANAGER_NODES_DIR, 'tokens.json'),
+    path.join(env.AGENT_MANAGER_NODES_DIR, 'nodes-tokens.json'),
     JSON.stringify({ [nodeId]: 'test-token' })
   );
 }
@@ -66,7 +66,7 @@ function makeNodeReview(taskId, rawDiff, claims = {}) {
   };
 }
 
-test('off mode: no nodeReview gives byte-identical stored output', () => {
+test('off mode: no nodeReview gives byte-identical stored output', async () => {
   const tmp = makeTempDir();
   const env = {
     AGENT_MANAGER_PIPELINE_DIR: tmp,
@@ -74,36 +74,49 @@ test('off mode: no nodeReview gives byte-identical stored output', () => {
     AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(tmp, 'projects.json'),
   };
   makeRegistry(env, 'node-a', 'false');
-  const server = createServer({ env, now: () => 1000 });
-  const pkg = makePackage('task-1', 'node-a', makeRecord('diff content'));
-  // Simulate a POST request
+  // A lent lease for node-a and the original record on wok, so the real POST /package handler gets past both checks.
+  const { lendLease } = require('../src/lease-ledger.js');
+  lendLease('task-1', 'node-a', { ttlMs: 60000, now: 1000, env });
+  const originalDir = path.join(tmp, 'queue', 'pending');
+  fs.mkdirSync(originalDir, { recursive: true });
+  fs.writeFileSync(path.join(originalDir, 'task-1.json'), JSON.stringify({ id: 'task-1', title: 'off mode task' }));
+  // The request listener createServer registers is the POST /package handler; send is stubbed so no notice leaves the test.
+  const server = createServer({ env, now: () => 1000, send: () => {} });
+  const handler = server.listeners('request')[0];
+  const pkg = { ...makePackage('task-1', 'node-a', makeRecord('diff content', { id: 'task-1' })), kind: 'record' };
+  const dataListeners = [];
+  const endListeners = [];
   const req = {
     url: '/package',
     method: 'POST',
     headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
     socket: { remoteAddress: '127.0.0.1' },
-    on: () => {},
+    on: (event, fn) => {
+      if (event === 'data') dataListeners.push(fn);
+      if (event === 'end') endListeners.push(fn);
+    },
   };
+  let status = null;
+  let reply = '';
   const res = {
-    writeHead: () => {},
-    end: () => {},
     headersSent: false,
+    writeHead: (code) => { status = code; },
+    setHeader: () => {},
+    end: (body) => { reply = String(body || ''); },
     once: () => {},
     destroy: () => {},
   };
-  // Parse body and call the handler
-  const body = JSON.stringify(pkg);
-  req.on('data', (c) => {});
-  req.on('end', () => {
-    // The handler would parse the body and process it
-    // For this test, we just verify the stored output has no nodeReview
-    const storedFile = path.join(tmp, 'queue', 'node-packages', 'task-1.json');
-    fs.mkdirSync(path.dirname(storedFile), { recursive: true });
-    fs.writeFileSync(storedFile, JSON.stringify(pkg));
-    const stored = JSON.parse(fs.readFileSync(storedFile, 'utf8'));
-    assert.equal(stored.nodeReview, undefined, 'nodeReview key must not be present');
-    assert.deepEqual(stored, pkg, 'stored output must be byte-identical');
-  });
+  // readBody registers its listeners synchronously, so the stub can fire them right after the handler starts.
+  const running = handler(req, res);
+  const bodyBuf = Buffer.from(JSON.stringify(pkg));
+  for (const fn of dataListeners) fn(bodyBuf);
+  for (const fn of endListeners) fn();
+  await running;
+  assert.equal(status, 200, `handler must accept the package (got ${status}: ${reply})`);
+  // The stored package is the posted package, with no nodeReview key.
+  const stored = JSON.parse(fs.readFileSync(path.join(tmp, 'queue', 'node-packages', 'task-1.json'), 'utf8'));
+  assert.equal(stored.nodeReview, undefined, 'nodeReview key must not be present');
+  assert.deepEqual(stored, JSON.parse(JSON.stringify(pkg)), 'stored output must be byte-identical');
 });
 
 test('shadow mode: valid nodeReview is stripped and stored on ledger', () => {
@@ -403,4 +416,38 @@ test('intake timing with and without nodeReview', () => {
   // Both should be fast (< 500ms for 100 iterations)
   assert.ok(timeWithout < 500, `without nodeReview must be fast (${timeWithout}ms)`);
   assert.ok(timeWith < 500, `with nodeReview must be fast (${timeWith}ms)`);
+});
+
+// Work-log merge outcome recorded on the draft's history line (kills the storeDraftWorkLog mutants).
+function draftDetailAfterReplace(tmp, pkg) {
+  const { replaceWithDraft } = require('../src/package-intake-server.js');
+  const original = path.join(tmp, 'queue', 'running', `${pkg.taskId}.json`);
+  fs.mkdirSync(path.dirname(original), { recursive: true });
+  fs.writeFileSync(original, JSON.stringify(pkg.record));
+  replaceWithDraft(tmp, original, pkg, 1000);
+  const draft = JSON.parse(fs.readFileSync(path.join(tmp, 'queue', 'review', `${pkg.taskId}.json`), 'utf8'));
+  return draft.history[draft.history.length - 1].detail;
+}
+
+test('work log for another task is refused and named in the draft history', () => {
+  const tmp = makeTempDir();
+  const pkg = makePackage('task-1', 'node-a', makeRecord('diff content'));
+  pkg.workLog = { taskId: 'other-task', tiers: [{ tier: 'node-agentic', turnsUsed: 1, calls: [] }] };
+  assert.equal(draftDetailAfterReplace(tmp, pkg), 'drafted on node-a; work log not stored: it is for another task');
+});
+
+test('work log for the same task is stored with no failure in the draft history', () => {
+  const tmp = makeTempDir();
+  const pkg = makePackage('task-1', 'node-a', makeRecord('diff content'));
+  pkg.workLog = { taskId: 'task-1', tiers: [{ tier: 'node-agentic', turnsUsed: 1, calls: [] }] };
+  assert.equal(draftDetailAfterReplace(tmp, pkg), 'drafted on node-a');
+});
+
+test('work log that mergeNodeWorkLog refuses puts its reason in the draft history', () => {
+  const tmp = makeTempDir();
+  const pkg = makePackage('task-1', 'node-a', makeRecord('diff content'));
+  pkg.workLog = { taskId: 'task-1', tiers: 'nope' };
+  const prefix = 'drafted on node-a; work log not stored: ';
+  const detail = draftDetailAfterReplace(tmp, pkg);
+  assert.ok(detail.startsWith(prefix) && detail.length > prefix.length, `refused log must name its reason (got: ${detail})`);
 });
