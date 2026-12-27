@@ -175,4 +175,51 @@ console.log('All tests passed!');
     assertA.ok(out.includes(GREP + '=3'), out);
     assertA.ok(out.includes('exit_code=3'));
   });
+
+  aliasTest('recorded output: exit 0 kept with exact entry and alias line', () => {
+    const out = renderOut([tier('grep', [call('run_bash', 0)])]);
+    assertA.deepEqual(out, ['[stage=grep]   tool=run_bash exit_code=0\n  ' + GREP + '=0']);
+  });
+
+  aliasTest('recorded output: null or missing exit code and empty streams emit nothing', () => {
+    const nullExit = { tool: 'run_bash', args: {}, result: { exitCode: null, stdout: '', stderr: '' } };
+    const noExit = { tool: 'run_bash', args: {}, result: { stdout: '', stderr: '' } };
+    assertA.deepEqual(renderOut([tier('grep', [nullExit, noExit])]), []);
+  });
+
+  aliasTest('recorded output: whitespace-only streams are not emitted', () => {
+    const ws = { tool: 'run_bash', args: {}, result: { stdout: '   \n', stderr: '\t\n' } };
+    assertA.deepEqual(renderOut([tier('grep', [ws])]), []);
+  });
+
+  aliasTest('recorded output: stdout and stderr both emitted without exit code', () => {
+    const both = { tool: 'run_bash', args: {}, result: { stdout: 'out-text', stderr: 'err-text' } };
+    assertA.deepEqual(renderOut([tier('grep', [both])]), [
+      '[stage=grep]   tool=run_bash stdout:\nout-text\n  tool=run_bash stderr:\nerr-text',
+    ]);
+  });
+
+  aliasTest('recorded output: unknown stage and tool default to unknown', () => {
+    const anon = { args: {}, result: { stdout: 'x', stderr: '' } };
+    assertA.deepEqual(renderOut([{ attempt: 1, tiers: [{ toolCallLog: [anon] }] }]), [
+      '[stage=unknown]   tool=unknown stdout:\nx',
+    ]);
+  });
+
+  aliasTest('recorded output: stage-less run takes alias from command, not tool name', () => {
+    const cmd = { tool: 'run_bash', args: { command: 'grep -n "x" src/a.js' }, result: { exitCode: 3, stdout: '', stderr: '' } };
+    const out = renderOut([{ attempt: 1, tiers: [{ toolCallLog: [cmd] }] }]);
+    assertA.deepEqual(out, ['[stage=unknown]   tool=run_bash exit_code=3\n  ' + GREP + '=3']);
+    assertA.ok(!out.join('\n').includes('RUN_BASH_EXIT'));
+  });
+
+  aliasTest('recorded output: malformed calls and bad containers yield exactly []', () => {
+    assertA.deepEqual(renderOut([tier('grep', [null, { tool: 'run_bash', args: null, result: null }, { tool: 'read_file' }])]), []);
+    assertA.deepEqual(renderOut(null), []);
+    assertA.deepEqual(renderOut({}), []);
+    assertA.deepEqual(renderOut([null]), []);
+    assertA.deepEqual(renderOut([{ attempt: 1, tiers: null }]), []);
+    assertA.deepEqual(renderOut([{ attempt: 1, tiers: [null] }]), []);
+    assertA.deepEqual(renderOut([{ attempt: 1, tiers: [{ stage: 'grep', toolCallLog: {} }] }]), []);
+  });
 }
