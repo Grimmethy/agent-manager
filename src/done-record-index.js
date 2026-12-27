@@ -17,7 +17,7 @@
 //   merged-work-sweep.js              id, terminalDisposition, mergedSha. The content check reads the record directly.
 //   derived-premise-sweep.js          id, file, source, domain, terminalDisposition, symbol, definedIn, genuineStrong, autoRetired (rule, symbol, definedIn),
 //                                     inertTargetReadmitted, derivedFrom, brainDumpEntryId, supersededBy.
-//   brain-dump-reconcile-sweep.js     not wired here (step 4): it keeps its own done/ index until then.
+//   brain-dump-reconcile-sweep.js     id, source, domain, brainDumpEntryId, raisedFrom (its done/ index is built from these facts).
 // A sweep that needs a field not listed here reads that one record directly; it does not widen the projection.
 // INDEX_VERSION is raised whenever this projection changes: an index of another version is rebuilt silently.
 
@@ -25,7 +25,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const INDEX_VERSION = 1;
+const INDEX_VERSION = 2;
 const MERGED_SHA_RE = /@\s*([0-9a-f]{6,40})\b/;
 const str = (v) => (typeof v === 'string' ? v : null);
 
@@ -76,7 +76,7 @@ function factsOf(task, file) {
     supersededBy: sup,
     appliedBranch: appliedBranchOf(task), mergedSha: mergedShaOf(task),
     rawTextHead: str(pc.rawText) ? pc.rawText.slice(0, 80) : null,
-    brainDumpEntryId: str(pc.brainDumpEntryId), redoOf: str(pc.redoOf),
+    brainDumpEntryId: str(pc.brainDumpEntryId), raisedFrom: str(task.raisedFrom) || str(pc.raisedFrom), redoOf: str(pc.redoOf),
     symbol: str(pc.symbol), definedIn: str(pc.definedIn),
     derivedFrom: df,
     priorVerdict: pv ? { verdict: str(pv.verdict), kind: str(pv.kind), attempt: Number.isFinite(attempt) ? attempt : null } : null,
