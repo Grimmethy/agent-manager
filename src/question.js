@@ -37,7 +37,7 @@ const path = require('path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { nextHolder, holderFor, hasManagerLine, isOwnerOnly, readChain, roleOf } = require('./chain.js');
-const { KINDS: KNOWN_KINDS } = require('./grill/question-kinds.js');
+const { KINDS: KNOWN_KINDS, classifyQuestion } = require('./grill/question-kinds.js');
 const concerns = require('./concern.js');
 const notify = require('./question-notify.js');
 const manager = require('./manager-report.js');
@@ -263,7 +263,9 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry, kind 
   appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
   // A role with no line in src/chain.json falls back to the ceo silently; the gap is recorded on this same write.
   if (!hasManagerLine(from)) appendHistoryEvent(record, 'chain-gap', `no manager line for ${from}; routed to ${holder}`);
-  if (filedKind) record.question.kind = filedKind;
+  // The filed kind: a given owner-only kind stands; else the words' owner-only kind; else the given kind, or the kind the words give.
+  const said = classifyQuestion(`${text(title)} ${text(body)}`);
+  record.question.kind = ownerOnly(filedKind) ? filedKind : ownerOnly(said) ? said : filedKind || said;
   if (slugOk) record.question.entry = asked;
   // Filed anyway with no entry; the history says why the entry was not found.
   if (resolution && !resolution.entry) appendHistoryEvent(record, 'entry-not-resolved', `entry: not resolved (${resolution.reason})`.slice(0, 200));
@@ -315,6 +317,20 @@ function kindOf(question) {
   return text(question.kind);
 }
 
+// The names two owner-only kinds go by in src/chain.json. The question-kinds names and the chain list are kept as they are; this maps between them.
+const CHAIN_NAME = { deletion: 'permanent-delete', design: 'product-choice' };
+function ownerOnly(kind) {
+  const k = text(kind);
+  return Boolean(k) && (isOwnerOnly(k) || isOwnerOnly(CHAIN_NAME[k] || k));
+}
+
+// The owner-only kind of a question (its filed kind or any pass kind), or '' when none is. One owner-only kind closes it to roles, whatever the passes say.
+function ownerOnlyKindOf(question) {
+  const passes = Array.isArray(question.passes) ? question.passes : [];
+  const kinds = [question.kind, ...passes.map((p) => (p ? p.kind : ''))];
+  return kinds.map(text).find(ownerOnly) || '';
+}
+
 // A holder answers the question it holds, recorded under the holder's own name and its chat id. Owner-only kinds are the owner's.
 function roleAnswer(id, { holder, chatId, text: answerText } = {}, opts = {}) {
   const who = holderName(holder);
@@ -326,7 +342,8 @@ function roleAnswer(id, { holder, chatId, text: answerText } = {}, opts = {}) {
       if (q.holder !== who) throw new Error(`question: held by ${q.holder}`);
       const kind = kindOf(q);
       if (!kind) throw new Error('question: no kind given, pass it up or have it filed with one');
-      if (isOwnerOnly(kind)) throw new Error(`question: owner-only kind (${kind}), only the owner answers it`);
+      const owner = ownerOnlyKindOf(q);
+      if (owner) throw new Error(`question: owner-only kind (${owner}), only the owner answers it`);
     },
     after(record) {
       record.question.answer.chatId = chat;
