@@ -292,6 +292,48 @@ test('a background task has no chat and is filed with an empty chat id', () => {
   assert.strictEqual(ask(box, { chatId: undefined }).question.chatId, '');
 });
 
+test('a current holder answers under its own name and chat id, and a second answer leaves the record unchanged', () => {
+  const box = sandbox();
+  const r = ask(box, { fromRole: 'reviewer' });
+  assert.strictEqual(r.question.holder, 'developer');
+  questions.answerQuestion(r.id, { holder: 'developer', chatId: 'chat-9', text: 'Use 7420.' }, box.opts);
+  const file = path.join(box.dir, 'queue', 'done', `${r.id}.json`);
+  const saved = box.read('done', r.id);
+  assert.strictEqual(saved.question.answer.by, 'developer');
+  assert.strictEqual(saved.question.answer.chatId, 'chat-9');
+  assert.strictEqual(saved.question.answer.text, 'Use 7420.');
+  const before = fs.readFileSync(file, 'utf8');
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'developer', chatId: 'chat-9', text: 'second' }, box.opts), /already answered/);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+});
+
+test('a wrong holder is refused, the current holder is named, and the owner is not a holder', () => {
+  const box = sandbox();
+  const r = ask(box, { fromRole: 'reviewer' });
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'developer:some-entry', chatId: 'c', text: 'y' }, box.opts), /held by developer$/);
+  assert.throws(() => questions.passUp(r.id, { holder: 'dev-manager', chatId: 'c' }, box.opts), /held by developer$/);
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'owner', chatId: 'c', text: 'y' }, box.opts), /not a holder/);
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+  assert.strictEqual(box.read('pending', r.id).question.state, 'waiting');
+});
+
+test('an owner-only kind cannot be answered by a holder but can be passed up to dev-manager', () => {
+  const box = sandbox();
+  const r = ask(box, { fromRole: 'reviewer' });
+  const file = path.join(box.dir, 'queue', 'pending', `${r.id}.json`);
+  const saved = box.read('pending', r.id);
+  saved.question.passes.push({ at: '2026-01-01T00:00:00.000Z', by: 'reviewer', from: 'reviewer', to: 'developer', reason: 'money', recommendation: '', kind: 'money' });
+  fs.writeFileSync(file, JSON.stringify(saved));
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'developer', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind/);
+  assert.strictEqual(box.read('pending', r.id).question.state, 'waiting');
+  const passed = questions.passUp(r.id, { holder: 'developer', chatId: 'c' }, box.opts);
+  assert.strictEqual(passed.question.holder, 'dev-manager');
+  const after = box.read('pending', r.id);
+  assert.strictEqual(after.question.holder, 'dev-manager');
+  assert.strictEqual(after.question.passes[1].by, 'developer');
+  assert.strictEqual(after.question.passes[1].chatId, 'c');
+});
+
 test('a bad or unknown id is refused', () => {
   const box = sandbox();
   assert.throws(() => questions.answerQuestion('../x', { by: 'owner', answer: 'y' }, box.opts), /bad id/);
