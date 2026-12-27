@@ -42,6 +42,7 @@ from werkzeug.exceptions import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import event_stream  # noqa: E402
 import branch_git_memo  # noqa: E402
+import branch_base_facts  # noqa: E402
 import branch_conflict_carry  # noqa: E402
 import hub_index  # noqa: E402
 import graph_build  # noqa: E402
@@ -2674,7 +2675,7 @@ def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=N
             base_sha = _run_git(["rev-parse", "--verify", "--quiet", f"origin/{main_branch}"], repo_root).strip()
         except (RuntimeError, subprocess.SubprocessError, OSError):
             base_sha = ""
-        memo = branch_git_memo.get
+        memo = branch_base_facts.memo_for(repo_root, main_branch, _run_git, branch_git_memo.get)
         branches = []
         for full_ref, head_sha, pushed_at, subject in scan_lines:
             started = time.time()
