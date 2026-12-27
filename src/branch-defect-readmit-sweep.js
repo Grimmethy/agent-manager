@@ -145,6 +145,30 @@ function slimCandidate(name, filePath, task, pv, branch) {
 }
 // Do two resolved verdicts say the same thing? The requeue re-check compares what it re-read with the verdict the pre-pass decided on.
 const sameVerdict = (a, b) => !!a && !!b && a.verdict === b.verdict && a.kind === b.kind && a.source === b.source && a.sha === b.sha && a.at === b.at;
+// Repair tasks that are still open hold their original: a needs-work original linked to one by a repaired-by link is not requeued, because requeueing deletes the branch the repair adds its commit to. Archived or finished-without-merge repairs do not hold.
+const OPEN_REPAIR_STATUSES = new Set(['adhoc', 'pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating']);
+const HELD_STAGE = 'defect-readmit-held';
+// { id, status } of the repair task named by a repaired-by link on the original, or null when there is no such link. status is null when the repair cannot be read;
+// the caller then holds the original (a link that cannot be followed must not release the branch).
+function linkedRepairOf(pipelineDir, task, fsImpl = fs) {
+  const link = (Array.isArray(task.links) ? task.links : []).find((l) => l && l.kind === 'repaired-by' && typeof l.taskId === 'string' && l.taskId);
+  if (!link) return null;
+  const id = link.taskId;
+  if (!/^[A-Za-z0-9._-]+$/.test(id)) return { id, status: null };
+  const queueDir = path.join(pipelineDir, 'queue');
+  const dirs = [];
+  try {
+    for (const f of fsImpl.readdirSync(queueDir)) {
+      dirs.push(path.join(queueDir, f));
+      if (f === 'done') { try { for (const m of fsImpl.readdirSync(path.join(queueDir, 'done', '_archived'))) dirs.push(path.join(queueDir, 'done', '_archived', m)); } catch { /* none archived */ } }
+    }
+  } catch { /* no queue folder */ }
+  for (const d of dirs) {
+    const rec = readJson(path.join(d, `${id}.json`), fsImpl);
+    if (rec && typeof rec === 'object') return { id, status: rec.status };
+  }
+  return { id, status: null };
+}
 // How many times this task was already sent back by this sweep.
 function countReadmits(task) {
   return (Array.isArray(task && task.history) ? task.history : []).filter((e) => e && e.stage === READMIT_STAGE).length;
@@ -155,7 +179,7 @@ async function sweepBranchDefects({
   pipelineDir, repoRoot, mainBranch = 'main', now = Date.now(), dryRun = false,
   git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs,
 } = {}) {
-  const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], stale: [], recheck: [], requeued: [], exhausted: [], fromStore: [], skipped: { gone: 0, unreadable: 0, changed: 0 }, errors: 0, journal: { events: journalOn(env), fullScan: false, eventRun: false, idle: false, corrections: 0 } };
+  const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], stale: [], recheck: [], held: [], requeued: [], exhausted: [], fromStore: [], skipped: { gone: 0, unreadable: 0, changed: 0 }, errors: 0, journal: { events: journalOn(env), fullScan: false, eventRun: false, idle: false, corrections: 0 } };
   if (summary.mode === 'off' || !pipelineDir || !repoRoot) return summary;
   const live = summary.mode === 'on' && !dryRun;
   const queueDir = path.join(pipelineDir, 'queue');
@@ -305,6 +329,18 @@ async function sweepBranchDefects({
       if (!task || typeof task !== 'object') { summary.skipped.unreadable += 1; continue; }
       const again = eligibleTask(task, { allowHumanPrioritised: true }) && appliedBranch(task) === branch ? (defectVerdict(task) || storeDefectVerdict(store, branch, sha)) : null;
       if (!sameVerdict(again, pv) || countReadmits(task) !== readmits) { summary.skipped.changed += 1; continue; }
+      const repair = linkedRepairOf(pipelineDir, task, fsImpl);
+      if (repair && (repair.status === null || OPEN_REPAIR_STATUSES.has(repair.status))) {
+        // A repair is building on this branch: the original is left alone, and one history row names the repair (written once per repair).
+        summary.held.push({ id, branch, repair: repair.id });
+        task.history = Array.isArray(task.history) ? task.history : [];
+        const seen = task.history.some((e) => e && e.stage === HELD_STAGE && String(e.detail || '').includes(repair.id));
+        if (!seen) {
+          task.history.push({ stage: HELD_STAGE, at: nowIso, detail: `${branch} has a needs-work verdict but repair ${repair.id} is ${repair.status || 'unreadable'}; not requeued while the repair is open` });
+          writeJson(filePath, task);
+        }
+        continue;
+      }
       pv = again;
       if (!task.promptContext || typeof task.promptContext !== 'object') continue;       // nowhere to carry the reasons: leave it
       task.promptContext.priorVerdict = pv;                                               // a verdict found in the store is stamped now; a stamped one is written back unchanged

@@ -315,7 +315,7 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   // 2026-12-10 (HUB1194): a read-only data path written by another item is not a repo target the plan is fabricating -- it is a side-input.
   targets = targets.filter((t) => !isReadOnlyDataPath(t, planText, taskTextOf(task)));
 
-  if (!targets.length || !repoRoot) return { blocked: false };
+  if (!targets.length || !repoRoot) return { blocked: false, fromTask: [] };
 
   targets = [...new Set(targets.map((t) => correctedPath(task, t, repoRoot) || t))];
   const checked = checkFilePaths(targets.join(', '), repoRoot, extraRoots);
@@ -361,7 +361,7 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
     return true;
   });
 
-  if (missing.length === 0) return { blocked: false, targetSummary: { create: createPaths, modify: modifyPaths } };
+  if (missing.length === 0) return { blocked: false, fromTask: [], targetSummary: { create: createPaths, modify: modifyPaths } };
 
   // 2026-11-08: for missing files, check if they were resolved to a different location
   const resolvedMissing = missing.map((entry) => {
@@ -380,10 +380,14 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   
   // If all missing files were resolved, treat as not blocked
   if (resolvedMissing.every((e) => e.wasResolved)) {
-    return { blocked: false, targetSummary: { create: createPaths, modify: modifyPaths } };
+    return { blocked: false, fromTask: [], targetSummary: { create: createPaths, modify: modifyPaths } };
   }
 
   const paths = resolvedMissing.map((entry) => entry.effectivePath);
+  // 2026-12-27: a missing path the task text names but the plan does not. When every missing path is one of these, the plan is not the source: stop at once, no revise.
+  const fromTask = resolvedMissing.filter((e) => mentionIndexes(taskTextOf(task), e.claimedPath).length > 0 && mentionIndexes(String(planText || ''), e.claimedPath).length === 0).map((e) => e.effectivePath);
+  const taskOnly = fromTask.length > 0 && fromTask.length === resolvedMissing.length;
+  const TASK_ONLY_SENTENCE = ' The plan does not name these files, the task text does; correct the task.';
   
   // 2026-11-08: include actionable feedback suggesting to mark as create target
   // Ambiguous: a bare name matched more than one real file. List the candidates so the operator can pick one.
@@ -397,14 +401,15 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   const feedback = ' -- mark as a create target (' + offers + ') or correct the path to an existing file' + candidateNote + nearNote;
   // First attempt for this task: hand back a revise outcome so the caller can ask for a corrected plan. Second attempt blocks as before.
   const revisionCount = Number.isFinite(task && task.revisionCount) ? task.revisionCount : 0;
-  if (revisionCount === 0) {
-    return { blocked: false, revise: { feedback: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback, revisionCount: 1 } };
+  if (revisionCount === 0 && !taskOnly) {
+    return { blocked: false, fromTask, revise: { feedback: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback, revisionCount: 1 } };
   }
   
   return {
     blocked: true,
-    reason: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback + (hasHumanDecision(task) ? HUMAN_DECISION_HINT : ''),
+    reason: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback + (hasHumanDecision(task) ? HUMAN_DECISION_HINT : '') + (taskOnly ? TASK_ONLY_SENTENCE : ''),
     missing: paths,
+    fromTask,
     // Records, per missing path, which resolution was attempted, so a stuck block is distinguishable from an unattempted one.
     attempted: resolvedMissing.map((e) => ({
       path: e.effectivePath,

@@ -15,7 +15,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { applyAdhocDiff, renameSources, unquoteGitPath } = require('./apply-adhoc-diff.js');
+const { applyAdhocDiff, renameSources, unquoteGitPath, slugify } = require('./apply-adhoc-diff.js');
 
 // Queued hub members lead with `HUB#### · i/n · ` (hub-serial.js); most assertions here care about the piece's own title.
 const plain = (s) => String(s).replace(/^HUB\d{4,} · \d+\/\d+ · /, '');
@@ -861,6 +861,19 @@ test('applyAdhocDiff lists owner-gated pieces in the result, and none when no pi
 
 const renameHeader = (from, to) => `diff --git a/${from} b/${to}\nsimilarity index 98%\nrename from ${from}\nrename to ${to}\nindex 1111111..2222222 100644\n--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-a\n+b\n`;
 
+test('slugify: lowercases and joins words with single hyphens', () => {
+  assert.equal(slugify('Hello, World!'), 'hello-world');
+  assert.equal(slugify('a/b.c'), 'a-b-c');
+});
+
+test('slugify: strips leading and trailing non-alphanumerics', () => {
+  assert.equal(slugify('  --Foo__Bar--  '), 'foo-bar');
+});
+
+test('slugify: collapses a run of separators into one hyphen', () => {
+  assert.equal(slugify('x  --  y'), 'x-y');
+});
+
 test('renameSources: the old path of each rename, in patch order, each once', () => {
   const diff = renameHeader('tests/a.test.js', 'src/a.test.js') + renameHeader('docs/x.md', 'docs/y.md') + renameHeader('tests/a.test.js', 'src/a2.test.js');
   assert.deepEqual(renameSources(diff), ['tests/a.test.js', 'docs/x.md']);
@@ -1042,6 +1055,34 @@ test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimm
   assert.ok(run({}).every((q) => !('featureSlug' in q)));
   assert.ok(run({ featureSlug: '   ' }).every((q) => !('featureSlug' in q)));
   assert.ok(run({ featureSlug: 7 }).every((q) => !('featureSlug' in q)));
+});
+
+// Chain split (cutRequestIntoChain, request-path-check.js): paths the request names are carried into the step text, and the history says so.
+const chainRequest = 'Write the ledger reader.\nRead ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl {date, batch, merged} rows on one line.\n';
+test('a chain split carries a request path and its brace row format into the step text, with a history line', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-paths', rawDiff: '', adhocResolution: 'decompose', promptContext: { rawText: chainRequest },
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  const steps = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(steps.length, 1);
+  const line = steps[0].promptContext.rawText.split('\n').find((l) => l.includes('merge-batch-ledger.jsonl'));
+  assert.ok(line, 'step text names the path');
+  assert.match(line, /\{date, batch, merged\}/);
+  assert.ok(task.history.some((h) => h.includes('added ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl')));
+});
+
+test('a chain split with unreadable request text keeps its pieces and says the comparison did not run', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-unreadable', rawDiff: '', adhocResolution: 'decompose', promptContext: {},
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  assert.equal(readQueuedAdhocTasks(pipelineDir).length, 1);
+  assert.ok(task.history.some((h) => /did not run/.test(h)));
 });
 
 // 2026-12-03 (this task): empty-diff classification -- a draft that produced no diff

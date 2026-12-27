@@ -42,6 +42,7 @@ from werkzeug.exceptions import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import event_stream  # noqa: E402
 import branch_git_memo  # noqa: E402
+import branch_base_facts  # noqa: E402
 import branch_conflict_carry  # noqa: E402
 import hub_index  # noqa: E402
 import graph_build  # noqa: E402
@@ -2674,7 +2675,7 @@ def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=N
             base_sha = _run_git(["rev-parse", "--verify", "--quiet", f"origin/{main_branch}"], repo_root).strip()
         except (RuntimeError, subprocess.SubprocessError, OSError):
             base_sha = ""
-        memo = branch_git_memo.get
+        memo = branch_base_facts.memo_for(repo_root, main_branch, _run_git, branch_git_memo.get)
         branches = []
         for full_ref, head_sha, pushed_at, subject in scan_lines:
             started = time.time()
@@ -2724,8 +2725,8 @@ def _apply_parked_verdicts_to(branches):
         repo_root = get_active_repo_root() if qdir else None
         if qdir and repo_root:
             parked = len(bvp.list_pending_verdicts(qdir))
-            # A miss refreshes once through the normal path; the _parked_apply_active flag makes the nested store skip this apply (re-entry guard).
-            bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: list_unmerged_branches(force=True) if force else branches, _run_git, bv)
+            # a verdict whose branch is not in this list stays parked for the next build (no second scan here; the verdict route drops the cached list, so the next build lists the branch).
+            bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: branches, _run_git, bv)
             if len(bvp.list_pending_verdicts(qdir)) != parked:
                 bv.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
             still_parked = {p.get("branch") for p in bvp.list_pending_verdicts(qdir)}
@@ -3681,6 +3682,7 @@ from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
 from routes.failures import failures_bp  # noqa: E402
 from routes.concerns import concerns_bp  # noqa: E402
+from routes.post_op import post_op_bp  # noqa: E402
 from routes.ceo_rules import ceo_rules_bp  # noqa: E402
 from routes.schedule import schedule_bp; from routes.nav_usage import nav_usage_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
@@ -3714,6 +3716,7 @@ app.register_blueprint(plugin_proxy_bp)
 app.register_blueprint(unlaunched_workers_bp)
 app.register_blueprint(failures_bp)
 app.register_blueprint(concerns_bp)
+app.register_blueprint(post_op_bp)
 app.register_blueprint(ceo_rules_bp)
 app.register_blueprint(schedule_bp); app.register_blueprint(nav_usage_bp)
 app.register_blueprint(lane_idle_bp)

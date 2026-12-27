@@ -421,6 +421,21 @@ def resolve_owner(repo_root, main_branch, branch, run_git, queue_dir=None, hub_l
     return task_ids, hub_id
 
 
+def _listed_heads(run_git, repo_root):
+    """{branch: sha} for every origin ref, from one for-each-ref. A failed command gives {}: the caller then reads each head with rev-parse."""
+    try:
+        out = run_git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin/"], repo_root)
+    except Exception:  # noqa: BLE001 -- the table only saves git calls; rev-parse per branch is the fallback
+        return {}
+    heads = {}
+    prefix = "refs/remotes/origin/"
+    for line in out.splitlines():
+        ref, _, sha = line.rpartition(" ")
+        if ref.startswith(prefix) and sha:
+            heads[ref[len(prefix):]] = sha
+    return heads
+
+
 def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_lookup=None):
     """Mutates `branches` in place: adds verdict/reasons/source/verifiedAt/stale/headSha, then reverify/verdictAgeHours/duplicateOf (branch_reverify.py).
     Deterministic checks run only when this head SHA has no verdict (a chat/manual one is never replaced; a conflicting 'merge' is demoted, branch_reverify.py).
@@ -435,10 +450,14 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
     except Exception as exc:  # noqa: BLE001 -- best-effort; a failure here must never break the branch list
         logger.warning("Alternative-branch check failed (non-fatal): %s", exc)
         alternatives = {}
+    heads = _listed_heads(run_git, repo_root)
     for b in branches:
         branch = b["branch"]
-        ok, sha = _git_out(run_git, ["rev-parse", f"origin/{branch}"], repo_root)
-        sha = sha.strip() if ok else ""
+        if branch in heads:
+            sha = heads[branch]
+        else:
+            ok, sha = _git_out(run_git, ["rev-parse", f"origin/{branch}"], repo_root)
+            sha = sha.strip() if ok else ""
         b["headSha"] = sha
         try:
             existing = (verdicts.get(branch) or {}).get(sha)

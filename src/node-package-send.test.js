@@ -678,3 +678,63 @@ test('a run with only skipped no-draft leftovers exits 0 and sends nothing', asy
   assert.equal(posts, 0);
   assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 2 });
 });
+
+// Runs main with a stubbed sendPackage (no network) and the given readWorkLog; returns the packages it was asked to send.
+async function runWithLog(s, { readWorkLog, env = {} }) {
+  const sent = [];
+  const errs = [];
+  const deps = { post: ok, sendPackage: async (pkg) => { sent.push(pkg); return { ok: true, status: 200, body: '' }; } };
+  if (readWorkLog) deps.readWorkLog = readWorkLog;
+  const code = await main(argvFor(s), env, deps, () => {}, (e) => errs.push(e));
+  return { code, sent, errs };
+}
+
+test('a work log that cannot be read is reported once and the record is sent without a workLog', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const r = await runWithLog(s, { readWorkLog: () => { throw new Error('unreadable'); } });
+  assert.equal(r.code, 0);
+  assert.equal(r.errs.filter((e) => e.startsWith('work log not sent a: ')).length, 1);
+  assert.equal(r.errs.join('').match(/work log not sent/g).length, 1);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].workLog, undefined);
+});
+
+test('only the tiers of the latest attempt go in the package', async () => {
+  const s = setup();
+  put(s, 'a.json', { ...REC('a'), history: [{ stage: 'draft-started', at: '2026-12-20T10:00:00.000Z' }] });
+  const doc = { taskId: 'a', tiers: [
+    { at: '2026-12-20T09:00:00.000Z', calls: [{ resultPreview: 'old attempt' }] },
+    { at: '2026-12-20T11:00:00.000Z', calls: [{ resultPreview: 'new attempt' }] },
+  ] };
+  const r = await runWithLog(s, { readWorkLog: () => doc });
+  assert.equal(r.code, 0);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].workLog.tiers.length, 1);
+  assert.equal(r.sent[0].workLog.tiers[0].calls[0].resultPreview, 'new attempt');
+});
+
+test('a work log over the body limit loses its oldest calls first, and the record is still sent', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const tiers = [0, 1, 2, 3, 4].map((i) => ({ at: `2026-12-20T0${i + 1}:00:00.000Z`, calls: [{ resultPreview: `${i}:` + 'x'.repeat(1000000) }] }));
+  const r = await runWithLog(s, { readWorkLog: () => ({ taskId: 'a', tiers }) });
+  assert.equal(r.code, 0);
+  assert.equal(r.sent.length, 1);
+  const kept = r.sent[0].workLog.tiers.flatMap((t) => t.calls.map((c) => c.resultPreview.slice(0, 2)));
+  assert.deepEqual(kept, ['1:', '2:', '3:', '4:']);
+  assert.ok(Buffer.byteLength(JSON.stringify(r.sent[0])) <= 4 * 1024 * 1024);
+  assert.equal(r.errs.filter((e) => e === 'work log not sent a: shortened to fit the body limit\n').length, 1);
+});
+
+test('with an empty environment and no pipeline option, the log beside the outbox is sent', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const dir = path.join(s.dir, 'queue', 'worklogs');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'a.json'), JSON.stringify({ taskId: 'a', tiers: [{ at: '2026-12-20T10:00:00.000Z', calls: [{ resultPreview: 'ran it' }] }] }));
+  const r = await runWithLog(s, { env: {} });
+  assert.equal(r.code, 0);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].workLog.tiers[0].calls[0].resultPreview, 'ran it');
+});

@@ -1,0 +1,136 @@
+// Covering-test note on write_file / edit_file (buildWriteToolHandlers). Fixture repos live in a fresh temp folder; no network, no model.
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const { buildWriteToolHandlers } = require('./local-tool-client.js');
+const { selectCoveringTests } = require('./review-verify.js');
+
+function git(root, args) {
+  return execFileSync('git', args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function seedFiles(root) {
+  fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'src', 'mod.js'), 'exports.value = 1;\n');
+  fs.writeFileSync(path.join(root, 'src', 'widget-spec.test.js'),
+    "const { value } = require('./mod.js');\nconsole.log(value);\n");
+}
+
+function makeRepoWith(seed) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'covering-tests-')));
+  seed(root);
+  git(root, ['init', '-q']);
+  git(root, ['add', '-A']);
+  git(root, ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', 'commit', '-q', '-m', 'base']);
+  return root;
+}
+
+function makeRepo() {
+  return makeRepoWith(seedFiles);
+}
+
+function makePlainFolder() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'covering-tests-plain-')));
+  seedFiles(root);
+  return root;
+}
+
+function handlersFor(root) {
+  return buildWriteToolHandlers([root], path.join(root, 'pipeline'), [], {});
+}
+
+// The names listed in a coveringTests field, in the order they appear.
+function namesOf(r) {
+  const prefix = 'Review will run these tests for your changes: ';
+  assert.ok(typeof r.coveringTests === 'string', 'coveringTests should be set');
+  assert.ok(r.coveringTests.startsWith(prefix), r.coveringTests);
+  return r.coveringTests.slice(prefix.length).split(', ');
+}
+
+// The selector's own answer for the current working tree, computed the same way the handler does.
+function expectedNames(root, files) {
+  const diff = git(root, ['diff']).toString('utf8');
+  const sel = selectCoveringTests(root, files, diff);
+  return [...sel.js, ...sel.py].sort();
+}
+
+test('an edit of a module names the test file that requires it', () => {
+  const root = makeRepo();
+  const h = handlersFor(root);
+  const r = h.edit_file({ path: 'src/mod.js', find: 'value = 1', replace: 'value = 2' });
+  assert.strictEqual(r.edited, true);
+  assert.ok(typeof r.coveringTests === 'string', 'coveringTests should be set');
+  assert.ok(r.coveringTests.startsWith('Review will run these tests for your changes: '), r.coveringTests);
+  assert.ok(r.coveringTests.includes('widget-spec.test.js'), r.coveringTests);
+});
+
+test('the names in coveringTests equal selectCoveringTests for the same repo, files and diff', () => {
+  const root = makeRepo();
+  const h = handlersFor(root);
+  const r = h.edit_file({ path: 'src/mod.js', find: 'value = 1', replace: 'value = 2' });
+  assert.strictEqual(r.edited, true);
+  assert.deepStrictEqual([...namesOf(r)].sort(), expectedNames(root, ['src/mod.js']));
+});
+
+test('a second file with its own covering test shows a new list that covers both files', () => {
+  const root = makeRepoWith((r) => {
+    seedFiles(r);
+    fs.writeFileSync(path.join(r, 'src', 'other.js'), 'exports.other = 1;\n');
+    fs.writeFileSync(path.join(r, 'src', 'other-spec.test.js'),
+      "const { other } = require('./other.js');\nconsole.log(other);\n");
+  });
+  const h = handlersFor(root);
+  const first = h.edit_file({ path: 'src/mod.js', find: 'value = 1', replace: 'value = 2' });
+  assert.ok(first.coveringTests, 'first edit should show the note');
+  const second = h.edit_file({ path: 'src/other.js', find: 'other = 1', replace: 'other = 2' });
+  assert.strictEqual(second.edited, true);
+  const names = namesOf(second);
+  assert.ok(names.includes('src/widget-spec.test.js'), names.join(', '));
+  assert.ok(names.includes('src/other-spec.test.js'), names.join(', '));
+  assert.deepStrictEqual([...names].sort(), expectedNames(root, ['src/mod.js', 'src/other.js']));
+});
+
+test('a covering test file the pass itself wrote is named', () => {
+  const root = makeRepo();
+  const h = handlersFor(root);
+  const edit = h.edit_file({ path: 'src/mod.js', find: 'value = 1', replace: 'value = 2' });
+  assert.ok(edit.coveringTests, 'the edit should show the note');
+  const w = h.write_file({ path: 'src/mod-extra.test.js', content: "const { value } = require('./mod.js');\nconsole.log(value);\n" });
+  assert.strictEqual(w.written, true);
+  assert.ok(namesOf(w).includes('src/mod-extra.test.js'), w.coveringTests);
+});
+
+test('a Python source file names its Python test file', () => {
+  const root = makeRepoWith((r) => {
+    fs.mkdirSync(path.join(r, 'python'), { recursive: true });
+    fs.writeFileSync(path.join(r, 'python', 'mod.py'), 'def value():\n    return 1\n');
+    fs.writeFileSync(path.join(r, 'python', 'test_mod.py'),
+      'import unittest\nfrom mod import value\n\nclass T(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(value(), 1)\n');
+  });
+  const h = handlersFor(root);
+  const r = h.edit_file({ path: 'python/mod.py', find: 'return 1', replace: 'return 2' });
+  assert.strictEqual(r.edited, true);
+  const names = namesOf(r);
+  assert.ok(names.includes('python/test_mod.py'), names.join(', '));
+  assert.deepStrictEqual([...names].sort(), expectedNames(root, ['python/mod.py']));
+});
+
+test('a failed edit has no coveringTests field', () => {
+  const root = makeRepo();
+  const h = handlersFor(root);
+  const r = h.edit_file({ path: 'src/mod.js', find: 'text that is not in the file', replace: 'x' });
+  assert.notStrictEqual(r.edited, true);
+  assert.strictEqual('coveringTests' in r, false);
+});
+
+test('when the selection cannot run, the edit is still done and the field explains why', () => {
+  const root = makePlainFolder();
+  const h = handlersFor(root);
+  const r = h.edit_file({ path: 'src/mod.js', find: 'value = 1', replace: 'value = 2' });
+  assert.strictEqual(r.edited, true);
+  assert.ok(typeof r.coveringTests === 'string', 'coveringTests should be set');
+  assert.ok(r.coveringTests.startsWith('covering tests not listed: '), r.coveringTests);
+});

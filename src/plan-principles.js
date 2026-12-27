@@ -268,18 +268,33 @@ function checkP4(planText) {
 
 // null, or { reason, detail } when the plan's Principles section is missing or its P-5 or P-4 answer fails.
 // The P-5 check runs only when the loaded skill file has a P-5 entry.
-function planProblem(planText, ids, parsed) {
-  if (!parsed.found) return { reason: MISSING_REASON, detail: MISSING_REASON };
+// Every problem of the plan, as [{ reason, detail }]: the section check alone, or the P-5 and P-4 checks, each reported.
+// [] when the plan passes.
+function planProblems(planText, ids, parsed) {
+  if (!parsed.found) return [{ reason: MISSING_REASON, detail: MISSING_REASON }];
+  const problems = [];
   if (ids.includes('P-5')) {
     const p5 = parsed.principles.find((p) => p.id === 'P-5');
     const r = checkP5(detectInPlan(stripPrinciplesSection(planText)), p5 && p5.answer);
-    if (!r.ok) return { reason: P5_REASON, detail: r.message };
+    if (!r.ok) problems.push({ reason: P5_REASON, detail: r.message });
   }
   if (ids.includes('P-4')) {
     const r4 = checkP4(planText);
-    if (!r4.ok) return { reason: P4_REASON, detail: `The P-4 line must name, for each failure state this change adds, the event that catches it and the role it goes to, in the form ${P4_FORMAT}, or 'P-4: no new failure state: <reason>' when nothing new can fail.` };
+    if (!r4.ok) problems.push({ reason: P4_REASON, detail: `The P-4 line must name, for each failure state this change adds, the event that catches it and the role it goes to, in the form ${P4_FORMAT}, or 'P-4: no new failure state: <reason>' when nothing new can fail.` });
   }
-  return null;
+  return problems;
+}
+
+// One problem for all of a plan's problems: reasons and details joined, so one send-back names every one. null when none.
+function combineProblems(problems) {
+  if (!problems.length) return null;
+  if (problems.length === 1) return problems[0];
+  return { reason: problems.map((p) => p.reason).join('; '), detail: problems.map((p) => p.detail).join(' ') };
+}
+
+// null, or { reason, detail } when the plan's Principles section is missing or its P-5 or P-4 answer fails.
+function planProblem(planText, ids, parsed) {
+  return combineProblems(planProblems(planText, ids, parsed));
 }
 
 // Would the gate accept this plan as it stands? True when the check is off or has no principles to hold a plan to.
@@ -300,6 +315,31 @@ function preparePlanPrompt(task, planPrompt, { applies, repoRoot, appendHistoryE
   return { loaded: read, prompt: `${planPrompt}\n\n${buildPrinciplesPromptBlock(read)}` };
 }
 
+// The task's own P-4 line: the first line of its rawText that starts with 'P-4:', when checkP4 passes it. Else null.
+function taskP4Line(task) {
+  const raw = String((task && task.promptContext && task.promptContext.rawText) || '');
+  const line = raw.split('\n').map((l) => l.trim()).find((l) => /^P-4:/.test(l));
+  if (!line) return null;
+  const parsed = parsePrinciplesSection(`## Principles\n${line}`);
+  if (!parsed.principles.some((p) => p.id === 'P-4') || !checkP4(`## Principles\n${line}`).ok) return null;
+  return line;
+}
+
+// The plan with its P-4 line replaced by newLine, or null when the Principles section has no P-4 line.
+function replaceP4Line(planText, newLine) {
+  const lines = String(planText).split('\n');
+  const range = sectionRange(lines);
+  if (!range) return null;
+  for (let i = range[0] + 1; i < range[1]; i += 1) {
+    const line = lines[i].replace(/\*\*|`/g, '').replace(/^\s*[-*]\s+/, '').trim();
+    if (/^P-4\s*:/.test(line)) {
+      lines[i] = newLine;
+      return lines.join('\n');
+    }
+  }
+  return null;
+}
+
 // The gate on an accepted plan roll. `replan()` is the one send-back: it returns the second
 // roll's { response, degenerate }. Stores task.plan.principles on success. After two misses it
 // stamps task.needsClarification and returns { needsClarification: true }.
@@ -313,7 +353,7 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
   }
   const ids = loaded.principles.map((p) => p.id);
   let parsed = parsePrinciplesSection(planText, ids);
-  let problem = planProblem(planText, ids, parsed);
+  let problem = combineProblems(planProblems(planText, ids, parsed));
   let replacement = null;
   if (problem && !task.principlesSendBack) {
     task.principlesSendBack = true;
@@ -330,13 +370,21 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
         candidate = `${stripPrinciplesSection(planText)}\n\n${lines.slice(...sectionRange(lines)).join('\n')}`;
       }
       const candidateParsed = parsePrinciplesSection(candidate, ids);
-      const candidateProblem = planProblem(candidate, ids, candidateParsed);
-      if (!candidateProblem) {
+      const candidateProblems = planProblems(candidate, ids, candidateParsed);
+      // When only a bad P-4 line is left and the task's own P-4 line passes checkP4, that line replaces the plan's word for word.
+      const taskLine = candidateProblems.length === 1 && candidateProblems[0].reason === P4_REASON ? taskP4Line(task) : null;
+      const swapped = taskLine ? replaceP4Line(candidate, taskLine) : null;
+      if (!candidateProblems.length) {
         parsed = candidateParsed;
         problem = null;
         replacement = candidate;
+      } else if (swapped && !planProblems(swapped, ids, parsePrinciplesSection(swapped, ids)).length) {
+        parsed = parsePrinciplesSection(swapped, ids);
+        problem = null;
+        replacement = swapped;
+        appendHistoryEvent(task, 'advisory', "plan P-4 line replaced with the task text's P-4 line after the send-back");
       } else if (candidateParsed.found || problem.reason === MISSING_REASON) {
-        problem = candidateProblem;
+        problem = combineProblems(candidateProblems);
       }
     }
   }

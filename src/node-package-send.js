@@ -27,6 +27,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { buildRecordPackage, sendPackage, httpPost, isStopRecord } = require('./review-package.js');
+const { readWorkLog } = require('./work-log.js');
 
 const USAGE = 'usage: node src/node-package-send.js --url <package intake url> --token-file <file> --node-id <id> --outbox <queue/node-outbox dir>\n';
 
@@ -242,6 +243,8 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
   // Loaded here, not at the top: rereview-task.js pulls in modules that read the home directory, so the usage path must not load it.
   const { hasDraft } = require('./rereview-task.js');
   const parent = path.dirname(outbox);
+  // The pipeline folder is the one the outbox sits in (<pipeline>/queue/node-outbox), so no config or environment is read here.
+  const pipelineDir = path.dirname(path.dirname(path.resolve(outbox)));
   const sentDir = path.join(parent, 'node-sent');
   const refusedDir = path.join(parent, 'node-refused');
   const undeliverableDir = path.join(parent, UNDELIVERABLE_DIR);
@@ -287,8 +290,20 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
       await park(name, file, record, `HTTP 409 at ${iso(now())}: ${String(backoff[name].reason || '(permanent)').slice(0, 300)}`);
       continue;
     }
-    const pkg = buildRecordPackage({ record, nodeId, now: now() });
-    const r = await sendPackage(pkg, { url, tokenFile, post: deps.post });
+    // The work log of this record's task, read from <pipeline>/queue/worklogs. A read that throws is reported once and the record goes without a log.
+    let workLog;
+    try {
+      const log = (deps.readWorkLog || readWorkLog)(record.id, pipelineDir);
+      if (log !== null && log !== undefined) workLog = log;
+    } catch (e) {
+      err(`work log not sent ${record.id}: ${String((e && e.message) || e)}\n`);
+    }
+    const pkg = buildRecordPackage({ record, nodeId, now: now(), workLog });
+    // buildRecordPackage already fits the log to the body limit; report it when it had to shorten or remove calls.
+    if (workLog !== undefined && Array.isArray(pkg.workLogSkipped) && pkg.workLogSkipped.some((s) => s.reason === 'size')) {
+      err(`work log not sent ${record.id}: ${pkg.workLog ? 'shortened' : 'removed'} to fit the body limit\n`);
+    }
+    const r = await (deps.sendPackage || sendPackage)(pkg, { url, tokenFile, post: deps.post });
     if (r.ok) {
       if (moveToSent(file, sentDir)) { sent += 1; delete backoff[name]; }
       else fail(name, `accepted (HTTP ${r.status}) but could not be moved to node-sent`);

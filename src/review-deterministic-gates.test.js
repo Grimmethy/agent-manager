@@ -503,3 +503,51 @@ test('runDeterministicGates runs the deferred-work gate after the missing-accept
   assert.equal(deferred.task.reviewProvider, 'deterministic-deferred-work');
   clearRegistry();
 }));
+
+// HUB1328 3/3: the grounding check in ungroundedValueGate. HOME points at a fresh temp dir for each test; the gate calls no model.
+function withTempHome(fn) {
+  const saved = process.env.HOME;
+  process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hub1328-home-'));
+  try { return fn(); } finally { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; }
+}
+
+test('ungroundedValueGate grounding: a draft whose cited paths are all in the harness results passes', () => withTempHome(() => {
+  const task = Fx.task({ implementResponse: 'Edit src/a.js to add the check.', promptContext: { searchResults: ['src/a.js'] } });
+  const ctx = Fx.ctx({ task, factCheck: { flags: [] } });
+  assert.equal(gates.ungroundedValueGate(ctx), null);
+  assert.equal(ctx.outcomes.length, 0);
+  assert.equal(task.groundingUnverified, undefined);
+}));
+
+test('ungroundedValueGate grounding: a missing cited path with harness hits is unverified, not blocked, and the note carries the paths and results', () => withTempHome(() => {
+  const task = Fx.task({ implementResponse: 'Edit src/a.js and src/missing.js.', promptContext: { searchResults: ['src/a.js', 'src/other.js'] } });
+  const ctx = Fx.ctx({ task, factCheck: { flags: [] } });
+  const r = gates.ungroundedValueGate(ctx);
+  assert.equal(r, null, 'unverified falls through instead of blocking');
+  assert.equal(ctx.outcomes.length, 0);
+  assert.deepEqual(task.groundingUnverified.paths, ['src/missing.js']);
+  const note = task.groundingWarnings.join('\n');
+  assert.match(note, /src\/missing\.js/);
+  assert.match(note, /src\/a\.js, src\/other\.js/);
+  assert.equal(task.history.some((h) => h.stage === 'unverified'), true);
+}));
+
+test('ungroundedValueGate grounding: a design description skips grounding entirely', () => withTempHome(() => {
+  const task = Fx.task({ implementResponse: 'Refactor the retry loop into a helper that returns early when the budget is spent.', promptContext: { searchResults: ['src/a.js'] } });
+  const ctx = Fx.ctx({ task, factCheck: { flags: [] } });
+  assert.equal(gates.ungroundedValueGate(ctx), null);
+  assert.equal(ctx.outcomes.length, 0);
+  assert.equal(task.groundingUnverified, undefined);
+  assert.equal(task.history.some((h) => h.stage === 'grounding-skipped'), true);
+}));
+
+test('ungroundedValueGate grounding: zero harness hits with an unfound cited path stays blocked, and a real flag still blocks with its existing reason', () => withTempHome(() => {
+  const zero = Fx.ctx({ task: Fx.task({ implementResponse: 'Edit src/missing.js to add the check.', promptContext: { searchResults: [] } }), factCheck: { flags: [] } });
+  const r = gates.ungroundedValueGate(zero);
+  Fx.blockedBy(r, 'deterministic-ungrounded-paths', zero);
+  assert.match(r.blockedReason, /src\/missing\.js/);
+  const flagged = Fx.ctx({ task: Fx.task({ implementResponse: 'Edit src/a.js.', promptContext: { searchResults: [] } }), factCheck: { flags: [{ type: 'ungrounded-url', detail: 'http://nowhere.example/x' }] }, factCheckVerdict: 'flagged' });
+  const r2 = gates.ungroundedValueGate(flagged);
+  Fx.blockedBy(r2, 'deterministic-ungrounded-value', flagged);
+  assert.match(r2.blockedReason, /ungrounded-url: http:\/\/nowhere\.example\/x/);
+}));

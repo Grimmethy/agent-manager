@@ -379,7 +379,7 @@ function extraCoveringMax(env = process.env) {
   return Number.isInteger(v) && v >= 0 ? v : 6;
 }
 
-function findTestsWithSymbolFallback(repoRoot, changedFiles, diff) {
+function selectCoveringTests(repoRoot, changedFiles, diff) {
   const primary = findAffectedTestFiles(repoRoot, changedFiles);
   const max = extraCoveringMax();
   if (max === 0) return primary.js.length || primary.py.length ? primary : findSymbolCoveringTests(repoRoot, changedFiles, extractChangedSymbols(diff));
@@ -737,11 +737,14 @@ function checkChangedFilesSyntax({ worktreeDir, files, rawDiff, run, py, repoRoo
   return out;
 }
 
+// The default collaborators verifyDiff uses. Exported so a test can reach the real findTests entry through the same object review uses.
+const DEFAULT_VERIFY_DEPS = {
+  prepare: prepareAdhocWorktree, applyDiff: applyPartialDiff, unapplyDiff: unapplyPartialDiff, cleanup: cleanupAdhocWorktree, run: runSandboxed,
+  relink: relinkExternalDependencies, provision: copyPackageNodeModules, resolvePy: resolvePython, findTests: selectCoveringTests, pyProbe: hostPythonProbe, replay: (args) => require('./gate-replay.js').replayGates(args),
+};
+
 function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBranch, pythonBin, budgetMs = TOTAL_BUDGET_MS, checkUnpinned = false, pipelineDir = null, checkReplay = false, checkRepro = false, deps = {} }) {
-  const d = {
-    prepare: prepareAdhocWorktree, applyDiff: applyPartialDiff, unapplyDiff: unapplyPartialDiff, cleanup: cleanupAdhocWorktree, run: runSandboxed,
-    relink: relinkExternalDependencies, provision: copyPackageNodeModules, resolvePy: resolvePython, findTests: findTestsWithSymbolFallback, pyProbe: hostPythonProbe, replay: (args) => require('./gate-replay.js').replayGates(args), ...deps,
-  };
+  const d = { ...DEFAULT_VERIFY_DEPS, ...deps };
   const result = { status: 'inconclusive', reasons: [], apply: null, tests: null, commands: [] };
   const inconclusive = (reason) => { result.reasons.push(reason); return result; };
   if (!String(rawDiff || '').trim()) return inconclusive('no diff to verify');
@@ -1091,7 +1094,7 @@ module.exports = {
   deriveVerdict,
   unpinnedBlockDecision,
   extraCoveringMax,
-  pythonTestArgs, checkChangedFilesSyntax, splitCoveringTiers, extractChangedSymbols, findSymbolCoveringTests, findTestsWithSymbolFallback,
+  pythonTestArgs, checkChangedFilesSyntax, splitCoveringTiers, extractChangedSymbols, findSymbolCoveringTests, selectCoveringTests, DEFAULT_VERIFY_DEPS,
   verifyDiff, addedTestNames, relinkExternalDependencies, sandboxUnresolvedDependency, pythonSandboxUnresolvedDependency, unapplyPartialDiff, parseModifiedHunks, isTrivialHunk, isTestFile, checkUnpinnedHunks, MAX_UNPINNED_HUNKS, extractChangedFiles, extractRunnableCommands, classifyCommand, tokenize, runSandboxed, worktreePaths, capFailureMessages,
   COMMAND_TIMEOUT_MS, TEST_TIMEOUT_MS, TOTAL_BUDGET_MS, resolveTestTimeoutMs, DEFAULT_TEST_TIMEOUT_MS,
   checkFailsOnBase, splitDiffFiles, checkTestPinning,

@@ -133,6 +133,42 @@ function criticalMax() {
   return Number.isInteger(n) && n > 0 ? n : DEFAULT_MAX;
 }
 
+// The list lock: an exclusive create of <state file>.lock. The HTTP server's add or clear and a lane's claim tick each read and rewrite the whole file, so
+// without it one write can overwrite the other. It is held for one read and one write only. A lock older than LOCK_STALE_MS was left by a crashed holder.
+const LOCK_STALE_MS = 5000;
+function acquireListLock(pipelineDir) {
+  const lock = `${statePath(pipelineDir)}.lock`;
+  const create = () => {
+    const fd = fs.openSync(lock, 'wx');
+    try { fs.writeSync(fd, `${process.pid} ${Date.now()}\n`); } finally { fs.closeSync(fd); }
+    return lock;
+  };
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  try { return create(); } catch (err) {
+    if (!err || err.code !== 'EEXIST') throw err;
+    let age = 0;
+    try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch { return null; }
+    if (age < LOCK_STALE_MS) return null;
+    try { fs.unlinkSync(lock); return create(); } catch { return null; }
+  }
+}
+
+// Run fn while holding the list lock. -> { locked: true, value } or { locked: false } when another writer holds it or the lock cannot be made.
+function withListLock(pipelineDir, fn) {
+  let lock = null;
+  try { lock = acquireListLock(pipelineDir); } catch { return { locked: false }; }
+  if (!lock) return { locked: false };
+  try { return { locked: true, value: fn() }; } finally { try { fs.unlinkSync(lock); } catch { /* already gone */ } }
+}
+
+// The stored items as written: no project lookup and no write. Used under the list lock, so a write sees the list as it is now.
+function readStoredItems(pipelineDir) {
+  try {
+    const s = JSON.parse(fs.readFileSync(statePath(pipelineDir), 'utf8'));
+    return (Array.isArray(s && s.items) ? s.items : [s]).filter(isItem).map(toItem);
+  } catch { return []; }
+}
+
 function writeList(items, pipelineDir) {
   const file = statePath(pipelineDir);
   if (!items.length) {
@@ -145,7 +181,8 @@ function writeList(items, pipelineDir) {
 // -> every critical item [{ type, id, setAt, setBy, project }], in the order added; [] when there is no file, it cannot be read, or nothing in it is valid.
 // -> { items, unreadable }: items as readCriticalList; unreadable = null, or 'unreadable' when the file exists but cannot be read or parsed (only a
 // missing file is "nothing critical"). criticalTaskIsWorkable reads this so a damaged file is reported, not mistaken for an empty slot.
-function readCriticalState(pipelineDir) {
+// opts (tests only): lookup replaces lookupProject; afterScan runs between the project scan and the locked write-back.
+function readCriticalState(pipelineDir, opts = {}) {
   let stored;
   try {
     const s = JSON.parse(fs.readFileSync(statePath(pipelineDir), 'utf8'));
@@ -153,16 +190,30 @@ function readCriticalState(pipelineDir) {
   } catch (err) {
     return { items: [], unreadable: err && err.code === 'ENOENT' ? null : 'unreadable' };
   }
-  let found = false;
+  const lookup = opts.lookup || lookupProject;
+  const found = new Map();   // task id -> the project found for it, for items with no project key
   const items = stored.map((s) => {
     if (s.project !== undefined || s.type !== 'task') return toItem(s);
-    const project = lookupProject(s.id);   // an item with no project key: one lookup, written back only when found so later ticks do not scan again
+    const project = lookup(s.id);   // the slow all-project scan runs here, outside the list lock; one lookup per read, written back only when found
     if (!project) return toItem(s);
-    found = true;
+    found.set(s.id, project);
     return toItem({ ...s, project });
   });
-  if (found) {
-    try { writeList(items, pipelineDir); } catch { /* keep the answer for this read */ }
+  if (found.size) {
+    if (typeof opts.afterScan === 'function') opts.afterScan();
+    // Write back only this fill-in's own change, onto the list as it is now under the lock: an item added during the scan is kept. A busy lock skips it.
+    try {
+      withListLock(pipelineDir, () => {
+        const current = readStoredItems(pipelineDir);
+        let changed = false;
+        const next = current.map((s) => {
+          if (s.type !== 'task' || s.project !== undefined || !found.has(s.id)) return s;
+          changed = true;
+          return toItem({ ...s, project: found.get(s.id) });
+        });
+        if (changed) writeList(next, pipelineDir);
+      });
+    } catch { /* keep the answer for this read */ }
   }
   return { items, unreadable: null };
 }
@@ -237,9 +288,21 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
   if (list.length >= max) {
     return { ok: false, refused: true, current: list[0], items: list, error: `refused: the critical list is full (${list.length} of ${max}): ${list.map(describe).join('; ')}. Clear one first.` };
   }
-  writeList([...list, state], pipelineDir);
+  // The add itself runs under the list lock on the list as it is now, so an item added or cleared since the read above is not overwritten. A busy lock is refused.
+  const outcome = withListLock(pipelineDir, () => {
+    const current = readStoredItems(pipelineDir);
+    const listedNow = current.find((item) => sameItem(item, state));
+    if (listedNow) return { unchanged: listedNow };
+    if (current.length >= max) return { full: current };
+    writeList([...current, state], pipelineDir);
+    return { added: true, prevId: current[0] ? current[0].id : null };
+  });
+  if (!outcome.locked) return { ok: false, refused: false, error: 'critical: the critical list is busy (another writer holds its lock); try again' };
+  const r = outcome.value;
+  if (r.unchanged) return { ok: true, state: r.unchanged, unchanged: true };
+  if (r.full) return { ok: false, refused: true, current: r.full[0], items: r.full, error: `refused: the critical list is full (${r.full.length} of ${max}): ${r.full.map(describe).join('; ')}. Clear one first.` };
   // The slot is already changed on disk here; a failed log write throws to the caller on purpose. prevId = the head before, newId = the id this write set.
-  logSlotChange(pipelineDir, { pid: process.pid, prevId: list[0] ? list[0].id : null, newId: state.id, setBy: state.setBy });
+  logSlotChange(pipelineDir, { pid: process.pid, prevId: r.prevId, newId: state.id, setBy: state.setBy });
   return lookup ? { ok: true, state, ...lookup } : { ok: true, state };
 }
 
@@ -248,10 +311,15 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
 function clearCritical(pipelineDir, id, by) {
   assertExplicitSlotDir(pipelineDir);
   if (!id) return { ok: false, refused: true, cleared: null, error: 'refused: clear needs an id; the critical list is not cleared without one.' };
-  const list = readCriticalList(pipelineDir);
-  const keep = list.filter((item) => item.id !== id);
-  const cleared = list.find((item) => !keep.includes(item)) || null;
-  if (cleared) writeList(keep, pipelineDir);
+  const outcome = withListLock(pipelineDir, () => {
+    const list = readStoredItems(pipelineDir);   // read again under the lock
+    const keep = list.filter((item) => item.id !== id);
+    const cleared = list.find((item) => !keep.includes(item)) || null;
+    if (cleared) writeList(keep, pipelineDir);
+    return { cleared, keep };
+  });
+  if (!outcome.locked) return { ok: false, refused: false, cleared: null, error: 'critical: the critical list is busy (another writer holds its lock); try again' };
+  const { cleared, keep } = outcome.value;
   // A clear that removed nothing changes nothing and is not logged. The slot is already changed when this line runs; a failed log throws to the caller.
   if (cleared) logSlotChange(pipelineDir, { pid: process.pid, prevId: cleared.id, newId: keep[0] ? keep[0].id : null, setBy: by || null });
   return { ok: true, cleared };
@@ -452,10 +520,15 @@ function clearIfTaskFinished(state, queuePipelineDir, statePipelineDir) {
     ? (taskFinishState(queuePipelineDir, item.id) === 'done' || replacementChainFinished(queuePipelineDir, item.id))
     : featureFinished(item.id, queuePipelineDir)));
   if (!finished.length) return false;
-  // Read again just before writing: an item the owner added while the checks ran is kept.
-  const before = readCriticalList(statePipelineDir);
-  const after = before.filter((item) => !finished.some((f) => sameItem(f, item)));
-  writeList(after, statePipelineDir);
+  // Read again under the lock, just before writing: an item the owner added while the checks ran is kept. A busy lock removes nothing; a later tick sees it again.
+  const outcome = withListLock(statePipelineDir, () => {
+    const before = readStoredItems(statePipelineDir);
+    const after = before.filter((item) => !finished.some((f) => sameItem(f, item)));
+    if (after.length !== before.length) writeList(after, statePipelineDir);
+    return { before, after };
+  });
+  if (!outcome.locked) return false;
+  const { before, after } = outcome.value;
   // Logged only when an item actually left; the slot is already changed when this line runs, a failed log throws to the caller.
   if (after.length !== before.length) logSlotChange(statePipelineDir, { pid: process.pid, prevId: before[0] ? before[0].id : null, newId: after[0] ? after[0].id : null, setBy: null });
   return finished.some((f) => sameItem(f, state));
@@ -523,6 +596,6 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   return 2;
 }
 
-module.exports = { readCritical, readCriticalList, positionCriticalList, criticalTaskIsWorkable, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
+module.exports = { readCritical, readCriticalList, readCriticalState, positionCriticalList, criticalTaskIsWorkable, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
 
 if (require.main === module) process.exit(cli(process.argv.slice(2), { pipelineDir: process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT }));

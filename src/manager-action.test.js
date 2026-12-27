@@ -287,6 +287,72 @@ test('a successful rewrite leaves the old text and old list in history', async (
   assert.deepEqual(entry.fields.old.acceptanceCriteria, [WIDGET_LINE, OWNER_LINE]);
 });
 
+test('a dropped check-word text line that shows path:number is accepted, and the old text stays in history', async () => {
+  const { task, calls, hist, routes } = rewriteTask('old text\nrefuse empty input', [WIDGET_LINE]);
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text',
+    acceptanceCriteria: [WIDGET_LINE],
+    dropped: [{ line: 'refuse empty input', shownBy: 'src/guard.js:9' }],
+  }, routes);
+  assert.equal(out.ok, true);
+  assert.equal(calls.length, 1);
+  const entry = hist.calls.find((c) => c.event === 'manager-action-rewrite-old');
+  assert.ok(entry);
+  assert.equal(entry.fields.old.text, 'old text\nrefuse empty input');
+});
+
+test('a check-word text line that no dropped entry names is refused text-drop and calls no route', async () => {
+  const { task, calls, routes } = rewriteTask('old text\nrefuse empty input', [WIDGET_LINE]);
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text',
+    acceptanceCriteria: [WIDGET_LINE],
+    dropped: [{ line: 'some other line', shownBy: 'src/guard.js:9' }],
+  }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'text-drop');
+  assert.equal(calls.length, 0);
+});
+
+test('a listed text line about the owner is refused text-drop and calls no route', async () => {
+  const { task, calls, routes } = rewriteTask('old text\nonly the owner can amend', [WIDGET_LINE]);
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text',
+    acceptanceCriteria: [WIDGET_LINE],
+    dropped: [{ line: 'only the owner can amend', shownBy: 'src/chain.js:40' }],
+  }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'text-drop');
+  assert.equal(calls.length, 0);
+});
+
+test('a listed text line whose shownBy has no line number is refused text-drop and calls no route', async () => {
+  const { task, calls, routes } = rewriteTask('old text\nrefuse empty input', [WIDGET_LINE]);
+  const out = await takeAction({
+    task,
+    action: 'rewrite',
+    reason: 'the plan changed',
+    by: 'dev-manager',
+    text: 'new text',
+    acceptanceCriteria: [WIDGET_LINE],
+    dropped: [{ line: 'refuse empty input', shownBy: 'src/guard.js' }],
+  }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'text-drop');
+  assert.equal(calls.length, 0);
+});
+
 test('rewrite without text or with an empty list is refused as input and calls no route', async () => {
   for (const fields of [{ text: '', acceptanceCriteria: [OWNER_LINE] }, { text: 'new text', acceptanceCriteria: [] }]) {
     const { task, calls, routes } = rewriteFixture();

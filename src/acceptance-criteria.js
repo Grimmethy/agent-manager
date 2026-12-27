@@ -3,6 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const { dropGitWriteCriteria } = require('./lib/git-ownership.js');
+const { replaceWholeSuiteCriteria } = require('./lib/whole-suite-criteria.js');
+const { taskAsksWholeSuite } = require('./scoped-test-runner.js');
 const { frameworkAvailability } = require('./lib/test-framework.js');
 
 // Per-task acceptance criteria for adhoc tasks (2026-09-04) -- component 2 of the "plan
@@ -312,6 +314,13 @@ function dropPlanScopeContradictions(task, criteria, opts) {
   return { criteria: kept, dropped, skipped };
 }
 
+// Whole-suite filter for the criteria path: a whole-suite criterion is swapped for the covering-tests criterion unless the task's own text asks for the whole suite.
+// promptContext: the task's promptContext object. Returns { criteria, replaced } (replaced lists { old, new } for each swap).
+function applyWholeSuiteFilter(criteria, promptContext) {
+  const asksWholeSuite = taskAsksWholeSuite({ promptContext: promptContext || {} });
+  return replaceWholeSuiteCriteria(criteria, asksWholeSuite);
+}
+
 // task -> { criteria: string[], source: 'promptContext' | 'plan-derived' | null, invented?: string[], inventedSkipped?: string }.
 // opts.repoRoot (optional) enables the Python test-command rewrite and the invented-identifier
 // check (read-only git); opts.isInRepo (optional) replaces that git lookup. invented lists the
@@ -325,11 +334,20 @@ function resolveAcceptanceCriteria(task, opts = {}) {
 
 function resolveAcceptanceCriteriaCore(task, opts = {}) {
   const repoRoot = opts && opts.repoRoot;
-  const fix = (criteria) => rewritePythonTestCriteria(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), repoRoot);
+  let replaced = [];
+  const fix = (criteria) => {
+    const { criteria: filtered, replaced: r } = applyWholeSuiteFilter(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), (task && task.promptContext) || {});
+    replaced = r;
+    return rewritePythonTestCriteria(filtered, repoRoot);
+  };
   const pc = (task && task.promptContext) || {};
   if (pc.acceptanceCriteria != null) {
     const criteria = normalizeList(pc.acceptanceCriteria);
-    if (criteria.length) return { criteria: fix(criteria), source: 'promptContext' };
+    if (criteria.length) {
+      const out = { criteria: fix(criteria), source: 'promptContext' };
+      if (replaced.length) out.replaced = replaced;
+      return out;
+    }
   }
   const planText = String((task && (task.planResponse || task.lastGoodPlan)) || '');
   const fromPlan = parseCriteriaBullets(planText);
@@ -349,12 +367,17 @@ function resolveAcceptanceCriteriaCore(task, opts = {}) {
   const planOther = planTextOutsideCriteria(planText);
   // A plan without steps (the named-change plan skip writes its CRITERIA block alone, with the
   // principles) has nothing to check a name against: a name an earlier plan introduced would look invented.
-  if (!hasPlanSteps(planOther)) return { criteria, source: 'plan-derived', ...scopeExtra };
+  if (!hasPlanSteps(planOther)) {
+    const out = { criteria, source: 'plan-derived', ...scopeExtra };
+    if (replaced.length) out.replaced = replaced;
+    return out;
+  }
   const requestText = [(task && task.title) || '', pc.rawText || '', planOther].map(String).join('\n');
   const guard = tagInventedIdentifiers(criteria, { requestText, isInRepo: opts && opts.isInRepo, repoRoot });
   const out = { criteria: guard.criteria, source: 'plan-derived', ...scopeExtra };
   if (guard.invented.length) out.invented = guard.invented;
   if (guard.skipped) out.inventedSkipped = guard.skipped;
+  if (replaced.length) out.replaced = replaced;
   return out;
 }
 
@@ -464,4 +487,4 @@ function detectContradictoryLiteralAcceptance(task) {
   };
 }
 
-module.exports = { tagInventedIdentifiers, resolveAcceptanceCriteria, parseAfterMergeChecks, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria, ZERO_FAIL_RE };
+module.exports = { tagInventedIdentifiers, resolveAcceptanceCriteria, parseAfterMergeChecks, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria, ZERO_FAIL_RE, applyWholeSuiteFilter };

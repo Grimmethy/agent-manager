@@ -44,6 +44,7 @@ const { liveSiblingsOnBranch, buildQueueSnapshot, bare } = require('./lib/shared
 const queueEvents = require('./queue-events.js');
 const { requeueBlockedTask } = require('./chat-task-requeue.js');
 const { readBaseSha } = require('./base-ref-sha.js');
+const { loadDoneFacts } = require('./done-record-index.js');
 
 const SETTLE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 1;
@@ -146,7 +147,7 @@ function priorVerdictFor(task, branch, sha, files, mainBranch, nowIso, attempt) 
 // { pipelineDir, repoRoot, mainBranch?, now?, dryRun?, git?, requeue?, fetch?, modeOverride? } -> Promise<summary>
 async function sweepBranchConflicts({
   pipelineDir, repoRoot, mainBranch = 'main', now = Date.now(), dryRun = false,
-  git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs, allowHumanPrioritised = false,
+  git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs, allowHumanPrioritised = false, indexDir = null,
 } = {}) {
   const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], requeued: [], exhausted: [], cleared: [], skipped: [], errors: 0, journal: { events: journalOn(env), fullScan: false, mergeRun: false, pendingRun: false, idle: false, corrections: 0 } };
   if (summary.mode === 'off' || !pipelineDir || !repoRoot) return summary;
@@ -159,7 +160,12 @@ async function sweepBranchConflicts({
   const state = prevState || {};
   const nextState = {};
   const doneDir = path.join(queueDir, 'done');
-  const listDone = () => { try { return fsImpl.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch { return []; } };
+  const listDone = () => {
+    if (indexDir) {
+      try { return loadDoneFacts(doneDir, { indexDir, read: (p) => readJson(p, fsImpl) }).filter((f) => f.terminalDisposition === 'pending-merge').map((f) => f.file); } catch { return []; }
+    }
+    try { return fsImpl.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch { return []; }
+  };
   const writeScan = (data) => {
     fsImpl.mkdirSync(path.dirname(scanStatePath(pipelineDir)), { recursive: true });
     fsImpl.writeFileSync(scanStatePath(pipelineDir), JSON.stringify(data));
@@ -342,7 +348,7 @@ if (require.main === module) {
   const publish = dryRun ? Promise.resolve(null) : require('./live-checkout-sync.js').publishFromSweep(cfg.repoRoot, cfg.pipelineDir).then((r) => {
     if (r.action !== 'skipped') console.error(`code-publish: ${JSON.stringify(r)}`);
   }).catch((e) => console.error(`code-publish: ${(e && e.message) || e}`));
-  publish.then(() => sweepBranchConflicts({ pipelineDir: cfg.pipelineDir, repoRoot: cfg.repoRoot, mainBranch: detectDefaultBranch(cfg.repoRoot), dryRun })).then((s) => {
+  publish.then(() => sweepBranchConflicts({ pipelineDir: cfg.pipelineDir, repoRoot: cfg.repoRoot, mainBranch: detectDefaultBranch(cfg.repoRoot), dryRun, indexDir: cfg.doneRecordIndexDir })).then((s) => {
     const ids = (a) => (a.length ? ` [${a.map((x) => x.id).join(', ')}]` : '');
     process.stdout.write(`mode=${s.mode} checked=${s.checked} observed=${s.observed.length} settling=${s.settling.length} requeued=${s.requeued.length}${ids(s.requeued)} exhausted=${s.exhausted.length}${ids(s.exhausted)} cleared=${s.cleared.length} errors=${s.errors} superseded=${superseded}${dryRun ? ' (dry run)' : ''}\n`);
   }).catch((e) => { console.error('[branch-conflict-readmit]', (e && e.stack) || e); process.exit(1); });

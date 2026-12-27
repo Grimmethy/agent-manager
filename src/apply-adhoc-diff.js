@@ -32,6 +32,7 @@ const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dep
 const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
 const { accountProposals } = require('./lib/proposal-accounting.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { checkRequestPaths } = require('./request-path-check.js');
 const { extractAnchors } = require('./decompose-anchor.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 
@@ -316,6 +317,59 @@ function isVerificationOnlySubTask(sub) {
   return VERIFICATION_LEAD_RE.test(title) && !CODE_CHANGE_VERB_RE.test(title);
 }
 
+// HUB0567: overlap warning for queue writes. A new piece whose (file, route) matches an open hub piece gets a warning naming that hub, e.g. 'overlaps HUB0542 piece 02'. The matcher is find_overlaps in python/dashboard/queue_overlap.py, run as a subprocess. A warning never blocks a write. Route is the record's domain.
+const OVERLAP_CHILD_STATES = ['adhoc', 'derived', 'pending', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'research', 'drafting', 'done'];
+const { spawnSync: overlapSpawnSync } = require('child_process');
+
+function overlapFilesOf(record) {
+  const text = String((record && record.promptContext && record.promptContext.rawText) || '');
+  const m = /^Files:\s*(.+)$/im.exec(text);
+  if (!m) return [];
+  return m[1].split(',').map((f) => f.trim()).filter(Boolean);
+}
+
+function findChildRecord(pipelineDir, id) {
+  for (const state of OVERLAP_CHILD_STATES) {
+    const file = path.join(pipelineDir, 'queue', state, `${id}.json`);
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
+  }
+  return null;
+}
+
+function overlapWarningsFor(pipelineDir, newRecords) {
+  const warnings = [];
+  const coordDir = path.join(pipelineDir, 'queue', 'coordinating');
+  if (!fs.existsSync(coordDir)) return warnings;
+  const pairs = [];
+  for (const rec of newRecords) for (const f of overlapFilesOf(rec)) pairs.push([f, rec.domain || '']);
+  if (!pairs.length) return warnings;
+  const pieces = [];
+  for (const name of fs.readdirSync(coordDir).filter((n) => n.endsWith('.json'))) {
+    let hub;
+    try { hub = JSON.parse(fs.readFileSync(path.join(coordDir, name), 'utf8')); } catch (e) { warnings.push(`overlap check unavailable: skipped ${name} (${e.message})`); continue; }
+    for (const sub of Array.isArray(hub.subTasks) ? hub.subTasks : []) {
+      let child = null;
+      try { child = findChildRecord(pipelineDir, sub.id); } catch (e) { warnings.push(`overlap check unavailable: skipped ${sub.id} (${e.message})`); continue; }
+      if (!child) continue;
+      const seq = /^HUB\d{4}-(\d{2})/.exec(String(sub.id || ''));
+      for (const f of overlapFilesOf(child)) pieces.push({ hub_id: hub.id, file: f, route: child.domain || '', status: sub.status || '', seq: seq ? seq[1] : '' });
+    }
+  }
+  if (!pieces.length) return warnings;
+  const script = "import json,sys\nsys.path.insert(0, sys.argv[1])\nfrom queue_overlap import find_overlaps\nd = json.load(sys.stdin)\nres = find_overlaps([tuple(p) for p in d['pairs']], d['pieces'])\nprint(json.dumps([[h, p] for h, p in res]))\n";
+  const matcherDir = path.join(__dirname, '..', 'python', 'dashboard');
+  const run = overlapSpawnSync('python3', ['-I', '-c', script, matcherDir], { input: JSON.stringify({ pairs, pieces }), encoding: 'utf8', timeout: 10000 });
+  if (run.error || run.status !== 0) {
+    const why = run.error ? run.error.message : `exit ${run.status}: ${String(run.stderr || '').trim().slice(0, 200)}`;
+    warnings.push(`overlap check unavailable: ${why}`);
+    return warnings;
+  }
+  let matches;
+  try { matches = JSON.parse(run.stdout); } catch (e) { warnings.push(`overlap check unavailable: bad matcher output (${e.message})`); return warnings; }
+  for (const [hubId, piece] of matches) warnings.push(`overlaps ${hubId} piece ${piece.seq || '?'}`);
+  return warnings;
+}
+
 function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { plain = false } = {}) {
   // The parent's Feature Forge feature, copied onto every piece (FF-1/1e part B). Only when the parent has one; the claim order also resolves it
   // from the hub record at claim time (src/feature-rank.js resolveFeatureSlug), so a piece created before this still ranks with its feature.
@@ -573,6 +627,12 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   queued.hubLabel = hubLabel;
   queued.testDependencyUnresolved = testDependencyUnresolved;
   queued.blocked = refused;
+  // HUB0567: overlap warnings name open hub pieces that already cover the same (file, route). Never blocks the write.
+  try {
+    queued.warnings = overlapWarningsFor(pipelineDir, queued.map((t) => findChildRecord(pipelineDir, t.id)).filter(Boolean));
+  } catch (e) {
+    queued.warnings = [`overlap check unavailable: ${e.message}`];
+  }
 
   // Build the folds array for accounting: one entry per verification-folded or tests-folded proposal,
   // with title and reason in the form 'folded-into:<target title>'.
@@ -655,12 +715,19 @@ function buildDecomposedPlan(task, pipelineDir) {
     proposalCount: accounting.proposalCount,
     pieceCount: accounting.pieceCount,
     proposalMismatch: accounting.mismatch,
+    warnings: queued.warnings || [],
   };
 }
 
 // Files a split request as a chain with no hub (split-chain.js): every step but the last as a new task, the request itself as the last one.
 function cutRequestIntoChain(task, subTasks, pipelineDir) {
-  const queued = queueSubTasks(subTasks, pipelineDir, task.id, task, { plain: true });
+  // Paths the request names that no step carries are copied into the step they belong to (request-path-check.js). The request text is read here,
+  // before becomeLastStep replaces the record's promptContext.
+  const requestText = task.promptContext && task.promptContext.rawText;
+  const checked = checkRequestPaths(requestText, subTasks.map((s) => ({ text: s.rawText, Files: s.Files })));
+  task.history = [...(Array.isArray(task.history) ? task.history : []), ...checked.history];
+  const checkedSubTasks = subTasks.map((s, i) => ({ ...s, rawText: checked.pieces[i].text }));
+  const queued = queueSubTasks(checkedSubTasks, pipelineDir, task.id, task, { plain: true });
   // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
   const fileOf = (id) => path.join(pipelineDir, 'queue', 'adhoc', `${id}.json`);
   const last = [...queued].reverse().find((t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc');

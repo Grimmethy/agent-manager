@@ -31,6 +31,9 @@ const { add: addPending } = require('./node-refresh-pending.js');
 const state = require('./state.js');
 const { resolveHead, hasFile } = require('./remote-head.js');
 const { MAP_REL } = require('../codebase-map-check.js');
+const { subscribeFeatureCompleted } = require('../post-op/completion-events.js');
+const { onFeatureCompleted } = require('../post-op/completion.js');
+const { postOpSources } = require('../post-op/sources.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
 const OPEN_STATES = ['adhoc', 'pending', 'drafting', 'review', 'approved', 'awaiting-confirm', 'blocked', 'needs-clarification', 'coordinating'];
@@ -90,6 +93,53 @@ function fileFriction(repoRoot, problems, env) {
     return { filed: record.id };
   } catch (e) {
     return { error: `the friction task was not filed: ${e.message}` };
+  }
+}
+
+// One post-op run for a completed feature. Its promise never rejects: a failure goes to on-merge.log and, when indexing is on, one friction task.
+async function handleCompletion(env, options, featureId) {
+  const queue = ownQueue(env);
+  const writeLog = (row) => {
+    try {
+      fs.mkdirSync(state.stateDir(env), { recursive: true });
+      fs.appendFileSync(path.join(state.stateDir(env), 'on-merge.log'), `${JSON.stringify(row)}\n`);
+    } catch (e) { console.error(`wiki-index on-merge: the log was not written: ${e.message}`); }
+  };
+  try {
+    const append = (row) => {
+      const dir = path.join(queue.pipelineDir, 'instances');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(path.join(dir, 'post-op.jsonl'), `${JSON.stringify(row)}\n`);
+    };
+    const escalate = ({ error }) => { throw error; };
+    await onFeatureCompleted(featureId, {
+      sources: postOpSources({ pipelineDir: queue.pipelineDir, featureSlug: featureId }),
+      append,
+      escalate,
+      client: options.postOpClient,
+    });
+  } catch (e) {
+    const error = String((e && e.message) || e).slice(0, 300);
+    const row = { at: new Date().toISOString(), postOp: { featureId, error } };
+    if (state.indexMode(env) === 'on') {
+      try {
+        if (openTask(queue.pipelineDir, 'adhoc-post-op-failed-after-a-merge-')) {
+          row.friction = { open: true };
+        } else {
+          const rawText = `Repo: agent-manager.\nSAW (src/post-op, on a merge that completed feature ${featureId}):\n${error}\n`
+            + 'WANTED: find the cause and fix it, so every completed feature gets its row in post-op.jsonl.\n'
+            + 'ACCEPTANCE: a merge that completes a feature appends one row for it to post-op.jsonl in the agent-manager pipeline folder.';
+          const { queueAdhocTask } = require('../queue-adhoc-task.js');
+          const { record } = queueAdhocTask({ title: 'Post-op failed after a merge', promptContext: { rawText }, domain: 'adhoc', premiumPriority: true, premiumSetBy: 'source', kind: 'friction', severity: 'orange' }, queue);
+          row.friction = { filed: record.id };
+        }
+      } catch (fe) {
+        row.friction = { error: `the friction task was not filed: ${fe.message}` };
+      }
+    } else {
+      row.wouldFile = true;
+    }
+    writeLog(row);
   }
 }
 
@@ -234,6 +284,20 @@ function refreshOneAtATime(env, options) {
   return out;
 }
 
+// A merge's feature status refresh. A feature that reaches complete during that refresh gets its post-op run; the runs are awaited before this returns, so the subscription is removed after them. options.refresh replaces the default refreshFeatureStatus.
+async function refreshWithPostOp(env, options = {}) {
+  const pending = [];
+  const unsubscribe = subscribeFeatureCompleted((featureId) => {
+    pending.push(handleCompletion(env, options, featureId));
+  });
+  try {
+    refreshOneAtATime(env, options);
+    await Promise.all(pending);
+  } finally {
+    unsubscribe();
+  }
+}
+
 // The merge event's entry. options: { env?, pipelineDir, detach? } -> { action: 'skipped' | 'started' | 'ran' | 'queued', ... }
 async function onBranchMerged(repoRoot, options = {}) {
   const env = options.env || process.env;
@@ -250,13 +314,13 @@ async function onBranchMerged(repoRoot, options = {}) {
     return { action: 'started' };
   }
   // A merge is also when a checklist line is ticked: the feature status page is read again, whichever repo merged.
-  refreshOneAtATime(env, options);
+  await refreshWithPostOp(env, options);
   // The roll-out indexes a repo for the first time, so it asks past this.
   if (!options.force && !inScope(repoRoot)) return { action: 'skipped', reason: 'the repo has no index pages yet' };
   return runLocked(repoRoot, options);
 }
 
-module.exports = { refreshFeatureStatus, refreshOneAtATime, onBranchMerged, runOnMerge, fileFriction, inScope };
+module.exports = { refreshFeatureStatus, refreshOneAtATime, refreshWithPostOp, onBranchMerged, runOnMerge, fileFriction, inScope };
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
