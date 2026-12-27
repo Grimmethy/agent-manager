@@ -2724,8 +2724,8 @@ def _apply_parked_verdicts_to(branches):
         repo_root = get_active_repo_root() if qdir else None
         if qdir and repo_root:
             parked = len(bvp.list_pending_verdicts(qdir))
-            # A miss refreshes once through the normal path; the _parked_apply_active flag makes the nested store skip this apply (re-entry guard).
-            bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: list_unmerged_branches(force=True) if force else branches, _run_git, bv)
+            # a verdict whose branch is not in this list stays parked for the next build (no second scan here; the verdict route drops the cached list, so the next build lists the branch).
+            bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: branches, _run_git, bv)
             if len(bvp.list_pending_verdicts(qdir)) != parked:
                 bv.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
             still_parked = {p.get("branch") for p in bvp.list_pending_verdicts(qdir)}
