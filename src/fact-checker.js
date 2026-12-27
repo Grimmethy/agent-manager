@@ -1063,7 +1063,7 @@ function stripVendoredDiffSections(text) {
   }).join('\n');
 }
 
-const { isCodeAddressUrl, extractStdlibConstants, namesOnUnchangedOrRemovedLines, errorCodeNames, fsConstantsAliasNames, NODE_ERROR_CODES } = require('./fact-check-exemptions.js');
+const { isCodeAddressUrl, extractStdlibConstants, namesOnUnchangedOrRemovedLines, errorCodeNames, fsConstantsAliasNames, NODE_ERROR_CODES, isProducedByAddedLine } = require('./fact-check-exemptions.js');
 
 // 2026-12-24: a name is exempt only where the draft DEFINES it (array destructuring, a Python tuple at statement level, the new name of a { key: NEW } rename,
 // the first argument of a throw, an err.code assignment) or it is a real fs.constants key. A bare name inside { } reads a key and declares nothing. Only hunk lines count.
@@ -1239,6 +1239,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
     if (codeDefined.has(field)) continue;
     if (NODE_ERROR_CODES.has(field) && quotedInProductionCode.has(field)) continue;
     if (readsFsConstant(field)) continue;
+    if (isProducedByAddedLine(field, addedFiles)) continue;   // a label an added line of a non-test source file writes as a quoted string (2026-12-27)
     if (isEvidenceLabelOnly(field, draftText)) continue;
     if (sourceText.toLowerCase().includes(field.toLowerCase())) continue;
     if (existsLiterallyInRepo(field, repoRoot, ref)) continue;

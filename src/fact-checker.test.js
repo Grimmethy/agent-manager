@@ -95,6 +95,52 @@ test('recordedPrintMarkersForGate: reads only the last attempt run_bash calls, t
 
 const { extractDiffCreateTargets, checkFilePaths, extractFilePaths, checkDraft, resolveAgainstRepo, findByBasename, extractCreateModeTargets, checkCommitClaims, extractClaimedCommits, checkGroundedValues, checkFileLineCitations, checkRevertsAPriorFix, checkCompletionClaimsInNote, getCompletionClaimDismissals, stripVendoredDiffSections } = require('./fact-checker.js');
 
+// --- string labels the diff PRODUCES (2026-12-27): a quoted UPPER_CASE label written by an added line of a non-test source file is the diff's own value.
+// Only names that are compared, prose-only, comment-only or test-file-only stay flagged.
+function producedLabelFlags(draftText) {
+  return checkGroundedValues(draftText, MARKER_GROUNDING, null, null, new Set())
+    .filter((f) => f.type === 'ungrounded-field')
+    .map((f) => f.detail);
+}
+function labelDiffFor(file, ...addedLines) {
+  return [
+    '=== DIFF ===',
+    `diff --git a/${file} b/${file}`,
+    `--- a/${file}`,
+    `+++ b/${file}`,
+    '@@ -1,1 +1,4 @@',
+    ...addedLines.map((l) => `+${l}`),
+  ].join('\n');
+}
+
+test(`a label the diff produces as a call argument is not flagged: NOT_MERGE and LEFT_OUT in src/merger-tick.js`, () => {
+  const draft = labelDiffFor('src/merger-tick.js', `remember('NOT_MERGE', null);`, `remember('LEFT_OUT', null);`);
+  const flags = producedLabelFlags(draft);
+  assert.ok(!flags.includes('NOT_MERGE'));
+  assert.ok(!flags.includes('LEFT_OUT'));
+});
+
+test('a label the diff produces after return, after =, as an object key and as an object value is not flagged', () => {
+  const draft = labelDiffFor('src/status.js', `function f() { return 'RET_LABEL_A'; }`, `const s = 'ASSIGN_LABEL_B';`, `const o = { kind: 'VAL_LABEL_D' };`);
+  const flags = producedLabelFlags(draft);
+  for (const n of ['RET_LABEL_A', 'ASSIGN_LABEL_B', 'VAL_LABEL_D']) assert.ok(!flags.includes(n), n);
+});
+
+test('a name the diff only COMPARES (===, !==, includes) stays flagged', () => {
+  const draft = labelDiffFor('src/status.js', `if (state === 'CMP_ONLY_X') return 1;`, `if (state !== 'CMP_ONLY_Y') return 2;`, `const ok = list.includes('CMP_ONLY_Z');`);
+  const flags = producedLabelFlags(draft);
+  for (const n of ['CMP_ONLY_X', 'CMP_ONLY_Y', 'CMP_ONLY_Z']) assert.ok(flags.includes(n), n);
+});
+
+test('a name only in prose, or only in a comment, stays flagged; the new rule never exempts a name produced only in a test file', () => {
+  assert.ok(producedLabelFlags('The config key PROSE_ONLY_KEY sets the retry limit.').includes('PROSE_ONLY_KEY'));
+  const commented = labelDiffFor('src/status.js', `// remember('COMMENT_ONLY_Q', null);`);
+  assert.ok(producedLabelFlags(commented).includes('COMMENT_ONLY_Q'));
+  const { isProducedByAddedLine } = require('./fact-check-exemptions.js');
+  const testOnly = [{ file: 'src/merger-tick.test.js', lines: [`+remember('TEST_ONLY_W', null);`] }];
+  assert.equal(isProducedByAddedLine('TEST_ONLY_W', testOnly), false);
+});
+
 // Real git repo fixture with exactly one real commit -- needed to test checkCommitClaims
 // against a hash that genuinely exists, not just one that doesn't.
 function makeGitRepo() {

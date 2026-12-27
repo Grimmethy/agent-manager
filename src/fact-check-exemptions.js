@@ -150,4 +150,39 @@ function fsConstantsAliasNames(addedLines, fileText) {
   return out;
 }
 
-module.exports = { hostOf, isTemplateHostUrl, isLoopbackUrl, isCodeAddressUrl, extractStdlibConstants, STDLIB_MODULES, namesOnUnchangedOrRemovedLines, errorCodeNames, tupleDeclaredNames, NODE_ERROR_CODES, fsConstantsAliasNames };
+// A quoted UPPER_CASE name that the draft's ADDED lines PRODUCE in a non-test source file (checkGroundedValues in src/fact-checker.js): a call argument, after `return`,
+// after a plain `=` (or `=>`), or as an object key or value. A name only COMPARED (===, !==, ==, !=, <=, >=, case, includes(...), startsWith(...), RegExp(...)),
+// only in prose or a comment, or only in a test file is not produced, so it stays flagged.
+const PRODUCED_QUOTED_NAME_RE = /(['"`])([A-Z][A-Z0-9]*_[A-Z0-9_]+)\1/g;
+const PRODUCED_COMMENT_LINE_RE = /^\s*(?:\/\/|\/\*|\*|#)/;
+const PRODUCED_COMPARED_BEFORE_RE = /(?:===|!==|==|!=|<=|>=|\bcase|\.(?:includes|startsWith|endsWith|indexOf|search|match|test)\s*\(|RegExp\s*\()\s*$/;
+const PRODUCED_COMPARED_AFTER_RE = /^\s*(?:===|!==|==|!=)/;
+const PRODUCED_BEFORE_RE = /(?:\breturn|(?<![=!<>])=|=>|:)\s*$|[\w$]\s*\((?:[^()]*,)?\s*$/;
+
+// A name passed to a lookup or query call (cfg.get('X'), db.find({ code: 'X' })) is read, not written: a label nobody writes is not produced by a read.
+const PRODUCED_LOOKUP_BEFORE_RE = /\b(?:get|find|findOne|lookup|has|fetch|load|read|query|select|where|search)\s*\([^()]*$/;
+
+function producedOccurrence(before, after) {
+  if (PRODUCED_COMPARED_BEFORE_RE.test(before) || PRODUCED_COMPARED_AFTER_RE.test(after) || PRODUCED_LOOKUP_BEFORE_RE.test(before)) return false;
+  return PRODUCED_BEFORE_RE.test(before);
+}
+
+// addedFiles: [{ file, lines }] as addedLinesByFile() gives them (lines keep their leading '+').
+function isProducedByAddedLine(name, addedFiles) {
+  if (typeof name !== 'string' || !Array.isArray(addedFiles)) return false;
+  for (const f of addedFiles) {
+    if (!f || typeof f.file !== 'string' || TEST_FILE_RE.test(f.file)) continue;
+    for (const raw of Array.isArray(f.lines) ? f.lines : []) {
+      if (typeof raw !== 'string') continue;
+      const line = raw.startsWith('+') && !raw.startsWith('+++') ? raw.slice(1) : raw;
+      if (PRODUCED_COMMENT_LINE_RE.test(line)) continue;
+      for (const m of line.matchAll(PRODUCED_QUOTED_NAME_RE)) {
+        if (m[2] !== name) continue;
+        if (producedOccurrence(line.slice(0, m.index), line.slice(m.index + m[0].length))) return true;
+      }
+    }
+  }
+  return false;
+}
+
+module.exports = { hostOf, isTemplateHostUrl, isLoopbackUrl, isCodeAddressUrl, extractStdlibConstants, STDLIB_MODULES, namesOnUnchangedOrRemovedLines, errorCodeNames, tupleDeclaredNames, NODE_ERROR_CODES, fsConstantsAliasNames, isProducedByAddedLine };
