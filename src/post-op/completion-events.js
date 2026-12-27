@@ -17,9 +17,14 @@ function emitFeatureCompleted(featureId) {
   emitter.emit(EVENT, featureId);
 }
 
+// True when at least one listener is subscribed. Reads the same emitter and EVENT that emitFeatureCompleted uses.
+function hasFeatureCompletedListener() {
+  return emitter.listenerCount(EVENT) > 0;
+}
+
 // True only when the status moves from not complete to complete.
 function isCompletionTransition(prev, next) {
   return prev !== 'complete' && next === 'complete';
 }
 
-module.exports = { subscribeFeatureCompleted, emitFeatureCompleted, isCompletionTransition };
+module.exports = { subscribeFeatureCompleted, emitFeatureCompleted, hasFeatureCompletedListener, isCompletionTransition };
