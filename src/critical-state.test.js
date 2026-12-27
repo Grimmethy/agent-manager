@@ -165,6 +165,54 @@ test('only the owner adds: any other setBy is recorded as a suggestion and not a
   assert.deepEqual(ids(cs.readCriticalList(dir)), ['adhoc-s-1']);
 }));
 
+// Three one-token mutants of src/critical-state.js, each with its own test. Every test here sets AGENT_MANAGER_CRITICAL_STATE_DIR to a temp dir.
+function withSlotDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-state-mut-'));
+  const prev = process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+  process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = dir;
+  try { return fn(dir); } finally { if (prev === undefined) delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR; else process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = prev; }
+}
+
+// Owner gate (critical-state.js setCritical: `state.setBy !== OWNER`): a request from anyone but the owner never joins the list, even with room.
+test('owner gate: a non-owner request is not added while the list has room; the owner\'s is added', () => withSlotDir((dir) => {
+  const r = cs.setCritical({ type: 'task', id: 'adhoc-gate-1', setBy: 'a session' }, dir, NOW);
+  assert.deepEqual([r.ok, r.refused, r.suggested], [false, true, true]);
+  assert.deepEqual(ids(cs.readCriticalList(dir)), []);
+  assert.deepEqual(cs.readSuggestions(dir).map((s) => s.id), ['adhoc-gate-1']);
+  assert.equal(cs.setCritical(owner('task', 'adhoc-gate-2'), dir, NOW).ok, true);
+  assert.deepEqual(ids(cs.readCriticalList(dir)), ['adhoc-gate-2']);
+}));
+
+// Cap (critical-state.js DEFAULT_MAX = 5): the fifth item is accepted, the sixth is refused with the list unchanged.
+test('cap boundary: with no AGENT_MANAGER_CRITICAL_MAX the fifth add is accepted and the sixth is refused', () => withSlotDir((dir) => {
+  const prev = process.env.AGENT_MANAGER_CRITICAL_MAX;
+  delete process.env.AGENT_MANAGER_CRITICAL_MAX;
+  try {
+    for (let i = 1; i <= 5; i++) assert.equal(cs.setCritical(owner('task', `adhoc-cap-${i}`), dir, NOW).ok, true, `add ${i}`);
+    const before = cs.readCriticalList(dir);
+    assert.equal(before.length, 5);
+    const r = cs.setCritical(owner('task', 'adhoc-cap-6'), dir, NOW);
+    assert.deepEqual([r.ok, r.refused], [false, true]);
+    assert.deepEqual(cs.readCriticalList(dir), before, 'a refused sixth leaves the five unchanged');
+  } finally { if (prev !== undefined) process.env.AGENT_MANAGER_CRITICAL_MAX = prev; }
+}));
+
+// Refusal message (critical-state.js setCritical refusal text): a full list's refusal names every listed item, not only the first.
+test('refusal message names every listed item when the list is full', () => withSlotDir((dir) => {
+  const prev = process.env.AGENT_MANAGER_CRITICAL_MAX;
+  process.env.AGENT_MANAGER_CRITICAL_MAX = '2';
+  try {
+    assert.equal(cs.setCritical(owner('task', 'adhoc-r-1'), dir, NOW).ok, true);
+    assert.equal(cs.setCritical(owner('feature', 'feature-r-2'), dir, NOW).ok, true);
+    const r = cs.setCritical(owner('task', 'adhoc-r-3'), dir, NOW);
+    assert.equal(r.refused, true);
+    assert.match(r.error, /full \(2 of 2\)/);
+    assert.match(r.error, /task adhoc-r-1 \(set /, 'the first listed item is named');
+    assert.match(r.error, /feature feature-r-2 \(set /, 'the second listed item is named');
+    assert.match(r.error, /Clear one first\./);
+  } finally { if (prev === undefined) delete process.env.AGENT_MANAGER_CRITICAL_MAX; else process.env.AGENT_MANAGER_CRITICAL_MAX = prev; }
+}));
+
 test('isCritical takes the list: a task covered by any item counts', () => {
   const list = [{ type: 'task', id: 'adhoc-a-1' }, { type: 'feature', id: 'feature-b' }];
   assert.equal(cs.isCritical({ id: 'adhoc-a-1' }, list), true);
