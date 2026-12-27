@@ -157,6 +157,21 @@ class MergeBatchTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn("disk full", resp.get_json()["warnings"][0])
 
+    def test_a_batch_names_the_plugins_that_need_a_restart_once(self):
+        fake = mock.Mock(return_value=(["p1"], 0.0, 1))
+        with mock.patch.object(single, "_plugins_behind_after_merge", fake):
+            resp = self.post(A, B)
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        self.assertEqual(resp.get_json()["restartNeeded"], ["p1"])
+        self.assertEqual(fake.call_count, 1)
+
+    def test_a_refused_batch_does_not_check_the_plugins(self):
+        fake = mock.Mock(return_value=([], 0.0, 0))
+        self.refused = {B: PermissionError("its hub is not finished")}
+        with mock.patch.object(single, "_plugins_behind_after_merge", fake):
+            self.assert_nothing_changed(self.post(A, B), B)
+        fake.assert_not_called()
+
     def test_a_bad_list_is_a_400(self):
         full = {"branch": A, "sha": "a" * 40}
         for branches in ([], None, "x", [{}], [{"branch": A}], [{"branch": A, "sha": "abc"}], [full, full]):
