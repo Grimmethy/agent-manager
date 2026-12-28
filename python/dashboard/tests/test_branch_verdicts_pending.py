@@ -443,6 +443,32 @@ class TestDirectSaveForUnlistedBranch(unittest.TestCase):
         self.assertEqual(bv.load_verdicts(str(self.q))[self.BRANCH][S1]["verdict"], "merge")
         self.assertIsNone(self._parked())
 
+    def _saved(self):
+        return bv.load_verdicts(str(self.q))[self.BRANCH][S1]["verdict"]
+
+    def _save_worker_merge(self):
+        resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "worker", "sha": S1})
+        self.assertTrue(resp.get_json()["recorded"])
+
+    def test_a_persons_hold_without_a_sha_is_saved_over_a_saved_merge(self):
+        self._save_worker_merge()
+        resp = self._post({"verdict": "hold", "reasons": ["defect"], "source": "chat"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["recorded"])
+        self.assertEqual(self._saved(), "hold")
+        self.assertIsNone(self._parked())
+
+    def test_a_persons_batch_hold_is_saved_over_a_saved_merge_with_and_without_a_sha(self):
+        for extra in ({}, {"sha": S1}):
+            with self.subTest(extra=extra):
+                (self.q / "branch-verdicts.json").unlink(missing_ok=True)
+                self._save_worker_merge()
+                item = {"branch": self.BRANCH, "verdict": "hold", "reasons": ["defect"], "source": "chat", **extra}
+                result = self.client.post("/api/git/branches/verdicts", json={"verdicts": [item]}).get_json()["results"][0]
+                self.assertTrue(result["succeeded"], result)
+                self.assertNotIn("pending", result)
+                self.assertEqual(self._saved(), "hold")
+
     def test_no_sha_parks_as_before(self):
         resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat"})
         self.assertEqual(resp.status_code, 200)
