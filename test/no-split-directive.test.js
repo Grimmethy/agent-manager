@@ -128,3 +128,40 @@ test('finished-commit request goes to the lane whole: no size check, no split', 
   assert.equal(task.adhocResolution, undefined, 'no decompose outcome');
   assert.equal(task.subTaskProposals, undefined, 'no sub-tasks');
 });
+
+// Added cases: a directive on line 3 (catches a hardcoded line number, e.g. `line: 2`), plain text with no skip line, and a directive that
+// shares its line with other words (must still report line 1).
+test('a directive on line 3 is reported as line 3 in the skip line and the refusal', async () => {
+  const task = {
+    id: 'HUB0011-fixture',
+    promptContext: { raisedFrom: 'adhoc:human-filed-task', rawText: 'Goal\nScope\nDo NOT split this.' },
+    history: [],
+  };
+  const ctx = makeMockCtx();
+  await runPreliminaryDecomposeGate(task, ctx);
+  const skipLines = task.history.filter((h) => DO_NOT_SPLIT_SKIP_RE.test(h.detail || ''));
+  assert.equal(skipLines.length, 1, 'one do-not-split skip line');
+  assert.match(skipLines[0].detail, /do-not-split \(line 3\)/);
+  assert.deepEqual(decomposeDraftRefusal(task), { line: 3 }, 'refusal names line 3');
+});
+
+test('plain text records no do-not-split skip line and reaches the size check', async () => {
+  const task = {
+    id: 'HUB0012-fixture',
+    promptContext: { raisedFrom: 'adhoc:human-filed-task', rawText: 'Add a retry to the uploader.' },
+    history: [],
+  };
+  const ctx = makeMockCtx();
+  await runPreliminaryDecomposeGate(task, ctx);
+  const skipLines = task.history.filter((h) => /do-not-split/.test(h.detail || ''));
+  assert.equal(skipLines.length, 0, 'no do-not-split skip line for plain text');
+  assert.ok(ctx.calls.length >= 1, 'size check was reached');
+});
+
+test('a directive sharing its line with other words is still line 1', () => {
+  const task = {
+    id: 'HUB0013-fixture',
+    promptContext: { raisedFrom: 'adhoc:human-filed-task', rawText: 'Do NOT split the uploader.' },
+  };
+  assert.deepEqual(decomposeDraftRefusal(task), { line: 1 }, 'directive is line 1');
+});
