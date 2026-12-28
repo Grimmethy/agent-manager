@@ -632,6 +632,12 @@ async function handleQuestion(task, ctx = {}) {
   if (await settleMovedOn(q, task, ctx, movedOut) === 'closed') {
     return { outcome: 'closed', summary: `closed, the task moved on: ${movedOut.folder}: ${task.title}`.slice(0, 300), detail: { state: q.state, holder: q.holder, folder: movedOut.folder } };
   }
+  if (q.stalledTask && q.stalledTask.designQuestion === true) {
+    // A task parked on a design question: small questions by the lane's own model. Only a verified fact is acted on; a decision leaves the task parked.
+    const project = registeredFor(q.stalledTask, ctx);
+    const act = (reply, wanted, by) => actOnStalled(task, q.stalledTask, reply, wanted, ctx, project, by);
+    return require('./design-question-settle.js').settleDesignQuestion(task, { ctx, project, act });
+  }
   const env = ctx.env || process.env;
   const page = readRolePage(q.holder, env);
   const references = referencePages(q, env);
