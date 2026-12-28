@@ -121,6 +121,30 @@ test('sweep writes a [[slug]] wiki link for each feature slug it extracts', asyn
   assert.ok(body.includes('- [[gamma]]'));
 });
 
+test('noteName caps the topic part at 60 characters', () => {
+  const name = mod.noteName(NOW, 'a'.repeat(100));
+  const topic = name.replace(/^Claude Code Session \d{4}-\d{2}-\d{2} \d{4} /, '');
+  assert.ok(topic.length <= 60);
+  assert.equal(topic.length, 60);
+});
+
+test('MultiEdit with a path key is recorded as a repo edit; Read is not', () => {
+  const lines = [
+    { line: 1, entry: toolMsg('MultiEdit', { path: 'src/c.js' }) },
+    { line: 2, entry: toolMsg('Read', { file_path: 'src/d.js' }) },
+  ];
+  assert.deepEqual(mod.extract(lines).repoEdits, ['src/c.js']);
+});
+
+test('a decision quoted only from an assistant line is dropped', () => {
+  const assistantLine = { type: 'assistant', message: { role: 'assistant', content: 'we decided to use the cursor' } };
+  const kept = mod.keepExactQuotes(
+    [{ line: 1, quote: 'we decided to use the cursor' }],
+    [{ line: 1, entry: assistantLine }],
+  );
+  assert.equal(kept.length, 0);
+});
+
 test('tasksFiled extracts queue file names', () => {
   const lines = [
     { line: 1, entry: toolMsg('Bash', { command: 'echo done >> queue/abc.json' }) },
