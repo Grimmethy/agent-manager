@@ -77,6 +77,7 @@ The version 1 branch package and the relay stay in the code and keep working, bu
 | `AGENT_MANAGER_CLAIM_URL` | pull daemon (`POST /claim`) | required (wok's registry URL) |
 | `AGENT_MANAGER_NODE_TOKEN_FILE` | node auth (heartbeat, claim, event) | file required (exit 2 without it) |
 | `AGENT_MANAGER_NODE_REPOS_DIR` | repo on demand (clone + fetch target) | `$HOME/.local/state/agent-manager/repos` |
+| `AGENT_MANAGER_NODE_REVIEWS` | node review run (`src/node-review-run.js`) | unset = `off`; `shadow` and `on` review the draft on the node; any other value sends the draft unreviewed |
 
 Tokens are read from files, never from the environment, never printed and never in a repository. Every server binds loopback until the owner sets its `..._BIND` to the machine's LAN address.
 
@@ -98,6 +99,7 @@ A node can review its own draft and send that review with the package. It is sha
 - Files live under `node-reviews/` in the pipeline folder: `<taskId>.<diffSha>.json` holds a node review, and `ledger.jsonl` gets one line per task and diff once the primary has reached its verdict (`needs-work` and `blocked` count as `rejected`).
 - Report the agreement: `node src/node-review-ledger.js <pipeline folder>/node-reviews/ledger.jsonl`.
 - Routing on a node's verdict is not built, and nothing sends `nodeReview` yet.
+- A review that cannot run (no checkout, base commit missing, gateway at its plan limit, a failed review) or a switch that is not `shadow` or `on` sends the draft to the primary's review unchanged, without `nodeReview`; the node's lane log names the task and the reason.
 
 ## What is not automatic
 

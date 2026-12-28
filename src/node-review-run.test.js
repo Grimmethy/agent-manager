@@ -91,17 +91,18 @@ async function run(p, f, extra = {}) {
   return { result, logs };
 }
 
-test('only the switch values shadow and on run it; with any other value nothing is read, reviewed or changed', async () => {
+test('with any other switch value nothing is reviewed or applied, and the waiting records go to node-outbox without a review', async () => {
   const { node, base } = makeRepos();
   for (const value of [undefined, '', 'off', 'yes', 'ON']) {
     const p = makePipeline();
     const before = p.put('a.json', drafted(node, base));
     const f = fake(APPROVED);
     const { result, logs } = await run(p, f, { env: { AGENT_MANAGER_NODE_REVIEWS: value } });
-    assert.equal(result.ran, false, String(value));
-    assert.equal(f.calls.length + logs.length, 0);
-    assert.deepEqual(fs.readFileSync(p.at('node-review', 'a.json')), before);
-    assert.deepEqual(fs.readdirSync(p.dir), ['queue']);
+    assert.equal(result.ran, true, String(value));
+    assert.equal(f.calls.length, 0, String(value));
+    assert.equal(logs.length, 1, String(value));
+    assert.deepEqual(p.names('node-review'), []);
+    assert.deepEqual(fs.readFileSync(p.at('node-outbox', 'a.json')), before, String(value));
   }
   for (const value of ['shadow', 'on']) {
     const p = makePipeline();
@@ -267,6 +268,40 @@ test('a review without a usable answer moves the unchanged record on without a n
     assert.equal(logs.length, 1);
     assert.match(logs[0], /without a node review/);
   }
+});
+
+test('a review that cannot run moves the record to node-outbox without nodeReview; the lane log names the task and the reason', async () => {
+  const { node, base } = makeRepos();
+  const cases = [
+    [{ nodeRepoPath: undefined }, APPROVED, 'nodeRepoPath is missing'],
+    [{ id: 'HUB9-02-no-review' }, { succeeded: false, reason: 'gateway at its plan limit' }, 'gateway at its plan limit'],
+  ];
+  for (const [fields, answer, reason] of cases) {
+    const p = makePipeline();
+    const before = p.put('a.json', drafted(node, base, fields));
+    const { logs } = await run(p, fake(answer));
+    assert.deepEqual(p.names('node-review'), []);
+    assert.deepEqual(fs.readFileSync(p.at('node-outbox', 'a.json')), before, reason);
+    assert.equal(logs.length, 1, reason);
+    assert.ok(logs[0].includes(`task ${fields.id || 'HUB9-01-x'}`), reason);
+    assert.ok(logs[0].includes(reason), reason);
+    assert.match(logs[0], /without a node review/, reason);
+  }
+});
+
+test('a move to node-outbox that fails leaves the record in node-review; the lane log names its path and the error', async () => {
+  const { node, base } = makeRepos();
+  const p = makePipeline();
+  const file = p.at('node-review', 'a.json');
+  const before = p.put('a.json', drafted(node, base));
+  fs.rmSync(p.at('node-outbox'), { recursive: true });
+  fs.writeFileSync(p.at('node-outbox'), 'not a folder');
+  const { logs } = await run(p, fake(APPROVED), { env: { AGENT_MANAGER_NODE_REVIEWS: 'off' } });
+  assert.deepEqual(p.names('node-review'), ['a.json']);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].includes(file));
+  assert.match(logs[0], /stays in node-review/);
 });
 
 test('a nodeReview this node did not make never leaves with a record whose review failed', async () => {
