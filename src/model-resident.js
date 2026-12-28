@@ -74,7 +74,7 @@ async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post 
       try {
         await post(`${String(url).replace(/\/$/, '')}/api/generate`, {
           model, prompt: 'hi', stream: false, keep_alive: NEVER_EXPIRE, options: { num_ctx: numCtx, num_predict: 1 },
-        }, WARM_REQUEST_TIMEOUT_MS, usageHeaders({ consumer: 'loop:model-resident' }));
+        }, WARM_REQUEST_TIMEOUT_MS, usageHeaders({ consumer: 'loop:model-resident' }), { deadlineMs: WARM_REQUEST_TIMEOUT_MS });
       } catch (e) {
         // Killed under the load: ollama said so (HTTP 500 '... signal: killed'), or the connection hung up and the server no longer answers.
         let killed = isServerKilled(e);
