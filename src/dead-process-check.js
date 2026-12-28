@@ -385,6 +385,15 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
       cooldownsChanged = true;
     } catch (e) {
       console.warn(`[dead-process-check] skipping heartbeat ${name} after a processing error: ${e.message}`);
+      // Also surface the failure in the returned report, not only stderr: the bash side reads these actions. The worker is listed by id with the error
+      // (log only, nothing is restarted for it); the remaining heartbeats are still checked.
+      actions.push({
+        instanceId: (hb && hb.instanceId) || name,
+        pid: hb && hb.pid != null ? hb.pid : null,
+        heartbeat: hb ? heartbeatOf(hb) : '',
+        action: 'flag',
+        reason: `restart check failed: ${e.message}`,
+      });
       // Malformed heartbeat contents (e.g. an unparseable lastHeartbeat) hit here --
       // read/parse failures are already caught above and skipped before this loop, same
       // "don't let one bad file stop the rest" treatment either way.
