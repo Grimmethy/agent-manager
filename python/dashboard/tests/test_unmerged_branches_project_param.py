@@ -121,6 +121,43 @@ class UnmergedBranchesProjectParamTests(unittest.TestCase):
             self.assertEqual(b["project"]["label"], "active")
             self.assertTrue(b["project"]["active"])
 
+    def test_single_active_project_excludes_other_project_branches(self):
+        resp = self.client.get("/api/git/unmerged-branches?project=active")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual([b["branch"] for b in data["branches"]], ["feat-A"])
+        self.assertNotIn("feat-B", [b["branch"] for b in data["branches"]])
+
+    def test_single_other_project_returns_only_its_cached_branches(self):
+        other_row = {"branch": "feat-B", "project": {"label": "other", "repoRoot": "/other", "active": False}, "headSha": "bbb"}
+        with patch.dict(_fake_bp._state, {"cache": {"/other": {"branches": [other_row]}}}):
+            resp = self.client.get("/api/git/unmerged-branches?project=other")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual([b["branch"] for b in data["branches"]], ["feat-B"])
+        for b in data["branches"]:
+            self.assertEqual(b["project"]["label"], "other")
+            self.assertFalse(b["project"]["active"])
+        self.assertIn("notices", data)
+        self.assertIsInstance(data["notices"], list)
+
+    def test_single_other_project_excludes_active_branches(self):
+        other_row = {"branch": "feat-B", "project": {"label": "other", "repoRoot": "/other", "active": False}, "headSha": "bbb"}
+        with patch.dict(_fake_bp._state, {"cache": {"/other": {"branches": [other_row]}}}):
+            resp = self.client.get("/api/git/unmerged-branches?project=other")
+        self.assertEqual(resp.status_code, 200)
+        names = [b["branch"] for b in resp.get_json()["branches"]]
+        self.assertNotIn("feat-A", names)
+
+    def test_single_project_response_has_branches_and_notices_keys(self):
+        resp = self.client.get("/api/git/unmerged-branches?project=active")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIn("branches", data)
+        self.assertIn("notices", data)
+        self.assertIsInstance(data["notices"], list)
+        self.assertNotIn("scan", data)
+
     def test_notices_key_present_even_when_empty(self):
         resp = self.client.get("/api/git/unmerged-branches")
         self.assertEqual(resp.status_code, 200)
