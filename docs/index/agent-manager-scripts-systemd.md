@@ -11,8 +11,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## rx580
 
-- `scripts/systemd/rx580-on-limit.path`
-- `scripts/systemd/rx580-on-limit.service`
+- `scripts/systemd/rx580-on-limit.path` -- A systemd path unit that triggers rx580-on-limit.service when any of fourteen gateways' plan-limit.json files under ~/.local/state/cloud-providers changes.
+- `scripts/systemd/rx580-on-limit.service` -- Systemd unit running one RX 580 lane check against weekly plan limits, retrying failed runs up to five times.
 
 ## other
 

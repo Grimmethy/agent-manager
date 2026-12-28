@@ -5,8 +5,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## chrome
 
-- `src/price-refresh/chrome-bridge.js`
-- `src/price-refresh/chrome-bridge.test.js`
+- `src/price-refresh/chrome-bridge.js` -- A Node.js module that drives local Chrome via its DevTools debugging port, exposing navigate and readPage methods with CAPTCHA detection.
+- `src/price-refresh/chrome-bridge.test.js` -- This file is a Node.js test suite that exercises a ChromeBridge WebSocket client by stubbing net.connect and http.get and checking how it sends requests and parses masked and unmasked text frames and CDP replies.
 
 ## results
 
