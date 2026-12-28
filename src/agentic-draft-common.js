@@ -1602,7 +1602,7 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   }
 
   task.adhocResolution = resolution;
-  task.rawDiff = trimmedDiff;
+  require('./first-build.js').setDraftDiff(task, trimmedDiff);
   // The captured diff is cumulative (the worktree started with the prior partial diff applied), so it now carries that work.
   delete task.priorPartialDiff;
   delete task.carriedPartialDiff;

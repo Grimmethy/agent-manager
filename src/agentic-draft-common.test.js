@@ -2009,6 +2009,7 @@ test('runAgenticDraftInWorktree applies task.priorPartialDiff before the model r
     assert.match(task.rawDiff, /edited by the earlier pass/);
     assert.match(task.rawDiff, /b\.txt/);
     assert.equal(task.priorPartialDiff, undefined, 'cleared once the cumulative diff is captured');
+    assert.equal(require('./first-build.js').diffBaseOf(task), execFileSync('git', ['rev-parse', 'origin/main'], { cwd: clone, encoding: 'utf8' }).trim(), 'the diff is on the record with the commit it was made on');
     assert.ok(task.history.some((h) => /prior partial diff .* applied to the worktree/.test(h.detail || '')));
   });
 });
