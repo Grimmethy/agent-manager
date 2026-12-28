@@ -214,6 +214,7 @@ function childEnv(sandboxRoot) {
     if (LIVE_PATH_ENV.includes(k) || /^AGENT_MANAGER_.*_(CANDIDATES|COVERAGE|CURSOR)_PATH$/.test(k)) continue;
     env[k] = v;
   }
+  env.OLLAMA_URL = 'http://127.0.0.1:9';   // nothing listens: a test without its stub fails instead of using the card
   if (sandboxRoot) {
     env.AGENT_MANAGER_REPO_ROOT = sandboxRoot;
     env.AGENT_MANAGER_APPLY_REPO_ROOT = sandboxRoot;

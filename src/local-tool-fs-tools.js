@@ -559,7 +559,8 @@ function rustToolchainBin(libDir = '/usr/lib') {
 // The sandboxed shell's whole environment. Explicit because --clearenv wipes it, and bash does not export its default PATH, so without
 // this every child (node, touch, ...) saw no PATH.
 function sandboxShellEnv(libDir) {
-  const env = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' };
+  // OLLAMA_URL: this shell shares the network, and code without an address falls back to the real model server. Nothing listens here.
+  const env = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', OLLAMA_URL: 'http://127.0.0.1:9' };
   const rustBin = rustToolchainBin(libDir);
   if (rustBin) {
     env.PATH += `:${rustBin}`;

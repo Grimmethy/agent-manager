@@ -77,7 +77,7 @@ test('rustToolchainBin picks the newest complete toolchain by version number', (
 
 test('sandboxShellEnv adds the toolchain and linker only when a toolchain exists', () => {
   const none = sandboxShellEnv(path.join(os.tmpdir(), 'no-such-lib-dir'));
-  assert.deepEqual(none, { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' });
+  assert.deepEqual(none, { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', OLLAMA_URL: 'http://127.0.0.1:9' });
   const lib = fakeLib({ 'rust-1.91': ['cargo', 'rustc'] });
   const env = sandboxShellEnv(lib);
   assert.equal(env.PATH, `/usr/local/bin:/usr/bin:/bin:${path.join(lib, 'rust-1.91', 'bin')}`);
