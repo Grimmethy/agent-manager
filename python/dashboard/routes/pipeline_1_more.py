@@ -970,7 +970,11 @@ def _apply_post_merge_side_effects(context):
         if os.path.realpath(str(scope["repoPath"])) != os.path.realpath(str(PACKAGE_ROOT)):
             import project_checkout_sync
             from app import _run_git
-            return project_checkout_sync.sync_project_checkout(scope["repoPath"], context["main_branch"], _run_git)
+            import branch_projects
+            merged_real = os.path.realpath(str(scope["repoPath"]))
+            # Every other registered checkout of this project (same origin is checked inside project_checkout_sync) is fast-forwarded too (2026-12-28).
+            siblings = [{"path": p["repoRoot"]} for p in branch_projects.registered_projects(str(scope["repoPath"])) if p["repoRoot"] != merged_real]
+            return project_checkout_sync.sync_project_checkout(scope["repoPath"], context["main_branch"], _run_git, siblings=siblings)
         return _sync_live_checkout(context["main_branch"])
     _invalidate_branch_cache(drop_branch=(context.get("match") or {}).get("branch"))
     return _sync_live_checkout(context["main_branch"])
