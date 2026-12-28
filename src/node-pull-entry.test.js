@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER } = require('./node-pull-entry.js');
-const { maxTasks, countHeldTasks, heldTaskIds, REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
+const { maxTasks, countHeldTasks, heldTaskIds, inFlightTaskIds, REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
 
 test('held list: finished ids come newest file first, and a limit keeps the newest', (t) => {
   const { pipelineDir } = setup(t);
@@ -133,6 +133,18 @@ test('a detail from blockedTaskDetails carries the field the registry heartbeat 
 
 test('REGISTRY_MAX_HELD_IDS is exported and equals 5000', () => {
   assert.equal(REGISTRY_MAX_HELD_IDS, 5000);
+});
+
+test('a record in queue/node-review/ is held and in flight; with 7 as the limit and 5 held, a claim is still allowed', (t) => {
+  const { env, pipelineDir } = setup(t, { AGENT_MANAGER_NODE_MAX_TASKS: '7' });
+  for (let i = 1; i <= 5; i += 1) put(pipelineDir, 'node-review', 'r' + i, { leasedTo: NODE });
+  const counted = countHeldTasks(pipelineDir, NODE);
+  assert.equal(counted.held_total, 5);
+  assert.equal(counted.held_counted, 5);
+  assert.deepEqual(inFlightTaskIds(pipelineDir).sort(), ['r1', 'r2', 'r3', 'r4', 'r5']);
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true, '5 held of 7');
+  assert.equal(buildDaemonDeps(env).isWorkerFree(1), true, '5 held + 1 arriving = 6, below 7');
+  assert.equal(buildDaemonDeps(env).isWorkerFree(2), false, '5 held + 2 arriving = 7, reaches 7');
 });
 
 const NODE = 'grimm';
