@@ -1,0 +1,24 @@
+{
+  "nodes": {
+    "PLACEHOLDER-node-a": {
+      "stampedOnly": false,
+      "dispatch": "PLACEHOLDER-dispatch-a",
+      "pipelineDirs": ["PLACEHOLDER-pipeline-dir-a"],
+      "tokenFile": "PLACEHOLDER-token-file-a",
+      "nodeHost": "PLACEHOLDER-host-a.example.invalid",
+      "nodeTokenPath": "PLACEHOLDER-node-token-path-a",
+      "heartbeatTimeoutSec": 90,
+      "heartbeatIntervalSec": 5
+    },
+    "PLACEHOLDER-node-b": {
+      "stampedOnly": true,
+      "dispatch": "PLACEHOLDER-dispatch-b",
+      "pipelineDirs": ["PLACEHOLDER-pipeline-dir-b"],
+      "tokenFile": "PLACEHOLDER-token-file-b",
+      "nodeHost": "PLACEHOLDER-host-b.example.invalid",
+      "nodeTokenPath": "PLACEHOLDER-node-token-path-b",
+      "heartbeatTimeoutSec": 120,
+      "heartbeatIntervalSec": 10
+    }
+  }
+}
