@@ -24,6 +24,9 @@ rec_status=''; rec_raw=''; rec_kind=''; rec_instance=''; rec_pid=''; rec_heartbe
 rec_script=''; rec_pidfile=''; rec_argcount=''; rec_envcount=''
 rec_args=(); rec_env=()
 
+# Flag dedup (file scope, lives for the whole watchdog process): instance id -> last logged `pid|heartbeat`. A flag line is printed only when this value changes.
+declare -A dead_flag_seen
+
 # Reads one record from fd 3. Returns 0 for a record, 1 at a clean end of input, 2 for a truncated or malformed record (fail closed).
 read_dead_process_record() {
   local i a
@@ -68,7 +71,16 @@ process_dead_process_record() {
   local action_args=("${rec_args[@]}") action_env_pairs=("${rec_env[@]}")
 
   if [[ "$action_kind" == "flag" ]]; then
+    # Logged once per instance, pid and heartbeat: a repeat of the same dead instance is silent, a changed heartbeat logs again.
+    # An empty instance id cannot be a map key, so it is logged as before.
+    local flag_val="${action_pid}|${rec_heartbeat}"
+    if [[ -n "$action_instance" && "${dead_flag_seen[$action_instance]-}" == "$flag_val" ]]; then
+      return 0
+    fi
     printf '[watchdog] %s looks dead (%s) but no restart rule matches -- flagging only.\n' "$action_instance" "$action_reason" >&2
+    if [[ -n "$action_instance" ]]; then
+      dead_flag_seen[$action_instance]="$flag_val"
+    fi
     return 0
   fi
 
