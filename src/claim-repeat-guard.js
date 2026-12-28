@@ -89,6 +89,11 @@ function endedInReviewedDraft(record, claimStamp) {
 // A carry's feedback also quotes the latest stop, so only its node and model count: the same carry again is not a new try.
 function resetWord(entry, lastQuestion) {
   if (entry.stage === 'needs-clarification-resolved') return `answer to: ${lastQuestion}`;
+  // A corrected task text (the dashboard's amend route) is a new try; the same reason again is not.
+  if (entry.stage === 'amended') {
+    const reason = typeof entry.reason === 'string' ? entry.reason.replace(/\s+/g, ' ').trim() : '';
+    return reason ? `amended: ${reason}` : null;
+  }
   if (entry.stage !== 'requeued' || !/^manually requeued/.test(entry.note || '')) return null;
   const words = typeof entry.requeueFeedback === 'string' ? entry.requeueFeedback.replace(/\s+/g, ' ').trim() : '';
   if (!words) return null;
@@ -109,6 +114,7 @@ function finishedStamps(stamps, record) {
   let stopSeen = false;
   let lastQuestion = '';
   const seenWords = new Set();
+  let managerRewrite = false; // a manager's rewrite is on its way: src/manager-action.js records the old text before the amend route writes 'amended'
   for (const entry of history) {
     const t = entry && typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
     if (!Number.isFinite(t)) continue;
@@ -116,7 +122,14 @@ function finishedStamps(stamps, record) {
     if (typeof entry.detail === 'string' && entry.detail.includes(GUARD_DETAIL)) continue;
     // Words are remembered from the whole history, claims outside the window included, so a slow loop does not count as new each time.
     if (STOP_STAGES.includes(entry.stage) && entry.stage !== 'blocked') lastQuestion = typeof entry.detail === 'string' ? entry.detail.trim() : '';
-    const word = resetWord(entry, lastQuestion);
+    if (entry.stage === 'manager-action-rewrite-old') managerRewrite = true;
+    if (entry.stage === 'manager-action-refused' || entry.stage === 'manager-action-error') managerRewrite = false;
+    let word = resetWord(entry, lastQuestion);
+    // A manager words its reason anew each time, so its rewrites share one word: the first counts as a new try, later ones do not. An operator's correction counts by its own words.
+    if (entry.stage === 'amended') {
+      if (managerRewrite && word) word = 'amended: by a manager';
+      managerRewrite = false;
+    }
     const isNew = word !== null && !seenWords.has(word);
     if (isNew) seenWords.add(word);
     let i = -1;

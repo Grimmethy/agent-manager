@@ -245,6 +245,26 @@ test('a requeue through the route with no words never resets the count', (t) => 
   assert.deepEqual([claimRun(t, 'T-21', [round, round, []]).trip], [true]);
 });
 
+test('a corrected text after a stop is a new try; the same correction again, or one with no reason, is not', (t) => {
+  const round = (reason) => ['draft-started', 'blocked', { stage: 'amended', reason }];
+  const fresh = claimRun(t, 'T-32', [round('names the real file'), round('carries the tested patch'), []]);
+  assert.deepEqual([fresh.trip, fresh.count], [false, 1]);
+  assert.equal(claimRun(t, 'T-33', [round('same words'), round('same words'), round('same words'), []]).trip, true);
+  assert.equal(claimRun(t, 'T-34', [round(undefined), round(undefined), []]).trip, true);
+});
+
+test('a manager that rewrites a stopped task again and again, with new words each time, still trips; its first rewrite and an operator after it do not', (t) => {
+  const manager = (reason) => ['draft-started', 'blocked', 'manager-action-rewrite-old', 'requeued', { stage: 'amended', reason }];
+  const operator = (reason) => ['draft-started', 'blocked', { stage: 'amended', reason }];
+  assert.equal(claimRun(t, 'T-35', [manager('one'), manager('two'), manager('three'), []]).trip, true);
+  assert.deepEqual([claimRun(t, 'T-36', [['draft-started', 'blocked'], manager('one'), []])].map((r) => [r.trip, r.count]), [[false, 1]]);
+  assert.equal(claimRun(t, 'T-37', [manager('one'), manager('two'), operator('three'), []]).trip, false);
+  for (const failed of ['manager-action-refused', 'manager-action-error']) {
+    const tried = ['draft-started', 'blocked', 'manager-action-rewrite-old', failed, { stage: 'amended', reason: `words after ${failed}` }];
+    assert.equal(claimRun(t, `T-38-${failed}`, [manager('one'), manager('two'), tried, []]).trip, false, 'a rewrite that failed does not mark the next correction as a manager one');
+  }
+});
+
 test('the same question answered again and again trips; a new question does not', (t) => {
   const ask = (q) => ['draft-started', { stage: 'needs-clarification', detail: q }, 'needs-clarification-resolved'];
   assert.equal(claimRun(t, 'T-22', [ask('which file?'), ask('which file?'), ask('which file?'), []]).trip, true);
