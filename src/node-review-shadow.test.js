@@ -24,6 +24,16 @@ test('a node review taken by the intake is compared with the primary verdict of 
   assert.equal(r.nodeApprovedPrimaryRejected.count, 1);
 });
 
+test('a primary verdict sent inside the package writes no line, and the real one is counted', () => {
+  const dir = tmp();
+  const pkg = pkgFor('t1', 'diff-a', { verdict: 'approved' });
+  pkg.record.primaryVerdict = 'approved';
+  assert.equal(takeShadowReview(dir, pkg).ok, true);
+  assert.equal(fs.existsSync(ledger(dir)), false);
+  assert.equal(recordPrimaryVerdict(dir, { id: 't1', rawDiff: 'diff-a' }, { succeeded: true, verdict: 'blocked' }), true);
+  assert.equal(reportAgreement(ledger(dir)).nodeApprovedPrimaryRejected.count, 1);
+});
+
 test('a changed diff or a failed review writes no line', () => {
   const dir = tmp();
   takeShadowReview(dir, pkgFor('t1', 'diff-a', { verdict: 'approved' }));

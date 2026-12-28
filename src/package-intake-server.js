@@ -45,7 +45,7 @@ const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { notify } = require('./notify.js');
 const { normalizeIp, bearer, TASK_ID_RE } = require('./node-intake-server.js');
 const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
-const { storeNodeReview, onPrimaryVerdict } = require('./node-review-ledger.js');
+const { storeNodeReview } = require('./node-review-ledger.js');
 const { duplicateGate } = require('./local-tool-task-tools.js');
 const { queueAdhocTask } = require('./queue-adhoc-task.js');
 const { mergeNodeWorkLog } = require('./work-log.js');
@@ -277,10 +277,6 @@ function takeShadowReview(pipelineDir, pkg) {
   const derivedFacts = { touchedFiles, hasTests, codeSha, baseSha };
   const stored = storeNodeReview(pipelineDir, pkg.taskId, { verdict: claims.verdict, claims, derivedFacts, diffSha, submittedAt: new Date().toISOString() });
   if (!stored) return { ok: false, reason: 'storeNodeReview failed' };
-  // If a primary verdict already exists for this diffSha, append a ledger line.
-  if (record && typeof record.primaryVerdict === 'string') {
-    onPrimaryVerdict(pipelineDir, pkg.taskId, diffSha, record.primaryVerdict, record.primaryReasons);
-  }
   const prompt = buildReviewPrompt(pkg.taskId, touchedFiles, hasTests, codeSha, baseSha, diffSha);
   return { ok: true, prompt };
 }
