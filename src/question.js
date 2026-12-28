@@ -136,7 +136,8 @@ function decide(record, decision, { by, now = new Date().toISOString() } = {}) {
 }
 
 // The stages that mean a stalled task moved on after its question was asked (owner 2026-12-24).
-const MOVED_ON_STAGES = ['requeued', 'amended', 'answered', 'claimed', 'review', 'approved'];
+// 'needs-clarification-resolved' is how the dashboard records an answered task that went back to the queue.
+const MOVED_ON_STAGES = ['requeued', 'needs-clarification-resolved', 'amended', 'answered', 'claimed', 'review', 'approved'];
 const MOVED_ON_BY = 'claim-check';
 
 const timeOf = (value) => {
@@ -183,6 +184,19 @@ function closeMovedOn(record, { folder, now = new Date().toISOString() } = {}) {
   if (q.state !== 'waiting') throw new Error(`question: not waiting (${q.state})`);
   if (!q.stalledTask) throw new Error('question: not a stalled-task question');
   const reason = `the task moved on: ${need(folder, 'folder')}`;
+  q.closed = { reason, by: MOVED_ON_BY, at: now };
+  q.state = 'closed';
+  record.status = 'closed';
+  appendHistoryEvent(record, 'question-closed', `${MOVED_ON_BY}: ${reason}`.slice(0, 200));
+  return record;
+}
+
+// Closes, in memory, a waiting question whose task has ended (src/question-settled.js). Like closeMovedOn: nothing is answered or delivered.
+function closeEnded(record, { how, now = new Date().toISOString() } = {}) {
+  if (!isQuestion(record)) throw new Error('question: not a question record');
+  const q = record.question;
+  if (q.state !== 'waiting') throw new Error(`question: not waiting (${q.state})`);
+  const reason = `the task ended: ${need(how, 'how')}`;
   q.closed = { reason, by: MOVED_ON_BY, at: now };
   q.state = 'closed';
   record.status = 'closed';
@@ -689,7 +703,7 @@ function restall(questionId, { stage, reason, ...snapshot } = {}, bodyText, opts
   }
 }
 
-module.exports = { SOURCE, defaultPipelineDir, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, releaseHeld, deliverPending, isQuestion, dirFor, restall, MOVED_ON_STAGES, closeMovedOn, stalledTaskMovedOn };
+module.exports = { SOURCE, defaultPipelineDir, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, releaseHeld, deliverPending, isQuestion, dirFor, restall, MOVED_ON_STAGES, closeMovedOn, stalledTaskMovedOn, closeEnded };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);
