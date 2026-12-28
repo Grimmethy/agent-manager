@@ -47,6 +47,8 @@ function claimDirs(pipelineDir) {
     if (e.code !== 'ENOENT') throw e;
   }
   for (const entry of entries) if (entry.isDirectory()) dirs.push(path.join(drafting, entry.name));
+  // queue/node-review/: a draft this node reviews itself (AGENT_MANAGER_NODE_REVIEWS shadow or on) before it is sent. It is a held record like the others.
+  if (fs.existsSync(path.join(queue, 'node-review'))) dirs.push(path.join(queue, 'node-review'));
   return dirs;
 }
 

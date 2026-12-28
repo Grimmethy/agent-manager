@@ -658,7 +658,7 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   // in #420 and made every successful PF draft read as "draft call failed" (58 wasted drafts, 4 tasks sent to needs-clarification, 2026-09-20).
   if (nodeModules.copied) console.error(`[draft-sandbox] copied node_modules into ${path.basename(worktreeDir)} (${nodeModules.sizeMb ?? '?'} MB, ${nodeModules.ms} ms)`);
   else if (nodeModules.reason && !/no package\.json/.test(nodeModules.reason)) console.error(`[draft-sandbox] no node_modules in the draft sandbox: ${nodeModules.reason}`);
-  return { ok: true, nodeModules };
+  return { ok: true, nodeModules, venv };
 }
 
 // Applies the partial diff an earlier pass landed (task.priorPartialDiff) to the FRESH worktree as uncommitted changes, so a continuation
@@ -736,6 +736,13 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
 
   const prep = prepareAdhocWorktree(resolvedRepoRoot, groundingBranch, worktreeDir, branchName);
   if (!prep.ok) return { succeeded: false, reason: prep.reason };
+  // Record the private .venv copy result on the task history, so a draft's venv outcome is visible. A failed write must never fail the draft.
+  try {
+    const venvInfo = prep.venv || {};
+    appendHistoryEvent(task, 'venv-copy', `copied=${venvInfo.copied ?? false} already=${venvInfo.already ?? false} ms=${venvInfo.ms ?? '?'} sizeMb=${venvInfo.sizeMb ?? '?'} reason=${venvInfo.reason ?? 'none'}`);
+  } catch (e) {
+    console.error('[agentic-draft] could not record the venv-copy history event:', e.message);
+  }
 
   try {
     // The commit the draft starts from, for task.firstBuild (first-build.js).
@@ -756,7 +763,7 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
     }
-    const result = await runInWorktree(worktreeDir, { partialDiff });
+    const result = await runInWorktree(worktreeDir, { partialDiff, venv: prep.venv });
     return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
   } finally {
     cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName);

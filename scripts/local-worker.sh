@@ -304,8 +304,14 @@ rm -f "$draft_out"
       mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
       mv -n "$wpath" "${QUEUE_DIR}/blocked/${name}"
     else
-      mkdir -p "${QUEUE_DIR}/node-outbox" >/dev/null 2>&1
-      mv -n "$wpath" "${QUEUE_DIR}/node-outbox/${name}"
+      # Draft destination (AGENT_MANAGER_NODE_REVIEWS): node-review when the switch is shadow or on, else node-outbox. A failed or unknown answer is logged and files to node-outbox.
+      node_dest="$(node "${PACKAGE_SRC_DIR}/node-outbox.js" draft-dest 2>/dev/null)" || node_dest=""
+      case "$node_dest" in
+        node-review|node-outbox) ;;
+        *) printf '[worker-%s] draft-dest gave no usable folder for %s (got "%s"); filing to node-outbox\n' "$INSTANCE_ID" "$task_id" "$node_dest" >&2; node_dest="node-outbox" ;;
+      esac
+      mkdir -p "${QUEUE_DIR}/${node_dest}" >/dev/null 2>&1
+      mv -n "$wpath" "${QUEUE_DIR}/${node_dest}/${name}"
       printf '[worker-%s] draft complete on a node, ready to send to wok: %s\n' "$INSTANCE_ID" "$task_id" >&2
     fi
   elif [[ "$draft_succeeded" == "true" ]]; then

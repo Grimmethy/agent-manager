@@ -63,6 +63,23 @@ test('printed-and-read marker: a name read back but never printed stays flagged'
   assert.ok(hit);
   assert.equal(hit.type, 'ungrounded-field');
 });
+test('printed-and-read marker: a print and its read on the SAME added line is still flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+printf "SAME_LINE_KEY %s" 3 | grep SAME_LINE_KEY'].join('\n');
+  assert.ok(markerFieldFlags(draft).includes('SAME_LINE_KEY'));
+});
+
+test('printed-and-read marker: a read on an earlier added line than the print is not flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+const m = /REVERSED_KEY/.exec(out);', '+printf "REVERSED_KEY %s" 3'].join('\n');
+  assert.ok(!markerFieldFlags(draft).includes('REVERSED_KEY'));
+});
+
+test('printed-and-read marker: an exemption for one name does not cover another name in the same draft', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+printf "PRINTED_ONLY_KEY %s" 3', '+const m = /OTHER_READ_KEY/.exec(out);'].join('\n');
+  const flags = markerFieldFlags(draft);
+  assert.ok(flags.includes('PRINTED_ONLY_KEY'));
+  assert.ok(flags.includes('OTHER_READ_KEY'));
+});
+
 // --- printed-marker reader: newline splits shell parts, cut previews, last-attempt gate reader ---
 const { extractRecordedPrintMarkers, recordedPrintMarkersForGate } = require('./fact-checker.js');
 

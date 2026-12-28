@@ -133,10 +133,19 @@ test('docs-only: a code file cited as "the code anchor is real" grounding eviden
   assert.equal(p, null, 'src/reclaim-orphaned-drafts.js is cited as grounding evidence for the research note, not an edit target');
 });
 
-test('docs-only: with no citation phrasing, a bare code-file mention (no Files: line) still trips the fallback as before', () => {
+test('Write a note about scripts/check-doc-link.sh with a documents-only diff passes (a document-writing task that mentions a code file is not refused)', () => {
   const t = adhoc('Write a note about scripts/check-doc-link.sh and src/doc-accuracy-check.js.');
-  const p = adhocDiffSubstanceProblem(t, createDiff('docs/note.md'));
-  assert.equal(p.code, 'docs-only', 'no citation-context phrase present -- the old blind-scan behavior still applies');
+  assert.equal(adhocDiffSubstanceProblem(t, createDiff('docs/note.md')), null);
+});
+
+test('docs-only: a Files: list inside a line that only names docs passes with a docs-only diff', () => {
+  const t = adhoc('Add a health check. Files: docs/x.md, docs/y.md.');
+  assert.equal(adhocDiffSubstanceProblem(t, editDiff('docs/x.md')), null);
+});
+
+test('docs-only: a docs-only Files: list inside a line passes even when the next sentence names a code file', () => {
+  const t = adhoc('Add a health check. Files: docs/x.md. Also touch python/dashboard/app.py.');
+  assert.equal(adhocDiffSubstanceProblem(t, editDiff('docs/x.md')), null);
 });
 
 test('docs-only: a "Files: none" declaration is treated as no code paths declared -- not blocked', () => {
