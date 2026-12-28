@@ -1337,7 +1337,7 @@ test('an adhoc task with a real implemented resolution reaches the local write-a
 test('a non-adhoc/research task locks around EVERY real call (plan, implement, critique) since all of them share the same resolved local backend', async () => {
   await withFixtureRepo(async (draftTask) => {
     const { calls, withLockFn } = spyLock();
-    const task = { id: 'default-test-1', domain: 'default', source: 'brain_dump_sort', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
+    const task = { id: 'default-test-1', domain: 'default', source: 'secondbrain', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
 
     let callCount = 0;
     const localCall = async () => {
@@ -1349,7 +1349,7 @@ test('a non-adhoc/research task locks around EVERY real call (plan, implement, c
 
     await draftTask(task, { localCall, withLockFn });
 
-    // brain_dump_sort is low-tier by default (no override needed) -- one lock-start/
+    // secondbrain is low-tier by default (no override needed) -- one lock-start/
     // lock-end pair per real call this task actually reaches (plan, implement, critique
     // -- no revision since critique found no issues).
     assert.equal(calls.filter((c) => c === 'start').length, 3);
@@ -1365,7 +1365,7 @@ test('a non-adhoc/research task locks around EVERY real call (plan, implement, c
 // response must be what the task actually keeps.
 test('an oversized implement response (eval_count over the cap) gets exactly one strict-cite retry, and the retry result wins', async () => {
   await withFixtureRepo(async (draftTask) => {
-    const task = { id: 'oversized-test-1', domain: 'default', source: 'brain_dump_sort', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
+    const task = { id: 'oversized-test-1', domain: 'default', source: 'secondbrain', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
 
     const prompts = [];
     let callCount = 0;
@@ -1390,7 +1390,7 @@ test('an oversized implement response (eval_count over the cap) gets exactly one
 
 test('a normal-sized implement response (eval_count under the cap) never triggers a retry', async () => {
   await withFixtureRepo(async (draftTask) => {
-    const task = { id: 'oversized-test-2', domain: 'default', source: 'brain_dump_sort', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
+    const task = { id: 'oversized-test-2', domain: 'default', source: 'secondbrain', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
 
     let callCount = 0;
     const localCall = async () => {
@@ -1418,7 +1418,7 @@ test('a normal-sized implement response (eval_count under the cap) never trigger
 // callImplementModel's own recordModelCall call never passed `source` either).
 test('recordModelCall is invoked for the plan and critique stages too, not just implement (the cost-tracking blind spot)', async () => {
   await withFixtureRepo(async (draftTask) => {
-    const task = { id: 'default-test-2', domain: 'default', source: 'brain_dump_sort', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
+    const task = { id: 'default-test-2', domain: 'default', source: 'secondbrain', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
 
     let callCount = 0;
     const localCall = async () => {
@@ -1435,7 +1435,7 @@ test('recordModelCall is invoked for the plan and critique stages too, not just 
     const stages = recorded.map((c) => c.stage);
     assert.deepEqual(stages, ['plan', 'implement', 'critique'], 'each real call recorded, in order, with its own real stage');
     for (const call of recorded) {
-      assert.equal(call.source, 'brain_dump_sort', `${call.stage} call must carry the task's real source, not null`);
+      assert.equal(call.source, 'secondbrain', `${call.stage} call must carry the task's real source, not null`);
       assert.equal(call.taskId, 'default-test-2');
       assert.ok(call.result, `${call.stage} call must carry its real result`);
     }
@@ -4935,7 +4935,7 @@ test('draftTask attaches task.contextProvenance with expected shape', async () =
     await draftTask(task, { localCall, withLockFn: async (d, fn) => fn() });
 
     assert.ok(task.contextProvenance, 'contextProvenance must be attached');
-    assert.equal(task.contextProvenance.v, 1);
+    assert.equal(task.contextProvenance.v, 2);
     assert.equal(typeof task.contextProvenance.anchorFileCount, 'number');
     assert.ok(Array.isArray(task.contextProvenance.anchorPaths));
     assert.equal(typeof task.contextProvenance.grepQueryCount, 'number');
@@ -5008,7 +5008,7 @@ test('draftTask: contextProvenance survives persistence (write then read back)',
     // Read it back.
     const readBack = JSON.parse(fs.readFileSync(path.join(queueDir, `${task.id}.json`), 'utf8'));
     assert.ok(readBack.contextProvenance, 'contextProvenance must survive persistence');
-    assert.equal(readBack.contextProvenance.v, 1);
+    assert.equal(readBack.contextProvenance.v, 2);
     assert.equal(readBack.contextProvenance.planWasGrounded, task.contextProvenance.planWasGrounded);
   });
 });
