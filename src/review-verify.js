@@ -825,7 +825,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     let flakyRetried = false;      // a failing file passed on a second run with the diff: the status is inconclusive, never failed or passed
     const failures = [];
     const failedSuites = [];       // suites that failed WITH the diff, pending attribution against the base
-    const ranNoTest = [];   // the covering files that could not run, kept apart from result.tests: a later file that cannot start sets that to null
+    const ranNoTest = [];   // the covering files that could not run: no test ran in them, or they could not start
     const contradictedCmds = [];   // claimed-PASS commands that exited non-zero WITH the diff, pending attribution
     const runOne = (bin, args, timeoutMs, { tolerateTimeout = false, cwd } = {}) => {
       const remaining = deadline - Date.now();
@@ -896,9 +896,11 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
           }
           const r = runOne(s.bin, one.buildArgs(one.files), TEST_TIMEOUT_MS, { cwd: s.cwd });
           if (!r.ran) {
-            ranNoTest.push({ file, runner: s.label, reason: r.reason });   // a covering file that could not start is no pass either, also beside a confirmed command
-            result.tests = null;
-            break;
+            // A covering file that could not start is no pass either, also beside a confirmed command. What the other files showed is kept, and they still run.
+            ranNoTest.push({ file, runner: s.label, reason: r.reason });
+            result.tests.couldNotRun = ranNoTest;
+            if (result.tests.passed !== false) result.tests.passed = null;
+            continue;
           }
           result.tests.ran.push(file);
           if (r.timedOut) { result.tests.timedOut = true; if (result.tests.passed !== false) result.tests.passed = null; (result.tests.timedOutFiles = result.tests.timedOutFiles || []).push(file); continue; }
@@ -915,7 +917,6 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             }
           }
         }
-        if (!result.tests) break;
       }
       // Files that ran to completion and passed (the evidence the reviewers can lean on even when another file could not finish).
       if (result.tests) {

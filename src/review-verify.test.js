@@ -310,6 +310,47 @@ describe('verifyDiff: a covering file that runs no test is inconclusive, never p
     assert.match(r.reasons.join('\n'), /could not run on src\/test_a\.py: no process isolation/);
   });
 
+  it('a covering file that cannot start is kept as could-not-run, with what the other files showed, and the reviewers are not told that no test exists', () => {
+    const base = noTestDeps({ runner: 'unittest', fileText: 'import unittest\n', out: 'Ran 1 test in 0.001s\n\nOK\n', code: 0 });
+    const cannotStart = { ran: false, reason: 'no process isolation, so nothing was run: bwrap: x' };
+    const diff = PY_DIFF + PY_DIFF.replaceAll('src/a.py', 'src/b.py');
+    const accept = [{ criterion: 'compiles', check: '`python3 -m py_compile src/a.py`', pass: true }];
+    const { formatExecutedVerificationSection } = require('./review-task.js');
+    const { summariseExecutedVerification } = require('./review-executed-verification.js');
+    for (const [files, stuck] of [[['src/test_a.py'], 'test_a'], [['src/test_a.py', 'src/test_b.py'], 'test_a'], [['src/test_a.py', 'src/test_b.py'], 'test_b']]) {
+      const deps = { ...base, findTests: () => ({ js: [], py: files }), run: (o) => ((o.args || []).some((x) => String(x).includes(stuck)) ? cannotStart : base.run(o)) };
+      const r = verifyDiff({ taskId: `nt-kept-${process.pid}`, rawDiff: diff, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps, acceptanceResults: accept });
+      assert.equal(r.status, 'inconclusive');
+      assert.ok(r.commands.some((c) => c.outcome === 'confirmed'), JSON.stringify(r.commands));
+      assert.deepEqual(r.tests.couldNotRun.map((c) => c.file), [`src/${stuck}.py`]);
+      assert.deepEqual(r.tests.ran, files.filter((f) => !f.includes(stuck)));
+      assert.equal(r.tests.passed, null);
+      const shown = formatExecutedVerificationSection(summariseExecutedVerification(r));
+      assert.doesNotMatch(shown, /No covering test file could be found/);
+      assert.match(shown, new RegExp(`NO test ran.*src/${stuck}\\.py`));
+    }
+  });
+
+  it('a real failure stays a named failure when another covering file cannot start, in either order', () => {
+    const failing = 'FAIL: test_x (test_b.T.test_x)\nAssertionError: 1 != 2\n\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n';
+    for (const [red, stuck] of [['test_a', 'test_b'], ['test_b', 'test_a']]) {
+      const base = noTestDeps({ runner: 'unittest', fileText: 'import unittest\n', out: 'OK\n', code: 0 });
+      let on = false;
+      const deps = { ...base, findTests: () => ({ js: [], py: ['src/test_a.py', 'src/test_b.py'] }),
+        applyDiff: () => { on = true; return { applied: true }; }, unapplyDiff: () => { on = false; return { applied: true }; },
+        prepare: (root, main, dir) => { const ok = base.prepare(root, main, dir); fs.writeFileSync(path.join(dir, 'src', 'test_b.py'), `import unittest\n${'#'.repeat(200)}\n`); return ok; },
+        run: (o) => {
+          const has = (n) => (o.args || []).some((x) => String(x).includes(n));
+          if (has(stuck)) return { ran: false, reason: 'bwrap sandbox unavailable' };
+          return has(red) && on ? { ran: true, exitCode: 1, timedOut: false, output: failing, fullOutput: failing, missingModules: [] } : base.run(o);
+        } };
+      const r = verifyDiff({ taskId: `nt-red-${process.pid}`, rawDiff: PY_DIFF + PY_DIFF.replaceAll('src/a.py', 'src/b.py'), repoRoot: '/nonexistent-repo', mainBranch: 'main', deps });
+      assert.equal(r.status, 'failed', r.reasons.join(' | '));
+      assert.match(JSON.stringify(r.tests.failures), /test_x/);
+      assert.deepEqual(r.tests.couldNotRun.map((c) => c.file), [`src/${stuck}.py`]);
+    }
+  });
+
   it('beside a file that already fails on the base the reason of the file that could not run is kept', () => {
     const base = noTestDeps({ runner: 'unittest', fileText: 'import unittest\n', out: 'NO TESTS RAN\n', code: 5 });
     const failing = 'FAIL: test_x (test_b.T.test_x)\nAssertionError: 1 != 2\n\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n';

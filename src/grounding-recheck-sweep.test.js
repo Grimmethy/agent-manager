@@ -142,6 +142,17 @@ test('a covering file in which no test ran keeps the draft for a reviewer, also 
   assert.equal(has(dir, 'approved', 'could-not-run-1'), false);
 });
 
+test('a covering file that could not start keeps the draft for a reviewer, also beside a confirmed command', async () => {
+  ensureTestSourceRegistered();
+  verdictBox.verdict = 'ok';
+  verifyStub.result = { status: 'inconclusive', reasons: ['covering py tests could not run on test_a.py: bwrap sandbox unavailable'],
+    commands: [{ command: 'python3 -m py_compile a.py', outcome: 'confirmed', exitCode: 0 }],
+    tests: { ran: [], passed: null, failures: [], couldNotRun: [{ file: 'test_a.py', runner: 'py', reason: 'bwrap sandbox unavailable' }] } };
+  const dir = pipeline([['blocked', blocked({ id: 'could-not-start-1' })]]);
+  await run(dir);
+  assert.equal(has(dir, 'approved', 'could-not-start-1'), false);
+});
+
 test('passed verification still auto-approves', async () => {
   ensureTestSourceRegistered();
   verdictBox.verdict = 'ok';
