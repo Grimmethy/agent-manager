@@ -55,6 +55,21 @@ class RepeatHoldTest(unittest.TestCase):
     def test_no_row_or_another_tasks_row_or_another_action_is_no_hold(self):
         self.assertIsNone(self.holds({**ROW, "key": TASK + "2"}, {**ROW, "action": "would repeat-block-hold"}))
 
+    def test_a_held_task_waiting_in_needs_clarification_shows_it_too(self):
+        self.ledger.write_text(json.dumps(ROW) + "\n", encoding="utf-8")
+        nc = self.blocked.parent / "needs-clarification"
+        nc.mkdir()
+        (self.blocked / f"{TASK}.json").rename(nc / f"{TASK}.json")
+        for url in (f"/api/task/needs-clarification/{TASK}", f"/api/task-anywhere/{TASK}"):
+            self.assertEqual(self.client.get(url).get_json()["_repeatHold"], {"count": 4, "reason": "same words"}, url)
+
+    def test_a_task_in_another_state_gets_no_hold(self):
+        self.ledger.write_text(json.dumps(ROW) + "\n", encoding="utf-8")
+        pending = self.blocked.parent / "pending"
+        pending.mkdir()
+        (self.blocked / f"{TASK}.json").rename(pending / f"{TASK}.json")
+        self.assertIsNone(self.client.get(f"/api/task/pending/{TASK}").get_json()["_repeatHold"])
+
     def test_a_malformed_row_is_skipped(self):
         self.assertIsNone(self.holds('{"action": "repeat-block-hold", "key": "' + TASK + '"', {**ROW, "repeat": None}, {**ROW, "repeat": {"count": "many"}}))
 

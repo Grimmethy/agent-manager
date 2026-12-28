@@ -7,6 +7,7 @@ import json
 from routes.owner_holds import overseer_ledger_path
 
 ACTION = "repeat-block-hold"
+STATES = ("blocked", "needs-clarification")   # a task that ran out of retries waits in needs-clarification, and most holds are written there
 
 
 def _last_block_at(record):
