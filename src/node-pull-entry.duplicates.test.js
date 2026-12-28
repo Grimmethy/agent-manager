@@ -109,6 +109,13 @@ test('a free puller under cap 8 takes a claim through the injected fetch', async
   assert.equal(written.length, 1);
 });
 
+test('a copy waiting in queue/node-review makes an old adhoc copy a dead duplicate', () => {
+  const dir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'pull-nr-'));
+  require('node:fs').mkdirSync(require('node:path').join(dir, 'queue', 'node-review'), { recursive: true });
+  require('node:fs').writeFileSync(require('node:path').join(dir, 'queue', 'node-review', 't-1.json'), '{}');
+  require('node:assert').strictEqual(require('./node-pull-entry.js').isDeadDuplicate(dir, 'adhoc', 't-1.json'), true);
+});
+
 test('inFlightTaskIds leaves out a waiting copy of work the node already ended, and keeps a newer attempt, a lone record and an unreadable one', () => {
   const fs = require('node:fs'); const path = require('node:path');
   const { inFlightTaskIds } = require('./node-pull-entry.js');

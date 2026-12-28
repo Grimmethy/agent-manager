@@ -29,7 +29,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const SOURCE_QUEUES = ['adhoc', 'pending'];
-const TERMINAL_DIRS = ['node-sent', 'blocked', 'node-refused', 'node-outbox'];
+const TERMINAL_DIRS = ['node-sent', 'blocked', 'node-refused', 'node-review', 'node-outbox'];
 const HELD_SUBDIR = 'held/stale-copies';
 
 function pipelineQueue(pipelineDir, rel) {
@@ -189,7 +189,7 @@ function cleanStaleCopies(pipelineDir, id, attempt, nodeId, { log = console.log 
 
 // The node's own finished copies of a task, from an earlier attempt on this node. A new claim of the same task id would be shadowed by any of them
 // (isDeadDuplicate in src/node-pull-entry.js, promoteLeasedAdhoc in src/node-intake-server.js). node-outbox is NOT listed: a copy there is a draft not yet shipped.
-const RESTAMP_DIRS = ['blocked', 'node-sent', 'node-refused', 'needs-clarification'];
+const RESTAMP_DIRS = ['blocked', 'node-sent', 'node-refused', 'needs-clarification', 'node-review'];
 
 // archiveTerminalCopies(pipelineDir, id, { reason, log }) moves every queue/<dir>/<id>.json of RESTAMP_DIRS into held/stale-copies/ as
 // <iso-stamp>-<dir>-<id>.json with a history event file beside it ({ id, from, to, reason, movedAt }). Nothing is deleted. Used when the primary stamps

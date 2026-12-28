@@ -410,6 +410,26 @@ test('with AGENT_MANAGER_NODE_MAX_TASKS=2: zero held is free, one held is free, 
   assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'two');
 });
 
+test('a finished draft only in queue/node-review stays held: it is no dead duplicate, and its id stays in flight so the lease is renewed', (t) => {
+  const { env, pipelineDir } = setup(t);
+  put(pipelineDir, 'node-review', 'r1', { leasedTo: NODE });
+  const entry = require('./node-pull-entry.js');
+  assert.equal(entry.isDeadDuplicate(pipelineDir, 'node-review', 'r1.json'), false);
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+  assert.deepEqual(entry.inFlightTaskIds(pipelineDir), ['r1']);
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'the default limit is 1');
+});
+
+test('a node holding AGENT_MANAGER_NODE_MAX_TASKS drafts in queue/node-review claims nothing new until one leaves', (t) => {
+  const { env, pipelineDir } = setup(t, { AGENT_MANAGER_NODE_MAX_TASKS: '2' });
+  put(pipelineDir, 'node-review', 'r1', { leasedTo: NODE });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'one of two');
+  put(pipelineDir, 'node-review', 'r2', { leasedTo: NODE });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'two of two');
+  fs.rmSync(path.join(pipelineDir, 'queue', 'node-review', 'r1.json'));
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'one left the folder');
+});
+
 test('held records add up across adhoc, pending and a drafting worker folder', (t) => {
   const { env, pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'a1', { leasedTo: NODE });

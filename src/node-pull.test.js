@@ -561,7 +561,7 @@ function hasLeaseIn(dir) {
   try { return fs.readdirSync(dir).some((f) => f.endsWith('.json')); } catch (e) { return false; }
 }
 
-test('the daemon watches exactly the six queue dirs under the pipeline dir', async (t) => {
+test('the daemon watches exactly the seven queue dirs under the pipeline dir', async (t) => {
   const { env, pipelineDir } = setup(t);
   const server = await claimServer(t, [{ body: { ok: true, task: null, retryAfterSec: 0 } }]);
   const timers = fakeTimers();
@@ -573,7 +573,7 @@ test('the daemon watches exactly the six queue dirs under the pipeline dir', asy
   t.after(() => daemon.stop());
   await waitForRequests(server, 1);
   const got = w.watched.map((x) => x.dir).sort();
-  const want = ['adhoc', 'pending', 'blocked', 'review', 'node-outbox', 'drafting'].map((name) => path.join(pipelineDir, 'queue', name)).sort();
+  const want = ['adhoc', 'pending', 'blocked', 'review', 'node-review', 'node-outbox', 'drafting'].map((name) => path.join(pipelineDir, 'queue', name)).sort();
   assert.deepEqual(got, want);
 });
 

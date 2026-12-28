@@ -117,7 +117,7 @@ Machine-to-machine traffic uses the wired LAN address, with the tailnet address 
 3. `node src/lease-ledger.js list`: any lease still `lent` past its expiry? Run `node src/lend-task.js reclaim`.
 4. `ls <pipeline dir>/queue/node-packages` and `ls <pipeline dir>/queue/review`: a record package that arrived is already filed in `queue/review/` by the intake and needs no relay; only an old version 1 branch package would still need `node src/branch-relay-cli.js`.
 5. On the Workers tab: are the cloud lane and grimm's workers in the state you left them?
-6. On the node: `ls <node pipeline dir>/queue/node-outbox`. Records still there were drafted and not sent; run `node src/node-package-send.js`.
+6. On the node: `ls <node pipeline dir>/queue/node-outbox`. Records still there were drafted and not sent; run `node src/node-package-send.js`. With `AGENT_MANAGER_NODE_REVIEWS` set to `shadow` or `on`, look in `queue/node-review` too: records there wait for this node's review, count against `AGENT_MANAGER_NODE_MAX_TASKS`, and a node holding that many claims nothing new.
 
 ## 6a. Node systemd units
 
