@@ -57,6 +57,13 @@ function backfillDiff(repoRoot, base, waiting, repoName, pipelineDir, at) {
   state.writeJson(file, record);
 }
 
+// Whether the branch conflicts with main as it is now. Exit 1 of merge-tree is a conflict; any other failure is not taken for one.
+function conflicts(repoRoot, branch, sha, ref) {
+  git(repoRoot, ['fetch', '-q', 'origin', branch]);
+  return spawnSync('git', ['-C', repoRoot, 'merge-tree', '--write-tree', ref, sha], { stdio: 'ignore' }).status === 1;
+}
+
+// A needs-work branch that conflicts with main is passed over: it can never land as it is, and the pages are generated again from main, so the new branch replaces it.
 // An earlier index branch that is still not on main, with the verdict recorded for it: { branch, sha, verdict } or null.
 function waitingBranch(repoRoot, repoName, base, pipelineDir) {
   const own = new RegExp(`^${branchPrefix(repoName)}\\d+$`);
@@ -66,9 +73,32 @@ function waitingBranch(repoRoot, repoName, base, pipelineDir) {
     if (!own.test(branch) || merged(repoRoot, sha, `refs/remotes/origin/${base}`)) continue;
     const store = state.readJson(path.join(pipelineDir, 'queue', 'branch-verdicts.json'), {});
     const found = store[branch] && store[branch][sha];
+    if (found && found.verdict === 'needs-work' && conflicts(repoRoot, branch, sha, `refs/remotes/origin/${base}`)) continue;
     return { branch, sha, verdict: found ? found.verdict : null };
   }
   return null;
+}
+
+// The base the index branch is made from and the check reads: the remote's own default (origin/HEAD), main then master only when origin/HEAD is absent.
+// detectDefaultBranch tries main first, which picked a stray main over a real master. The base is fetched from origin.
+function baseBranch(repoRoot) {
+  const baseRef = baseRefOf(repoRoot);
+  const base = baseRef ? baseRef.replace(/^refs\/remotes\/origin\//, '') : detectDefaultBranch(repoRoot);
+  git(repoRoot, ['fetch', '-q', 'origin', base]);
+  return base;
+}
+
+// The one rule for an earlier index branch of this repo that was rejected. -> { base, waiting, reason }; reason is the text to refuse with, or null. Git failure throws.
+function earlierBranch(repoRoot, pipelineDir) {
+  const base = baseBranch(repoRoot);
+  const waiting = waitingBranch(repoRoot, namePart(state.repoNameFor(repoRoot)), base, pipelineDir);
+  const rejected = waiting && REJECTED.includes(waiting.verdict);
+  return { base, waiting, reason: rejected ? `the earlier index branch ${waiting.branch} was rejected (${waiting.verdict})` : null };
+}
+
+// -> the reason text when an earlier index branch of this repo was rejected, else null. Throws when git cannot say (no origin, offline).
+function rejectedIndexBranch(repoRoot, { pipelineDir } = {}) {
+  return earlierBranch(repoRoot, pipelineDir).reason;
 }
 
 function writeRecord(pipelineDir, repoRoot, id, repoName, pages, at, rawDiff) {
@@ -112,13 +142,8 @@ function publishPages(repoRoot, pages, options = {}) {
   let worktree = null;
   try {
     git(repoRoot, ['remote', 'get-url', 'origin']);
-    // The remote's own default (origin/HEAD), as the reading side does; main then master only when origin/HEAD is absent.
-    // detectDefaultBranch tries main first, which picked a stray main over a real master.
-    const baseRef = baseRefOf(repoRoot);
-    const base = baseRef ? baseRef.replace(/^refs\/remotes\/origin\//, '') : detectDefaultBranch(repoRoot);
-    git(repoRoot, ['fetch', '-q', 'origin', base]);
-    const waiting = waitingBranch(repoRoot, namePart(repoName), base, options.pipelineDir);
-    if (waiting && REJECTED.includes(waiting.verdict)) return { ok: false, reason: `the earlier index branch ${waiting.branch} was rejected (${waiting.verdict})` };
+    const { base, waiting, reason } = earlierBranch(repoRoot, options.pipelineDir);
+    if (reason) return { ok: false, reason };
     // An earlier unmerged index branch without a rejection no longer holds publishing: its record is backfilled and this call makes its own branch.
     if (waiting) backfillDiff(repoRoot, base, waiting, repoName, options.pipelineDir, new Date(stamp).toISOString());
 
@@ -154,4 +179,4 @@ function publishPages(repoRoot, pages, options = {}) {
   }
 }
 
-module.exports = { publishPages, branchPrefix };
+module.exports = { publishPages, rejectedIndexBranch, branchPrefix };
