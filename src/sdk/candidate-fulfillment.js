@@ -259,9 +259,10 @@ function validatePathsBeforeFiling(ctx) {
   if (!section || !repoRoot) return null;
   const filesLine = extractFilesLine(section);
   if (!filesLine) return null; // no Files: line -> nothing to validate
-  const { fabricated } = checkCitedPaths(filesLine, repoRoot);
-  if (!fabricated.length) return null; // all paths exist -> pass
-  // All paths are fabricated -> archive the candidate
+  const { fabricated, checked } = checkCitedPaths(filesLine, repoRoot);
+  // One real path among them, or a single new file: a valid candidate (see the header above).
+  if (checked.length < 2 || fabricated.length < checked.length) return null;
+  // Two or more paths and all of them fabricated -> archive the candidate
   return {
     archiveReason: formatFabricatedReason(fabricated),
   };
