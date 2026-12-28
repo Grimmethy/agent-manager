@@ -225,7 +225,7 @@ function runTestsOnBase(scratchDir, branchFailures, pipelineDir) {
     if (!fs.existsSync(testFile)) continue;
     try {
       const at = boxed('node', ['--test', testFile]);
-      const out = execFileSync(at.cmd, at.args, { cwd: scratchDir, encoding: 'utf8', timeout: BASE_TEST_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, ...BOXED_SPAWN });
+      const out = execFileSync(at.cmd, at.args, { cwd: scratchDir, env: { ...process.env, OLLAMA_URL: 'http://127.0.0.1:9' }, encoding: 'utf8', timeout: BASE_TEST_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, ...BOXED_SPAWN });
       // Parse node --test output for failing tests. node:test reports failures with "FAIL" lines.
       const lines = out.split('\n');
       let currentTest = null;
