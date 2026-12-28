@@ -9,6 +9,33 @@ const path = require('path');
 
 const { needsClarificationTriage, DEGENERATE_RE, INVALID_PREMISE_RE, FALSE_CLAIM_RE, BUDGET_EXHAUSTED_RE, COMPLETABLE_NOT_DESIGN_RE, BLOCKER_TYPE_BUDGET_EXHAUSTED_RE, BLOCKER_TYPE_INFRA_ERROR_RE, hasFreshEscalationSince, isStillLeaveForHuman } = require('./needs-clarification-triage.js');
 
+const localClient = require('./local-client.js');
+const net = require('net');
+const http = require('http');
+const https = require('https');
+
+// Every test that reaches classification (bucket K -> classifyRequeue -> classifyViaFallbackModel -> local-client call)
+// runs against a stub, never the live model. A test needing a specific verdict calls setCallStubForTest again.
+const stubCalls = [];
+const defaultStub = async (opts) => { stubCalls.push(opts); return { response: 'CAUSE: transient-infra', text: 'CAUSE: transient-infra' }; };
+const connectionAttempts = [];
+const savedAttribDb = process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH;
+const attribTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-triage-attrib-'));
+process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH = path.join(attribTmp, 'requeue-attribution.db');
+test.before(() => {
+  for (const [obj, name] of [[net.Socket.prototype, 'connect'], [http, 'request'], [https, 'request']]) {
+    test.mock.method(obj, name, function () { connectionAttempts.push(name); throw new Error(`unexpected network use: ${name}`); });
+  }
+});
+test.beforeEach(() => { stubCalls.length = 0; localClient.setCallStubForTest(defaultStub); });
+test.afterEach(() => { localClient.clearCallStubForTest(); });
+test.after(() => {
+  if (savedAttribDb === undefined) delete process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH;
+  else process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH = savedAttribDb;
+  try { fs.rmSync(attribTmp, { recursive: true, force: true }); } catch { /* best-effort */ }
+  assert.deepEqual(connectionAttempts, [], 'this file must open no connection to the model port');
+});
+
 function makePipeline() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-triage-test-'));
   for (const s of ['needs-clarification', 'adhoc', 'done/_archived_no_action']) {
@@ -1722,4 +1749,41 @@ test('bucket J: an EXHAUSTED task whose stored response the current gate still f
   assert.equal(s.requeued, 0);
   assert.ok(exists(at(dir, 'needs-clarification', 'tj7.json')));
   assert.equal(read(at(dir, 'needs-clarification', 'tj7.json')).ncTriageBucketAttempts[`J@${TRUNCATION_GATE_VERSION}`], undefined);
+});
+
+test('stub seam: call and callOnce return the stub result without reaching postGenerate; clearing restores the real path', async () => {
+  const seen = [];
+  localClient.setCallStubForTest(async (o) => { seen.push(o); return { response: 'stubbed' }; });
+  assert.equal((await localClient.call({ prompt: 'p' })).response, 'stubbed');
+  assert.equal((await localClient.callOnce({ prompt: 'q' })).response, 'stubbed');
+  assert.equal(seen.length, 2);
+  assert.throws(() => localClient.setCallStubForTest('nope'), TypeError);
+  localClient.clearCallStubForTest();
+  assert.equal(typeof localClient.call, 'function');
+});
+
+test('bucket K: stubbed real verdict -> requeued to review with attribution recorded, not dropped', async () => {
+  require('./requeue-attribution.js')._resetFallbackRateLimitForTests();   // earlier tests in this file may have used up the per-minute fallback budget
+  localClient.setCallStubForTest(async (o) => { stubCalls.push(o); return { response: 'CAUSE: genuine-bug' }; });
+  const dir = makePipeline();
+  fs.mkdirSync(at(dir, 'review'), { recursive: true });
+  held(dir, baseTask('tk-attrib', {
+    adhocResolution: 'decompose',
+    subTaskProposals: REAL_SUB_TASKS,
+    implementResponse: 'Agentic implement pass said RESOLUTION: decompose but no valid JSON array of {title, rawText} sub-tasks followed it',
+    needsClarification: { reason: 'design-decision', openQuestions: 'The IMPLEMENT draft contains no actual sub-task JSON array...' },
+    blockedReason: 'The IMPLEMENT draft is a degenerate meta-commentary...',
+  }));
+  const s = await needsClarificationTriage(args(dir));
+  assert.deepEqual([s.checked, s.requeued, s.leftForHuman], [1, 1, 0]);
+  assert.ok(exists(at(dir, 'review', 'tk-attrib.json')), 'requeued, not dropped');
+  assert.ok(!exists(at(dir, 'needs-clarification', 'tk-attrib.json')));
+  assert.equal(stubCalls.length, 1, 'the classification went through the stub exactly once');
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH, { readOnly: true });
+  try {
+    const rows = db.prepare('SELECT * FROM requeue_causes WHERE task_id = ?').all('tk-attrib');
+    assert.equal(rows.length, 1, 'attribution recorded');
+    assert.equal(rows[0].requeue_writer, 'needs-clarification-triage');
+  } finally { db.close(); }
 });
