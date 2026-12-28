@@ -221,6 +221,7 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
       warm_elapsed=$(( $(date +%s) - warm_started_at ))
       if [[ "$warm_code" == "200" ]]; then
         printf '[launch] local model pre-warm succeeded (HTTP 200, %ss) -- %s is now resident and protected by keep_alive=-1\n' "$warm_elapsed" "$LOCAL_MODEL"
+        timeout 10 python3 "${SCRIPT_DIR}/release-model-cache.py" || printf '[launch] model file cache release did not finish; the start goes on\n'
       else
         printf '[launch] local model pre-warm returned HTTP %s after %ss -- continuing anyway, workers will load it lazily on first real use\n' "$warm_code" "$warm_elapsed"
       fi
@@ -252,6 +253,9 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
   # A lane's own env (e.g. the P40 VM's OLLAMA_URL/LOCAL_MODEL) is scoped to just that child
   # process via `env`, so the other lanes and the reviewer keep talking to the host's Ollama.
   # A remote lane's worker overrides LOCAL_MODEL in its own process; keep the host's model visible to src/lanes.js (capability tiers).
+  # Review work: when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true', lanes also pick up review work from queue/review/ (src/next-claimable-task.js
+  # pickClaimableTasks, and lane_take_review in scripts/agent-manager-common.sh). The switch is off by default. launch.sh does not set
+  # AGENT_MANAGER_LANE_DOES_REVIEW itself: it arrives through the set -a sourcing of agent-manager.env at the top of this script.
   export AGENT_MANAGER_HOST_LOCAL_MODEL="${AGENT_MANAGER_HOST_LOCAL_MODEL:-${LOCAL_MODEL:-}}"
   while IFS= read -r lane_id; do
     [[ -n "$lane_id" ]] || continue
@@ -282,6 +286,21 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
   # Ollama proxy (observe mode only: a streaming pass-through on a spare port, src/ollama-proxy.js). Same pid-file guard as the other instances; it never queues or rejects a call.
   start_bg "ollama-proxy" "${PID_DIR}/ollama-proxy.pid" "${LOG_DIR}/ollama-proxy.log" \
     node "${REPO_DIR}/src/ollama-proxy.js"
+
+  # --- blocked-retry drain (begin) ---
+  # The per-project drain for blocked-task retries (src/blocked-retry-trigger.js), started the same way the singleton daemons are: start_singleton_bg takes a
+  # non-blocking flock on a lock in the instances dir, so a second launch exits at once and never starts a second drain. The drain runs the run command with sh -c
+  # in each project's own repo, so AGENT_MANAGER_BLOCKED_RETRY_CMD is the ABSOLUTE path to reject-retry-check.js (the same script pool-sweeps.sh runs).
+  source "${SCRIPT_DIR}/lib/start-singleton-bg.sh"
+  if [[ -n "${AGENT_MANAGER_PIPELINE_DIR:-}" ]]; then
+    BLOCKED_RETRY_INSTANCES_DIR="${AGENT_MANAGER_PIPELINE_DIR}/instances"
+    mkdir -p "$BLOCKED_RETRY_INSTANCES_DIR" 2>/dev/null || true
+    start_singleton_bg "${BLOCKED_RETRY_INSTANCES_DIR}/blocked-retry-drain.lock" "${LOG_DIR}/blocked-retry-drain.log" \
+      env AGENT_MANAGER_BLOCKED_RETRY_CMD="node ${REPO_DIR}/src/reject-retry-check.js" \
+      node "${REPO_DIR}/src/blocked-retry-trigger.js" --drain "${AGENT_MANAGER_PIPELINE_DIR}" "${BLOCKED_RETRY_INSTANCES_DIR}"
+    printf '[launch] blocked-retry drain start requested (lock: %s/blocked-retry-drain.lock)\n' "$BLOCKED_RETRY_INSTANCES_DIR"
+  fi
+  # --- blocked-retry drain (end) ---
 
   # --- plugin trigger pass (begin) ---
   # A start is the event that brings the plugin drains back (the verifier, Needs-Work worker, checker, merger, hub worker and the rest). A stop ends them, and each one is

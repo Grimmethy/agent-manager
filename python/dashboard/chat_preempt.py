@@ -352,6 +352,44 @@ def _arbiter_busy_rows(summary: list) -> list:
         return []
 
 
+def _age_gated_lane_target(lane, inst_dir, qdir, locks, pids_dir, age_gated_lanes):
+    """Resolve (hb, task_id, kill_pid, started_epoch) for one age-gated lane.
+    Pure lookup: signals nothing. The caller decides the action."""
+    from app import parse_hb_timestamp, read_json_safe
+    hb = read_json_safe(inst_dir / f"{lane}.json") or {}
+    lock = locks.get(lane)
+    kill_pid = None
+    started_epoch = None
+    if lock:
+        try:
+            kill_pid = int(lock.get("pid"))
+        except (TypeError, ValueError):
+            kill_pid = None
+        sdt = parse_hb_timestamp(lock.get("startedAt"))
+        started_epoch = sdt.timestamp() if sdt else None
+    if kill_pid is None and hb.get("status") in ("working", "queued") \
+            and _is_preemptable_child_pass(hb.get("currentPass")) and hb.get("pid"):
+        daemon_pid = None
+        try:
+            daemon_pid = int((pids_dir / f"{lane}.pid").read_text().strip())
+        except (OSError, ValueError):
+            pass
+        if daemon_pid is None or int(hb["pid"]) != daemon_pid:
+            kill_pid = int(hb["pid"])
+    task_id = hb.get("currentTaskId")
+    # For an age-gated lane with no fresh model-lock, fall back to the task JSON's
+    # claimedAt, then its mtime (a conservative lower bound on task age).
+    if started_epoch is None and lane in age_gated_lanes and task_id and qdir:
+        tf = qdir / "drafting" / lane / f"{task_id}.json"
+        try:
+            tdata = read_json_safe(tf) or {}
+            cdt = parse_hb_timestamp(tdata.get("claimedAt"))
+            started_epoch = cdt.timestamp() if cdt else tf.stat().st_mtime
+        except OSError:
+            pass
+    return hb, task_id, kill_pid, started_epoch
+
+
 def _preempt_pipeline_for_chat(card: dict = None) -> list:
     """Free the local model for a chat turn. `card` is chat_card.resolve_chat_card's choice for this turn: a blocked choice preempts nothing, a
     choice on another card cancels only that card's lane draft (by its arbiter key) and leaves the host lane running, and the host card (or no
@@ -385,39 +423,9 @@ def _preempt_pipeline_for_chat(card: dict = None) -> list:
     # were handled by _arbiter_cancel_below above. (age_gated_lanes is ('reviewer',).)
     for lane in age_gated_lanes:
         try:
-            hb = read_json_safe(inst_dir / f"{lane}.json") or {}
             lock = locks.get(lane)
-
-            kill_pid = None
-            started_epoch = None
-            if lock:
-                try:
-                    kill_pid = int(lock.get("pid"))
-                except (TypeError, ValueError):
-                    kill_pid = None
-                sdt = parse_hb_timestamp(lock.get("startedAt"))
-                started_epoch = sdt.timestamp() if sdt else None
-            if kill_pid is None and hb.get("status") in ("working", "queued") \
-                    and _is_preemptable_child_pass(hb.get("currentPass")) and hb.get("pid"):
-                daemon_pid = None
-                try:
-                    daemon_pid = int((pids_dir / f"{lane}.pid").read_text().strip())
-                except (OSError, ValueError):
-                    pass
-                if daemon_pid is None or int(hb["pid"]) != daemon_pid:
-                    kill_pid = int(hb["pid"])
-
-            task_id = hb.get("currentTaskId")
-            # For an age-gated lane with no fresh model-lock, fall back to the task JSON's
-            # claimedAt, then its mtime (a conservative lower bound on task age).
-            if started_epoch is None and lane in age_gated_lanes and task_id and qdir:
-                tf = qdir / "drafting" / lane / f"{task_id}.json"
-                try:
-                    tdata = read_json_safe(tf) or {}
-                    cdt = parse_hb_timestamp(tdata.get("claimedAt"))
-                    started_epoch = cdt.timestamp() if cdt else tf.stat().st_mtime
-                except OSError:
-                    pass
+            _hb, task_id, kill_pid, started_epoch = _age_gated_lane_target(
+                lane, inst_dir, qdir, locks, pids_dir, age_gated_lanes)
 
             action, reason = _preempt_decision(lane, kill_pid, started_epoch, now, max_age,
                                                always=False)  # reviewer only -- always age-gated

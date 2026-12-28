@@ -19,10 +19,10 @@
 const { requiredNames, coverageGaps } = require('./decompose-coverage-check.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { readResolution } = require('./agentic-draft-common.js');
 
 const HUB_PIECE_PREFIX = 'A piece of a hub is never split into a hub of its own.';
 const REQUIRED_PREFIX = 'Missing required sub-task JSON array of {title, rawText} objects for resolution=decompose.';
-const DECOMPOSE_RE = /RESOLUTION:\s*decompose\b/i;
 const MAX_PARSE_ATTEMPTS = 400;
 
 // Language / cross-repo validation for decompose pieces.
@@ -159,9 +159,10 @@ function validatePieceFiles(piece, repoProfile, { crossRepoNames = [], targetRep
 function runLanguageCheck(task, implementResponse, repoProfile, { crossRepoNames = [], targetRepoName = '' } = {}) {
   if (!repoProfile || !repoProfile.language) return null;
   const text = String(implementResponse || '');
-  if (!/RESOLUTION:\s*decompose\b/i.test(text)) return null;
+  const res = readResolution(text);
+  if (!res || res.verdict !== 'decompose') return null;
 
-  const arr = parseSubTaskArray(text);
+  const arr = parseSubTaskArray(res.tail);
   if (!Array.isArray(arr) || !arr.length) return null;
 
   for (let i = 0; i < arr.length; i++) {
@@ -229,7 +230,8 @@ function clip(s, n) {
 function isDecompose(task, text) {
   if (task && task.adhocResolution && task.adhocResolution !== 'decompose') return false;
   if (task && task.adhocResolution === 'decompose') return true;
-  return DECOMPOSE_RE.test(text);
+  const res = readResolution(text);
+  return Boolean(res) && res.verdict === 'decompose';
 }
 
 function tryParseArray(s) {
@@ -328,7 +330,8 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
       excerpt,
     };
   }
-  const arr = parseSubTaskArray(text);
+  const verdictRead = readResolution(text);
+  const arr = parseSubTaskArray(verdictRead ? verdictRead.tail : text);
   if (arr === undefined) {
     return { verdict: 'blocked', reason: `${REQUIRED_PREFIX} No parseable JSON array was found in the draft.`, excerpt };
   }

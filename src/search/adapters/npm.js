@@ -4,10 +4,12 @@
 // to the prior-art row contract.
 //
 // Endpoint: https://registry.npmjs.org/-/v1/search?text=<query>
-// The registry returns `{ objects: [{ package: { name, version, license, description },
-// score: {...} }, ...] }`. Stars are not available from the registry, so they are
-// set to 0 for every row (this matches the contract's requirement that `stars` be a
-// number). License is taken from `package.license`, falling back to null when absent.
+// The registry returns `{ objects: [{ package: { name, version, license, description,
+// date, links: { repository } }, score: {...}, downloads: { weekly } }, ...] }`.
+// Stars are not available from the registry, so they are set to null (unknown).
+// Downloads come from `downloads.weekly` on each object. The last release date
+// comes from `package.date`. The repository URL comes from `package.links.repository`
+// and is normalized to a plain https address (git+ / .git / git:// / ssh://git@ stripped).
 //
 // The fetch function is injected so tests can stub it without touching the network.
 // It must return a Response-like object (with `.json()` and `.status`) or reject with
@@ -41,6 +43,32 @@ function wrapTransportError(err) {
   return wrapped;
 }
 
+function normalizeRepository(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  let url = raw;
+  // Strip git+ prefix
+  if (url.startsWith('git+')) url = url.slice(4);
+  // Strip .git suffix
+  if (url.endsWith('.git')) url = url.slice(0, -4);
+  // Convert git:// to https://
+  if (url.startsWith('git://')) url = 'https://' + url.slice(6);
+  // Convert ssh://git@... to https://... (handles both slash and colon separators)
+  const sshMatch = url.match(/^ssh:\/\/git@([^/:]+)(?:[:/])(.+)$/);
+  if (sshMatch) {
+    url = `https://${sshMatch[1]}/${sshMatch[2]}`;
+  }
+  // Only keep https:// URLs
+  if (!url.startsWith('https://')) return null;
+  return url;
+}
+
+function safeWeeklyDownloads(downloads) {
+  if (!downloads || typeof downloads !== 'object') return null;
+  const weekly = downloads.weekly;
+  if (typeof weekly !== 'number' || !Number.isFinite(weekly) || weekly < 0) return null;
+  return weekly;
+}
+
 function parseNpmSearchOutput(data) {
   if (!data || typeof data !== 'object') {
     throw new Error('npm search: unexpected response shape (expected object)');
@@ -56,13 +84,20 @@ function parseNpmSearchOutput(data) {
     const description = (pkg && pkg.description) || '';
     const version = (pkg && pkg.version) || '';
     const url = name ? `https://www.npmjs.com/package/${name}` : null;
+    const downloads = safeWeeklyDownloads(entry && entry.downloads ? entry.downloads : null);
+    const rawDate = pkg && pkg.date ? pkg.date : null;
+    const lastCommit = (rawDate && typeof rawDate === 'string' && !Number.isNaN(Date.parse(rawDate))) ? rawDate : null;
+    const repository = normalizeRepository(pkg && pkg.links && pkg.links.repository ? pkg.links.repository : null);
     return {
       name,
       url,
       license,
-      stars: 0,
+      stars: null,
       description,
       version,
+      downloads,
+      lastCommit,
+      repository,
     };
   });
 }

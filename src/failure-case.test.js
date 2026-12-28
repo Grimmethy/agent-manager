@@ -27,7 +27,7 @@ test('openFailureCase with an entry developer records that holder', () => {
   try {
     const rec = openFailureCase(dir, { taskId: 'T1', reasonClass: 'no-next-step', entry: { developer: 'dev-a' }, fallbackDeveloper: 'dev-g' });
     assert.strictEqual(rec.holder, 'dev-a');
-    assert.deepStrictEqual(Object.keys(rec).sort(), ['holder', 'openedAt', 'reasonClass', 'taskId']);
+    assert.deepStrictEqual(Object.keys(rec).sort(), ['holder', 'openedAt', 'reasonClass', 'stage', 'taskId']);
     assert.deepStrictEqual(listFailureCases(dir).map((r) => r.holder), ['dev-a']);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

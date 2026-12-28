@@ -60,8 +60,9 @@ async function gitCommit(candidateId, cwd) {
 async function gitUnstage(filePath, cwd) {
   try {
     await execFilePromise('git', ['rm', '--cached', filePath], cwd ? { cwd } : {});
-  } catch {
-    // Ignore errors during cleanup -- we're already in a failure path.
+  } catch (err) {
+    // Do not swallow: the caller must know when the index still holds the file.
+    throw new Error(`git rm --cached ${filePath} failed: ${err.message}`);
   }
 }
 
@@ -114,8 +115,10 @@ async function removeIfExists(filePath) {
  * 3. Stage the file with `git add`.
  * 4. Commit with message `apply: candidate <id>`.
  *
- * On any failure after the temp file is created, the temp file is removed and any staged
- * changes are unstaged via `git rm --cached` so the working tree is left clean.
+ * On any failure after the temp file is created, the temp file is removed. If the final file was
+ * renamed into place, it is removed too, and if it was staged it is unstaged via `git rm --cached`
+ * first. If that unstage fails, the final file is left in place and the thrown error names it.
+ * The working tree is left clean for retry.
  *
  * @param {object} candidate - Candidate object with at least an `id` field.
  * @param {string} outputDir - Directory to write the candidate file into.
@@ -132,6 +135,8 @@ async function writeCandidateDoc(candidate, outputDir) {
   const tempPath = path.join(outputDir, `.candidate-${candidate.id}-temp`);
   const finalPath = path.join(outputDir, `candidate-${candidate.id}.json`);
 
+  let renamed = false;
+  let staged = false;
   try {
     // 1. Write to temp file.
     const data = JSON.stringify(candidate, null, 2);
@@ -139,18 +144,39 @@ async function writeCandidateDoc(candidate, outputDir) {
 
     // 2. Atomically rename temp -> final.
     await fs.rename(tempPath, finalPath);
+    renamed = true;
 
     // 3. Stage.
     await gitAdd(finalPath, outputDir);
+    staged = true;
 
     // 4. Commit.
     await gitCommit(candidate.id, outputDir);
 
     return { success: true };
   } catch (error) {
-    // Clean up on failure: remove temp file and unstage any partial git state.
+    // Clean up on failure: remove temp file, unstage the final file only if it was staged
+    // (git rm --cached fails on an untracked path), then remove the final file.
     await removeIfExists(tempPath);
-    await gitUnstage(finalPath, outputDir);
+    if (staged) {
+      try {
+        await gitUnstage(finalPath, outputDir);
+      } catch (unstageErr) {
+        // The index still holds the file, so leave it on disk and say so.
+        throw new Error(
+          `candidate file ${finalPath} is still in the git index (unstage failed: ${unstageErr.message}); original error: ${error.message}`
+        );
+      }
+    }
+    if (renamed) {
+      try {
+        await removeIfExists(finalPath);
+      } catch (unlinkErr) {
+        throw new Error(
+          `failed to remove ${finalPath} (${unlinkErr.message}); original error: ${error.message}`
+        );
+      }
+    }
     throw error;
   }
 }

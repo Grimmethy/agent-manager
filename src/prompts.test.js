@@ -397,6 +397,16 @@ test('buildImplementPrompt only flags the files that actually failed to fetch, n
   assert.doesNotMatch(prompt, /NOTE: src\/apply-group-a\.js/);
 });
 
+// arch_discovery's implement prompt: the verbatim Snippet block (candidate contract) --
+// pinned here because no other test covers it.
+test('archDiscoveryImplementPrompt requires a verbatim, fenced Snippet block in every candidate', () => {
+  const { archDiscoveryImplementPrompt } = require('./prompts.js');
+  const prompt = archDiscoveryImplementPrompt({ promptContext: {} }, 'PLAN: ...');
+  assert.match(prompt, /Snippet:\n```\n\(REQUIRED: 8-20 lines copied VERBATIM from the file content you were shown/);
+  assert.match(prompt, /the exact code the friction is about, character for character, not paraphrased/);
+  assert.match(prompt, /```\n\nProblem:/);
+});
+
 // research_task's plan prompt: grounding fix, 2026-08-25 -----------------------------
 // Root-caused live on a real blocked research_task (Toregem BioPharma): the plan pass
 // used to have no tool access and no instruction against guessing, so it fabricated a

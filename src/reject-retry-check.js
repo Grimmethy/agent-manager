@@ -370,6 +370,19 @@ function discoverBlockedEntries({ blockedDir, adhocDir, derivedDir }) {
 // summary.exhausted exactly once per call regardless of outcome, so the total is
 // identical to the block it replaced. No behavioral change: same guard order, same
 // side-effect order, same payloads, same file moves.
+// Fulfillment sources must leave a trace whenever an idempotency guard bails out of
+// handleExhaustion, so a human reading history can see why a _fix task was not escalated.
+// Deduped against the last history entry so a per-tick skip does not grow history unboundedly.
+function noteFulfillmentSkip(task, filePath, reason) {
+  if (!isCandidateFulfillmentSource(task.source)) return;
+  const history = Array.isArray(task.history) ? task.history : [];
+  const last = history[history.length - 1];
+  if (last && last.stage === 'skipped' && JSON.stringify(last).includes(reason)) return;
+  appendHistoryEvent(task, 'skipped', `${task.id}: ${reason}`);
+  // The skip path returns without writing the task back, so persist the new entry here.
+  fs.writeFileSync(filePath, JSON.stringify(task, null, 2));
+}
+
 function handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, ghostRoot, retryCount }) {
   const filePath = path.join(sourceDir, name);
   // writeTaskAndUnlinkOld needs the per-instance lock dir; rejectRetryCheck derives it
@@ -382,7 +395,7 @@ function handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDi
   const isReviewVerdict = isReviewVerdictAdvisoryProseSource(task.source);
   if ((isAdhocTask(task) || isFulfillment || isReviewVerdict) && needsClarificationDir) {
     const alreadyEscalated = alreadyEscalatedSinceLastReadmission(task);
-    if (alreadyEscalated) return 'skipped';
+    if (alreadyEscalated) { noteFulfillmentSkip(task, filePath, 'already escalated to needs-clarification since the last readmission'); return 'skipped'; }
     // A task that exhausted its retries on a tagged tool/environment failure lands
     // with an honest reason:'infra-error' -- not design-decision -- so forensics and
     // the triage sweep see it for what it is. (nc.reason already carries non-
@@ -429,7 +442,7 @@ function handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDi
   // per ~30s tick) over about 12 minutes before this was caught, unbounded growth
   // for as long as the task sits there -- which, being exhausted, is indefinitely.
   const alreadyStamped = Array.isArray(task.history) && task.history.some((h) => h.stage === 'exhausted');
-  if (alreadyStamped) return 'skipped';
+  if (alreadyStamped) { noteFulfillmentSkip(task, filePath, 'already stamped exhausted on a prior tick'); return 'skipped'; }
   stampDeepDiveExhausted(task, deepDiveCoveragePath);
   stampBrainDumpSortExhausted(task, brainDumpPath);
   // Persist the exhaustion itself onto the task -- previously this branch never

@@ -132,10 +132,20 @@ function splitNoCodeOnly(text) {
   return SPLIT_NO_CODE.some((re) => re.test(t));
 }
 
+// Objections other than the named-identifier claim itself (the claim's own wording is removed first). A vote with one of these is not discounted.
+const OTHER_OBJECTION = /\b(?:wrong|bug|incorrect|broken|breaks?|fails?|failed|missing|omits?|omitted|unsafe|regress\w*|crash\w*|drops?|dropped|lost|corrupt\w*|migration)\b/i;
+
+function hasOtherObjection(text) {
+  let rest = String(text || '');
+  for (const re of CLAIMS) rest = rest.replace(re, ' ');
+  return OTHER_OBJECTION.test(rest);
+}
+
 function discountReason(text, diffText, opts = {}) {
   if (withdrawn(text)) return 'withdrawn: the vote retracts its own objection';
   const names = claimedNames(text);
-  if (names.length && String(diffText || '').trim() && names.every((nm) => declaredBeforeUse(nm, diffText))) {
+  const onlyUndeclared = names.length > 0 && String(diffText || '').trim() !== '' && !hasOtherObjection(text);
+  if (onlyUndeclared && names.every((nm) => declaredBeforeUse(nm, diffText))) {
     return `undeclared-claim: ${names.join(', ')} declared in the diff before use`;
   }
   const files = claimedMissingFiles(text);

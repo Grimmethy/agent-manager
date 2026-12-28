@@ -205,7 +205,7 @@ class TestPendingVerdicts(unittest.TestCase):
         self.assertEqual(verdicts["agent/feature-x"][sha]["verdict"], "merge")
 
     def test_apply_pending_verdict_different_sha(self):
-        """Test dropping a pending verdict when SHA doesn't match."""
+        """Test keeping (not applying) a pending verdict when the listed SHA differs."""
         # Create a branch and push it
         self.fx.branch_from_master("agent/feature-x")
         self.fx.write("feature.txt", "new feature\n")
@@ -243,9 +243,9 @@ class TestPendingVerdicts(unittest.TestCase):
             bv,
         )
 
-        # Verify the pending file is removed (dropped because SHA moved)
+        # The parked file is KEPT when the listed head differs, and nothing is applied (operator decision)
         pending = bvp.get_pending_verdict(str(self.fx.queue), "agent/feature-x")
-        self.assertIsNone(pending)
+        self.assertIsNotNone(pending)
 
         # Verify no verdict was recorded
         verdicts = bv.load_verdicts(str(self.fx.queue))

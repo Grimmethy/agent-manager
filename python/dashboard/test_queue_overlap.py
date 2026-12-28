@@ -134,6 +134,27 @@ class TestFindOverlaps(unittest.TestCase):
         self.assertEqual(result[0][0], "hub2")
         self.assertEqual(result[1][0], "hub1")
 
+    def test_same_file_other_route_reports_while_other_hub_covers_first_route(self):
+        """A new piece on (file, /r2) still reports the open hub on (file, /r2) even though
+        an open hub covers (file, /r1): the match is per (file, route), never per file."""
+        task_pairs = [("src/a.py", "/r2")]
+        open_pieces = [
+            {"hub_id": "hub1", "file": "src/a.py", "route": "/r1", "status": "open"},
+            {"hub_id": "hub2", "file": "src/a.py", "route": "/r2", "status": "open"},
+        ]
+        result = find_overlaps(task_pairs, open_pieces)
+        self.assertEqual([r[0] for r in result], ["hub2"])
+
+    def test_abandoned_covering_hub_does_not_suppress_same_file_route_warning(self):
+        """A non-open (abandoned) hub on the same (file, route) is still returned, so the
+        overlap warning fires and is not hidden by that hub."""
+        task_pairs = [("src/a.py", "/r1")]
+        open_pieces = [
+            {"hub_id": "hub1", "file": "src/a.py", "route": "/r1", "status": "abandoned"},
+        ]
+        result = find_overlaps(task_pairs, open_pieces)
+        self.assertEqual([r[0] for r in result], ["hub1"])
+
 
 if __name__ == "__main__":
     unittest.main()

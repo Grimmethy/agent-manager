@@ -36,8 +36,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `docs/hub0949-findings.md` -- Records a investigation of whether the codebase has documented rules rejecting System32, SysWOW64, or WindowsApps paths in shell discovery, finding none beyond a historical test note.
 - `docs/linux-migration-2026-08-14.md` -- This document is a Linux migration and fresh-install record for the agent-manager pipeline, combining a setup checklist with a log of the bugs found and fixed while porting the Windows PowerShell daemons to bash.
 - `docs/local-delegation.md` -- Documents how to delegate text-only reasoning tasks to the local Ornith model via Ollama, including invocation gotchas and pre-filter tiers.
+- `docs/no-split-sweep.md`
 - `docs/poll-baseline.json` -- This is a baseline file that records known polling and timer-loop findings (sleep loops and setInterval calls) across the agent-manager repo, each identified by a signature, so they can be tracked or suppressed.
 - `docs/project-search-pipeline.md` -- A design spec for a 'project_search' pipeline that surfaces external open-source projects and models as read-only leads logged to a central index, never as auto-generated implementation tasks.
 - `docs/running-the-shepherd.md` -- A script-only worker in the agent-manager-pipeline-ops repo that performs mechanical feature-manager jobs without model calls, documented for running, configuring, and toggling it from the dashboard.
+- `docs/scanning-tools-sweep.md` -- This document is a dated, unfixed record that lists read-only tool paths under 'src/' which fully parse queued-task JSON files where only header fields are needed.
 - `docs/tool-budget.md` -- A per-run guard that stops local-model workers from looping forever on tool calls, with per-role budgets in 'src/tool-budget-profiles.json'.
 <!-- wiki-index:end -->

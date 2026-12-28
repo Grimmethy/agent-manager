@@ -116,3 +116,37 @@ test('a case with usage shows its token total', async () => {
   const text = shownText(doc.getElementById('cases'));
   assert.ok(text.includes('tokens 15'), `expected 'tokens 15' in:\n${text}`);
 });
+
+// FF-10: a row per step, and the day's line counts today's cases by what settled them.
+const step = (name, passed, more = {}) => ({ at: new Date().toISOString(), by: 'dev-manager', step: name, model: 'lane-model', passed, ...more });
+
+test('a case with three steps shows three rows with step, model, tokens and result', async () => {
+  const doc = await drawPage([caseWith([step('cause', true, { usage: { input_tokens: 10, output_tokens: 5 } }), step('action', true), step('text', false)])]);
+  const text = shownText(doc.getElementById('cases'));
+  assert.ok(text.includes('Step cause · Model lane-model · tokens 15 · passed'), text);
+  assert.ok(text.includes('Step action · Model lane-model · tokens not recorded · passed'), text);
+  assert.ok(text.includes('Step text · Model lane-model · tokens not recorded · failed'), text);
+});
+
+test("the day's line counts each case once, by what settled it", async () => {
+  const named = (id, log) => ({ ...caseWith(log), id });
+  const old = { ...step('rule', true), at: '2020-01-01T00:00:00.000Z' };
+  const doc = await drawPage([
+    named('question-1-a', [step('rule', true)]),
+    named('question-2-a', [step('cause', true), step('action', true), step('text', true)]),
+    named('question-3-a', [step('cause', true), step('action', false), step('bigger read', true)]),
+    named('question-4-a', [step('cause', true), step('action', true), step('text', false), step('bigger read', false)]),
+    named('question-5-a', [step('cause', false), step('bigger read', true)]),
+    named('question-6-a', [old]),
+  ]);
+  const text = shownText(doc.getElementById('cases'));
+  assert.ok(text.includes('today: 5 case(s)'), text);
+  assert.ok(text.includes('settled by: rule 1, small steps (local) 1, bigger model 2, not settled 1'), text);
+});
+
+test('an entry from before the steps were recorded keeps its old row', async () => {
+  const doc = await drawPage([caseWith([{ at: new Date().toISOString(), by: 'dev-manager', model: 'sonnet' }])]);
+  const text = shownText(doc.getElementById('cases'));
+  assert.ok(text.includes('Model sonnet · tokens not recorded'), text);
+  assert.ok(!text.includes('Step ') && !text.includes('failed'), text);
+});

@@ -410,14 +410,52 @@ test('acquire: a nested acquire inside a ticket this pid holds proceeds at once 
     }, 50);
   `);
   await ready(holder);
-  const place = child(`
+  // The place is released only after the holder reports its nested acquire (|inner: or |threw:) or exits, so a
+  // nested acquire that returns is shown to return while the place is still held. The check is an event order,
+  // not an elapsed-time comparison. A wrong wait makes the holder hit its 4 s lock timeout and print |threw:.
+  const place = spawnChild(['-e', `const arb = require(${JSON.stringify(MOD)});
     const p = arb.holdPlace(${JSON.stringify(inst)}, { cls: 'interactive', model: 'm', taskId: 'chat' });
-    setTimeout(() => { p.release(); process.exit(0); }, 3000);
-  `);
+    process.stdin.once('data', () => { p.release(); process.exit(0); });`], { stdio: ['pipe', 'pipe', 'pipe'] });
+  place.stdin.on('error', () => {});
+  let released = false;
+  const releasePlace = () => { if (!released) { released = true; place.stdin.end('release\n'); } };
+  holder.stdout.on('data', (d) => { if (/\|(inner|threw):/.test(String(d))) releasePlace(); });
+  holder.on('exit', releasePlace);
   const [res] = await Promise.all([waitExit(holder), waitExit(place)]);
-  const m = /\|inner:(\d+)/.exec(res.out);
-  assert.ok(m, `the nested acquire should succeed, got: ${res.out} ${res.err}`);
-  assert.ok(Number(m[1]) < 1500, `the nested acquire waited ${m[1]}ms behind the interactive place`);
+  assert.ok(/\|inner:\d+/.test(res.out) && !/\|threw:/.test(res.out), `the nested acquire should succeed while the place is held, got: ${res.out} ${res.err}`);
+});
+
+// A pid with no ticket of its own is not covered by the nested-acquire skip: it must still queue behind an interactive
+// place of another pid. Order is recorded in an append file. The place appends 'released' before it releases, so a
+// waiting acquire can only append 'inner' after 'released'. Residual gap (not closed here): a wrong skip that returns
+// between 'entering' and the release can still pass; a direct probe of the place lock would close that.
+test('acquire: a non-holder pid still waits behind an interactive place of another pid', async () => {
+  const inst = tmpInst();
+  const order = path.join(inst, 'order.log');
+  const onceOut = (cp, text) => new Promise((res, rej) => {
+    let s = ''; let err = '';
+    const f = (d) => { s += d; if (s.includes(text)) { cp.stdout.off('data', f); res(); } };
+    cp.stdout.on('data', f);
+    cp.stderr.on('data', (d) => { err += d; });
+    cp.once('exit', () => rej(new Error(`child exited before "${text}": ${err}`)));
+  });
+  const place = spawnChild(['-e', `const arb = require(${JSON.stringify(MOD)});
+    const fs = require('fs');
+    const p = arb.holdPlace(${JSON.stringify(inst)}, { cls: 'interactive', model: 'm', taskId: 'chat' });
+    process.stdout.write('placed');
+    process.stdin.once('data', () => { fs.appendFileSync(${JSON.stringify(order)}, 'released\\n'); p.release(); process.exit(0); });`], { stdio: ['pipe', 'pipe', 'pipe'] });
+  place.stdin.on('error', () => {});
+  await onceOut(place, 'placed');
+  const other = child(`const fs = require('fs');
+    process.stdout.write('entering');
+    const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'other' });
+    fs.appendFileSync(${JSON.stringify(order)}, 'inner\\n');
+    h.release(); process.exit(0);`);
+  await onceOut(other, 'entering');
+  place.stdin.end('release\n');
+  await Promise.all([waitExit(place), waitExit(other)]);
+  const lines = fs.readFileSync(order, 'utf8').trim().split('\n');
+  assert.deepEqual(lines, ['released', 'inner'], `the non-holder acquire ran before the place released: ${lines.join(' then ')}`);
 });
 
 // ---- unloadLane (rx580 site-yield FF-2, 2026-12-09) ----
@@ -436,7 +474,9 @@ test('unloadLane: unloads exactly the lane model on the lane endpoint with keep_
     assert.equal(ok, true);
     assert.equal(r.calls.length, 1);
     assert.equal(r.calls[0].url, 'http://100.96.112.78:11434/api/generate');
-    assert.deepEqual(r.calls[0].body, { model: 'qwen3-vl:8b-instruct', keep_alive: 0 });
+    assert.deepEqual(Object.keys(r.calls[0].body), ['model', 'keep_alive']);
+  assert.equal(r.calls[0].body.model, 'qwen3-vl:8b-instruct');
+  assert.equal(r.calls[0].body.keep_alive, 0);
   }
 });
 
@@ -471,13 +511,27 @@ test('unloadLane: the real HTTP call is refused inside a test run, so no test or
   assert.match(lines[0], /refused inside a test run/);
 });
 
-test('only the arbiter (and the existing reasoning bench) sends a model unload: no other module posts keep_alive 0', () => {
-  const dir = __dirname;
-  const senders = fs.readdirSync(dir)
+// Code-level senders of a model unload: non-test .js files in `dir` with a zero keep_alive value on a line that is code.
+// Comment-only lines (// , /*, *) are skipped, so documentation that quotes the call is not read as a sender.
+function unloadSenders(dir) {
+  const pat = /keep_alive['"]?\s*:\s*0\b/;
+  return fs.readdirSync(dir)
     .filter((f) => f.endsWith('.js') && !f.endsWith('.test.js'))
-    .filter((f) => /keep_alive['"]?\s*:\s*0\b/.test(fs.readFileSync(path.join(dir, f), 'utf8')))
+    .filter((f) => fs.readFileSync(path.join(dir, f), 'utf8').split('\n')
+      .some((line) => { const t = line.trim(); return !/^(\/\/|\/\*|\*)/.test(t) && pat.test(line); }))
     .sort();
-  assert.deepEqual(senders, ['gpu-arbiter.js', 'reasoning-bench.js']);
+}
+
+test('only the arbiter sends a model unload: no other module posts keep_alive 0 in code', () => {
+  assert.deepEqual(unloadSenders(__dirname), ['gpu-arbiter.js']);
+});
+
+test('unloadSenders: a comment-only mention is not a sender; a code-level unload outside the list is', () => {
+  const dir = tmpInst();
+  const unload = 'keep_' + 'alive: 0';
+  fs.writeFileSync(path.join(dir, 'doc-only.js'), `// posts {model, ${unload}} to Ollama\n/* ${unload} */\n * ${unload}\n`);
+  fs.writeFileSync(path.join(dir, 'rogue.js'), `const body = { model: 'm', ${unload} };\n`);
+  assert.deepEqual(unloadSenders(dir), ['rogue.js']);
 });
 
 test('acquire() passes its class rank to the flock queue, so the lock honours the same class order', () => {

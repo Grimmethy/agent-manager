@@ -72,12 +72,21 @@ function readPause(scope, env = process.env, now = Date.now()) {
   return marker;
 }
 
+// The lanes list a node pause is scoped to (step 1 of the lane-scoped node pause). [] = no list: the pause holds every lane, as before. A list must be an
+// array of non-empty worker ids; any other value throws. Duplicates are removed.
+function lanesList(lanes) {
+  if (lanes === undefined || lanes === null) return [];
+  if (!Array.isArray(lanes) || !lanes.every((id) => typeof id === 'string' && id.trim() !== '')) throw new Error(`invalid lanes ${JSON.stringify(lanes)}`);
+  return [...new Set(lanes.map((id) => id.trim()))];
+}
+
 // Writes the pause marker for a scope (replacing any existing one) and returns it. ttlMin makes expiresAt = now + ttlMin minutes; without it the pause
 // never expires. An unknown scope or a ttlMin that is not a positive number throws.
-function setPause(scope, { reason, source, ttlMin } = {}, env = process.env, now = Date.now()) {
+function setPause(scope, { reason, source, ttlMin, lanes } = {}, env = process.env, now = Date.now()) {
   if (!isPauseScope(scope)) throw new Error(`invalid pause scope ${JSON.stringify(scope)}`);
   if (ttlMin !== undefined && ttlMin !== null && !(Number.isFinite(Number(ttlMin)) && Number(ttlMin) > 0)) throw new Error(`invalid ttlMin ${JSON.stringify(ttlMin)}`);
   const at = toMs(now);
+  const list = lanesList(lanes);
   const marker = {
     scope,
     reason: reason == null ? '' : String(reason),
@@ -86,6 +95,7 @@ function setPause(scope, { reason, source, ttlMin } = {}, env = process.env, now
     expiresAt: ttlMin === undefined || ttlMin === null ? null : new Date(at + Number(ttlMin) * 60 * 1000).toISOString(),
   };
   fs.mkdirSync(switchDir(env), { recursive: true });
+  if (list.length) marker.lanes = list;
   writeJsonAtomicSync(pausePath(scope, env), marker);
   return marker;
 }
@@ -190,6 +200,7 @@ function pauseHoldsLane(marker, lane) {
 function nodePauseHolds(id, env = process.env, now = Date.now(), deps = {}) {
   const marker = readPause('node', env, now);
   if (!marker) return false;
+  if (Array.isArray(marker.lanes) && marker.lanes.length) return marker.lanes.includes(id);
   if (!LOCAL_ONLY_PAUSE_SOURCES.includes(marker.source)) return true;
   let lane = null;
   try {
@@ -207,13 +218,15 @@ function isDisabled(id, env = process.env, now = Date.now(), deps = {}) {
 }
 
 // disabled true writes the marker, false removes it (a no-op when there is none). Returns the new disabled state. An invalid id throws.
-function setDisabled(id, disabled, env = process.env) {
+function setDisabled(id, disabled, env = process.env, reason) {
   if (!isValidWorkerId(id)) throw new Error(`invalid worker id ${JSON.stringify(id)}`);
   const dir = switchDir(env);
   const marker = path.join(dir, id);
   if (disabled) {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(marker, `${JSON.stringify({ disabledAt: new Date().toISOString() })}\n`);
+    const body = { disabledAt: new Date().toISOString() };
+    if (reason !== undefined) body.reason = reason;
+    fs.writeFileSync(marker, `${JSON.stringify(body)}\n`);
     clearEnabledUntil(id, env);                                   // off clears the limit: a later switch-on is not undone by a stale time
     return true;
   }

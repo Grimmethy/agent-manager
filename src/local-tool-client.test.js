@@ -1603,6 +1603,19 @@ test('runPlanWithTools fires the CONTEXT-LOG nudge at most once per run, then ac
   });
 });
 
+test('runPlanWithTools keeps the streamed answer when the CONTEXT-LOG retry is only the block (summary-only retry)', async () => {
+  await withMockedChat([
+    { role: 'assistant', content: 'Here is the full answer text.' },
+    { role: 'assistant', content: 'CONTEXT-LOG: summary of the exchange' },
+  ], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 5, contextLogSessionId: 'sess-1' });
+    assert.match(result.response, /Here is the full answer text\./, 'the streamed answer survives a block-only retry');
+    assert.equal(result.response.includes('CONTEXT-LOG'), false, 'the block is extracted, not left in the response');
+    const retryMessages = sentBodies[1].messages;
+    assert.ok(retryMessages.some((m) => m.role === 'assistant' && /Here is the full answer text\./.test(m.content)), 'the first reply is sent back on the retry');
+  });
+});
+
 test('runPlanWithTools does not nudge when CONTEXT-LOG is already present (regression guard)', async () => {
   await withMockedChat([{ role: 'assistant', content: 'answer\nCONTEXT-LOG: already compliant' }], async (mod, _dir, { sentBodies }) => {
     const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 5, contextLogSessionId: 'sess-1' });

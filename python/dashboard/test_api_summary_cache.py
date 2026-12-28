@@ -49,7 +49,7 @@ class ApiSummaryCacheTest(unittest.TestCase):
             mock.patch.object(app, "queue_dir", lambda: self.qdir),
             mock.patch.object(app, "read_json_safe", counting_read),
             mock.patch.object(app, "_brain_dump_entries_with_task_status", lambda: []),
-            mock.patch.object(app, "list_unmerged_branches", lambda force=False: []),
+            mock.patch.object(app, "list_unmerged_branches", lambda force=False, **_: []),
             mock.patch.object(shared_misc, "_SUMMARY_TTL_S", 0.0),
         ]
         for p in patches:

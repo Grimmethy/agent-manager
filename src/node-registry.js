@@ -33,6 +33,8 @@
 // before and has gone stale. It is called after every heartbeat, so a heartbeat from any node (wok heartbeats too) checks all the others: an event, not a
 // polling loop. A node that never sent a heartbeat, and a node that is off, raise nothing.
 //
+// registerNode refuses to write when an existing nodes.json or nodes-tokens.json cannot be parsed: it throws with the file path and leaves both files untouched.
+//
 // CLI (the dashboard's GET /api/nodes shells out to `list`):
 //   node src/node-registry.js register <id> [--address <ip>] [--cores <n>] [--ram-gb <n>] [--gpu <text>] [--providers <a,b>] [--cap <n>] [--rotate]
 //   node src/node-registry.js list
@@ -101,6 +103,22 @@ function readNodeRecord(id, env = process.env) {
 const loadNodes = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes.json'));
 const loadTokens = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes-tokens.json'));
 
+// Strict map read for registerNode: a missing file gives {}. A file that exists but cannot be read or parsed, or is not a JSON object, throws with its path and
+// no file contents (the tokens file holds secrets), so the write that follows can never replace it. Unlike readMap it never turns an error into an empty map.
+function readMapStrict(file) {
+  let parsed;
+  try {
+    parsed = readNodesFileStrict(file);
+  } catch (e) {
+    throw new Error(`${file} exists but cannot be read or parsed as JSON; refusing to overwrite it. Fix or restore the file by hand, then retry.`);
+  }
+  if (parsed === null) return {};
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${file} is not a JSON object; refusing to overwrite it. Fix or restore the file by hand, then retry.`);
+  return parsed;
+}
+const loadNodesStrict = (env = process.env) => readMapStrict(path.join(nodesDir(env), 'nodes.json'));
+const loadTokensStrict = (env = process.env) => readMapStrict(path.join(nodesDir(env), 'nodes-tokens.json'));
+
 function saveNodes(nodes, env = process.env) {
   fs.mkdirSync(nodesDir(env), { recursive: true });
   writeJsonAtomicSync(path.join(nodesDir(env), 'nodes.json'), nodes);
@@ -138,6 +156,18 @@ function normalizeCapabilities(next, previous) {
   return merged;
 }
 
+// The review-capability mode the primary applies to a node, read from its own registry entry: 'off' or 'shadow'. Absent and 'false' give 'off' silently;
+// 'shadow' and 'true' give 'shadow'; any other stored value gives 'off' and logs one line. Read-only: never writes to the registry.
+function reviewCapableMode(registry, nodeId) {
+  const record = registry && typeof registry === 'object' && Object.prototype.hasOwnProperty.call(registry, nodeId) ? registry[nodeId] : null;
+  const caps = record && typeof record === 'object' && record.capabilities && typeof record.capabilities === 'object' ? record.capabilities : {};
+  const value = caps.reviewCapable;
+  if (value === undefined || value === null || value === 'false' || value === false) return 'off';
+  if (value === 'true' || value === true || value === 'shadow') return 'shadow';
+  console.warn(`[node-registry] reviewCapable for node ${JSON.stringify(nodeId)} has unknown value ${JSON.stringify(value)}; treating as off`);
+  return 'off';
+}
+
 // A blank spec value (absent, null, an empty or whitespace-only string, or an empty list) means the spec does not set the field, so the stored value stays.
 const isBlank = (v) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0);
 
@@ -145,8 +175,9 @@ const isBlank = (v) => v === undefined || v === null || (typeof v === 'string' &
 // existing node's details keeps its token and returns token null.
 function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
   if (!isValidNodeId(spec.id)) throw new Error(`invalid node id ${JSON.stringify(spec.id)} (lowercase letters, digits and dashes, at most 31 characters)`);
-  const nodes = loadNodes(env);
-  const tokens = loadTokens(env);
+  // Strict reads: a corrupt nodes or tokens file throws here, before any write, instead of being replaced by an empty map.
+  const nodes = loadNodesStrict(env);
+  const tokens = loadTokensStrict(env);
   const previous = nodes[spec.id] || {};
   const providers = Array.isArray(spec.allowedProviders) ? spec.allowedProviders.map(String) : [];
   const capabilities = normalizeCapabilities(spec.capabilities, previous.capabilities);
@@ -287,6 +318,10 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   if (Array.isArray(payload.blocked) && payload.blocked.every((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH)) {
     updated.blocked = payload.blocked.slice(0, MAX_HELD_ID_LENGTH);
   } else { delete updated.blocked; }
+  // Intake bind status (docs/agents/nodes.md): stored only when it is one of the two contract values; otherwise the record's previous intake is kept (the spread above).
+  if (payload.intake && typeof payload.intake === 'object' && ['listening', 'bind-failed'].includes(payload.intake.status)) {
+    updated.intake = { status: payload.intake.status };
+  }
   nodes[payload.id] = updated;
   saveNodes(nodes, env);
   return { ...updated, previousBehindSince: record.behindSince || null, previousSkillsBehindSince: record.skillsBehindSince || null };
@@ -379,6 +414,44 @@ function parseCapabilitiesFlag(value) {
   return out;
 }
 
+const DEFAULT_PROBE_PORT = 7450;
+const PROBE_TIMEOUT_MS = 5000;
+
+// Checks that a node answers on its health route: GET http://<address>:<port>/health. Port: spec.probePort, then AGENT_MANAGER_NODE_PROBE_PORT, then 7450 (the node cloud gateway's documented health port). Returns {ok, reason}; never throws.
+async function probeNode(address, port, { fetch: doFetch = globalThis.fetch } = {}) {
+  if (typeof address !== 'string' || !address.trim()) return { ok: false, reason: 'no address to probe' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  try {
+    const res = await doFetch(`http://${address.trim()}:${port}/health`, { signal: controller.signal });
+    return res && res.ok ? { ok: true, reason: 'ok' } : { ok: false, reason: `HTTP ${res && res.status}` };
+  } catch (e) {
+    return { ok: false, reason: e && e.name === 'AbortError' ? 'timeout' : String((e && e.message) || 'unreachable') };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Registers a node only after probeNode succeeds. A failed probe throws before anything is written: no nodes.json and no token.
+async function registerNodeProbed(spec = {}, env = process.env, { rotate = false, fetch: doFetch } = {}) {
+  const port = spec.probePort || env.AGENT_MANAGER_NODE_PROBE_PORT || DEFAULT_PROBE_PORT;
+  const probe = await probeNode(spec.address, port, { fetch: doFetch });
+  if (!probe.ok) throw new Error(`probe of node ${JSON.stringify(spec.id)} at ${spec.address || '(no address)'}:${port}/health failed (${probe.reason}); nothing was registered`);
+  return registerNode(spec, env, { rotate });
+}
+
+// CLI entry: 'register' goes through the probe; every other command is main() unchanged.
+async function mainAsync(argv, env = process.env, log = (s) => console.log(s), { fetch: doFetch } = {}) {
+  const [cmd, id, ...rest] = argv;
+  if (cmd !== 'register') return main(argv, env, log);
+  const f = flags(rest);
+  const providers = typeof f.providers === 'string' ? f.providers.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  const capabilities = parseCapabilitiesFlag(f.capabilities);
+  const { record, token } = await registerNodeProbed({ id, address: f.address, cores: f.cores, ramGb: f['ram-gb'], gpu: f.gpu, allowedProviders: providers, concurrencyCap: f.cap, capabilities, probePort: f['probe-port'] }, env, { rotate: f.rotate === true, fetch: doFetch });
+  log(JSON.stringify({ record, token }));
+  return 0;
+}
+
 function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n`)) {
   const [cmd, id, ...rest] = argv;
   if (cmd === 'list') { log(JSON.stringify(listNodes(env))); return 0; }
@@ -402,11 +475,11 @@ function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n
 
 if (require.main === module) {
   try {
-    process.exitCode = main(process.argv.slice(2));
+    mainAsync(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { process.stderr.write(`${e.message}\n`); process.exitCode = 1; });
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
     process.exitCode = 1;
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, reviewCapableMode, parseCapabilitiesFlag, main, mainAsync, probeNode, registerNodeProbed };

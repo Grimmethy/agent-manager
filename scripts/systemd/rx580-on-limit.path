@@ -1,0 +1,25 @@
+# Runs scripts/systemd/rx580-on-limit.service whenever a gateway's plan-limit.json changes. No timer: the file change is the trigger.
+# %h is the home directory of the user the unit runs as, so the default gateway state folder is baked in here. A changed RX580_GATEWAY_STATE_DIR
+# needs these lines edited too.
+[Unit]
+Description=RX 580 lane on/off when a Claude weekly plan limit changes
+
+[Path]
+PathChanged=%h/.local/state/cloud-providers/gw1/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw2/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw3/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw4/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw5/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw6/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw7/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw8/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw9/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw10/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw11/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw12/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw13/plan-limit.json
+PathChanged=%h/.local/state/cloud-providers/gw14/plan-limit.json
+Unit=rx580-on-limit.service
+
+[Install]
+WantedBy=multi-user.target

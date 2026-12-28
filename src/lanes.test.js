@@ -526,12 +526,12 @@ test('scope: both keys together, valid', () => {
 
 test('scope: laneAllowsTask fails on project mismatch', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'infra', raisedFrom: 'infra/fix' }), false);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'infra/fix' }, 'infra'), false);
 });
 
 test('scope: laneAllowsTask fails when raisedFrom is missing', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'core' }), false);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort' }, 'core'), false);
   assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/fix' }), false);
 });
 
@@ -544,13 +544,13 @@ test('scope: laneAllowsTask succeeds when both match', () => {
 test('scope: laneAllowsTask ignores scope for a reviewer lane', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
   const reviewer = { ...lane, reviewer: true };
-  assert.equal(laneAllowsTask(reviewer, { source: 'brain_dump_sort', project: 'wrong', raisedFrom: 'wrong/x' }), true);
+  assert.equal(laneAllowsTask(reviewer, { source: 'brain_dump_sort', raisedFrom: 'wrong/x' }, 'wrong'), true);
   assert.equal(laneAllowsTask(reviewer, { source: 'brain_dump_sort', raisedFrom: 'wrong/x' }), true, 'missing project is OK for reviewer');
 });
 
 test('scope: laneAllowsTask fails closed when project is null', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: null, raisedFrom: 'core/x' }), false);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/x' }, null), false);
 });
 
 test('scope: CLI --env prints LANE_PROJECTS and LANE_RAISED_FROM_PREFIX (empty for unscoped, comma-joined for scoped)', () => {

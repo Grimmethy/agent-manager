@@ -28,6 +28,9 @@ name: principles
 ## P-2 Language
 Plan question: Which language does a new module use, and why?
 
+## P-4 Failure states
+Plan question: What does each failure state do, and what responds to it?
+
 ## P-9 Naming
 Plan question: Does the change answer the question it is asked?
 `;
@@ -262,5 +265,75 @@ test('a named change that adds a new module without a P-2 answer runs the plan p
     assert.ok(task.history.some((e) => e.stage === 'plan-skip-named-change' && /plan-skipped-named-change/.test(JSON.stringify(e))), 'the named-change path must be the one reached');
     assert.ok(task.history.some((e) => e.stage === 'plan-skip-refused'));
     assert.ok(calls.n >= 1);
+  });
+});
+
+// 2026-12-24: a review refusal for an uncited P-n reaches the next plan pass, so a skip cannot bypass the answer.
+function refusedHistory(id) {
+  return [{ stage: 'needs-work', detail: `reasons: (the plan did not cite ${id})` }];
+}
+
+test('a review refusal for not citing P-4, with no P-4 answer, does not skip the plan pass', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ generatedForRepoRoot: dir, history: refusedHistory('P-4') });
+    const calls = { n: 0 };
+    try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* only the skip decision is under test */ }
+    assert.ok(task.history.some((e) => e.stage === 'plan-skip-refused' && /P-4/.test(JSON.stringify(e))));
+    assert.equal(task.history.some((e) => /skipped plan pass: deterministic checklist/.test(JSON.stringify(e))), false);
+    assert.ok(calls.n >= 1, 'the plan pass must run');
+  });
+});
+
+test('the same refused task with a real P-4 answer in its text skips the plan pass', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ generatedForRepoRoot: dir, history: refusedHistory('P-4'), promptContext: { acceptanceCriteria: CHECKLIST, rawText: 'P-4: the change only touches the skip gate' } });
+    const calls = { n: 0 };
+    const result = await runPlanPass(task, planOptions(calls));
+    assert.equal(result.blocked, false);
+    assert.equal(calls.n, 0, 'the skip must go on');
+    assert.ok(task.history.some((e) => e.stage === 'plan-done' && /skipped plan pass: deterministic checklist/.test(JSON.stringify(e))));
+    assert.equal(task.plan.principles[0].id, 'P-4');
+  });
+});
+
+test('a refusal for P-4 with only a P-2 answer in the text is still refused', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ generatedForRepoRoot: dir, history: refusedHistory('P-4'), promptContext: { acceptanceCriteria: CHECKLIST, rawText: 'P-2: JavaScript, because the repo is JavaScript.' } });
+    const calls = { n: 0 };
+    try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* only the skip decision is under test */ }
+    assert.ok(task.history.some((e) => e.stage === 'plan-skip-refused' && /P-4/.test(JSON.stringify(e))));
+    assert.ok(calls.n >= 1, 'the plan pass must run');
+  });
+});
+
+test('a refusal older than a real plan pass does not refuse the skip', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ generatedForRepoRoot: dir, history: [...refusedHistory('P-4'), { stage: 'plan-done', detail: '1 attempt(s), 900 chars' }] });
+    const calls = { n: 0 };
+    await runPlanPass(task, planOptions(calls));
+    assert.equal(calls.n, 0);
+    assert.equal(task.history.some((e) => e.stage === 'plan-skip-refused'), false);
+  });
+});
+
+test('a refusal for a principle the principles file does not name does not refuse the skip', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ generatedForRepoRoot: dir, history: refusedHistory('P-7') });
+    const calls = { n: 0 };
+    await runPlanPass(task, planOptions(calls));
+    assert.equal(calls.n, 0);
+    assert.equal(task.history.some((e) => e.stage === 'plan-skip-refused'), false);
+  });
+});
+
+test('the plan pass a refused skip runs is told to answer the P-n the review named', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ generatedForRepoRoot: dir, history: refusedHistory('P-4') });
+    const sent = [];
+    try {
+      await runPlanPass(task, planOptions({ n: 0 }, { resolvedLocalCall: async (...args) => { sent.push(JSON.stringify(args)); return { text: 'Plan.\n\nCRITERIA:\n- src/foo.js exports bar' }; } }));
+    } catch (_) { /* only the prompt is under test */ }
+    assert.ok(sent.length >= 1, 'the plan pass must call the model');
+    assert.match(sent.join('\n'), /The review refused the plan for not citing P-4/);
   });
 });

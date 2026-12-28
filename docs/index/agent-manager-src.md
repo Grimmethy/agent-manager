@@ -10,14 +10,16 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## abandoned
 
-- `src/abandoned-recheck.js` -- Re-checks done-queue records marked "abandoned" and corrects or restores them when their work is actually on main or was lost to another task's requeue.
-- `src/abandoned-recheck.test.js` -- This test file checks that 'abandoned-recheck' correctly restores or corrects tasks whose branches were deleted, leaves genuinely discarded tasks abandoned, and honours dry-run and kill-switch settings.
+- `src/abandoned-recheck.js`
+- `src/abandoned-recheck.test.js`
 
 ## acceptance
 
 - `src/acceptance-command-gate.js` -- Runs a task-authored acceptance shell command, boxed and opt-in, after an adhoc patch is applied and before commit, blocking the apply if it fails.
-- `src/acceptance-criteria.js` -- The file is JavaScript that derives per-task acceptance criteria from plan text, drops contradictory single-file criteria, and rewrites pytest commands to unittest.
-- `src/acceptance-criteria.test.js` -- This file is a Node.js test suite for acceptance-criteria parsing, covering criteria resolution, AFTER MERGE handling, PASS/FAIL detection, and command gating.
+- `src/acceptance-criteria-prompts.test.js` -- Node test file checking that plan prompts include behavioural-criteria rules and that the verdict prompt includes a naming-mismatch clause only when verification passed.
+- `src/acceptance-criteria.guard.test.js`
+- `src/acceptance-criteria.js`
+- `src/acceptance-criteria.test.js`
 - `src/acceptance-override.test.js` -- A Node.js test file that checks acceptance-criteria override behavior, verifying that a replaced criteria list is read from promptContext and appears in the task, reviewer prompt, plan prompt, and grounding text while the old criteria do not.
 
 ## accessible
@@ -30,13 +32,13 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/adhoc-anchor-worktree.test.js` -- This Node.js test file checks that prepareAdhocWorktree succeeds when an anchor file exists and fails with a nonRetryable reason naming the path when it is missing.
 - `src/adhoc-diff-sanity-defined-later.test.js` -- Tests that the ungrounded-named-object check skips names a task declares as defined by a later subtask, and still flags undeclared names.
 - `src/adhoc-diff-sanity.declared-targets.test.js` -- Tests that check whether extractDeclaredTargets picks up real edit targets from task text (such as an "In '<path>', change..." clause) and ignores paths cited only as references.
-- `src/adhoc-diff-sanity.js` -- Guards adhoc tasks' produced diffs against token-gesture or false-completion outputs, using deterministic checks that decline or send back pointed feedback before a wasted review round-trip.
-- `src/adhoc-diff-sanity.test.js` -- Tests that verify the docs-only diff check in adhoc-diff-sanity.js correctly classifies file changes and blocks or allows implementation diffs based on the task's Files: line and plan text.
+- `src/adhoc-diff-sanity.js`
+- `src/adhoc-diff-sanity.test.js` -- This file is a Node.js test suite that checks an adhoc diff sanity module, covering docs-only diffs, criteria-declared documents, diff parsing, and Files: line handling.
 - `src/adhoc-mechanical-prechecks.js` -- This file is a pure, model-free gate that runs deterministic adhoc review pre-checks on a task's implement response, using fact-checker flags and forbidden-path classifiers to decide whether the draft passes.
 - `src/adhoc-mechanical-prechecks.test.js` -- Unit tests for computeMechanicalPreChecks, checking that its file, ID, and cost-claim validations produce the expected pass or fail flags.
 - `src/adhoc-root-check.js` -- Checks that a worktree contains each relative anchor path via synchronous existence tests, returning a non-retryable failure listing any missing anchors.
 - `src/adhoc-root-check.test.js` -- This file contains three Node.js tests for an 'assertOwnsPlan' function, covering missing anchor paths, all anchors present, and empty or absent anchor lists.
-- `src/adhoc-staleness-flag.js` -- Each watchdog tick, this script flags blocked or stalled tasks that appear obsolete, without moving or deleting them.
+- `src/adhoc-staleness-flag.js`
 - `src/adhoc-staleness-flag.test.js` -- Tests for the adhoc staleness-flag module, covering how stale tasks are classified and how the sweep stamps flags on pipeline task files.
 
 ## advisory
@@ -46,35 +48,38 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## agentic
 
-- `src/agentic-draft-common.js` -- This JavaScript module provides provider-agnostic helpers for an agentic implement pass, including RESOLUTION sentinel parsing, decompose and needs-human-decision handling, and git diff capture within an isolated git worktree.
-- `src/agentic-draft-common.test.js` -- It's a Node test suite checking the parsing helpers and verdict mapping for the provider-agnostic agentic-draft code, including sub-task JSON extraction and malformed-input handling.
+- `src/agentic-draft-common.js`
+- `src/agentic-draft-common.test.js`
 - `src/agentic-draft-validate.js` -- Validates agentic sub-task drafts (JSON arrays with title and rawText) and checks that the drafts cover required deliverables, with no I/O or model calls.
 - `src/agentic-draft-validate.test.js` -- Unit tests for a validator that checks sub-task drafts are well-formed JSON arrays with title and rawText fields, and that they cover the browser and probe deliverables.
 
 ## already
 
-- `src/already-exists-check.js` -- It's a deterministic guard, run at the start of an adhoc draft, that closes a piece without drafting when its text asks to create files that already exist on the base branch.
+- `src/already-exists-check.js`
 - `src/already-exists-check.mode.test.js` -- Unit tests for the 'mode()' function in 'already-exists-check.js', checking that the AGENT_MANAGER_CLOSE_EXISTING environment variable defaults to dry-run, accepts trimmed and lowercased on/off/dry-run values, and throws on unrecognised input.
-- `src/already-exists-check.test.js` -- Test file that checks whether a task's target files already exist on the base branch and closes the task if so, covering the mode settings, path parsing, git lookups, and ledger writes.
+- `src/already-exists-check.test.js`
 
 ## anthropic
 
-- `src/anthropic-pricing.js` -- Estimates what the Anthropic API would have cost for local Ollama calls, using per-token rates computed from real token counts.
-- `src/anthropic-pricing.test.js` -- Tests that verify the cost estimator for Anthropic Claude models (Sonnet, Opus, Haiku) and model-name normalization, including fallback to the default model for unrecognized names.
+- `src/anthropic-pricing.js`
+- `src/anthropic-pricing.test.js`
 
 ## apply
 
-- `src/apply-adhoc-diff.js` -- This JavaScript file defines a custom apply function, applyAdhocDiff, that skips empty diffs and otherwise lands a precomputed unified diff onto the repository, with a helper that parses git apply errors.
+- `src/apply-adhoc-diff-anchor.test.js` -- A JavaScript test file that checks queueSubTasks writes a string anchor for pieces with a code span and no anchor or line for pieces without one.
+- `src/apply-adhoc-diff.folds.test.js`
+- `src/apply-adhoc-diff.js`
 - `src/apply-adhoc-diff.restore.test.js` -- Tests for the restoreFilesAfterFailedApply helper, checking that failed patch applies remove stray created files and restore modified tracked files to HEAD in temp git repos.
-- `src/apply-adhoc-diff.test.js` -- Unit test file for apply-adhoc-diff.js that runs against throwaway git repos, checking that applyAdhocDiff applies real unified diffs, skips empty diffs, and sets emptyDiff flags correctly.
+- `src/apply-adhoc-diff.test.js` -- Unit tests for applyAdhocDiff in apply-adhoc-diff.js, run against throwaway git repos, covering applying real diffs, skipped and emptyDiff results, and decompose parents.
 - `src/apply-branch-prep-route.js` -- Chooses and prepares the git branch for each task apply, with the default stacked-or-normal branch logic overridable through a single swap point.
 - `src/apply-branch-prep-route.test.js` -- Unit tests for the apply-branch-prep route, checking how branches are prepared (reset to main, stacked branches, targetVersion SHA handling) before applying a task.
 - `src/apply-checkpoint.js` -- Provides checkpoint helpers that record pending file writes atomically before a dirty-apply, so an interrupted write can be detected and recovered.
 - `src/apply-commit-guard.test.js` -- Test file that checks the apply step commits only the files in the reviewed diff, guarding against stray staged or untracked files leaking into pushed branches.
 - `src/apply-default-mode.test.js` -- This Node.js test file checks that the apply step defaults to 'dedicated' mode, uses 'in-place' only when AGENT_MANAGER_APPLY_MODE is set to it, and verifies the live clone's state in each case.
 - `src/apply-empty-diff.test.js` -- Tests that verify empty-diff handling for adhoc drafts in apply-task.js, ensuring implemented drafts return needs-clarification without abandoning the branch or closing the brain dump entry.
+- `src/apply-group-a-brain-dump-registry.test.js`
 - `src/apply-group-a-brain-dump-stages.test.js` -- This file contains golden tests that pin the outcomes of the 'applyBrainDumpSort' function (split into stages under HUB0085) by exercising its public entry point, so the behavior stays the same before and after the refactor.
-- `src/apply-group-a-brain-dump.js` -- Its main job is to extract a brain-dump entry's group A into the apply-group-a pipeline, handling project registry lookup, duplicate detection, target checks, and ambiguous-entry clarification.
+- `src/apply-group-a-brain-dump.js`
 - `src/apply-group-a-brain-dump.test.js` -- Regression tests pinning the non-success "stale" return shape and no-side-effect behavior of applyBrainDumpSort when a brain-dump entry changed after its sort task was drafted.
 - `src/apply-group-a-report-appenders.js` -- Helper module that holds the formatting and parsing logic for writing project-search and deep-dive findings into index and coverage files, split out of src/apply-group-a.js.
 - `src/apply-group-a.js` -- Deterministic writers that save already-reviewed Group A task outputs (vault notes, index entries, report appends) to disk without an LLM in the apply step.
@@ -115,7 +120,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## atomic
 
-- `src/atomic-apply-commit.js` -- Writes a candidate JSON document atomically to disk and commits it to git, cleaning up temp files and staged changes on failure.
+- `src/atomic-apply-commit.js`
+- `src/atomic-apply-commit.test.js`
 - `src/atomic-write.js` -- Writes a file atomically via a temp file, fsync, and rename, so a crash mid-write can't leave a truncated file.
 
 ## auto
@@ -148,6 +154,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/brain-dump-existing-work.js` -- Checks whether a brain-dump entry's work already exists as a task in the queue, across live and archived folders, so brain_dump_sort won't queue duplicates.
 - `src/brain-dump-existing-work.test.js` -- Tests that the brain-dump pipeline's "is this entry's work already a task?" check correctly finds, links, and ignores existing tasks, to prevent duplicate queuing.
+- `src/brain-dump-premise-resolver.js`
 - `src/brain-dump-reconcile-sweep.js` -- Sweeps the brain-dump queue on each watchdog tick, using an O(n+m) task index to auto-close entries whose work has merged or been superseded.
 - `src/brain-dump-reconcile-sweep.test.js` -- Tests for the brain-dump reconcile sweep, checking its gating modes, when it runs or skips based on file-change signals, and how it handles changes, missed runs, and errors.
 - `src/brain-dump-reconcile.js` -- Reconciles brain-dump entries against existing tasks and the target repo, marking them actioned or possibly-resolved.
@@ -157,7 +164,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/brain-dump-resolution-check.test.js` -- This file contains Node.js tests for a parseVerdictResponse function, checking that it accepts yes, no, and unclear verdict tokens, rejects other values as unclear, and falls back to unclear for non-JSON output.
 - `src/brain-dump-sort-classify.js` -- Classifies and validates brain-dump notes for the brain_dump_sort source, parsing the model's JSON output into filing paths, tags, and flags.
 - `src/brain-dump-sort-classify.test.js` -- Unit tests for the brain-dump sorting classifier, checking how it parses results, validates second-brain folder paths, and assigns project labels.
-- `src/brain-dump-target-check.js` -- Deterministic pre-queue check that flags brain-dump sort entries as suspect when their cited repo paths are missing, archived, or describe hub sequencing notes.
+- `src/brain-dump-target-check.js`
 - `src/brain-dump-target-check.test.js` -- Unit tests for the deterministic brain-dump target check, which flags entries whose cited file paths are missing or under archive/ and checks the kill switch.
 
 ## branch
@@ -168,10 +175,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/branch-check-runner.test.js` -- Tests for branch-check-runner.js, which checks branches in real temporary git repositories for docs-only changes, worktree cleanup, and related static scans.
 - `src/branch-check-store.js` -- Stores branch-check results in a temporary, expiring JSON file per repository and commit so they persist across chat turns.
 - `src/branch-check-store.test.js` -- Tests for a RAM-first, six-hour-expiring store of branch-check results, covering round-trips, invalid or stale files, unwritable directories, and tmpfs fallback.
-- `src/branch-conflict-readmit-sweep.js` -- Re-admits a stalled agent/* branch for one redraft against current main once a merge makes it conflict, gated by settle time, attempt limits, and a dry-run default.
+- `src/branch-conflict-readmit-memory.test.js`
+- `src/branch-conflict-readmit-sweep.js`
 - `src/branch-conflict-readmit-sweep.test.js` -- Test file that checks how the pipeline sweep detects branches conflicting with main, requeues them, and records prior-verdict state.
-- `src/branch-defect-readmit-sweep.js` -- Sweep that requeues a single defect-flagged agent/* branch for one redraft when a current needs-work verdict from chat, manual, or the worker names defects in it.
-- `src/branch-defect-readmit-sweep.test.js` -- A Node test file that checks how the branch-defect sweep detects needs-work verdicts, settles them, and requeues tasks, using a real temporary git repo.
+- `src/branch-defect-readmit-sweep.js`
+- `src/branch-defect-readmit-sweep.test.js`
 - `src/branch-liveness-check.js` -- A Node.js CLI guard that checks whether a git branch still exists locally, on origin, or as merged work, so queued work isn't lost.
 - `src/branch-liveness-check.test.js` -- Tests the branch-liveness-check.js CLI end to end by running it against throwaway git repos and checking its exit codes and JSON output.
 - `src/branch-relay-cli.js` -- CLI that relays a package's branch from the node intake to a repo, validating the package first and printing a JSON result with exit codes.
@@ -214,9 +222,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/chain-cut-at-queue.js` -- Plans an ordered list of steps for a newly queued task using a local model, falling back to a failure flag and log entry if planning fails.
 - `src/chain-cut-at-queue.test.js` -- Tests that verify planChainAtQueue splits a queued task into a chain of steps and handles planner failures, invalid output, and busy-model cases.
-- `src/chain.js` -- JavaScript module that reads src/chain.json to find each question's next holder up a reporting chain and check owner-only kinds.
-- `src/chain.json` -- A JSON file mapping agent roles to their managers, a "noManager" and "top" setting, and a list of "ownerOnlyKinds" categories.
-- `src/chain.test.js` -- This is a Node.js test file that checks a role-based escalation chain, verifying how roles report to managers and holders, owner-only decision kinds, and that the chain can be overridden by a separate JSON file.
+- `src/chain.js` -- Defines functions that route questions up a role chain from developer to owner, reading reporting data from chain.json each call.
+- `src/chain.json` -- A JSON file mapping managers and reporting chains (such as developer to dev-manager, and ceo to owner), plus a noManager value, a top value of "owner", and a list of ownerOnlyKinds.
+- `src/chain.test.js` -- A Node.js test file that checks a role-based escalation chain (cletus, developer, dev-manager, ceo, owner) and owner-only decision kinds, loading its data from chain.js.
 
 ## chat
 
@@ -234,19 +242,19 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/chat-projects.test.js` -- Tests for the dashboard chat's project registry, covering listing, resolving, and matching projects from file paths in text.
 - `src/chat-queue-project.test.js` -- Tests that check the queue_reviewed_task tool routes tasks to the correct project's queue and refuses tasks aimed at the wrong project.
 - `src/chat-task-project.test.js` -- Tests that the chat task tools route read, search, and unstick operations to the correct project's pipeline queue, including the "all" search and unknown-project errors.
-- `src/chat-task-requeue.js` -- This Node.js module provides four Chat task-unstick primitives that port Flask dashboard routes, returning structured success or failure results instead of throwing exceptions.
-- `src/chat-task-requeue.test.js` -- This file is a Node.js test suite that checks requeue and clarification-answer behaviour for queued chat tasks, including how Files: lines are replaced and how history entries are written.
+- `src/chat-task-requeue.js`
+- `src/chat-task-requeue.test.js`
 
 ## claim
 
-- `src/claim-repeat-guard.js` -- A module that counts claims per task in a time window and moves the task's record to queue/blocked at the limit.
-- `src/claim-repeat-guard.test.js` -- This test file sets up temporary pipeline directories and checks that repeated claims of the same task trip a guard after a set limit, moving the record to blocked and writing a notice, with the limit and window configurable through environment variables.
+- `src/claim-repeat-guard.js`
+- `src/claim-repeat-guard.test.js`
 
 ## claude
 
-- `src/claude-client.js` -- A Node.js wrapper module that runs the 'claude' CLI in non-interactive mode, requiring a subscription OAuth token and stripping API key variables from the child process environment.
+- `src/claude-client.js` -- This file is a Node.js wrapper that runs the 'claude' CLI in non-interactive mode, enforcing subscription OAuth auth and stripping API key variables from the child process environment.
 - `src/claude-client.shapes.confirmation.json` -- Records a confirmation that src/claude-client.js was reviewed, documenting its 'call' retry wrapper and a 'majorityVote' function mirrored from local-client.js.
-- `src/claude-client.test.js` -- Unit tests for claude-client.js, checking its subprocess invocation, subscription-auth guard, JSON parsing, and environment handling by mocking execFileSync.
+- `src/claude-client.test.js` -- This file is a Node.js test suite for claude-client.js that mocks child_process.execFileSync and checks its subprocess invocation, auth guard, and environment handling.
 
 ## client
 
@@ -257,8 +265,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/cloud-dial.js` -- Defines the cloud-agent dial, a global state file and CLI that caps how many cloud lanes may run, with no upper bound.
 - `src/cloud-dial.test.js` -- This test file checks that the cloud-dial feature orders cloud worker lanes naturally, turns lanes off by rank against a count, and fails open on bad state.
-- `src/cloud-pass-cap.js` -- Caps how many implement passes a cloud lane will take on a task, so local lanes can still claim tasks that cloud lanes have repeatedly failed.
-- `src/cloud-pass-cap.test.js` -- Tests that verify the cloud-pass cap logic: the default of 3, env-var parsing, counting implement passes, and when an attempt counts as over the cap.
+- `src/cloud-pass-cap.amended.test.js`
+- `src/cloud-pass-cap.js`
+- `src/cloud-pass-cap.latest-fresh-start.test.js`
+- `src/cloud-pass-cap.test.js` -- This file is a Node.js test suite that checks a pass-cap setting, counting implement passes, and fresh-start resets for cloud and local lanes.
 - `src/cloud-plan-limit.js` -- Probes a cloud-providers gateway's /health endpoint to decide whether its plan limit is reached, so cloud lanes can skip claiming tasks and release leases.
 - `src/cloud-plan-limit.test.js` -- Unit tests for the cloud plan-limit probe, checking that it reports a limit only on an HTTP 200 response with a valid future planLimit and fails open otherwise.
 
@@ -271,8 +281,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## command
 
-- `src/command-supervise.js` -- Node.js script that runs one command and kills it with SIGKILL, exiting 124 with a STUCK message, if across one time window it produces no output and its process tree performs no I/O.
-- `src/command-supervise.test.js` -- Node tests for a stuck-only supervisor of drafting run_bash commands, its progress reading, and the stall window setting.
+- `src/command-supervise.js`
+- `src/command-supervise.test.js`
 
 ## concept
 
@@ -289,8 +299,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## concern
 
-- `src/concern-handler.js` -- This file is a JavaScript module that runs the CEO worker, which makes one model call to decide what happens to a concern and applies that decision through concern.js.
-- `src/concern-handler.test.js` -- Tests that verify the CEO concern handler: its script-handler registration, how it builds its prompt from the skill's goals and owner sections, how it parses and applies the model's decision, and how it rejects unusable answers.
+- `src/concern-handler.js`
+- `src/concern-handler.test.js`
 - `src/concern-roles.json` -- A JSON array of 16 concern-role objects, each with an id, a label, and most with a hex colour, where "conversational" is marked chatsOnly.
 - `src/concern.js` -- Defines CEO concern records, queue items to split or hand to a role; this file alone writes their state.
 - `src/concern.test.js` -- This file is a Node.js test suite that checks a concern-filing module's behavior, including filing, handing off, refiling, noting, asking, and breaking concerns into pieces, but the text is cut off mid-test.
@@ -299,6 +309,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/config.js` -- This file is a JavaScript configuration module that resolves environment-variable settings and graph and coverage file paths for a consumer repository.
 - `src/config.test.js` -- Unit tests for config.js's graph and community-coverage path resolution, verifying that resolveGraphPath and resolveCommunityCoveragePath prefer the dashboard's cache locations and fall back correctly.
+
+## configuration
+
+- `src/configuration-failure.js`
+- `src/configuration-failure.test.js`
 
 ## conflict
 
@@ -321,8 +336,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/context-current.test.js` -- This is a Node.js test suite that checks a codebase-map document stays in sync with source changes, covering how it detects source files, parses map citations, and flags new, removed, or moved files that the map doesn't reflect.
 - `src/context-log-marker.js` -- Captures and extracts a per-chat-session "context log" distillation and optional task reference from each response, stripping it before the rest of the response is parsed.
 - `src/context-log-marker.test.js` -- Unit tests for the context-log marker module, checking that CONTEXT-LOG and TASK-REF blocks are injected, extracted, stripped from replies, and written as separate inbox files.
-- `src/context-log-sweep.js` -- This JavaScript file drains queued chat context-log records into per-session Second Brain notes, verifying task references and adding private tags, with a kill switch.
-- `src/context-log-sweep.test.js` -- A Node.js test file that checks a context-log sweep feature, covering note creation, appending, task-reference wikilinks, dry runs, and an environment kill switch, and it ends with an unfinished test named "FF-3".
+- `src/context-log-sweep-append-failure.test.js`
+- `src/context-log-sweep.js`
+- `src/context-log-sweep.test.js` -- A Node.js test file that checks a context-log sweep, covering note creation and appending, wikilink and task-id handling, dry-run and cleanup behavior, and an environment kill switch, but it ends mid-sentence in a test titled "FF-3".
 - `src/context-outcomes.js` -- Descriptive, read-only script that joins context-provenance stamps with shipped versus stuck task outcomes into per-source counts and rates, with caveats and small-cell suppression.
 - `src/context-outcomes.test.js` -- Tests for the context-outcomes module, checking how task context stamps relate to first-pass approval and blocked outcomes across sources, with small cells suppressed.
 - `src/context-trim-sweep.js` -- It's a watchdog sweep that re-anchors stalled or blocked candidate-fulfillment tasks against current file content and requeues them only when that measurably helps.
@@ -340,14 +356,20 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## critical
 
+- `src/critical-borrow-eligibility.js` -- This file exports a pure function, canLaneTakeCritical, that returns whether a lane's task-class allowlist accepts a critical slot.
+- `src/critical-borrow-eligibility.test.js` -- A Node.js test file with four tests checking whether a lane's allowlist permits a slot's taskClass to be taken as critical, covering matching, non-matching, missing, and non-array cases.
 - `src/critical-borrow-history.test.js` -- This file is a Node.js test suite that checks borrowFromProject's task selection, including onlyCritical filtering, critical-list ordering, and criticalTaskId handling, and its last test is cut off mid-assertion.
+- `src/critical-chain.js`
+- `src/critical-chain.test.js`
 - `src/critical-load-spike.test.js` -- Tests that verify the load-spike trigger can mark tasks critical (capped at five, features only suggested) and that other sessions can only suggest.
+- `src/critical-position.test.js`
 - `src/critical-review-pick.js` -- The file is a Node.js module that picks the oldest unclaimed review of a critical item across registered projects, for a free cloud lane about to draft, and prints the chosen pipeline directory and file name.
 - `src/critical-review-pick.test.js` -- This Node.js test file checks that 'pickCriticalReview' selects critical review items from other projects, skipping non-critical items and items with live claims, and picks the oldest.
 - `src/critical-slot-guard.js` -- This Node.js module exports 'assertExplicitSlotDir' and 'logSlotChange', which append JSON log lines to 'critical-slot-changes.log' under a given directory's 'instances' subfolder, and throw when no slot dir is given under 'node --test'.
 - `src/critical-slot-guard.test.js` -- This file contains Node.js tests, run with node --test, for a critical-slot guard that checks explicit slot directories and logs slot changes as JSON lines.
-- `src/critical-state.js` -- The file is a Node.js module that manages a global "critical" claim-order list of up to five tasks or features, stored in critical-state.json, with a CLI for status, set, and clear operations.
-- `src/critical-state.test.js` -- A Node.js test file that checks a critical-state slot's set, read, clear, size limit, legacy file format, and owner-only add rules, using temporary instance directories.
+- `src/critical-state-replacement-rank.test.js`
+- `src/critical-state.js`
+- `src/critical-state.test.js`
 
 ## critique
 
@@ -371,8 +393,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/dead-process-check-ollama-proxy.test.js` -- A Node.js test file that checks the ollama-proxy restart rule, its pid file name, and that a dead ollama-proxy heartbeat produces a restart action with a "down" alert reason.
 - `src/dead-process-check-one-shot.test.js` -- A test file that checks the watchdog never starts or restarts a one-shot worker lane, preventing a repeat of the December 2026 incident where an extra worker claimed an unrelated task.
-- `src/dead-process-check.js` -- This Node.js module decides which pipeline daemon instances appear dead from their heartbeat files and outputs newline-delimited JSON restart, start, or flag actions for bash to execute.
-- `src/dead-process-check.test.js` -- This file is a Node.js test suite that checks dead-process detection and restart logic for worker instances, including heartbeat, cooldown-file, and P40 environment handling.
+- `src/dead-process-check.js`
+- `src/dead-process-check.test.js`
 - `src/dead-process-loop.test.js` -- Tests that verify the dead-process detection loop runs on its own timer, keeps detecting during slow sweeps, and stops when its watchdog exits.
 
 ## debrief
@@ -395,7 +417,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/decompose-pass.test.js` -- Unit tests checking that the decompose step skips creating a coordinating hub when it yields exactly one sub-task, and handles two or zero sub-tasks correctly.
 - `src/decompose-premise-check-cross-repo.test.js` -- JavaScript test file with six cases checking how detectStaleDecomposePremise handles file paths cited across temporary test repositories.
 - `src/decompose-premise-check-ip-port.test.js` -- Tests that confirm IP:port pairs like 127.0.0.1:11434 are not treated as line citations, while file paths with line numbers still are.
-- `src/decompose-premise-check.js` -- This file is a JavaScript module that checks whether a decompose sub-task's cited file line numbers are impossible given the file's current length, and it is not a complete premise-validation check.
+- `src/decompose-premise-check-path-re.test.js`
+- `src/decompose-premise-check.js`
 - `src/decompose-premise-check.test.js` -- Its tests verify detection of stale line-number citations in decomposed task descriptions, such as lines pointing past a file's actual length.
 - `src/decompose-question-surface.contract.js` -- Provides a machine-readable contract spec for the decompose-question surfacing path, documenting its gate condition, input fields, output path, idempotency key, and return shape.
 - `src/decompose-question-surface.js` -- Surfaces a decompose design question to a human by writing an idempotent queue/awaiting-confirm entry, skipping duplicates already queued or approved.
@@ -412,8 +435,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## deep
 
 - `src/deep-dive-cited-fetch.js` -- Code that resolves cited files not already fetched, reading only via an injected readFile and marking outside-repo paths missing.
-- `src/deep-dive-grounding-check.js` -- Deterministic grounding check that verifies deep-dive write-ups don't cite class or function names absent from the real project files, with a cheap-model fallback for semantic contradictions.
-- `src/deep-dive-grounding-check.test.js` -- Tests verify that a deep-dive grounding checker flags fabricated class, import, and '__all__' symbols absent from real files, and parses model verdicts.
+- `src/deep-dive-grounding-check.js`
+- `src/deep-dive-grounding-check.strength.test.js`
+- `src/deep-dive-grounding-check.test.js` -- This file is a Node.js test suite that checks a deep-dive grounding check module by testing how it flags fabricated class names, dotted module paths, and file paths against the real file content.
 - `src/deep-dive-switch.js` -- Turns off the "deep_dive" source by default, generating nothing unless the AGENT_MANAGER_DEEP_DIVE_ENABLED env var is set to true, 1, on, or yes.
 - `src/deep-dive-switch.test.js` -- Tests that verify the deep-dive feature flag (AGENT_MANAGER_DEEP_DIVE_ENABLED) parses correctly and gates the deep_dive task source off by default.
 
@@ -424,8 +448,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## dependency
 
-- `src/dependency-release.js` -- Decides whether a pipeline dependency counts as finished by reading task records and git history, without writing anything.
-- `src/dependency-release.test.js` -- This test file checks that every caller of the dependency-release rule gives the same answer for each release case and that read-only callers leave the queue unchanged.
+- `src/dependency-release.js` -- This JavaScript module decides whether a dependency task is finished by checking terminal dispositions, stacked branches, mergedAt stamps, and origin/main commit trailers.
+- `src/dependency-release.test.js` -- Node test file that defines dependency-release cases and asserts every caller returns the same released answers without writing files.
 
 ## derived
 
@@ -442,6 +466,19 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/deterministic-recheck-registry.js` -- Defines a registry of deterministic staleness-recheck rules and pre-dispatch gates (such as sequential-await-in-loop) that decide whether flagged code tasks are dismissed or investigated.
 - `src/deterministic-recheck-registry.test.js` -- Unit tests for the deterministic recheck registry, covering registration, lookup, duplicate and invalid-name errors, and source listing and clearing.
 
+## developer
+
+- `src/developer-case-apply.js`
+- `src/developer-case-apply.test.js`
+- `src/developer-case-lane-end.js`
+- `src/developer-case-lane-end.test.js`
+- `src/developer-case-log.js`
+- `src/developer-case-log.test.js`
+- `src/developer-case-queue.js` -- The file is an in-memory queue module that enqueues developer cases, claims the next claimable case for a free lane, and releases lanes, with no I/O, model calls, or timers.
+- `src/developer-case-route.js` -- A JavaScript module that routes ended developer turns to actions such as developer, mechanical-retry, archive, or send-back, and logs each routed case via logDeveloperCase.
+- `src/developer-turn.js`
+- `src/developer-turn.test.js`
+
 ## diff
 
 - `src/diff-extractor.js` -- Extracts the real unified diff for a task from whichever source produced it (worktree capture, implement response, or Group-B edit set), returning null for docs-only or no-change cases.
@@ -454,13 +491,14 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## discussed
 
-- `src/discussed-in-sweep.js` -- A Node.js module that rebuilds a "Discussed in" section between marker comments in every linked note, using the session notes that link to it, gated by an environment variable.
-- `src/discussed-in-sweep.test.js` -- A JavaScript test file that checks a 'rebuildDiscussedIn' sweep, which rebuilds "Discussed in" link sections in brain entries from machine session files, using node:test assertions.
+- `src/discussed-in-sweep.js`
+- `src/discussed-in-sweep.test.js`
 
 ## dispatch
 
-- `src/dispatch-claim.js` -- This is a JavaScript module that atomically claims the first eligible entry from a dispatch queue for one lane, using an exclusive-create lock file with stale-lock removal, heartbeat checks, and orphaned-claim release.
-- `src/dispatch-claim.test.js` -- This file is a Node.js test suite that checks dispatch queue claiming, including lane filtering, heartbeat-based reclaiming, and concurrent claims from two processes.
+- `src/dispatch-claim-lock.test.js`
+- `src/dispatch-claim.js`
+- `src/dispatch-claim.test.js`
 - `src/dispatch-enqueue.js` -- The file is a JavaScript module comment-and-code header that defines a dispatch-queue enqueue function, describing when tasks get queued, the registered-project and lock rules, and an environment switch that turns it off.
 - `src/dispatch-enqueue.test.js` -- This file is a Node.js test suite that checks enqueueing of dispatch tasks across registered projects, using temporary projects.json and queue files.
 - `src/dispatch-hold.js` -- Decides whether a task is still held by a live dispatch-queue claim from a node, so stale-lease release and orphan logging leave it alone.
@@ -487,8 +525,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## draft
 
-- `src/draft-attempt-record.js` -- This file is a JavaScript module that keeps an append-only, per-attempt record of each draft run's plans, implementation tiers, and verdicts on a task, with older records collapsed to slim summaries.
-- `src/draft-attempt-record.test.js` -- This is a Node.js test file for the draft-attempt-record module, checking how draft attempts, plans, implementations, critiques, and tool-call logs are recorded and capped.
+- `src/draft-attempt-record.js`
+- `src/draft-attempt-record.test.js`
+- `src/draft-base-check.js` -- A JavaScript health check that reports whether a node's draft base is behind the primary's master branch, returning a status object with behind count, ok flag, and reason, using a configurable threshold.
 - `src/draft-file-guard.js` -- Blocks drafts that claim nonexistent, non-create-target files by checking edit lists after stripping the code they write.
 - `src/draft-file-guard.test.js` -- Test suite for draft-file-guard.js, checking that missingFileCheck flags nonexistent file paths in drafts while exempting create targets, Group-B fixture bodies, and code snippets like r.json() calls.
 - `src/draft-preflight.js` -- Checks that a draft's target path is usable before implementation, accepting an existing writable regular file or a new file inside a writable directory.
@@ -497,8 +536,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/draft-quota.test.js` -- Unit tests for src/draft-quota.js, checking that Ollama 429 quota responses defer retries without counting as draft failures.
 - `src/draft-rate-limit.js` -- Standalone JavaScript module that classifies HTTP 429 plan-limit errors and performs a one-time sweep moving parked needs-clarification tasks into the draft stage.
 - `src/draft-rate-limit.test.js` -- The file is a Node.js test suite that checks rate-limit parsing and a sweep function that moves plan-limited tasks from the needs-clarification folder, using temporary directories and no network calls.
-- `src/draft-stub-check.js` -- A JavaScript module with pure helper functions that detect stub or placeholder markers in added lines and failing or unmet items in an Acceptance block of a draft, exporting them with constants.
-- `src/draft-stub-check.test.js` -- This file is a Node.js test suite with assertions checking that a stub-marker detector flags the words placeholder, "for now", "in a real implementation", and TODO, and that FAIL or PARTIAL lines in an Acceptance block are reported.
+- `src/draft-stub-check.js`
+- `src/draft-stub-check.test.js`
 - `src/draft-truncation-guard.js` -- Pure function that flags LLM draft output as truncated by checking for an unclosed table row, a missing IMPLEMENT body, or an unclosed code fence.
 - `src/draft-truncation-guard.test.js` -- Unit tests for a JavaScript draft-truncation guard, checking that isDraftTruncated correctly flags incomplete drafts (unclosed tables, empty IMPLEMENT sections, unclosed code fences) and stays silent on complete or empty input.
 
@@ -524,6 +563,12 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/empty-approval-decision.js` -- Decides whether an empty implement-pass response for certain sources should be auto-approved, blocked, or sent to normal review, based on whether the harness search found hits.
 - `src/empty-approval-decision.test.js` -- Tests the empty-approval decision logic that approves or blocks empty task responses based on harness hits.
 
+## endpoint
+
+- `src/endpoint-lock-holder-wiring.test.js` -- This Node.js test file checks that a refused connection to a holder endpoint marks the stored holder record as stale while keeping the record file present.
+- `src/endpoint-lock-holder.js` -- The file is a Node.js module that defines helpers for writing, reading, marking stale, probing, and deciding claims on an Ollama endpoint lock holder record, and for choosing a fail-over lane.
+- `src/endpoint-lock-holder.test.js` -- A Node.js test file containing assertions for lock holder read/write, stale marking, claim decisions, and endpoint-based lane moves, using node:test.
+
 ## ensure
 
 - `src/ensure-pipelines.js` -- JavaScript module that ensures each project's pipeline task-domains.json lists all standard task domains by running a repair script and recording outcomes in memory.
@@ -531,7 +576,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## exit
 
-- `src/exit-alias.js` -- A JavaScript module with pure helper functions that name per-stage exit-code aliases (returning null for missing, empty, or 'unknown' stages) and build lines of the form '<NAME>_EXIT=<N>' from a tool call log, and exports both functions.
+- `src/exit-alias.js`
 - `src/exit-alias.test.js` -- This file contains Node.js tests for an exitAliasName and exitAliasLines helper module, checking name formatting, null handling, and emitted exit-code lines.
 
 ## expiry
@@ -552,20 +597,24 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## fact
 
-- `src/fact-check-exemptions.js` -- Narrow exemptions for the grounded-values gate that let code-only URLs (template-placeholder hosts and loopback addresses) and stdlib constants like 'os.SEEK_END' pass without being flagged as invented facts.
-- `src/fact-check-exemptions.test.js` -- Tests for the fact-checker exemptions, verifying that known-safe URLs, loopback addresses, and standard-library constants are not flagged while invented URLs and fields still are.
+- `src/fact-check-exemptions.js` -- The file is a JavaScript module of narrow exemptions for a grounded-values gate, with pure helper functions that detect loopback and template URLs, stdlib constants, and error codes.
+- `src/fact-check-exemptions.test.js` -- This file is a Node.js test suite that checks exemptions for URL-host, loopback-URL, stdlib-constant, and error-code handling in a fact-checker, and the text is truncated at the end.
 - `src/fact-check-gate-audit.js` -- The script audits the fact-check hard-block gate by joining each logged block to its task's eventual outcome, bucketing the results to estimate the gate's real precision.
 - `src/fact-check-gate-audit.test.js` -- Tests for the fact-check gate audit sweep, checking that it correctly classifies whether fact-check hard-blocks were later proven false positives by their eventual task outcomes.
 - `src/fact-checker-citation-gate.test.js` -- Unit tests for the citation gate in fact-checker.js, verifying that cited file paths and line numbers match the harness-search file checklist.
-- `src/fact-checker.js` -- This file is a Node.js pre-filter that deterministically checks a local-model draft's cited file paths and claimed file relationships before a Claude review pass, and it contains a text-truncated comment about diff-created targets.
-- `src/fact-checker.new-identifier.test.js` -- Tests that verify the new-identifier exemption in the fact-checker's ungrounded-field gate, covering declared constants passing, fabricated names being blocked, and both first-attempt and redraft paths.
-- `src/fact-checker.test.js` -- Unit tests for fact-checker.js's file-path resolution, covering a fix for bare filenames and a printed-and-read marker exemption, with tests using temporary git and file fixtures.
+- `src/fact-checker-outside-repo.test.js` -- This file contains three Node.js tests for a fact-checker that check whether draft text flags missing files, covering an existing outside-repo file, a non-existent outside-repo file, and a non-existent repo-relative file.
+- `src/fact-checker-split-create.test.js`
+- `src/fact-checker.js`
+- `src/fact-checker.later-list.test.js`
+- `src/fact-checker.new-identifier.test.js`
+- `src/fact-checker.test.js`
 
 ## failure
 
-- `src/failure-case.js` -- Source code for a module that opens, lists, and renders "failure case" records, assigning each to a developer holder, or logs an unwritten marker when no holder exists.
-- `src/failure-case.test.js` -- This file is a Node.js test suite with tests for opening, listing, rendering, and formatting failure cases in a pipeline history log, including escaping and corrupt-line handling.
+- `src/failure-case.js` -- JavaScript module that records failure cases against a developer, reads them back, and renders them as HTML rows and views.
+- `src/failure-case.test.js` -- Tests for the failure-case module, covering opening and listing failure cases with developer fallbacks, relative age formatting, HTML rendering with escaping, and empty-state output.
 - `src/failure-render.js` -- Helpers that normalize test failure objects into readable text and extract ResourceWarning lines from stderr, without affecting pass/fail verdicts.
+- `src/failure-signature.js` -- Defines a pure JavaScript module that builds a JSON-encoded failure-signature bucket key from state and blocker category, and returns specific blocker messages for known categories, falling back to a generic message for unknown ones.
 
 ## farm
 
@@ -594,7 +643,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/file-decompose-to-hub.test.js` -- Unit tests for the validatePlan function in file-decompose-to-hub.js, checking that pieces containing only test files are rejected while mixed or implementation-only pieces are accepted.
 - `src/file-length-flags-reader.js` -- Shared helpers that look up which files are flagged as oversized and whether a task's request names one of them, skipping verification-command sentences.
 - `src/file-length-flags-reader.test.js` -- Unit tests for the file-length-flags reader, checking that it loads oversized-file flags and correctly matches flagged paths named in task text.
-- `src/file-path-grounding.js` -- Checks draft text for cited file paths and returns those the harness search did not find, flagging ungrounded citations.
+- `src/file-path-grounding.js`
 
 ## files
 
@@ -622,6 +671,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/forge-mode.test.js` -- Unit and CLI tests for Forge mode, checking preflight memory and I/O gating, the on/off sequencing with the GPU session and VM shutdown, and rollback behavior, all with injected or faked side effects.
 - `src/forge-pause-callers.test.js` -- This test file pins the guards that stop a Forge GPU pause (ForgePauseError) from being converted into a degraded result or permanent state in the plan critique, grounding, premise-check, and sweep callers.
 
+## friction
+
+- `src/friction-report.js`
+- `src/friction-report.test.js`
+
 ## gate
 
 - `src/gate-override.js` -- Defines gate codes and helper functions for finding and recording owner overrides of task gates.
@@ -631,10 +685,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## gateway
 
-- `src/gateway-budget.js` -- Node script that makes the cloud-providers gateway's hourly token budget visible to the endpoint breaker, so a spent budget (HTTP 429) pauses claims instead of failing drafts.
-- `src/gateway-budget.test.js` -- Unit tests for gateway-budget.js, checking how it reads the gateway token budget from /meter, records budget-exhaustion hits, and formats the reset time.
+- `src/gateway-budget.js`
+- `src/gateway-budget.test.js`
 - `src/gateway-control.js` -- Starts and stops the cloud-providers gateway systemd user unit that serves a cloud lane, locating it by matching the lane's OLLAMA_URL port.
-- `src/gateway-control.test.js` -- Tests for the gateway control functions (get, check, start, stop) and the worker-cloud lane mapping to the cloud-providers gateway unit, including the pin flow.
+- `src/gateway-control.test.js`
 
 ## generation
 
@@ -645,7 +699,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## get
 
 - `src/get-grounding-source-integration.test.js` -- It's an integration test that checks get-grounding-source.js includes recorded tool/command output (exit code and stdout) from a task's draftAttempts toolCallLog.
-- `src/get-grounding-source-recorded-output.test.js` -- Tests that recorded tool outputs, such as exit codes and stdout, are extracted as grounding for a fact-check gate.
+- `src/get-grounding-source-recorded-output.test.js`
 - `src/get-grounding-source.js` -- This file assembles the "grounding source" (the material an LLM was given for a task) so a fact-check pass can flag any draft value that appears in none of its inputs.
 - `src/get-grounding-source.test.js` -- Tests for get-grounding-source.js, covering how it fetches live content of repo files referenced in review drafts.
 
@@ -663,10 +717,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/git-runner-main-gate.test.js` -- Tests that verify every path by which git-runner.js writes to the remote main branch is gated behind the main-push readiness check.
 - `src/git-runner-merge-driver-preflight.test.js` -- Tests that check git-runner.js warns when .gitattributes names a merge driver that is not configured in the clone.
 - `src/git-runner-push-timeout.test.js` -- Tests that a timed-out git push counts as successful only when the remote branch tip matches the local tip.
+- `src/git-runner-return-branch.test.js`
 - `src/git-runner-stale-rebuild.test.js` -- Tests for the rebuild of stale stacked git branches, covering commit filtering, force-with-lease pushes, and rescue-branch and conflict handling.
 - `src/git-runner-timeout.test.js` -- Tests that the git runner's configurable timeout (default 60 s, set by an environment variable) is applied correctly, and that only timed-out fetches are retried with a longer limit.
-- `src/git-runner.js` -- A JavaScript module that provides injectable git operations for apply-task.js, with real and fake adapters, commit helpers, and error classes for diverged main branches and default-branch detection.
-- `src/git-runner.test.js` -- A Node.js test file for the real git adapter in git-runner.js, covering resetToMain() auto-stash behavior against temporary git repositories, with the file cut off mid-test.
+- `src/git-runner.js`
+- `src/git-runner.test.js`
 
 ## github
 
@@ -677,7 +732,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/gpu-arbiter-critical.test.js` -- This test file checks that the GPU arbiter serves "critical" requests ahead of waiting lower-priority requests, that the environment variable AGENT_MANAGER_GPU_CLASS maps requests to the critical class, and that critical requests don't cancel existing work.
 - `src/gpu-arbiter.js` -- The file is a JavaScript module that acts as the single arbiter for local GPU model access, using priority classes, cross-process cancellation, and a unified status view built on single-flight-lock.js.
-- `src/gpu-arbiter.test.js` -- This file is a Node.js test suite for a GPU arbiter module, covering acquire/release, priority ordering, cancellation of lower-priority holders, and placeholder holds across child processes.
+- `src/gpu-arbiter.test.js`
 - `src/gpu-capacity.js` -- Computes GPU-aware context-window sizes and call-timeout budgets from live measurements, replacing hand-tuned magic numbers.
 - `src/gpu-capacity.test.js` -- Unit tests for the GPU capacity helpers that size Ollama's context window (num_ctx) and request timeouts based on available VRAM.
 - `src/gpu-guard.js` -- Guard script that checks GPU VRAM headroom before local-model calls and safely frees idle ComfyUI or managed apps, while respecting ComfyUI leases.
@@ -696,6 +751,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/grounding-recheck-sweep.js` -- The file is a Node.js script that re-runs registered grounding checks on blocked tasks, giving each one redraft chances before escalating or exhausting it.
 - `src/grounding-recheck-sweep.test.js` -- A JavaScript test file that sets up temporary pipeline folders and tests a grounding-recheck sweep, checking whether blocked drafts stay in blocked/ or get approved depending on verification results.
 - `src/grounding-recovery.js` -- This file exports a pure 'decideGrounding' function that returns a grounding action for a zero-hit search, choosing between grounded, next-scope, or closed-empty-search based on hits, tried scopes, and a scope ladder.
+- `src/grounding-resolver.js`
 
 ## group
 
@@ -715,9 +771,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## heartbeat
 
 - `src/heartbeat-loop.test.js` -- It's a test file that checks the watchdog heartbeat loop keeps writing beats during slow sweeps, stops when the watchdog exits, and is started before the main loop in queue-watcher.sh.
-- `src/heartbeat-pass-contract.test.js` -- This test file checks that every pass label used by call sites to 'maybeLocked'/'maybeLockedOn' is on the heartbeat's approved 'currentPass' allowlist, which is also mirrored in the shell script's case list.
+- `src/heartbeat-pass-contract.test.js`
 - `src/heartbeat-thresholds.js` -- Shared module that defines the heartbeat staleness and worker zombie-process timeout thresholds, so other scripts use one source of truth.
-- `src/heartbeat.js` -- Writes the per-instance heartbeat JSON file (status, queued/working pass, liveness timestamps) for a worker lane, a JS port of the bash version.
+- `src/heartbeat.js`
 - `src/heartbeat.test.js` -- Unit tests for heartbeat.js verifying that writeHeartbeatFile writes the correct status, pid, and timestamps, and preserves or carries forward fields like stateSince, startedAt, and daemonPid.
 
 ## hit
@@ -728,7 +784,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## host
 
 - `src/host-pause.js` -- Provides a lane's model-host pause check, so wok lanes stop model calls while the remote node serving them is paused for site traffic.
-- `src/host-pause.test.js` -- Tests that a lane whose model runs on another machine pauses, and claims no work, when that machine reports its site-in-use pause.
+- `src/host-pause.test.js` -- A Node.js test file that checks host-pause detection through a node registry, lane-to-node lookup, pause watching, CLI exit codes, and registry pausedSince tracking, and the text is cut off at the end.
 
 ## hub
 
@@ -761,10 +817,18 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/hygiene-inventory.js` -- Joins scanner flags, candidate docs, and task queue states into a read-only, side-effect-free inventory of the hygiene backlog for the dashboard's Hygiene tab.
 - `src/hygiene-inventory.test.js` -- Tests for hygiene-inventory.js, checking the read-only backlog view behind the dashboard's Hygiene tab against real files and a bare git repo.
 
+## id
+
+- `src/id-registry.js`
+- `src/id-registry.test.js`
+
 ## implement
 
+- `src/implement-checkpoint.js` -- This JavaScript module classifies implement-pass stops, and reads, writes, and archives JSON checkpoint files and checks draft diffs.
 - `src/implement-citation-list.js` -- Builds a closed, sorted list of repo-relative file paths with allowed extensions for citation, and renders it as a prompt block.
 - `src/implement-citation-list.test.js` -- Unit tests for the 'buildClosedCitationList' and 'renderAllowedCitationsBlock' helpers in 'implement-citation-list.js', including a check that the allowed extensions match 'PATH_EXT_RE' in 'fact-checker.js'.
+- `src/implement-requeue.js` -- The file defines a pure function that returns a requeue record with count, limit 2, label, and escalate fields.
+- `src/implement-stop-reason.js` -- A pure JavaScript module that classifies an implement-pass stop reason, returning 'budget-exhausted' when turns are used up or otherwise the validated endClass, or 'unknown' for invalid input.
 
 ## incident
 
@@ -777,6 +841,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/infra-attribution.js` -- Attributes infra-shaped worker-lane failures (timeouts, unreachable hosts, empty output) to the lane rather than the task and records them in the per-lane health store.
 - `src/infra-attribution.test.js` -- Tests the infra-attribution module by simulating the worker's requeue gate to verify lane-attributable and task-attributable infra failures are counted and blocked correctly.
+- `src/infra-error-requeue.js` -- This JavaScript module exports two functions that parse a comma-separated list of blocker-type strings and check whether a given blocker type matches an accepted type, both normalizing by trimming and lowercasing.
+- `src/infra-error-requeue.test.js` -- This test file checks that 'isInfraErrorBlockerType' and 'parseInfraErrorBlockerTypes' handle case, whitespace, empty entries, and non-string or non-array inputs correctly.
+- `src/infra-fault-detector.js`
+- `src/infra-fault-detector.test.js`
 
 ## instances
 
@@ -808,8 +876,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## known
 
 - `src/known-fixed-failures-review-404.test.js` -- A Node.js test file that checks a known-fixed-failures entry, 'review-404-from-non-model-url', re-admits parked tasks whose review calls returned "Ollama HTTP 404" from non-model URLs, while 500 errors and model-not-found 404s are not matched.
-- `src/known-fixed-failures.js` -- This file is a JavaScript module that defines "known fixed failures" entries, which let tasks parked by already-fixed failure classes be requeued, and it includes helper functions for checking task failure text and file grounding.
-- `src/known-fixed-failures.test.js` -- This is a Node.js test file that re-runs checks for several known-fixed failure entries in 'known-fixed-failures.js', asserting that each entry re-admits only the specific tasks whose flagged names are covered by the task's own diff or added files.
+- `src/known-fixed-failures.js`
+- `src/known-fixed-failures.test.js`
 
 ## lane
 
@@ -829,7 +897,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/lanes-one-shot.test.js` -- Tests that verify how one-shot cloud lanes, loaded from a temporary folder, are added to the lane list and handled by the lock key logic.
 - `src/lanes.js` -- A JavaScript module defining the pipeline's worker lanes, one per GPU endpoint, sourced from the host GPU, a legacy P40 config, and a JSON lanes registry.
-- `src/lanes.test.js` -- This is a Node.js test file for the lanes.js module that checks GPU lane configuration, registry parsing, and task-class allowlists using node:test and assert.
+- `src/lanes.test.js`
 
 ## lease
 
@@ -843,12 +911,12 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## lend
 
-- `src/lend-task.js` -- Lets a wok machine lend a queued task to a remote node under a time-limited lease, then reclaims it when the lease expires.
-- `src/lend-task.test.js` -- Tests for the lend-task module, checking that lending a task to a node posts it with a bearer token, updates the record and lease, and rolls back on failure or refusal.
+- `src/lend-task.js`
+- `src/lend-task.test.js`
 
 ## live
 
-- `src/live-checkout-drain.js` -- Drains the live checkout's pipeline by restarting it once all worker lanes are idle, after a fast-forward that changed code the pipeline loads.
+- `src/live-checkout-drain.js`
 - `src/live-checkout-drain.test.js` -- Its a test file for the live-checkout drain logic, checking that pending pipeline restarts wait for idle lanes, respect foreign pauses, and clean up correctly.
 - `src/live-checkout-drift.js` -- Checks whether a local git checkout's HEAD is current, ahead, behind, or diverged from origin/<branch>, using read-only git commands and exiting with a status code.
 - `src/live-checkout-drift.test.js` -- Tests for the live-checkout-drift module, checking that 'checkDrift' correctly reports whether a git checkout is current, ahead, behind, diverged, or in error relative to origin.
@@ -857,8 +925,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/live-checkout-restart-rule.test.js` -- Tests that verify which changed file paths trigger unit and pipeline restarts in the live checkout restart rule.
 - `src/live-checkout-sync-pipeline.test.js` -- This Node.js test file checks that the live checkout sync correctly starts and restarts the pipeline drain after a fast-forward, depending on which files changed and the sync mode.
 - `src/live-checkout-sync-restart.test.js` -- Tests for the registry and intake systemd unit restarts that run after a live-checkout fast-forward in src/live-checkout-sync.js.
-- `src/live-checkout-sync.js` -- Keeps the local checkout in sync with origin/<branch> by fast-forwarding when safe, restarting affected units, and publishing node code.
-- `src/live-checkout-sync.test.js` -- Test file that checks the live checkout sync's fast-forward, dry-run, and dirty-checkout behavior against temporary git repos with a fake publisher and notifier.
+- `src/live-checkout-sync.js`
+- `src/live-checkout-sync.test.js`
 
 ## llama
 
@@ -869,8 +937,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## local
 
-- `src/local-agentic-write-draft.js` -- This file is a JavaScript module that implements a local, tool-using draft tier, running an investigate, edit, and verify loop in an isolated git worktree and capturing the resulting diff.
-- `src/local-agentic-write-draft.test.js` -- The file is a Node.js test suite that checks the local write-agentic draft tier's contract, its two kill switches (an environment variable and a queue flag file), and stale-premise handling for cited file lines.
+- `src/local-agentic-write-draft.js`
+- `src/local-agentic-write-draft.test.js`
 - `src/local-client-concept-build.test.js` -- Tests that verify local-client.js injects the CONCEPT-BUILD self-report prompt only when a conceptId is set, then extracts the report and records its tally on concepts.json.
 - `src/local-client-forge-pause.test.js` -- This test file checks that local model calls pause and skip the GPU in-flight lock whenever a Forge session holds the ComfyUI lease, with a kill switch and fail-open cases.
 - `src/local-client-images.test.js` -- It's a Node.js test file that checks the local Ollama client sends base64 images in the generate request body only when images are provided.
@@ -879,20 +947,20 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/local-client-resilience.test.js` -- Tests the resilience of local-client.js's call() and majorityVote() to hard call failures, such as network errors, non-200 responses, and timeouts, using a local HTTP stub server.
 - `src/local-client-side-finding.test.js` -- Tests that verify local-client.js correctly injects, extracts, and files SIDE-FINDING blocks from Ollama responses, including edge cases around opt-outs and degenerate-response detection.
 - `src/local-client-vote-tags.test.js` -- Tests that verify majorityVote in local-client.js tags each review vote with its provider (cloud or ollama) and the model used, and that caller-supplied answer formats are honored.
-- `src/local-client.js` -- The file src/local-client.js is a JavaScript wrapper around a local Ollama HTTP API that adds explicit context and prediction limits, degenerate-output detection, retry logic, and majority-vote helpers.
-- `src/local-client.test.js` -- Unit tests for the 'detectDegenerate()' function in local-client.js, covering empty, truncated, repetitive, and garbage model outputs.
+- `src/local-client.js`
+- `src/local-client.test.js`
 - `src/local-draft-context-provenance.test.js` -- Test that checks a throwing context-provenance stamp in runPlanPass leaves the draft unblocked, skips setting contextProvenance, and records a non-fatal advisory history event and warning.
 - `src/local-draft-grounding-refresh.test.js` -- Tests for the draft-time grounding-refresh fallback in local-draft.js, checking that it re-grounds stale file references, keeps the retry budget, and escalates when zero or multiple files match.
-- `src/local-draft-plan-skip.test.js` -- This is a Node.js test file that checks when a deterministic checklist lets the plan pass be skipped, using a temporary repo and a principles skill file.
+- `src/local-draft-plan-skip.test.js`
 - `src/local-draft-revise.test.js` -- Tests that verify the plan target guard's revise behavior, confirming it asks for a re-plan on the first missing-file attempt and blocks on repeat attempts.
 - `src/local-draft-script-handler.test.js` -- This file is a Node.js test suite with six-ish tests that check how draftTask() handles script-registered handlers, covering recorded results, missing fields, thrown errors, unregistered sources, and stale git branch repairs.
 - `src/local-draft-seed-reroll.test.js` -- Test file checking that 'attemptSeedReroll' leaves a non-gated task's initial plan result unchanged, skips re-rolling, and records one plan event and one history event.
 - `src/local-draft-serial-intent-gate.test.js` -- This test file checks that the pre-dispatch gate's serial-intent check for the sequential-await-in-loop rule behaves correctly across shadow, on, and off modes and leaves other rules and malformed input unaffected.
 - `src/local-draft-skip-named-change.test.js` -- This test file checks that the local draft planner skips the planning model call only when every acceptance criterion names an existing file, and otherwise records the decision in the task history.
 - `src/local-draft.diff` -- This diff adds recovery logic that salvages complete sub-candidates from truncated split-mode JSON responses from the implement model and retries with smaller output when recovery fails.
-- `src/local-draft.js` -- Runs claimed tasks through plan, implement, critique, and revision passes on a local model, filing results into review or blocked.
+- `src/local-draft.js`
 - `src/local-draft.test.diff` -- Adds Jest-style tests for 'parseCandidateSplit' covering truncated split responses, checking recovery of complete sub-candidates versus returning invalid when fewer than two can be recovered.
-- `src/local-draft.test.js` -- This test file sets up focused tests for a plan/implement lock split in local-draft.js, stubs out stats recording and decompose passes, and registers stub task sources so draft behavior can be checked without real lockfiles or model calls.
+- `src/local-draft.test.js` -- This test file sets up focused tests for how a draft tool resolves short file names against full paths in a plan, using a temp git repo and stubbed lock and call dependencies.
 - `src/local-throughput.js` -- It tracks this machine's recent real Ollama generation throughput per endpoint and model, so timeout calibration matches actual hardware speed instead of a stale constant.
 - `src/local-throughput.test.js` -- It's a Node test suite that checks how the local-throughput module records and retrieves per-endpoint, per-model tokens-per-second estimates for Ollama timeouts.
 - `src/local-tool-client-cloud-lock.test.js` -- The file is a Node.js test suite that checks cloud Claude model turns skip the local Ollama GPU lock while local models still take a draft ticket.
@@ -902,11 +970,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/local-tool-client-forge-pause.test.js` -- Tests that verify the tool loop in the local agentic client pauses before every turn when the Forge GPU lease is held, so it does not reload a model Forge has evicted.
 - `src/local-tool-client-lock-holder.test.js` -- Contains three Node.js tests checking single-flight lock holder reports on timeout and record cleanup after release.
 - `src/local-tool-client-repeat-stop.test.js` -- Test file that checks the local tool client stops a run when the model keeps repeating the same read-only tool call.
-- `src/local-tool-client.js` -- This file is a Node.js module that runs a multi-turn tool-calling loop for a plan pass, using read-only codebase tools (grep, read_file, list_directory) against Ollama's /api/chat endpoint.
-- `src/local-tool-client.test.js` -- This file is a Node.js test suite with 'node:test' cases that check the 'readFileTool' function's reading, truncation, line-window, and paging behavior against temporary fixture repositories.
+- `src/local-tool-client.js`
+- `src/local-tool-client.test.js` -- The file is a Node.js test file containing unit tests for the read_file and list_directory tools in local-tool-client.js, using temporary fixture directories.
 - `src/local-tool-client.timings.test.js` -- Node test suite checking that per-turn timing data is reported correctly by runPlanWithTools, using a fake model seam instead of a real model.
-- `src/local-tool-fs-tools.js` -- This JavaScript module defines helper functions for reading files, listing directories, and running bash commands with size limits, path checks, and a lock path for applying tasks.
-- `src/local-tool-fs-tools.test.js` -- The file is a Node.js test suite that checks when shell commands in a lane's worktree must wait for an apply lock, using temporary repos, a temporary HOME, and a temporary lock path.
+- `src/local-tool-fs-tools.js`
+- `src/local-tool-fs-tools.test.js`
 - `src/local-tool-task-tools-dismissal.test.js` -- Tests that verify when a reviewed task tool should dismiss a new task as a duplicate of an existing queued candidate and when it should queue the task instead.
 - `src/local-tool-task-tools.js` -- Helper module that provides the task-related local tools (read, search, and summarize pipeline tasks) split out of the local tool client.
 - `src/local-tool-task-tools.test.js` -- Tests for the searchTasksTool function, covering the similar option's ranking, body matching, and no-close-match notes for a fixture task queue.
@@ -918,9 +986,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## manager
 
-- `src/manager-action-routes.js` -- Module exporting 'actionRoutes', which carries out five dev-manager actions (answer, correction, pin, give-to-idle-lane, premium) by calling dashboard routes and records history entries.
-- `src/manager-action-routes.test.js` -- Node.js test file that checks the manager action routes (answer, correction, pin, give-to-idle-lane, premium) send the expected requests, handle success and failure responses, and record history entries.
-- `src/manager-action.js` -- The file is a JavaScript module, src/manager-action.js, that implements a closed set of five dev-manager actions, refuses listed names, and records each outcome in task history.
+- `src/manager-action-file-fix.test.js` -- This file is a Node.js test suite that checks the 'file-fix' action route, covering filing a new fault, handling known faults, search failures, refused incomplete drafts, and routing to other registered repos.
+- `src/manager-action-routes.js`
+- `src/manager-action-routes.test.js`
+- `src/manager-action.js`
+- `src/manager-action.test.js`
 
 ## manual
 
@@ -991,16 +1061,20 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## needs
 
-- `src/needs-clarification-triage.js` -- Triages stuck needs-clarification tasks in the queue, requeuing or archiving those with recoverable or already-resolved causes and leaving genuine design questions for a human.
+- `src/needs-clarification-escalation.js` -- The file defines a JavaScript function, escalateParkedPremium, that flags eligible parked premium records for owner clarification by pushing an advisory text into their history, with retry handling capped at three attempts.
+- `src/needs-clarification-escalation.test.js` -- This file is a Node.js test suite with five tests for an escalateParkedPremium function, checking that premium parked records get one owner question, while non-premium, already-stamped, or flag-off records get none, and failed asks retry up to three times.
+- `src/needs-clarification-triage.js`
 - `src/needs-clarification-triage.test.js` -- Tests the needs-clarification triage logic, covering how held tasks are sorted into requeue or human-review buckets and how their regex matches are checked.
 
 ## next
 
 - `src/next-claimable-task-script-lane.test.js` -- A Node.js test file that checks a script-provider lane is never offered review items by pickClaimableTasks, compares against a non-script control lane, and verifies lanes.js sets AGENT_MANAGER_LANE_PROVIDER=script in the script lane's env.
-- `src/next-claimable-task.js` -- A JavaScript module that ranks and selects claimable tasks for worker lanes, using priority, pinned-worker assignments, hub-tier, critical-list, and rotation rules, and that is cut off mid-comment.
+- `src/next-claimable-task.js` -- This file is a JavaScript module that ranks and selects claimable tasks for worker lanes, using priority, operator pins, and several other rules.
 - `src/next-claimable-task.lane-scope.test.js` -- Unit tests for the lane scope filter, checking that tasks are matched or rejected by pinned-worker exemption, project allowlists, and raisedFrom prefixes.
 - `src/next-claimable-task.superseded.test.js` -- Tests that verify superseded records with a "superseded by" replaced-by link are skipped by the task picker, while other records, including operator-pinned ones, remain claimable.
-- `src/next-claimable-task.test.js` -- This is a Node.js test file that uses node:test and assert to check the claim-ranking and self-review behavior of pickClaimableTasks, pickNextPendingTask, and related functions, with temp directories and environment variables isolated per run.
+- `src/next-claimable-task.test.js` -- This Node.js test file checks the claim-ranking behavior of next-claimable-task.js, covering self-review allowance, lane counts, and pinned-worker overrides across pending and review task queues.
+- `src/next-step-check.js` -- Checks open tasks that depend on a merged task, reporting Files paths absent from the base branch, unmerged earlier chain steps, and base test files calling exported functions not listed on the Files line.
+- `src/next-step-check.test.js`
 
 ## node
 
@@ -1012,25 +1086,29 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/node-breaker.test.js` -- Tests for the node-breaker module, checking provider-error detection, env-variable parsing, and the circuit breaker's open/close state and pause handling.
 - `src/node-cap.js` -- It resolves a node's concurrency cap, falling back to an environment default, and counts its unexpired lent leases.
 - `src/node-cap.test.js` -- This file is a Node.js test suite with six tests that check a 'resolveNodeCap' and 'countOutstandingLent' module, using stubbed registry and lease-ledger reads.
-- `src/node-capabilities.js` -- Provides pure, side-effect-free functions that read a node's capabilities from the node registry and report whether it is review- or merge-capable, gating pipeline handoff.
+- `src/node-capabilities.js`
+- `src/node-capabilities.test.js`
+- `src/node-claim-concern.test.js` -- A Node.js test file that uses node:test to check that the node claim logic never offers a ceo_concern task, through both the lease scan and the dispatch-queue scan, and records it as skipped.
 - `src/node-claim-dependson.test.js` -- Tests that verify claimNext() strips dependsOn from the lent task copy, adds verified dependsOnResolved ids and checkedAt, keeps dependsOn on the wok record, and withholds tasks with unfinished dependencies.
+- `src/node-claim-named.test.js`
 - `src/node-claim-skip-premium.test.js` -- Unit tests for the AGENT_MANAGER_NODE_SKIP_PREMIUM setting, checking that premium tasks are refused or lent to a node depending on the flag.
 - `src/node-claim-stamped-only.test.js` -- Tests verifying that the node-claim logic offers tasks only to nodes listed in the AGENT_MANAGER_NODE_STAMPED_ONLY variable, and only tasks stamped for them.
 - `src/node-claim-widen.test.js` -- This is a Node test file that checks how the node-claim module's filter-source and allow-stacked settings widen which tasks a node may claim from a filtered pipeline directory, while confirming defaults stay unchanged.
-- `src/node-claim.dispatch.test.js` -- This test file checks that the node claim function in dispatch-queue mode returns null for an empty queue, hands each claiming node the real record, repo, and leasedTo stamp, and gives unusable queue entries back to the queue.
-- `src/node-claim.js` -- Node-side claim module that picks the next claimable task from given pipelines, leases it through the lease ledger, and stamps leasedTo on the task record, with filtering rules for filtered dirs, questions, premium tasks, and held task ids.
-- `src/node-claim.test.js` -- A Node.js test file for claimNext() in src/node-claim.js that covers task claiming order, double-claim prevention, class filtering, dependency gating, hub stickiness, lease ledger rows, and remote URL handling.
+- `src/node-claim.dispatch.test.js` -- This file contains Node.js tests for the dispatch-queue mode of 'claimNext' in 'node-claim.js', checking claimed records, leases, skipped entries, and the per-call retry limit.
+- `src/node-claim.js`
+- `src/node-claim.test.js` -- A JavaScript test file using node:test and node:assert that checks the claimNext() function in src/node-claim.js across ranking, double-claim, filtering, dependency, and lease-ledger behaviour.
 - `src/node-code-apply.js` -- Applies the bundle that wok published in latest.json to a node's git checkout, refusing non-git or dirty trees.
 - `src/node-code-apply.test.js` -- Unit tests for 'src/node-code-apply.js', covering each branch with fake dependencies plus one end-to-end run against real temp repositories.
 - `src/node-code-drain-no-pipeline.js` -- Returns true only when the machine has a real node ID and AGENT_MANAGER_CODE_RESTART_PIPELINE is exactly 'off', so the drain skips only the launch.sh step.
-- `src/node-code-drain.js` -- Its one-step drain gate holds a node through a short code-sync pause, then reports whether all lanes are idle and drafting is empty before a code restart.
-- `src/node-code-drain.test.js` -- Tests for the node code drain logic, covering how a pending restart waits for busy lanes and drafts, respects foreign pauses, and reports stuck or ready states.
+- `src/node-code-drain.js`
+- `src/node-code-drain.lanes.test.js`
+- `src/node-code-drain.test.js`
 - `src/node-code-drift.js` -- Compares each node's code version against wok's master sha to report whether it is current, behind, or unknown, and gates nodes that lag too far.
 - `src/node-code-drift.test.js` -- Its unit tests for 'codeDrift', which reports how far each node's code SHA trails the master SHA, covering the current, behind, and unknown states and input validation.
 - `src/node-code-gate.js` -- Before a node applies a bundle, this module clones it into a scratch directory, verifies the published sha, and runs 'node --check' on the update-loop files.
 - `src/node-code-gate.test.js` -- This is a Node.js test file for the node-code-gate module, checking that a git bundle's JavaScript files pass syntax checks in a temporary clone and cleaning up scratch directories afterward.
-- `src/node-code-publish.js` -- Builds a git bundle of a branch's remote-tracking ref for nodes to pull, and prunes older bundles so only the newest few are kept.
-- `src/node-code-publish.test.js` -- Tests for node-code-publish.js, covering bundle building, verification, the latest.json manifest, and skipping or rebuilding when the SHA and bundle are already present.
+- `src/node-code-publish.js` -- Defines functions that build a git bundle from a branch's origin remote-tracking ref, prune old bundles, and write latest.json.
+- `src/node-code-publish.test.js` -- A Node.js test file that checks buildBundle and publishCode from ./node-code-publish by mocking git commands, covering bundle naming, verification failures, SHA mismatches, scratch cleanup, and latest.json updates.
 - `src/node-code-pull.js` -- Gated entry point that pulls a published code bundle into a node's git checkout and plans a restart, doing nothing unless AGENT_MANAGER_CODE_PULL is set to dry-run or on.
 - `src/node-code-pull.test.js` -- Tests that the pullCode function triggers a restart plan only when code is applied in "on" mode, using stubbed dependencies and fake filesystem, time, and command runners.
 - `src/node-code-refresh.js` -- It's a pure decision function that decides whether to refresh a node's code by making at most one call to the import-repo-bundle.sh runner, returning 'noop', 'refused', 'refreshed', or 'failed'.
@@ -1039,21 +1117,21 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/node-code-restart-step.test.js` -- This test file checks that the code-restart step waits for a drain, records the restart on a marker, and rolls back to the previous commit when the new one fails its heartbeat check.
 - `src/node-code-restart.js` -- Plans the restart of Node code after an applied update by reading the git diff, then writes a pending-restart record or audit line.
 - `src/node-code-restart.test.js` -- Tests for planRestart in src/node-code-restart.js, covering restart decisions from changed files, dry-run and off modes, git and sha errors, and record handling.
-- `src/node-code-rollback.js` -- Node code rollback marker that decides, after a bundle is applied, whether to keep the update or revert to the previous sha.
-- `src/node-code-rollback.test.js` -- Test file for node-code-rollback.js, checking that a code update is confirmed by a heartbeat after restart or rolled back once its deadline passes.
+- `src/node-code-rollback.js` -- JavaScript module that records code update markers, judges keep-or-rollback decisions, and resets git to a previous sha.
+- `src/node-code-rollback.test.js` -- This file is a Node.js test suite that checks a code rollback mechanism, covering recording applies, restart confirmation, heartbeat judgment, and rollback decisions based on a deadline.
 - `src/node-code-staleness.js` -- Pure, I/O-free module that decides whether a node worker's checked-out code is stale compared with the primary's checkout, based on commit dates and a configurable lag window.
 - `src/node-code-staleness.test.js` -- Tests for compareCodeFreshness, checking how it classifies node and primary git commits as same-sha, behind, within-window, or unknown.
 - `src/node-code-sync-run.js` -- Downloads a newer code bundle published by wok, gates and applies it to the node checkout, and records a rollback marker, all without restarting units or forcing git operations.
 - `src/node-code-sync-run.test.js` -- Test file that checks the node code-sync runner's behavior: downloading, gating, applying, and refusing code bundles across its modes and failure cases.
 - `src/node-code-sync.js` -- Decides whether wok has published newer code than the node's checkout and reports the sync decision, without downloading or applying anything.
 - `src/node-code-sync.test.js` -- It's a Node test file that checks the node-code-sync module's logic for deciding whether to pull a new code bundle, including off/unconfigured modes, dry-run, version comparison, and skipping refused SHAs.
-- `src/node-config.js` -- The file exports a getNodeSettings function that reads per-node settings from a JSON config file named by an environment variable, throwing errors on missing values.
+- `src/node-config.js`
 - `src/node-draft-pressure.js` -- Under swap-only critical memory pressure, this Node.js module decides whether small reviews of drafts built on another machine may run, and provides helpers to detect those drafts.
 - `src/node-draft-pressure.test.js` -- This test file checks that a node draft waiting for review may run under critical memory pressure when only the swap backstop is exhausted, covering the decision logic, its CLI, and the review-runner.sh wiring.
 - `src/node-generated-lease.js` -- Generates a lease for node-generated core-scope tasks so the generating node can claim them, and blocks candidate-fulfillment generation on non-ledger-owner nodes.
 - `src/node-generated-lease.test.js` -- Tests that verify when a node may claim, lease, or generate task files, based on its AGENT_MANAGER_NODE_ID and the task source's scope.
 - `src/node-heartbeat-sync.test.js` -- Unit tests for node-heartbeat.js, checking that the optional code sync, restart step, and lane feed run only when their environment flags are set and handle failures correctly.
-- `src/node-heartbeat.js` -- The file is a Node heartbeat client that reports a machine's liveness and load to a registry intake, applies a global pause reply from wok, and prints one JSON line.
+- `src/node-heartbeat.js`
 - `src/node-heartbeat.test.js` -- This test file checks that the node heartbeat script builds its payload correctly, including config parsing, free RAM calculation, pause state, and the loaded code SHA.
 - `src/node-intake-server.js` -- A small HTTP intake server that lets a node's wok lend it tasks by writing authenticated task records into the local queue/adhoc directory, with a /status endpoint reporting pipeline state.
 - `src/node-intake-server.test.js` -- Test suite for the node intake HTTP server, checking authentication, lease validation, address restrictions, and body-size limits when writing queued task records.
@@ -1069,38 +1147,51 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/node-loaded-sha.test.js` -- Unit tests for the node-loaded-sha module, checking that writing and reading the loaded git commit SHA behaves correctly across normal and edge cases.
 - `src/node-outbox.js` -- Tells a worker whether it runs on a node machine (not wok) via the AGENT_MANAGER_NODE_ID environment variable, so it can stop after drafting and hand off to wok.
 - `src/node-outbox.test.js` -- Tests that the node-outbox.js script correctly identifies whether it runs on a node worker (versus wok) and that its is-node command exits with the right status codes and usage messages.
-- `src/node-package-send.js` -- Command that sends drafted records from a node outbox to a package intake, moving accepted ones to a sent folder.
-- `src/node-package-send.test.js` -- A Node.js test file that checks a script which sends queued JSON records from an outbox directory to a URL with a bearer token, moving sent records to a sent folder and verifying flag parsing, error exit codes, and package format.
+- `src/node-package-send.js`
+- `src/node-package-send.test.js`
 - `src/node-pipeline-dirs-sweep.test.js` -- This file contains two Node.js tests that scan the non-test JavaScript files under src/ to confirm that only src/node-pipeline-dirs.js reads AGENT_MANAGER_NODE_PIPELINE_DIRS directly.
 - `src/node-pipeline-dirs.js` -- Decides which project pipeline directories the node registry serves to nodes, using an allow list (default all registered projects) minus a deny list, and reports whether each project is cloneable.
 - `src/node-pipeline-dirs.test.js` -- Tests for resolving which node pipeline directories are served from a project registry, covering defaults, explicit lists, 'all', deny lists, and clone-ability reporting.
 - `src/node-pull-entry.duplicates.test.js` -- Node test file that checks duplicate-aware held-task counting and claim pulling for the node puller, with duplicate-suppression tests marked todo pending HUB0810 fixes.
-- `src/node-pull-entry.js` -- Daemon wiring for the node-pull process that builds the ensureRepo, worker-free, paused and class-filter dependencies from environment variables.
-- `src/node-pull-entry.test.js` -- Tests for the node-pull daemon's dependency wiring, covering repo name derivation, repo ensuring, worker-free checks, pause markers, and class filtering.
+- `src/node-pull-entry.js`
+- `src/node-pull-entry.test.js`
 - `src/node-pull-stale.test.js` -- Tests that verify the node-code drift check blocks pulls when the node is more than 20 commits behind master and allows them otherwise.
 - `src/node-pull-watchers.test.js` -- It's a test file that pins the drafting-folder watchers, per-worker watchers, watcher error logging, and safety timer of 'startDaemon' in 'src/node-pull.js', using injected fakes instead of real timers, filesystem watches, or network calls.
-- `src/node-pull.js` -- Node pull daemon that requests work from a claim endpoint and writes returned tasks into a local adhoc queue, with retry, backoff, and give-up handling.
+- `src/node-pull.arrive.test.js`
+- `src/node-pull.background.test.js`
+- `src/node-pull.js`
 - `src/node-pull.recover.test.js` -- The file is a Node.js test suite that checks when a thrown claim fetch failure triggers the wok recovery step, using injected fetch and recovery fakes.
 - `src/node-pull.shutdown.test.js` -- This test file checks that a 'shutting-down' registry event suppresses node recovery, a crash without that event does not, and the flag clears after a successful registry reply.
-- `src/node-pull.test.js` -- This JavaScript test file checks the pull behavior of a node: claim requests to a local fake server, writing queued tasks, duplicate handling, and backoff timing.
+- `src/node-pull.test.js`
 - `src/node-registry-behind.test.js` -- Test file verifying that the node registry sends one summary notice when a node falls behind for too long, one on recovery, and none for short or matching-heartbeat cases.
+- `src/node-registry-claim-named-task.test.js`
+- `src/node-registry-intake-status.test.js`
 - `src/node-registry-server-entry.test.js` -- Integration tests for the standalone node registry server, checking its listen-retry logic, pipeline-dir parsing, and recording of node events on the lease ledger.
-- `src/node-registry-server-node-routes.test.js` -- Tests for the /claim, /event, and /release node routes of the node registry server, using injected dependencies and temporary registry files.
+- `src/node-registry-server-node-routes.test.js`
 - `src/node-registry-server-release.test.js` -- It's a Node.js test file that checks the release endpoint of the node registry server, verifying that POST /release clears the task's leasedTo field, leaves other records untouched, and lets the task be claimed again.
 - `src/node-registry-server-settle.test.js` -- This Node test file checks how the node registry server settles overdue lent task leases during '/claim' requests, covering merged, in-progress, unknown, and throwing-askNode outcomes.
-- `src/node-registry-server.js` -- This file is a Node.js HTTP server that exposes the node-intake routes (heartbeat, skills-sha, claim, event, release) for node registry clients, each authenticated with a per-node bearer token.
+- `src/node-registry-server.claim-lock.test.js` -- Tests that POST /claim retries a busy queue lock, then returns an idle answer or a 500 for other errors.
+- `src/node-registry-server.claim-task.test.js` -- This file is a Node.js test suite that checks the POST /claim endpoint, verifying that a request with a named task goes only to claimNamed and never falls back to claimNext, and that invalid task values return 400.
+- `src/node-registry-server.js`
 - `src/node-registry-server.node-event.test.js` -- This test file checks how the node registry server's POST /event route handles node events, confirming that 'shutting-down' needs no taskId, task events still require one, unknown events and bad tokens are refused, and shutdown announcements appear in claim replies until the announcing node reports in again.
-- `src/node-registry-server.test.js` -- Contains Node.js tests for heartbeat requests covering authentication, address checks, body validation, routing, and global pause state.
+- `src/node-registry-server.test.js`
 - `src/node-registry-skills.test.js` -- Tests that verify how the node registry records pushed skills SHAs, detects nodes running behind on skills, and sends a single notice per episode when a node stays behind too long.
-- `src/node-registry.js` -- This file is a Node.js registry module that tracks which machines belong to the Agent Manager, their liveness and capabilities, and their code and skills sync state, with a command-line interface.
+- `src/node-registry.js`
 - `src/node-registry.readNodeRecord.test.js` -- A JavaScript test file for the readNodeRecord function, containing tests that check it returns a stored node record by id, returns null for unknown ids, missing files, and non-object data, and propagates filesystem and JSON parse errors.
-- `src/node-registry.test.js` -- This is a Node.js test file for the node registry module, covering registration, token handling, heartbeats, and stale-node sweeping for agent-manager nodes.
-- `src/node-repo-ensure.js` -- Ensures a task's repository is cloned or fetched on this node and safely fast-forwarded to its base branch, without deleting or resetting anything.
-- `src/node-repo-ensure.test.js` -- Tests for 'ensureRepo()' in 'src/node-repo-ensure.js', verifying it clones missing repos and fast-forwards only when safe.
+- `src/node-registry.reviewCapableMode.test.js`
+- `src/node-registry.test.js`
+- `src/node-reoffer.js`
+- `src/node-reoffer.test.js`
+- `src/node-repo-ensure-child.js`
+- `src/node-repo-ensure-child.test.js`
+- `src/node-repo-ensure.js` -- JavaScript module that ensures a task's repository is cloned or fetched on this node, fast-forwarding the base branch only when safe, with lock-folder coordination for concurrent clones.
+- `src/node-repo-ensure.test.js` -- This file is a Node.js test suite that checks an 'ensureRepo()' function's cloning, fetching, and fast-forward behavior against temporary git repositories.
 - `src/node-request-log.js` -- Formats one node registry request as a single log line showing route, node id, status, and duration, omitting any private fields.
 - `src/node-request-log.test.js` -- Unit tests for the 'formatRequestLine' function in node-request-log.js, checking its output format for each route and its validation of inputs.
 - `src/node-return-on-pause.js` -- Pauses a node by returning its unfinished leased tasks to the wok pool, premium tasks first, and excluding that node afterward.
 - `src/node-return-on-pause.test.js` -- Tests that 'returnHeldOnPause' releases a paused node's lent leases, clears matching 'leasedTo' records, sorts premium tasks first, and requires a nodeId.
+- `src/node-review-ledger.js`
+- `src/node-review-ledger.test.js`
 - `src/node-reviewers.js` -- The file defines a nodeReview function that runs three-vote majority voting via majorityVote from claude-client.js, requiring a classify function and requiring agreement from at least two votes.
 - `src/node-reviewers.test.js` -- Tests for the nodeReview function, checking that its 2-of-3 majority voting, error handling, and input validation behave correctly.
 - `src/node-send-gate.js` -- Before a drafted record goes to the outbox, this script checks it against wok's intake rules (validatePackage) and blocks it on the node if wok would refuse it.
@@ -1114,12 +1205,14 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/node-status-cli.js` -- Command-line entry point that prints a node status table (or JSON) from the node registry and lease ledger, returning exit codes without calling process.exit.
 - `src/node-status-cli.test.js` -- Tests for the node-status CLI, checking its table and JSON output, usage and error exit codes, and that one 'now' value is shared across calls.
 - `src/node-status-client.js` -- This JavaScript module exports a client that asks a node's intake server, via POST /status, where a task is.
-- `src/node-status-client.test.js` -- Tests that the node-status client asks the right node for a task's status and returns merged, in-progress, or unknown, treating every failure as unknown.
+- `src/node-status-client.test.js`
 - `src/node-status.js` -- Formats per-node lease counts by state into a one-row-per-node status summary for the dashboard and CLI.
 - `src/node-status.test.js` -- Unit tests for the 'summarizeNodes' and 'formatSummary' functions in 'node-status.js', checking how they count lease states, compute next expiry, and handle invalid input.
 - `src/node-task-repo.test.js` -- Tests that verify a node drafts tasks in its own repo checkout, by running the local-worker.sh override snippet and checking node-pull's handling of nodeRepoPath.
 - `src/node-trust-check.js` -- Checks a node's home folder and environment variables for secrets (tokens, .env files, private keys, wallet folders) that a low-trust node user could read, so provisioning fails before the node runs.
 - `src/node-trust-check.test.js` -- This is a Node.js test file that checks, using a temporary home directory and real file permissions, that the trust-check script flags secrets a node user can reach (tokens, .env files, private keys, wallets, and secret environment variables) and ignores the node's own files.
+- `src/node-undeliverable-card.js` -- A JavaScript module that reads a node's undeliverable history.jsonl file, counts and lists its records, and renders them as an HTML card, with a command-line entry point and exported helpers.
+- `src/node-undeliverable-card.test.js` -- A test file that checks a node undeliverable-card module, covering rendering of seeded records, counting of duplicates and unreadable lines, empty state, HTML escaping, CSS width limits, and log line output.
 
 ## notify
 
@@ -1140,8 +1233,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/ollama-http-host-pause.test.js` -- Tests that verify a paused model host stops Ollama calls for lane workers, both before a request is sent and while one is in flight.
 - `src/ollama-http-lease.test.js` -- It is a Node.js test that verifies no source file outside ollama-http.js makes direct HTTP calls to Ollama's /api/generate or /api/chat endpoints, so all calls go through the GPU arbiter lease.
 - `src/ollama-http.cloud-lease.test.js` -- This test file checks that Claude models skip the GPU ticket queue while local models like "ornith:35b" still take one, for both postJson and postJsonStream.
-- `src/ollama-http.js` -- A JavaScript module, shared by the agent-manager's Ollama callers, that wraps a raw HTTP POST with timeout, GPU arbiter lease handling, and classified error codes.
-- `src/ollama-http.test.js` -- The file is a Node.js test suite for postJson() in ./ollama-http.js, with tests covering extra headers, connection reuse, response-stream errors, and error codes for HTTP and JSON failures.
+- `src/ollama-http.js`
+- `src/ollama-http.test.js`
 - `src/ollama-proxy.js` -- The file is a streaming pass-through proxy in front of Ollama that forwards requests unchanged, streams responses back, and writes one JSON audit line per call in observe mode.
 - `src/ollama-proxy.test.js` -- Tests for the Ollama proxy in src/ollama-proxy.js, using a stub upstream server to check streaming, client aborts, body passthrough, audit logging, and error handling.
 
@@ -1149,7 +1242,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/one-shot-lane-entries.js` -- JavaScript module that reads one-shot lane entries from per-entry JSON files in a folder, validates them into cloud lane entries, reports skipped files, and deletes finished one-shot lane files.
 - `src/one-shot-lane-real.test.js` -- This Node test runs a one-shot task through the real runner and local-worker.sh against a stand-in model gateway, to catch the claim and start faults seen on 2026-12-20.
-- `src/one-shot-lane.js` -- It starts a new single-task lane on a named model, pins the task to it, and tears the lane down if the task fails to start within 60 seconds.
+- `src/one-shot-lane.js`
 - `src/one-shot-lane.test.js` -- This file is a Node.js test suite that checks the one-shot lane start, cancel, and cleanup behavior using a temporary world with a fake gateway and queue.
 
 ## orient
@@ -1158,6 +1251,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/orient-pass.test.js` -- This test file checks that the orient pass skips the model run when deterministic grep grounding already covers the task, runs a read-only planning pass otherwise, caps the notes, and records usage for failed runs.
 - `src/orient-reuse.js` -- Reuses an earlier attempt's orient notes on retry when the task text and cited files are unchanged, avoiding redundant cloud token spend.
 - `src/orient-reuse.test.js` -- Tests that verify when cached orientation notes can be reused for a task, based on whether the task text and cited source files have changed in git.
+
+## outside
+
+- `src/outside-repo-path.js` -- Helpers that check whether a path is absolute and outside a repo root, and whether a path exists on disk.
+- `src/outside-repo-path.test.js` -- A Node.js test file with 13 tests checking whether absolute paths fall outside a repo root at /srv/repo and whether files exist on disk.
 
 ## owner
 
@@ -1168,8 +1266,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/package-intake-code-bundle.test.js` -- Tests that verify the package intake server's GET /code/<name>.bundle endpoint serves only listed bundles, blocks path traversal, and returns the correct bytes.
 - `src/package-intake-server-multi.test.js` -- This test file checks that a draft whose original task sits in one of several extra node pipeline directories is filed in the main pipeline's review queue, and that the original is removed, with a 409 error when no extra pipeline directories are configured.
-- `src/package-intake-server.js` -- The file is a Node.js HTTP server that receives review packages from nodes, serves published code bundles to authenticated nodes, and documents its endpoints, token checks, and status codes.
-- `src/package-intake-server.test.js` -- This file is a Node.js test suite with tests for a package intake HTTP server, covering token authentication, lease checks, address restrictions, and input validation.
+- `src/package-intake-server.js`
+- `src/package-intake-server.test.js` -- This is a Node.js test file that checks a package intake HTTP server's handling of authenticated package uploads, lease returns, notices, and error responses (401, 403, 400).
 
 ## partial
 
@@ -1186,7 +1284,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/patch-added-paths.js` -- Exports 'addedPaths', a function that parses a unified diff and returns the set of file paths it creates.
 - `src/patch-added-paths.test.js` -- Tests that verify the addedPaths helper reports only newly created files, not modified ones, from git diff output.
-- `src/patch-failure-classifier.js` -- Classifies git-apply failures as stale context, conflicting edit, malformed hunk, or missing file, so recovery can be chosen instead of blind retries.
+- `src/patch-failure-classifier.js`
+- `src/patch-failure-classifier.test.js`
 
 ## path
 
@@ -1208,6 +1307,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/performance-review-exclusions.js` -- Defines glob and suffix-based patterns, plus directory and path-segment rules, to exclude files such as configs, minified and bundled code, node_modules, vendor, and scripts/one-shot from performance review.
 - `src/performance-review-exclusions.test.js` -- The test file checks that the performance-review exclusion patterns correctly match or reject file paths, including normalization of backslashes and leading "./".
 
+## pid
+
+- `src/pid-check.js`
+- `src/pid-check.test.js`
+
 ## piece
 
 - `src/piece-contract-check.js` -- Checks a piece's SHARED CONTRACT function signatures and flags instruction sentences that reference a field, flag, provider, or option name absent from those signatures.
@@ -1215,9 +1319,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## pinned
 
-- `src/pinned-lane-cli.js` -- The file is a Node.js command-line wrapper that pins pending tasks to off-cloud lanes, unpins lanes, settles pins, and reports pin status, printing JSON results.
+- `src/pinned-lane-cli.js` -- This Node.js command-line script pins pending tasks to off-cloud lanes, unpins lanes, settles pins, and reports pin status, printing one JSON line per call.
 - `src/pinned-lane-cross-project.test.js` -- Node test file checking that pinning a task from an unregistered or non-active project to a cloud worker lane works, moves tasks correctly, and switches the lane on and off.
-- `src/pinned-lane.js` -- This JavaScript module pins one pending task to an otherwise-off cloud lane, switching the lane on for that task and off again once the task leaves.
+- `src/pinned-lane.js` -- This JavaScript module pins one pending task to an otherwise-off cloud worker lane, turning the lane on for that task and off again once the task leaves.
 - `src/pinned-lane.test.js` -- This Node.js test file sets up temporary worker-lane fixtures with a fake systemctl and checks that the unpin function clears pins, stamps, and switch state.
 - `src/pinned-project-draft.js` -- Builds the argv a lane worker uses to run a task in a different registered project's pipeline, using that project's env tokens.
 - `src/pinned-project-draft.test.js` -- A test file that checks the exact command-line arguments used to draft a pinned task in its own project, including cross-project and same-project cases.
@@ -1232,8 +1336,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/pipeline-forensics.test.js` -- Unit tests for the pipeline-forensics module, covering clarification-task signatures, coverage expiry, clustering of clarification tasks, and detection of low-value task sources.
 - `src/pipeline-health-audit-sweep.js` -- Runs the pipeline health audit directly from the queue watchdog tick, so it executes regardless of task backlog priority.
 - `src/pipeline-health-audit-sweep.test.js` -- Unit and wiring tests for the pipeline health audit sweep, which checks injected or default next/write behavior, core-scope skipping, and error handling.
-- `src/pipeline-health-audit.js` -- The file is a deterministic detector that checks the live pipeline for stalled throughput, duplicate or dead daemons, GPU lock problems, and known error-log signatures, then reports anomalies without editing anything.
-- `src/pipeline-health-audit.test.js` -- Unit tests for the pipeline health audit script, checking due-scheduling, queue and pending counts, and daemon process detection.
+- `src/pipeline-health-audit.js`
+- `src/pipeline-health-audit.test.js`
 - `src/pipeline-history.js` -- Writes and reads a unified NDJSON pipeline history log that replaces four separate audit-logging helpers, with best-effort writes and filtered reads.
 - `src/pipeline-history.test.js` -- Unit tests for pipeline-history.js, checking that the unified pipeline history log writes, reads, and filters events by type, taskId, and timestamp correctly.
 - `src/pipeline-self-audit-inconclusive.test.js` -- Tests that verify the audit text builder labels all-inconclusive gate clusters neutrally, omitting the "OWN code" conclusion, while keeping it for mixed and genuine clusters.
@@ -1248,6 +1352,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/plan-citation-guard.js` -- Pure helper functions that classify a plan's cited file paths as existing or missing under a repo root, skipping declared create targets and converting missing paths into explicit create declarations.
 - `src/plan-critique.js` -- Deterministic pre-filter and small-model fallback that critique an ad-hoc implementation plan against real repo content, flagging missing requirements, unverified paths, oversized scope, or missing verification before implementation begins.
 - `src/plan-critique.test.js` -- Unit tests for the plan-critique module, checking its GAPS/PLAN OK parsing, deterministic gap detection, and model-call fallback behavior.
+- `src/plan-degenerate-report.js`
+- `src/plan-degenerate-report.test.js`
 - `src/plan-failure-states.js` -- Parses a plan's "Failure states and responses" section and converts those entries into proposed response-map lines, with a check that flags plans missing that section.
 - `src/plan-failure-states.test.js` -- Tests for the plan-failure-states module, checking how it parses the failure-states section of a plan and builds the response map.
 - `src/plan-grounding.js` -- Builds a deterministic, non-LLM grounding block for the adhoc plan pass by re-reading named files and grepping the repo for task identifiers.
@@ -1255,16 +1361,20 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/plan-loader.js` -- Loads and validates JSON plan content, checking that it has a valid targets array, and returns the parsed plan with its metadata.
 - `src/plan-missing-file-gate.test.js` -- Tests that verify the plan target guard allows create-marked targets (new or existing files) and blocks unmarked missing targets with actionable feedback.
 - `src/plan-path-resolver.js` -- JavaScript module that resolves cited file paths against tracked files and create markers, classifying each as create-marked, existing, corrected, corrected-typo, ambiguous, or created-by-default.
-- `src/plan-principles.js` -- JavaScript module that reads a principles skill file, builds a prompt block, and parses a plan's Principles section.
-- `src/plan-principles.test.js` -- This is a Node.js test file that checks a principles-loading module, its prompt block builder, a section parser, and a draft-task flow that sends plans back for missing principles.
+- `src/plan-principles-new-modules.test.js`
+- `src/plan-principles.js`
+- `src/plan-principles.test.js`
 - `src/plan-reask.js` -- The file is a Node.js script that re-asks stored plan cases through a local client, optionally with a changed prompt, and compares whether the old and new replies look finished.
 - `src/plan-reply.js` -- A JavaScript module that exports two prompt strings, ONE_REPLY_RULE and NOT_A_PLAN_NOTE, which tell a tool-less planning reply to write a complete plan rather than announce future file reads.
 - `src/plan-schema.js` -- Defines the JSON-style schema and validation functions for plan targets, which are repository file paths with an optional boolean "create" flag.
+- `src/plan-scope-gate.js`
+- `src/plan-scope-gate.test.js`
 - `src/plan-step-split.js` -- Splits a task's own numbered plan steps into sequential sub-task pieces, without any model call, as a fallback when decomposition fails.
 - `src/plan-step-split.test.js` -- This test file checks that the plan-step splitter turns numbered plan steps into ordered sub-tasks, handles alternate numbering, caps splits at five pieces, and reads the repair environment flag.
 - `src/plan-target-guard-existence.test.js` -- Unit tests checking that the plan-target guard's isDeclaredCreateTarget function correctly distinguishes phrases saying a file doesn't exist yet (create targets) from ones saying it doesn't exist elsewhere.
-- `src/plan-target-guard.js` -- This JavaScript module is a pre-implementation guard that checks a plan's declared file targets against the repository, exempting files the plan explicitly marks for creation.
-- `src/plan-target-guard.test.js` -- This test file, which is truncated mid-statement, checks a plan target guard by verifying revise and block outcomes for missing file targets, runtime path detection, and the blocking reason messages.
+- `src/plan-target-guard.correction.test.js`
+- `src/plan-target-guard.js`
+- `src/plan-target-guard.test.js`
 - `src/plan-truncation-gate.js` -- Gates drafts whose hunk review reports UNKNOWN verdicts alongside a "NO CORRECTNESS ISSUES" claim, blocking them before the implement pass to avoid repeated failures.
 - `src/plan-truncation-gate.test.js` -- Tests for the plan-truncation gate, which blocks drafts that report an UNKNOWN hunk yet still claim no correctness issues.
 - `src/plan-units.js` -- Parses and validates the UNITS block a planner writes to split a large task into ordered, self-contained work units, and supplies the planner instructions for that format.
@@ -1298,8 +1408,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/pool-claim-index.js` -- Tracks which projects have been scanned and whether they need rescanning, storing state in a JSON file set by an environment variable.
 - `src/pool-projects-signature.test.js` -- Tests that a pool project a lane found empty stays skipped until its queue changes or a 30-minute reconcile runs, rather than being rechecked every 5 minutes.
-- `src/pool-projects.js` -- The file src/pool-projects.js is a Node.js module that computes which suite projects an idle lane may borrow work from, in what order, and the environment for each borrowed invocation.
-- `src/pool-projects.test.js` -- A JavaScript test file that checks which suite projects an idle lane may borrow, their ordering and environment variables, and pinning of the shared instances directory, using Node's built-in test runner.
+- `src/pool-projects.js`
+- `src/pool-projects.test.js`
 
 ## pre
 
@@ -1353,7 +1463,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## prompts
 
 - `src/prompts-prior-rejection.test.js` -- Node test file checking the wording and length limits of the prior-rejection and prior-verdict prompt blocks that feed reviewer feedback into drafter prompts in src/prompts.js.
-- `src/prompts.js` -- The file src/prompts.js is a Node.js module that builds prompt text for a local model, loading shared rule and line constants and assembling prompts for each task source, with helper functions such as truncate and formatFileContents.
+- `src/prompts.js` -- This file is a JavaScript module that builds prompts for a local model by assembling per-source prompt text, file contents, and related blocks from required helper modules.
 - `src/prompts.test.js` -- A JavaScript test file that checks prompt-building functions in prompts.js, covering critique truncation, pre-check rendering, and the brain dump self-project label behavior.
 
 ## proposal
@@ -1365,14 +1475,17 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/question-answers.js` -- The file is a JavaScript module that saves question answers as NDJSON lines to a ledger file and finds the closest saved answers to a question by token overlap.
 - `src/question-answers.test.js` -- A Node.js test file for question-answers.js that checks saving answers to an NDJSON ledger, finding matching answers, and handling malformed lines and unwritable locations, using temporary folders.
-- `src/question-handler.js` -- A Node.js module that handles questions by running a manager worker, which makes one model call per claimed question, records a decision, and reads role pages to build the prompt.
-- `src/question-handler.test.js` -- This file is a Node.js test suite that checks how a question handler routes questions between a dev manager and a CEO, stubbing out model calls.
-- `src/question-notify.js` -- Node.js module that delivers a recorded answer to a chat via a POST to the chat plugin's answer endpoint, finding the plugin's URL from an environment variable or a plugins.json file.
-- `src/question-notify.test.js` -- The file has tests checking answers are marked pending, sent once, retried after failure, and skipped for closed chats.
+- `src/question-fault.js` -- A JavaScript module that holds questions with failed model calls under a shared cause, records each cause through a supplied friction writer, and exports holdOnFault.
+- `src/question-handler.js`
+- `src/question-handler.small-steps.test.js`
+- `src/question-handler.test.js`
+- `src/question-notify.js`
+- `src/question-notify.test.js`
 - `src/question-trust.js` -- A Node.js module that tracks per-kind trust counts for question checks, stored in a JSON file, where a kind becomes trusted after a threshold of consecutive clean checks and any correction resets only that kind's count.
 - `src/question-trust.test.js` -- Node.js test file that uses the built-in test runner to check the isTrusted and recordCheck functions, which track clean checks per kind against a configurable threshold, with each test using a temporary trust file.
-- `src/question.js` -- A JavaScript module that routes role questions up a chain of holders, records answers and closures in a queue, and decides where each question file lives.
-- `src/question.test.js` -- A JavaScript test file, starting with 'use strict', that uses node:test and asserts to check a question-filing module's routing of questions between pending, questions, and queue directories through passes up to the owner.
+- `src/question-usage.test.js`
+- `src/question.js`
+- `src/question.test.js` -- This JavaScript test file sets up temporary scratch pipelines and checks how developer and role questions are filed, routed to holders, released, and passed up.
 
 ## queue
 
@@ -1386,14 +1499,14 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/queue-adhoc-task.test.js` -- Tests that verify the queueAdhocTask function writes correctly shaped task records, picks the right default domain, and validates its inputs.
 - `src/queue-cache.js` -- A RAM-only, tmpfs-backed cache of parsed task files for a queue stage directory, revalidated periodically, so worker claims avoid rereading every file.
 - `src/queue-cache.test.js` -- Tests for queue-cache.js, the RAM-only cache of parsed queue task files, checking hits, misses, revalidation timing, and file add/remove behavior.
-- `src/queue-events.js` -- Append-only journal of past-tense queue events that sweeps read instead of polling queue/done, with per-consumer read positions and reconcile counts.
+- `src/queue-events.js` -- Node.js module that appends past-tense queue events to a durable JSONL journal, with rotation, consumer position tracking, and reconciliation counters for sweeps.
 - `src/queue-events.test.js` -- Tests for the queue-events journal, checking that appended events drain correctly, consumer positions survive rotation and restarts, and snapshots return the current journal.
 - `src/queue-owner-cli.js` -- CLI wrapper that moves a task record between queue states via 'node src/queue-owner-cli.js move <taskId> <toState>', reading the pipeline directory from AGENT_MANAGER_PIPELINE_DIR.
-- `src/queue-owner.js` -- JavaScript module src/queue-owner.js moves and updates task records between queue folders, resolving each record's current location itself and avoiding overwrites.
-- `src/queue-owner.test.js` -- Integration tests for the queue-owner module, checking that moving and updating pipeline task records handles clashes, races, and vanished records correctly.
+- `src/queue-owner.js`
+- `src/queue-owner.test.js`
 - `src/queue-presence.js` -- Returns whether a task id already exists anywhere in the queue, archive, or former hub ids, so task sources avoid regenerating duplicate tasks.
 - `src/queue-presence.test.js` -- Tests that verify the queue-presence module reports task IDs correctly across every queue state, archive bucket, and renamed hub, and that its extraction from task-sources.js left no circular require.
-- `src/queue-reconcile.js` -- This module marks the older of two live copies of a task id as stale by writing a reason file, without moving or deleting either record.
+- `src/queue-reconcile.js`
 
 ## rank
 
@@ -1426,7 +1539,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## reject
 
 - `src/reject-retry-check-decompose.test.js` -- Tests that a rejected decompose task is requeued to pending with feedback, or escalated to needs-clarification at the retry cap.
-- `src/reject-retry-check.js` -- This file is a Node.js script that requeues tasks rejected by review for redraft, capped at a maximum number of retries, and tracks attempts via localRejectCount.
+- `src/reject-retry-check.js` -- This Node.js script retries tasks rejected by review by requeuing them to queue/pending/, up to two attempts, and writes a JSON summary of checked, requeued, exhausted, and errors counts.
 - `src/reject-retry-check.test.js` -- Unit tests for rejectRetryCheck() in reject-retry-check.js, covering requeue, retry-cap exhaustion, and state clearing after review rejections.
 - `src/reject-retry-critique-degenerate.test.js` -- Tests that a critique-degenerate blocked draft is requeued by reject-retry-check.js with its plan and draft preserved, within a bounded retry limit.
 - `src/reject-retry-feedback.test.js` -- Tests that pin the exclusive if/else-if feedback-branch selection and feedback-string building in the reject-retry check, so later refactors can't break branch precedence or cleanup.
@@ -1488,33 +1601,38 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## response
 
 - `src/response-queue-cli.js` -- A Node.js script that prints the open questions in handling order as JSON, labeling each as an answer awaiting reply or a role question based on its answer and delivery status.
-- `src/response-queue.js` -- The file is a JavaScript module that orders waiting items by kind priority and then by waiting-since time, marking items with an unknown kind or missing timestamp.
+- `src/response-queue.js`
 - `src/response-queue.rules.json` -- A JSON file that defines a sorting rule: four kinds are ranked by priority numbers, with items ordered by oldest waitingSince and missing values placed last.
+- `src/response-queue.test.js`
 
 ## review
 
-- `src/review-advisory-checks.js` -- Bundles the advisory and deterministic checks that runReview runs before the vote, recording findings and returning blocks for inert code, mock seams, undefined identifiers, skip paths, and policy changes.
+- `src/review-advisory-checks.js`
 - `src/review-advisory-checks.test.js` -- Tests that verify the advisory review checks, split out of runReview, still pass the injected finders and repo root through, export the same functions, and avoid an import cycle.
+- `src/review-advisory-undefined-reason.test.js`
+- `src/review-auto-resume.js`
 - `src/review-built-status.js` -- Checks whether each task point from a spec is implemented in a git diff by matching identifiers and distinctive words to added lines, and flags new src/ modules that nothing in the worktree calls.
-- `src/review-call-failure.js` -- The file is a Node.js script that decides whether a failed review call counts against a task, holding HTTP 404 failures from non-model-server URLs instead of counting them.
-- `src/review-claim-verdict.js` -- A JavaScript module that drops claim-contradicts-output REJECT votes naming a covering test when the finished-diff test run passed.
-- `src/review-claim-verdict.test.js` -- This file is a Node.js unit test suite, using the node:test runner, for a module that applies claim-contradicts-output REJECT verdicts against passing finished-diff test runs.
+- `src/review-call-failure.js` -- The file is a Node.js script that decides whether a failed review call counts against a task, holding HTTP 404 failures from a non-model-server URL and counting all others.
+- `src/review-callers.js` -- JavaScript module that finds importers of a given module by running git grep for its file stem, stripping comments from candidate files, and checking for relative import, require, or dynamic import forms, with Python import support.
+- `src/review-callers.test.js` -- A JavaScript test file with eight node:test cases checking that findImporters detects JS and Python imports while ignoring comment-only mentions, plus a stripComments check.
+- `src/review-claim-verdict.js`
+- `src/review-claim-verdict.test.js`
 - `src/review-comment-only.js` -- Heuristic for deciding whether a git diff changes only comments, so that comment-only branches can be discarded instead of sent through the normal review vote.
 - `src/review-comment-only.test.js` -- This test file checks that the comment-only diff analyzer, 'src/review-comment-only.js', correctly identifies diffs that change only comments (across JavaScript, Python, shell, and YAML) and rejects diffs that alter code or strings.
-- `src/review-config-failure.test.js` -- Tests that pin how the review runner handles a task whose domain is missing from task-domains.json, so the config error is reported instead of counted as a failed review.
+- `src/review-config-failure.test.js`
 - `src/review-content-overlap.js` -- Finds content overlap between a diff's new or changed files and unmerged remote branches or the base, so duplicated work gets flagged during review.
 - `src/review-content-overlap.test.js` -- Tests for the content-overlap check that detects duplicate or near-duplicate code across unmerged git branches and the base, wired into the review-task pipeline.
 - `src/review-continuation.js` -- The file is a JavaScript module that classifies review-pass continuation findings into dispositions and builds resume or enumeration prompts, with helper functions for recording and closing remaining work.
 - `src/review-continuation.test.js` -- Tests a review-continuation module, checking how continuation findings with or without remaining-work items are classified, how prompts and signatures are built, how remaining work is recorded and closed, and that the module has no timers or model routes.
 - `src/review-decompose-format.test.js` -- Tests that verify the review prompt for decompose tasks treats the numbered-list IMPLEMENT draft as valid and reports whether the structured sub-tasks array on the record is valid.
-- `src/review-deterministic-gates.js` -- Runs the deterministic gates of a code review in order, hard-blocking ungrounded values, non-implementation output, and similar known-bad results before any model vote.
+- `src/review-deterministic-gates.js`
 - `src/review-deterministic-gates.test.js` -- Unit tests for the deterministic review gates that run after the fact-check in 'runReview', checking each gate's blocking behavior, audit logging, and end-to-end hand-off through 'reviewTask()'.
 - `src/review-differential-tests.js` -- Classifies covering-test failures as blocking or pre-existing advisory by comparing branch failures against base failures, and formats failure records for display.
 - `src/review-early-gates.js` -- This file holds the deterministic pre-review gates that runReview runs before any grounding, fact-checking, or majority voting: a truncation guard, a source's own mechanical validator, the honest-null outcome, and the comment-only no-op.
 - `src/review-early-gates.test.js` -- Tests that verify the early deterministic review gates in review-early-gates.js (truncation, validator, null-outcome, comment-only, and ordering) work as intended after being moved out of runReview.
 - `src/review-executed-verification-real-verify.test.js` -- This test file checks that a verifyDiff result keeps its status of passed, failed, or inconclusive when passed through summariseExecutedVerification, using three mocked modes.
-- `src/review-executed-verification.js` -- The file is a JavaScript module that runs executed verification as a review stage, returning a blocked review result or null, with helpers for diff extraction, result summarizing, and syntax summaries.
-- `src/review-executed-verification.test.js` -- The file is a Node.js test suite that checks the executed-verification review stage with a fake verifier, covering its gates, the kill switch, helper functions, and a git fixture setup.
+- `src/review-executed-verification.js`
+- `src/review-executed-verification.test.js`
 - `src/review-file-digest.js` -- Produces a bounded, hash-stamped digest of a unified diff (split by 'diff --git' section, with size limits and first added lines) for use in LLM prompts.
 - `src/review-file-digest.test.js` -- Unit tests for review-file-digest.js, checking how diffs are split into sections, digested, and rendered into a size-limited prompt.
 - `src/review-gate-helpers.js` -- Helpers for the deterministic review gates in runReview, covering empty-approval and advisory-prose sources, symbol relocation checks, and draft decoding.
@@ -1522,6 +1640,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/review-grounding.js` -- This JavaScript module runs the fact-check stage of a review, resolving domain config, work dir, repo root, and grounding text, then running pre-validation and the fact-checker.
 - `src/review-grounding.test.js` -- This is a Node.js test file that exercises the grounding and fact-check functions of review-grounding.js, including domain config lookup, work-dir resolution, and pre-validation of cited file paths, and it ends mid-statement.
 - `src/review-guidance-protected-outcome.test.js` -- Regression test that checks the pipeline_forensics and pipeline_debrief review guidance strings in src/task-sources.js still tell reviewers not to reject honest "insufficient evidence" drafts.
+- `src/review-inert-addition-path.test.js`
+- `src/review-inert-addition.js` -- This JavaScript module exports an inertAdditionBlock function that returns a block message when changed files are newly added and have no non-test, non-markdown callers.
+- `src/review-inert-addition.test.js` -- A Node.js test file using node:test and assert that checks the inertAdditionBlock function from ./review-inert-addition across cases involving new modules, callers, hubChild, the kill switch, and errors.
 - `src/review-inert.js` -- Inert-addition checker for the review step that flags new functions, classes, and source files in a unified diff that nothing references, so half-finished features get caught.
 - `src/review-inert.test.js` -- Tests for review-inert.js, checking whether newly added functions, classes, and Python defs go unused and are flagged as inert additions.
 - `src/review-mock-seam-wiring.test.js` -- Test file for the review task's mock-seam check, verifying its advisory, block, and disabled modes end to end using fixture diffs.
@@ -1529,18 +1650,20 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/review-mock-seam.test.js` -- Tests that verify the mock-seam reviewer detects production functions mocked in tests, using JS and Python diff fixtures.
 - `src/review-move.js` -- Moves a reviewed queue item to its destination, quarantining it instead of overwriting when the destination already exists.
 - `src/review-move.test.js` -- Node.js test file checking that reviewed queue items move to their destination, get quarantined on name clashes, and that the runner script uses the new move helper.
-- `src/review-package.js` -- It builds and validates the review packages a multi-node node sends back to wok after finishing a lent task, scrubbing secrets and sending them over HTTP.
-- `src/review-package.test.js` -- Unit tests for review-package.js, checking how it builds, scrubs, validates, and sends review packages with bearer-token auth.
-- `src/review-picker.js` -- Orders review items so the critical task and its hub pieces come first, then premium items, then the rest, by modification time.
-- `src/review-prevote-checks.js` -- Pre-vote review checks for the agent manager: the edit-set syntax gate, executed-verification stage, advisory checks, and hit-count gate that run before the model vote.
-- `src/review-prevote-checks.test.js` -- Tests the pre-vote review checks (edit-set syntax gate, hit-count gate, and the prevote runner) in review-prevote-checks.js, calling each gate directly.
-- `src/review-principles.js` -- It checks a diff against the project's design principles and reports needs-work verdicts when a principle's deterministic review check fails.
-- `src/review-principles.test.js` -- Tests for the review-principles module, checking that principle checks, diff parsing, and loading of the principles skill file behave correctly.
+- `src/review-outage-backoff.js` -- The file is a self-contained JavaScript module that computes review-outage backoff delays (30s, 60s, 120s with the default base), and runs a single injected health probe after a wait, reporting whether the endpoint is healthy.
+- `src/review-package.js` -- A JavaScript module that builds and validates review packages a node sends back to wok, scrubbing secret-looking keys and sending packages to wok's intake over HTTP.
+- `src/review-package.test.js` -- This file is a Node.js test suite that checks a review package builder, its secret-key scrubbing, validation rules, and a token-authenticated package sender.
+- `src/review-picker.js`
+- `src/review-picker.test.js`
+- `src/review-prevote-checks.js` -- The file is a JavaScript module that groups pre-vote review checks, including an edit-set syntax gate, a hit-count gate, and an unnamed-deletion gate, and runs them in order.
+- `src/review-prevote-checks.test.js` -- A Node.js test file that checks the pre-vote gates (edit-set syntax, hit-count) and the runner's order, using temp-folder fixtures and a mocked task context.
+- `src/review-principles.js`
+- `src/review-principles.test.js`
 - `src/review-reachability.test.js` -- This file is a Node.js test suite that checks a review runner script's behavior when the model server is unreachable, using a temp queue, a closed port, and a stub server.
 - `src/review-reject-category.js` -- Defines the closed list of review-rejection categories, the vote response schema and prompt text that require one, and helpers that parse, tally, and tag rejection reasons without changing vote verdicts.
 - `src/review-reject-category.test.js` -- Tests that verify the review rejection category feature: its closed list of categories, how votes are tallied for a majority category, and how the category is tagged into blocked review reasons.
 - `src/review-repro.js` -- Helper module for the review step that runs a "defect not reproduced" check, reverting a diff's production changes and re-running its added tests, for brain-dump-derived adhoc fixes.
-- `src/review-repro.test.js` -- Tests that check whether a bug-fix's added test fails on the unfixed base code, verifying the "not reproduced" check in the review pipeline.
+- `src/review-repro.test.js`
 - `src/review-routing.js` -- Routes pending review records to cloud-free or local review lanes in dispatch order, skipping claimed records and falling back to unchanged order when the queue is small and fresh.
 - `src/review-routing.test.js` -- Tests for the review-routing module, checking how records are assigned to cloud and local review lanes, including stale-record handling, node-draft priority, and the default threshold.
 - `src/review-skip-paths.js` -- Scans newly added lines in non-test JS and Python source files of a code diff for patterns that archive, dismiss, or early-exit work, so the review step can flag them.
@@ -1548,27 +1671,28 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/review-task-empty-draft.test.js` -- It is a Node test file that checks the review gate refuses empty adhoc implement drafts (no code or diff) as needs-work before any vote is spent.
 - `src/review-task-verify-gate.test.js` -- Tests that verify the verification gate blocks failing diffs identically for performance_fix and adhoc tasks, and that the grounding re-check sweep never auto-approves them.
 - `src/review-task-zero-votes.test.js` -- Tests that a review task with zero real votes on an adhoc source never passes through, while one real vote still does.
-- `src/review-task.js` -- This is a Node.js script that reviews queued tasks under the "local" review path, deciding whether each task is approved or blocked and rewriting the task JSON in place.
-- `src/review-task.test.js` -- A Node.js test file for review-task.js that sets environment variables, stubs task-source registrations, and contains unit tests for the review gate's verdict handling, with its purpose described in comments.
+- `src/review-task.js`
+- `src/review-task.principles.test.js` -- A Node.js test file that sets up temporary directories and a principles file, then checks that a principle refusal from reviewTask() returns needs-work with reasons[0] equal to blockedReason and naming P-1.
+- `src/review-task.test.js`
 - `src/review-test-coverage-counter.js` -- Counts review-test gate outcomes (evaluated, wouldReject, rejected) per day in a JSON file under AGENT_MANAGER_INSTANCES_DIR, written atomically and failing silently.
 - `src/review-test-coverage-counter.test.js` -- Four node:test cases verify that recordTestGate tallies daily evaluated, wouldReject, and rejected counts correctly in a JSON file, including date keys, failure handling, and JSON validity.
 - `src/review-test-coverage.js` -- Pure, I/O-free module that decides whether a code diff needs a test by checking repo-local test files and override rules.
 - `src/review-test-coverage.test.js` -- Tests for the test-coverage review logic ('testCoverageVerdict'), covering its rules and the default file lister that scans real folders under the repo root.
 - `src/review-unclaimed.js` -- Node.js module that checks whether any non-empty queue/review/*.json file lacks a live claim, using pid liveness and a 3-hour claim age limit, and exports helper functions plus a CLI exit-code check.
 - `src/review-unclaimed.test.js` -- Its test suite checks whether unclaimed review items in a queue are correctly detected, accounting for live, dead, stale, and malformed process claims.
-- `src/review-undefined-after-removal.js` -- It's a Node.js module that flags identifiers left undefined after a code change removes their declarations, by rebuilding the post-change file and scanning it for leftover uses.
-- `src/review-undefined-after-removal.test.js` -- Tests for a review tool that flags identifiers still used after their declarations were removed or rewritten by an edit, covering destructuring heads and a TaxHarvest incident.
+- `src/review-undefined-after-removal.js` -- The file is a JavaScript module that detects identifiers left undefined after a change removes their declarations, by rebuilding the post-change file and scanning it.
+- `src/review-undefined-after-removal.test.js`
 - `src/review-verify-constants.test.js` -- Tests that check how the review-verify tool extracts changed module-level constants from diffs and finds related registry tests, plus cleanup of its temp folders.
 - `src/review-verify-dash-title.test.js` -- Regression test confirming that a test title starting with two dashes still runs under node --test using the equals-form --test-name-pattern filter.
 - `src/review-verify-endings.test.js` -- This test file checks that a failure appearing earlier than the last 4000 characters of a base test run's output is still counted as pre-existing rather than blamed on the draft diff.
-- `src/review-verify-fixture.js` -- JavaScript module exporting makeDeps, which builds mocked dependencies for verifyDiff with modes that pass, fail, or throw.
+- `src/review-verify-fixture.js`
 - `src/review-verify-gate.test.js` -- Tests for how the review verification gate summarises and classifies failing tests and blocks on degenerate or failed plans.
-- `src/review-verify-outcomes.test.js` -- This file is a Node.js test suite that checks verifyDiff returns a single result object with status, reasons, tests, and outcome fields across passing, failing, throwing, and mid-step error cases.
+- `src/review-verify-outcomes.test.js`
 - `src/review-verify-preexisting.test.js` -- Test file that checks the review gate lists already-failing base tests as pre-existing and still blocks diffs that truly break a test.
-- `src/review-verify.js` -- The file is a JavaScript module that runs executed verification for a review step, applying a draft's diff in a scratch worktree, running covering tests, and re-running allowlisted acceptance commands, with outcomes passed, failed, or inconclusive.
+- `src/review-verify.js`
 - `src/review-verify.test.js` -- A JavaScript test file using Node's test runner that checks the 'capFailureMessages' function from './review-verify.js' and tests a 'pythonSandboxUnresolvedDependency' function.
-- `src/review-vote-decision.js` -- This JavaScript module defines 'runVoteAndDecide', which waits for a free local model, builds a verdict prompt, and takes a three-vote majority on APPROVE or REJECT.
-- `src/review-vote-decision.test.js` -- This is a Node.js test file that uses node:test and assert to check the runVoteAndDecide function in review-vote-decision.js, covering the vote order, confident and inconclusive outcomes, and the approval path.
+- `src/review-vote-decision.js` -- This JavaScript module defines 'runVoteAndDecide', which waits for a free local model, builds a verdict prompt, takes a 3-vote majority, and records vote summaries.
+- `src/review-vote-decision.test.js` -- This is a Node.js test file that uses node:test and assert to check the vote and approve/block decision logic (runVoteAndDecide) through stubs and end-to-end reviewTask() calls with a fake majority vote.
 - `src/review-vote-discount.js` -- The file is a JavaScript module, src/review-vote-discount.js, with functions that deterministically discount certain REJECT review votes that wrongly claim undefined names, withdraw objections, or report missing files.
 - `src/review-vote-discount.test.js` -- A JavaScript test file that checks whether review votes containing false undeclared-name claims are discounted, using vote and diff fixtures, and it ends mid-statement.
 
@@ -1618,8 +1742,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/scoped-clarification.js` -- Turns ambiguous brain-dump tasks into scoped work items, or generates specific clarifying questions when the task details are too vague to scope.
 - `src/scoped-clarification.test.js` -- A Node.js test file that checks the acceptance criteria for brain-dump task clarification, covering scoping, questions, escalation, and repeat-ambiguity handling.
-- `src/scoped-test-runner.js` -- Runs only the existing test files covering a set of changed files as a fast, scoped pass/fail gate, replacing the slow LLM review for test-detectable regressions.
+- `src/scoped-test-runner.js`
 - `src/scoped-test-runner.test.js` -- This file holds unit tests for scoped-test-runner.js, which find and run the real node --test and python3 unittest files affected by a code change.
+- `src/scoped-test-runner.whole-suite.test.js`
 
 ## scratch
 
@@ -1687,9 +1812,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## site
 
 - `src/site-traffic-monitor-classify.test.js` -- Unit tests checking that the site traffic monitor correctly classifies peer IP addresses (loopback, tailnet, LAN, other) and parses and counts established socket connections.
-- `src/site-traffic-monitor-threshold.test.js` -- Test file checking that the site traffic monitor's minimum socket threshold (AGENT_MANAGER_SITE_PAUSE_MIN_SOCKETS, default 1) correctly decides when a site counts as in use and pauses or resumes work.
-- `src/site-traffic-monitor.js` -- Monitors socket traffic to the Property Forager site and pauses this machine's Agent Manager workers while people use it, resuming once they leave.
-- `src/site-traffic-monitor.test.js` -- This is a Node.js test file that verifies the site traffic monitor's socket counting, probe-window handling, and pause-marker behavior for the site's local ports.
+- `src/site-traffic-monitor-threshold.test.js` -- This is a Node.js test file with four tests that check how a site-traffic monitor counts site sockets against a configurable minimum (AGENT_MANAGER_SITE_PAUSE_MIN_SOCKETS), pausing, resuming, or backstopping accordingly.
+- `src/site-traffic-monitor.js`
+- `src/site-traffic-monitor.test.js` -- This is a Node.js test file that checks a site traffic monitor's pause logic, activity-file handling, socket counting, and port settings, and it ends mid-test.
 
 ## size
 
@@ -1701,8 +1826,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## split
 
-- `src/split-chain-cut.test.js` -- Test file checking that a split request is filed as an ordinary chain of tasks, with its own record as the final step and no hub labels.
-- `src/split-chain.js` -- Helper module for splitting a task into a chain of sequential steps, each merged to main before the next starts.
+- `src/split-chain-cut.test.js`
+- `src/split-chain.js`
 - `src/split-check.js` -- Checks a split of a parent task into child tasks for dependency and signature violations before the split branch is pushed.
 - `src/split-check.test.js` -- Tests that verify the split-check tool correctly flags ordering, signature, and nonexistent-file violations in split specs.
 - `src/split-coverage-judging-route.js` -- Defines the swap point that judges whether a candidate-split proposal covers every deliverable in the original request, including the prompt text used for that judgment.
@@ -1714,7 +1839,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/stacked-empty-diff.js` -- Pure function that classifies empty diffs from stacked tasks into already-landed, redraft-on-landed-base, or needs-clarification outcomes based on task end status, tool errors, and base branch state.
 - `src/stacked-empty-diff.test.js` -- Tests that verify a pure classifier mapping stacked empty-diff run outcomes (already-landed, redraft, or needs-clarification) and their reasons, including guards against false "already-landed" results.
-- `src/stacked-grounding.js` -- This JavaScript module supplies shared helpers that resolve which git ref represents a stacked task's grounding, then read files or grep content at that ref via git's object database.
+- `src/stacked-grounding.js`
 - `src/stacked-grounding.test.js` -- Tests that verify the stacked-branch grounding helpers read files, grep, and resolve paths against real git refs on a throwaway repo and bare origin.
 - `src/stacked-rederive.js` -- A JavaScript module exporting a pure rederiveChange function that returns the task content as resolved when base and task content match, and otherwise reports unresolved with empty content.
 - `src/stacked-rederive.test.js` -- A Node.js test file with four tests for a 'rederiveChange' function, covering identical content, differing content reported as unresolved, and a TypeError for non-string inputs.
@@ -1729,7 +1854,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/staleness-audit-dedup.js` -- This file is a helper module that detects duplicate and stale tasks by comparing text similarity while excluding hub-and-child and sibling relationships and file-target mismatches.
 - `src/staleness-audit-dedup.test.js` -- Regression tests for the staleness flagger's duplicate-of rule, guarding against false positives between hub/child task pairs and different-file decompose hubs.
 - `src/staleness-audit-signals.js` -- It is a Node.js module that detects stale, fabricated, and already-implemented blocked tasks by checking their history, rejection feedback, and repository state.
-- `src/staleness-audit.js` -- Flags stale blocked or needs-clarification tasks by age or repeated fabrication rejections, filing rechecks for the local model.
+- `src/staleness-audit.js` -- This JavaScript module is a staleness audit that deterministically flags individual queue/blocked or queue/needs-clarification tasks for rechecking, without modifying queue files itself.
 - `src/staleness-audit.test.js` -- This Node test file checks the staleness-audit module, covering how task activity is timestamped, how stale tasks and fabrication repeats are detected, and related candidate-selection logic.
 - `src/staleness-auto-archive.js` -- Auto-archives stale blocked tasks flagged by a reviewed staleness-audit report recommending archive, only when real resolution evidence exists.
 - `src/staleness-auto-archive.test.js` -- Unit tests verifying that the staleness-audit auto-archive module correctly parses audit recommendations and moves or flags original blocked tasks on a real temp filesystem, without human approval.
@@ -1745,14 +1870,32 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## stall
 
-- `src/stall-announcer.js` -- This JavaScript module announces tasks stalled in the "blocked" or "needs-clarification" queue folders by appending task_stalled events to each project's journal, using fs.watch and a startup catch-up pass.
-- `src/stall-announcer.test.js` -- A Node.js test file that uses node:test and fake file watchers to check that stalled tasks in queue/blocked and queue/needs-clarification each produce a single task_stalled event in a journal.
+- `src/stall-announcer.js`
+- `src/stall-announcer.test.js`
+- `src/stall-cause.js`
+- `src/stall-cause.test.js`
+- `src/stall-code-lines.js`
+- `src/stall-code-lines.test.js`
+- `src/stall-correction.js`
+- `src/stall-correction.test.js`
+- `src/stall-decision.js`
+- `src/stall-decision.test.js`
+- `src/stall-facts.js`
+- `src/stall-facts.test.js`
+- `src/stall-rule-facts.js`
+- `src/stall-rule-facts.test.js`
+- `src/stall-rules.js`
+- `src/stall-rules.test.js`
+- `src/stall-step-misses.js`
+- `src/stall-step-misses.test.js`
+- `src/stall-steps.js`
+- `src/stall-steps.test.js`
 
 ## stalled
 
 - `src/stalled-task-question-start.test.js` -- Node.js test that runs a bash function 'dead_process_pass' with a stubbed 'start_singleton_bg' and asserts it starts stall-announcer.js and stalled-task-question.js once each, with their own lock and log paths.
-- `src/stalled-task-question.js` -- The file is a JavaScript module that listens to pipeline queue-event folders and asks the dev manager one question when a critical task stalls.
-- `src/stalled-task-question.test.js` -- This is a Node.js test file for a stalled-task question consumer, containing sandboxed tests that check when critical blocked or stalled tasks open questions for dev-manager.
+- `src/stalled-task-question.js`
+- `src/stalled-task-question.test.js`
 
 ## stop
 
@@ -1772,9 +1915,12 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## sweep
 
+- `src/sweep-chain-links.js`
+- `src/sweep-chain-links.test.js`
 - `src/sweep-durations.test.js` -- Tests that verify a watchdog's sweep-duration recording: each script run through node logs its runtime, the record is replaced rather than accumulated, other node calls pass through untouched, and queue-watcher.sh sources the library.
 - `src/sweep-gate.js` -- The file is a fail-open event gate that tells the watchdog whether each per-project sweep should run or be skipped, based on file fingerprints.
 - `src/sweep-gate.test.js` -- Tests that a sweep-gate module skips reruns when inputs are unchanged and recovers safely from corrupt state files.
+- `src/sweep-silent-done.js`
 - `src/sweep-zero-hit-arch-import.js` -- Sweeps the blocked and parked task queues in one pass, closing arch_import tasks that have zero harness hits as no-op, with a dry-run default.
 
 ## symbol
@@ -1798,15 +1944,16 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/task-anchor-files.js` -- Extracts the file paths and ADR references a task names and reads their current contents, so edit prompts target the right files.
 - `src/task-anchor-files.test.js` -- This test file checks that the task-anchor code picks which repo files to offer as edit targets, including windowing large files around matching lines and identifiers.
-- `src/task-anywhere.js` -- Node.js helper that searches for a task's JSON record across the pipeline's queue directories (drafting, queue states, adhoc, derived, archives) in precedence order.
+- `src/task-anywhere.js`
 - `src/task-anywhere.test.js` -- Its test suite checks that 'findTaskAnywhere' locates a task by ID across pipeline queue lanes and archive folders, with correct precedence when duplicates exist.
 - `src/task-chain-edit.js` -- Pure, deterministic editing functions for chain steps (edit, reorder, remove) that refuse changes to started, done, or removed steps.
 - `src/task-chain-edit.test.js` -- Tests for the task-chain edit, reorder, and remove functions, checking that only queued steps can be changed and that removed steps keep their record.
+- `src/task-completion-gate.js`
 - `src/task-complexity-score.js` -- Scores a task's complexity on five binary factors (0 to 5) to suggest a low or high model tier, but has no call sites and does not route anything yet.
 - `src/task-compute.js` -- Computes per-task model call totals (tokens, latency, cost, GPUs) from a read-only model-stats.db, returning zeros or null instead of throwing when data is missing.
 - `src/task-disposition-debrief-single-line.test.js` -- Regression tests confirming that a pipeline_debrief apply detail resolves to a single 'filed' disposition and is never treated as a no-op.
-- `src/task-disposition.js` -- Source file defining how a task's terminal disposition (merged, abandoned, dismissed, pending-merge, and similar stages) is resolved and recorded after it has been applied, so update audits can tell whether work landed.
-- `src/task-disposition.test.js` -- Unit tests for task-disposition.js, verifying how resolveDisposition assigns terminal, pending, abandoned, filed, and applied-direct stages to task records based on git branch and commit state.
+- `src/task-disposition.js`
+- `src/task-disposition.test.js` -- A Node.js test file that uses node:test and node:assert to check resolveDisposition, which assigns merged, pending-merge, abandoned, applied-direct, and filed stages to task records based on git branch state and apply details.
 - `src/task-domains-registry.js` -- Derives the standard set of task domains from registered task sources (plus 'default' and 'adhoc') and provides shape lookups so every pipeline's task-domains.json stays consistent.
 - `src/task-domains-registry.test.js` -- Tests that verify the task-domains registry lists standard domains, validates their shapes, and updates when new task sources are registered.
 - `src/task-graph-cycle-guard.js` -- Provides a safe, iterative way to detect cycles, excessive depth, or the root in a task's parent chain.
@@ -1816,6 +1963,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/task-links-client.js` -- Provides a thin, best-effort wrapper for recording and querying task links in task-links-db.js, using subprocess writes and read-only in-process reads.
 - `src/task-links-client.test.js` -- Unit tests for the task-links client, checking that links are recorded, read in both directions, and handled safely when payloads are malformed or the database is missing.
 - `src/task-links-db.js` -- Stores forward-only "mention" cross-references between task records in a SQLite database, recorded via a short-lived Node CLI subprocess.
+- `src/task-live-record.js`
 - `src/task-log-reconcile.js` -- Standing sweep that reconciles each applied task's pipeline history log against git state (origin/main, unmerged agent branches, or vanished branches) and appends a terminal event so logs stay closed.
 - `src/task-log-reconcile.test.js` -- This test file checks that the task-log reconcile script correctly closes out finished pipeline records, handling no-op, dismissed, abandoned, and malformed cases, and that it respects dry-run and remembers resolved records.
 - `src/task-log-store.js` -- Writes a curated, git-ignored snapshot of each task's full history and metadata to task-logs/<taskId>.json for durable local reference.
@@ -1830,8 +1978,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/task-source-registry.test.js` -- Unit tests for 'resolveSourceName()' in task-source-registry.js, covering the domain and source-based resolution, alias registration, and unresolved-source tracking.
 - `src/task-sources-noop-release.test.js` -- Tests that a pipeline's dependency check treats empty "implemented" noop tasks and "needs-human-decision" or unresolved noops as unsatisfied, while other completed or no-code noops still release dependents.
 - `src/task-sources-registry.test.js` -- The file is a test that freezes a snapshot of 28 registered task sources, checking their names, priorities, scopes, next/apply kinds, and config keys against a hardcoded list.
-- `src/task-sources.js` -- The file is a JavaScript module for a drafting daemon that selects the next unit of work, importing many helper modules and registering task sources with priority-ordered queues.
-- `src/task-sources.test.js` -- This file is a Node.js unit test suite for task-sources.js that covers archived-task lookups, renamed-hub former IDs, a model profile's lack of a pinned context size, and the AGENT_MANAGER_TASK_SOURCES allowlist in getNextTask.
+- `src/task-sources.js`
+- `src/task-sources.test.js`
 - `src/task-state-hook.js` -- Hook that records a pinned task leaving its lane by appending a lifecycle row (with optional meter tokens) to pinned-lane-logs.json.
 - `src/task-target-repo.js` -- Pure helper that turns a task's "owner/name" project name into a GitHub clone URL and repo name, returning null on invalid input.
 - `src/task-target-repo.test.js` -- Unit tests for the getTaskTargetRepo function, checking that it parses "owner/name" project strings into a repo name and GitHub clone URL and returns null for malformed or missing input.
@@ -1863,7 +2011,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/tool-budget-profiles.json` -- Provisional tool-call budget and multiple placeholders, unmeasured with zero runs, for reviewer, drafter, and apply roles on local models.
 - `src/tool-budget.js` -- A pure, timer-free per-run tool-call budget tracker that returns ok, soft, over, or hard verdicts as calls exceed a configured budget.
 - `src/tool-budget.test.js` -- Tests for the tool-budget module, checking its soft and hard usage thresholds, per-run isolation, input validation, profile config, and absence of timers.
-- `src/tool-loop-audit.js` -- The file is a measurement-only audit module that writes NDJSON entries logging tool-loop turn endings and edit/write tool outcomes to a log file under the pipeline directory.
+- `src/tool-loop-audit.js`
 - `src/tool-loop-audit.test.js` -- This file is a Node.js test suite that checks the turn-end and tool-outcome classifiers, the audit writer and its off switch, the privacy rule, and the summary and CLI read side.
 - `src/tool-timeout-log.js` -- A JavaScript module that wraps async tool handlers with a one-shot timeout, logging a line and returning a timedOut result when the limit is exceeded, and exporting withToolTimeout and runToolHandler.
 - `src/tool-timeout-log.test.js` -- This file contains three tests and a fourth test for a tool-timeout wrapper, checking that timeouts log a line with tool, limit_ms, and elapsed_ms fields.
@@ -1875,9 +2023,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## transcript
 
-- `src/transcript-index-facts.js` -- Extracts deterministic facts (feature-forge tool calls, filed queue files, touched repo paths, design docs, validated decisions) from parsed Claude Code transcripts.
-- `src/transcript-index-sweep.js` -- This JavaScript file defines a transcript index sweep that appends new lines from Claude Code session transcripts to SecondBrain notes and writes pending summary and decisions records, gated by an environment kill switch.
-- `src/transcript-index-sweep.test.js` -- A Node.js test file that checks a transcript index sweep module, covering quote filtering, session note appending, file and repo extraction, Feature Forge detection, and session duration calculation.
+- `src/transcript-index-facts.js` -- JavaScript module of pure functions that extract feature-forge, task-queue, repo/file, and design-doc references from parsed Claude Code transcript lines, sorted by line number.
+- `src/transcript-index-sweep-inflight.test.js`
+- `src/transcript-index-sweep-retry.test.js`
+- `src/transcript-index-sweep.js`
+- `src/transcript-index-sweep.test.js`
 - `src/transcript-session-end.test.js` -- Tests that verify the transcript session-end hook writes a single valid inbox marker per session and rejects malformed or unsafe session IDs.
 
 ## ui
@@ -1940,16 +2090,17 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## wok
 
-- `src/wok-recover.js` -- Node.js module that runs an SSH crash-recover on host wok, sends up to five Wake-on-LAN packets if unreachable, then sends an urgent notification.
+- `src/wok-recover.js`
 - `src/wok-recover.test.js` -- This test file checks packet bytes, a five-packet stop, one notify, restart behavior, SSH retries, and reset.
+- `src/wok-recover.wake-mac.test.js`
 
 ## work
 
 - `src/work-log.js` -- Writes a per-task JSON audit log of every tool call a multi-turn agentic draft made, kept in queue/worklogs/ until its task file is archived, so humans can review the transcript before approving the output.
 - `src/work-log.test.js` -- Unit tests verifying that the work-log sidecar records per-tier tool-call transcripts for auditing agentic drafts and prunes logs for tasks no longer in the queue.
 - `src/work-queue-data.js` -- Serves the /api/work-queue data: builds the ordered, paged, filtered work-queue rows from the overseer's order file, joined with task, feature and friction records.
-- `src/work-queue-data.test.js` -- This Node.js test file checks that the work-queue data module builds correctly paginated rows, counts, and joined details (features, friction ledger, and hub links) from temporary project fixtures.
-- `src/work-queue-pins.js` -- Pins the owner's chosen position for work-queue rows, and the code that reads, writes, and applies those pins for the dashboard and overseer.
+- `src/work-queue-data.test.js`
+- `src/work-queue-pins.js`
 - `src/work-queue-pins.test.js` -- It's a Node test file that checks the work-queue pinning feature, covering how pinned rows reorder the queue, dispatch order, the pins file, and the CLI.
 - `src/work-queue-records.js` -- Builds the Work queue page's list of task records across registered projects, caching per-record summaries in an index file so only new or changed records are re-read.
 - `src/work-queue-triage.js` -- Groups every open task by creation month and failure cause, oldest month first, so the owner can bulk-requeue or archive them after confirmation.
@@ -1959,10 +2110,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/worker-model-override.js` -- Reads the dashboard's per-instance model overrides from dashboard-settings.json so the lane registry, health probes, and routing see the model a worker actually runs.
 - `src/worker-model-override.test.js` -- Tests that the worker model override setting from the dashboard settings file correctly replaces lane models and tiers, while ignoring invalid entries and missing or malformed files.
-- `src/worker-switch-message.js` -- It builds the log message explaining why a local worker is not claiming work, whether the operator switched it off, its "on until" time passed, or a node or global pause is active.
+- `src/worker-switch-message.js` -- A JavaScript module that builds the one-line log message explaining why a worker is not claiming work, based on an operator switch marker or a node or global pause marker, and can print it when run with a worker ID.
 - `src/worker-switch-message.test.js` -- This test file checks that the worker-switch message correctly reports whether a worker is paused by a node pause, switched off by its on-until time, or simply disabled by an operator.
-- `src/worker-switch.js` -- Operator on/off switch and pause control for worker lanes, storing state as marker files in a global directory so it persists across restarts.
-- `src/worker-switch.test.js` -- Unit tests for the worker-switch module, covering how workers are disabled or enabled through marker files and how machine-wide pauses are set, read, and expire.
+- `src/worker-switch-reason.test.js`
+- `src/worker-switch.js`
+- `src/worker-switch.test.js` -- A Node test file that checks worker disable and pause functions, including ID validation, pause expiry, and CLI exit codes.
 
 ## workflow
 
@@ -2021,17 +2173,20 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/name-sanitizer.js` -- Module that performs a deterministic first-name-only replacement of listed full names in text and objects before they enter shared or indexed stores.
 - `src/new-test-gate.js` -- A JavaScript module exporting checkNewTestGate, which fails a change when it modifies non-test, non-docs code files and adds no new test names.
 - `src/no-plugin-source-names.test.js` -- Guards against core production code naming plugin-owned task sources, enforcing ADR-0022 by scanning src, scripts, and Python dashboard files.
-- `src/pid-check.js` -- Checks whether a process with a given PID is alive on this machine by sending signal 0 via process.kill, treating EPERM as alive.
+- `src/onboard-node.js` -- JavaScript module that onboards a node by registering it with lanes, creating a 0600 token file if absent, delivering the token over ssh stdin, and polling for a heartbeat.
 - `src/planner-section-check.js` -- Pure JavaScript module that checks whether a plan's lines contain required markdown headings, matching trimmed and case-insensitively, and returns any missing ones.
+- `src/premature-stop-retry.test.js` -- This file is a Node.js test suite with four tests that check how the reject-retry watchdog handles premature budget stops, requeues, and clean-slate readmits.
 - `src/prerequisite-stop.test.js` -- Unit tests for 'detectPrerequisiteStop', checking that it catches STOP/PREREQUISITE lines and unquoted needs-clarification while ignoring quoted text, infra errors, and non-matching words.
 - `src/principles.js` -- Parses and extracts labeled fields (Rule, Why, Plan question, Review check, Source) from a principles text block into a key-value object.
 - `src/promote-adhoc.test.js` -- Tests that check promoteAdhocTask moves only the one ready, dependency-satisfied task from adhoc/ to pending/, including races with other processes.
 - `src/prompt-tuning-audit.js` -- Helper module that gathers prompt-tuning corpus records and extracts prompt-builder source text for an allowlist of judgment-heavy prompts, without network calls or writes.
 - `src/property-forager-readonly-role.test.js` -- Node.js test file that checks a read-only database role SQL script limits connections, sets a statement timeout, and excludes sensitive tables.
+- `src/questions-page-cases.test.js`
 - `src/record-claim.js` -- A JavaScript module that implements an atomic, per-record claim mechanism using directory-based locking, with stale-owner takeover logic, owner and started files, and a shared review-claims convention.
-- `src/recorded-tool-output.js` -- This JavaScript module exports a function, recordedToolOutputText, that turns draft-attempt tool call logs into labeled text strings of exit codes, stdout, and stderr.
+- `src/recorded-tool-output.js`
+- `src/register-project.test.js`
 - `src/rust-file-lists.test.js` -- Tests that Rust (.rs) files are found by codebase search, grounding, citation checks, and path resolution while skipping target/ build output.
-- `src/rx580-automation.js` -- Automation that enables the local RX 580 Ollama lane when cloud Haiku lanes hit plan limits, and disables it after recovery, with hysteresis.
+- `src/rx580-automation.js`
 - `src/scope-complexity-gate.test.js` -- Tests the scopeComplexityGate function in src/local-agentic-write-draft.js, checking that it decomposes a task only when a prefetched file is currently flagged oversized and the task names enough API endpoints or domain keywords.
 - `src/source-owner-guard.js` -- Provides a fail-closed helper, 'ownerAllows', that checks whether the running root's canonical path matches a source's declared owner list, with unscoped sources allowed by default.
 - `src/suppression-attribution.test.js` -- Unit tests confirm that recordSuppression() files one durable suppression record per taskId, even when distinct tasks share a signature, and that it is idempotent.

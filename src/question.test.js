@@ -56,6 +56,18 @@ test('a developer question is held by the dev manager, in pending/ with a dispat
   assert.strictEqual(saved.question.answer, null);
 });
 
+test('a role with no manager line is routed to the ceo and its gap is recorded; cletus is routed to its handler with no gap', () => {
+  const box = sandbox();
+  const gap = ask(box, { fromRole: 'unlisted-role' });
+  const savedGap = box.read('pending', gap.id);
+  assert.strictEqual(savedGap.question.holder, 'ceo');
+  assert.strictEqual(JSON.stringify(savedGap.history).split('chain-gap').length - 1, 1);
+  const cletus = ask(box, { fromRole: 'cletus' });
+  const savedCletus = box.read('pending', cletus.id);
+  assert.strictEqual(savedCletus.question.holder, 'cletus-handler');
+  assert.strictEqual(JSON.stringify(savedCletus.history).includes('chain-gap'), false);
+});
+
 test('with no worker registered nothing reaches pending/ or the dispatch queue', () => {
   const box = sandbox({ worker: false });
   const r = ask(box);
@@ -253,9 +265,135 @@ test('missing words are refused and nothing changes', () => {
   assert.throws(() => questions.decide(box.read('pending', r.id), { action: 'drop' }, { by: 'owner' }), /unknown action/);
 });
 
+test('fileQuestion keeps topFeature true and a whole-number rank on stalledTask', () => {
+  const box = sandbox();
+  const base = { id: 'T-1', project: box.dir, stage: 'implement', reason: 'blocked', critical: false };
+  const kept = ask(box, { stalledTask: { ...base, topFeature: true, rank: 3 } });
+  const st = box.read('pending', kept.id).question.stalledTask;
+  assert.strictEqual(st.topFeature, true);
+  assert.strictEqual(st.rank, 3);
+});
+
+test('fileQuestion leaves topFeature and rank out when they are not true or a whole number', () => {
+  const box = sandbox();
+  const base = { id: 'T-2', project: box.dir, stage: 'implement', reason: 'blocked', critical: true };
+  const plain = ask(box, { stalledTask: base });
+  const st = box.read('pending', plain.id).question.stalledTask;
+  assert.strictEqual('topFeature' in st, false);
+  assert.strictEqual('rank' in st, false);
+  const odd = ask(box, { stalledTask: { ...base, topFeature: false, rank: 2.5 } });
+  const st2 = box.read('pending', odd.id).question.stalledTask;
+  assert.strictEqual('topFeature' in st2, false);
+  assert.strictEqual('rank' in st2, false);
+});
+
 test('a background task has no chat and is filed with an empty chat id', () => {
   const box = sandbox();
   assert.strictEqual(ask(box, { chatId: undefined }).question.chatId, '');
+});
+
+test('a current holder answers under its own name and chat id, and a second answer leaves the record unchanged', () => {
+  const box = sandbox();
+  const r = ask(box, { fromRole: 'reviewer', kind: 'naming', title: 'Which name to use' });
+  assert.strictEqual(r.question.holder, 'developer');
+  questions.answerQuestion(r.id, { holder: 'developer', chatId: 'chat-9', text: 'Use 7420.' }, box.opts);
+  const file = path.join(box.dir, 'queue', 'done', `${r.id}.json`);
+  const saved = box.read('done', r.id);
+  assert.strictEqual(saved.question.answer.by, 'developer');
+  assert.strictEqual(saved.question.answer.chatId, 'chat-9');
+  assert.strictEqual(saved.question.answer.text, 'Use 7420.');
+  const before = fs.readFileSync(file, 'utf8');
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'developer', chatId: 'chat-9', text: 'second' }, box.opts), /already answered/);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+});
+
+test('a question marked money stays owner-only after a pass-up, so a role answer is refused', () => {
+  const box = sandbox();
+  const r = ask(box, { kind: 'money' });
+  questions.passUp(r.id, { holder: 'dev-manager', chatId: 'chat-7' }, box.opts);
+  assert.strictEqual(box.read('pending', r.id).question.holder, 'ceo');
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'ceo', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind \(money\)/);
+  assert.strictEqual(box.read('pending', r.id).question.state, 'waiting');
+});
+
+test('a question filed with no kind takes the kind its words give (design here, owner-only), and a role may still pass it up', () => {
+  const box = sandbox();
+  const r = ask(box);
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'dev-manager', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind \(design\)/);
+  const passed = questions.passUp(r.id, { holder: 'dev-manager', chatId: 'c' }, box.opts);
+  assert.strictEqual(passed.question.holder, 'ceo');
+});
+
+test('a question filed with a kind a role may settle records the holder answer', () => {
+  const box = sandbox();
+  const r = ask(box, { kind: 'naming', title: 'Which name to use' });
+  const done = questions.answerQuestion(r.id, { holder: 'dev-manager', chatId: 'chat-9', text: 'Call it page-port.' }, box.opts);
+  assert.strictEqual(done.question.state, 'answered');
+  assert.strictEqual(done.question.answer.by, 'dev-manager');
+  assert.strictEqual(done.question.answer.text, 'Call it page-port.');
+});
+
+test('a question filed with no kind is marked with the kind its words give, and a money question refuses a role answer', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'Which price', body: 'Which price should the invoice show?' });
+  assert.strictEqual(box.read('pending', r.id).question.kind, 'money');
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'dev-manager', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind \(money\)/);
+});
+
+test('a deletion question filed with no kind refuses a role answer as owner-only', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'May I delete the old folder', body: 'May I delete the old folder?' });
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'dev-manager', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind \(deletion\)/);
+});
+
+test('a money question passed up with another kind still refuses a role answer', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'Which price', body: 'Which price should the invoice show?' });
+  const saved = box.read('pending', r.id);
+  questions.decide(saved, { action: 'up', reason: 'a naming pass', kind: 'naming' }, { by: 'dev-manager' });
+  fs.writeFileSync(path.join(box.dir, 'queue', 'pending', `${r.id}.json`), JSON.stringify(saved));
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'ceo', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind \(money\)/);
+});
+
+test('a question about a name, filed with no kind, records the holder answer', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'Which name fits this test file', body: 'Which name fits this test file?' });
+  questions.answerQuestion(r.id, { holder: 'dev-manager', chatId: 'c', text: 'page-port' }, box.opts);
+  assert.strictEqual(box.read('done', r.id).question.answer.text, 'page-port');
+});
+
+test('filing with an unknown kind is refused, and filing without one keeps the record as before', () => {
+  const box = sandbox();
+  assert.throws(() => ask(box, { kind: 'nonsense' }), /unknown kind "nonsense".*known kinds: .*money/);
+  const plain = ask(box);
+  assert.strictEqual(box.read('pending', plain.id).question.kind, 'design');
+});
+
+test('a wrong holder is refused, the current holder is named, and the owner is not a holder', () => {
+  const box = sandbox();
+  const r = ask(box, { fromRole: 'reviewer' });
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'developer:some-entry', chatId: 'c', text: 'y' }, box.opts), /held by developer$/);
+  assert.throws(() => questions.passUp(r.id, { holder: 'dev-manager', chatId: 'c' }, box.opts), /held by developer$/);
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'owner', chatId: 'c', text: 'y' }, box.opts), /not a holder/);
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+  assert.strictEqual(box.read('pending', r.id).question.state, 'waiting');
+});
+
+test('an owner-only kind cannot be answered by a holder but can be passed up to dev-manager', () => {
+  const box = sandbox();
+  const r = ask(box, { fromRole: 'reviewer' });
+  const file = path.join(box.dir, 'queue', 'pending', `${r.id}.json`);
+  const saved = box.read('pending', r.id);
+  saved.question.passes.push({ at: '2026-01-01T00:00:00.000Z', by: 'reviewer', from: 'reviewer', to: 'developer', reason: 'money', recommendation: '', kind: 'money' });
+  fs.writeFileSync(file, JSON.stringify(saved));
+  assert.throws(() => questions.answerQuestion(r.id, { holder: 'developer', chatId: 'c', text: 'yes' }, box.opts), /owner-only kind/);
+  assert.strictEqual(box.read('pending', r.id).question.state, 'waiting');
+  const passed = questions.passUp(r.id, { holder: 'developer', chatId: 'c' }, box.opts);
+  assert.strictEqual(passed.question.holder, 'dev-manager');
+  const after = box.read('pending', r.id);
+  assert.strictEqual(after.question.holder, 'dev-manager');
+  assert.strictEqual(after.question.passes[1].by, 'developer');
+  assert.strictEqual(after.question.passes[1].chatId, 'c');
 });
 
 test('a bad or unknown id is refused', () => {
@@ -410,4 +548,104 @@ test('stalledTask is kept on the record, returned by listOpen, and absent when n
   const list = questions.listOpen(box.opts);
   assert.deepStrictEqual(list.find((q) => q.id === withIt.id).stalledTask, st);
   assert.ok(!('stalledTask' in list.find((q) => q.id === without.id)));
+});
+
+test('a filed stalled-task question keeps folder and lastHistoryAt; an old-shape call writes the same record as before', () => {
+  const box = sandbox();
+  const st = { id: 'T1', project: '/p', stage: 'blocked', reason: 'w', critical: true, folder: 'blocked', lastHistoryAt: '2026-12-24T23:03:00.000Z' };
+  const r = ask(box, { title: 'snap', stalledTask: st });
+  assert.deepStrictEqual(box.read('pending', r.id).question.stalledTask, st);
+  const noHist = ask(box, { title: 'nohist', stalledTask: { ...st, lastHistoryAt: null } });
+  assert.strictEqual(box.read('pending', noHist.id).question.stalledTask.lastHistoryAt, null);
+  const old = ask(box, { title: 'old', stalledTask: { id: 'T1', project: '/p', stage: 'blocked', reason: 'w', critical: true } });
+  assert.deepStrictEqual(Object.keys(box.read('pending', old.id).question.stalledTask), ['id', 'project', 'stage', 'reason', 'critical']);
+});
+
+const SNAP = { id: 'T1', project: '/p', stage: 'blocked', reason: 'w', critical: true, folder: 'blocked', lastHistoryAt: '2026-12-24T23:00:00.000Z' };
+const at = (stage, time) => ({ stage, at: time });
+
+test('stalledTaskMovedOn: merged, archived and a newer listed stage are moved on; the same stop is not', () => {
+  const m = questions.stalledTaskMovedOn;
+  assert.deepStrictEqual(m(SNAP, { state: 'done', data: { mergedAt: '2026-12-24T23:10:00.000Z', history: [] } }), { moved: true, folder: 'done' });
+  assert.deepStrictEqual(m(SNAP, { state: 'done', data: { history: [at('merged', '2026-12-24T23:10:00.000Z')] } }), { moved: true, folder: 'done' });
+  assert.deepStrictEqual(m(SNAP, { state: 'archived', data: { history: [] } }), { moved: true, folder: 'archived' });
+  for (const stage of questions.MOVED_ON_STAGES) {
+    assert.deepStrictEqual(m(SNAP, { state: 'pending', data: { history: [at('blocked', SNAP.lastHistoryAt), at(stage, '2026-12-24T23:01:00.000Z')] } }), { moved: true, folder: 'pending' }, stage);
+  }
+  // equal time is not newer
+  assert.strictEqual(m(SNAP, { state: 'blocked', data: { history: [at('requeued', SNAP.lastHistoryAt)] } }).moved, false);
+  // a newer entry with another stage does not count
+  assert.strictEqual(m(SNAP, { state: 'blocked', data: { history: [at('blocked', SNAP.lastHistoryAt), at('stalled', '2026-12-24T23:30:00.000Z')] } }).moved, false);
+  // an old merge before the asking does not count
+  assert.strictEqual(m(SNAP, { state: 'blocked', data: { mergedAt: '2026-12-01T00:00:00.000Z', history: [] } }).moved, false);
+  // an unreadable time is ignored
+  assert.strictEqual(m(SNAP, { state: 'blocked', data: { history: [at('requeued', 'not a time')] } }).moved, false);
+  // no history at the asking: any dated listed entry is newer
+  assert.strictEqual(m({ ...SNAP, lastHistoryAt: null }, { state: 'pending', data: { history: [at('requeued', '2026-12-24T23:01:00.000Z')] } }).moved, true);
+  // an old question, or a record that cannot be read
+  assert.strictEqual(m({ id: 'T1', stage: 'blocked' }, { state: 'archived', data: {} }).moved, false);
+  assert.strictEqual(m(SNAP, null).moved, false);
+  assert.strictEqual(m(SNAP, { state: 'pending' }).moved, false);
+});
+
+test('closeMovedOn closes with the reason and a question-closed entry, goes to done/ and to nobody; a non-owner decide close still throws', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'moved', stalledTask: SNAP });
+  const holder = r.question.holder;
+  assert.throws(() => questions.decide(r, { action: 'close', reason: 'x' }, { by: 'dev-manager' }), /only the owner closes/);
+  questions.closeMovedOn(r, { folder: 'pending' });
+  assert.strictEqual(r.question.state, 'closed');
+  assert.strictEqual(r.status, 'closed');
+  assert.strictEqual(r.question.closed.reason, 'the task moved on: pending');
+  assert.strictEqual(r.question.closed.by, 'claim-check');
+  assert.strictEqual(r.question.holder, holder);
+  assert.deepStrictEqual(r.question.passes, []);
+  assert.strictEqual(r.question.answer, null);
+  const last = r.history[r.history.length - 1];
+  assert.strictEqual(last.stage, 'question-closed');
+  assert.ok(last.detail.includes('the task moved on: pending'));
+  const file = path.join(box.dir, 'queue', 'pending', `${r.id}.json`);
+  fs.writeFileSync(file, JSON.stringify(r));
+  questions.settle(file, box.opts);
+  assert.deepStrictEqual(box.where(r.id), ['done']);
+  assert.strictEqual(box.read('done', r.id).question.delivery, undefined);
+  assert.throws(() => questions.closeMovedOn(r, { folder: 'pending' }), /not waiting/);
+});
+
+test('restall refuses a question a lane holds in drafting/, and changes nothing', () => {
+  const box = sandbox();
+  const r = ask(box, { stalledTask: { id: 'T1', stage: 'implement', reason: 'x' } });
+  const lane = path.join(box.dir, 'queue', 'drafting', 'lane-1');
+  fs.mkdirSync(lane, { recursive: true });
+  fs.renameSync(path.join(box.dir, 'queue', 'pending', `${r.id}.json`), path.join(lane, `${r.id}.json`));
+  const res = questions.restall(r.id, { stage: 'plan', reason: 'y' }, 'new body', box.opts);
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.reason);
+  const saved = JSON.parse(fs.readFileSync(path.join(lane, `${r.id}.json`), 'utf8'));
+  assert.strictEqual(saved.question.stalledTask.stage, 'implement');
+});
+
+test('restall moves a questions/ item back to pending with its new stage, reason and body', () => {
+  const box = sandbox({ worker: false });
+  const r = ask(box, { stalledTask: { id: 'T2', stage: 'implement', reason: 'old reason' } });
+  assert.deepStrictEqual(box.where(r.id), ['questions']);
+  box.opts.workerRegistered = () => true;
+  const res = questions.restall(r.id, { stage: 'plan', reason: 'new reason' }, 'The new stall text', box.opts);
+  assert.deepStrictEqual(res, { ok: true });
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+  const saved = box.read('pending', r.id);
+  assert.strictEqual(saved.question.stalledTask.stage, 'plan');
+  assert.strictEqual(saved.question.stalledTask.reason, 'new reason');
+  assert.strictEqual(saved.question.holder, 'dev-manager');
+  assert.strictEqual(saved.promptContext.rawText.split('\n')[0], 'The new stall text');
+  assert.deepStrictEqual(box.queued, [r.id]);
+});
+
+test('restall keeps the old stall text as an Earlier stall: line in the body', () => {
+  const box = sandbox();
+  const r = ask(box, { stalledTask: { id: 'T3', stage: 'implement', reason: 'r' } });
+  const res = questions.restall(r.id, { stage: 'plan', reason: 'r2' }, 'Fresh stall', box.opts);
+  assert.deepStrictEqual(res, { ok: true });
+  const body = box.read('pending', r.id).promptContext.rawText;
+  assert.ok(body.split('\n').includes('Earlier stall: Which port should the page use?'), body);
 });

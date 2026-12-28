@@ -68,6 +68,23 @@ test('supervise: a tree whose only change per window is the same small timer rea
   assert.equal(await f.done, 124);
 });
 
+test('supervise: a tree where only a timer moves a few bytes, with a silent pipe reader beside it, is ended as stuck', async () => {
+  const f = fake([{ pids: [1, 2, 3], wrote: 16, piped: 40 }, { pids: [1, 2, 3], wrote: 32, piped: 40 }, { pids: [1, 2, 3], wrote: 48, piped: 40 }]);
+  f.tick();
+  f.tick();
+  assert.deepEqual(f.child.kills, ['SIGKILL']);
+  f.child.emit('close', null);
+  assert.equal(await f.done, 124);
+});
+
+test('supervise: a pipe reader that read a few bytes since the last window does not end the run', async () => {
+  const f = fake([{ pids: [1, 2], wrote: 0, piped: 0 }, { pids: [1, 2], wrote: 0, piped: 7 }, { pids: [1, 2], wrote: 0, piped: 14 }]);
+  for (let i = 0; i < 3; i += 1) f.tick();
+  assert.deepEqual(f.child.kills, []);
+  f.child.emit('close', 0);
+  assert.notEqual(await f.done, 124);
+});
+
 test('supervise: a window with a new pid does not end the run', async () => {
   const f = fake([{ pids: [1], wrote: 0 }, { pids: [1, 2], wrote: 0 }, { pids: [1, 3], wrote: 0 }]);
   for (let i = 0; i < 3; i += 1) f.tick();

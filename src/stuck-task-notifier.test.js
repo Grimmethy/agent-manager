@@ -13,6 +13,87 @@ const path = require('path');
 const os = require('os');
 
 const { scanOnce, seenKey, STATES } = require('./stuck-task-notifier.js');
+const question = require('./question.js');
+
+// FF-38: the stall wake writes to a temp pipeline folder for this file by default, never the live pipeline.
+process.env.AGENT_MANAGER_PIPELINE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'stuck-test-wake-default-'));
+
+function openStallQuestions(home) {
+  return question.listOpen({ pipelineDir: home }).filter((q) => q.body.split('\n').some((l) => l.trim() === 'Wake key: stall'));
+}
+
+function wakeLog(home) {
+  const file = path.join(home, 'instances', 'wake.log');
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+
+function premiumBlocked(queueDir, id) {
+  const dir = path.join(queueDir, 'blocked');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({ id, title: `Title ${id}`, premiumPriority: true, blockedReason: `reason ${id}` }));
+}
+
+test('FF-38: two stalls through scanOnce file one open ceo question and two wake.log lines; after it is closed the next stall files a new one', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'stuck-test-wake-two-'));
+  const queueDir = path.join(home, 'queue');
+  const seenPath = path.join(home, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  premiumBlocked(queueDir, 'a');
+  premiumBlocked(queueDir, 'b');
+  const notifyFn = makeNotifyFn();
+  const readTask = (f) => fs.readFileSync(f, 'utf8');
+  const run = () => scanOnce({ queueDirs: [queueDir], seenPath, notifyFn, readTask, homeDir: home, logFn: () => {} });
+
+  await run();
+  assert.equal(notifyFn.calls.length, 2);
+  assert.equal(openStallQuestions(home).length, 1);
+  assert.equal(wakeLog(home).length, 2);
+
+  question.closeQuestion(openStallQuestions(home)[0].id, { by: 'owner', reason: 'seen' }, { pipelineDir: home });
+  assert.equal(openStallQuestions(home).length, 0);
+
+  premiumBlocked(queueDir, 'c');
+  await run();
+  assert.equal(openStallQuestions(home).length, 1);
+  assert.equal(wakeLog(home).length, 3);
+});
+
+test('FF-38: a duplicate notice wakes nobody', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'stuck-test-wake-dup-'));
+  const queueDir = path.join(home, 'queue');
+  const seenPath = path.join(home, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  premiumBlocked(queueDir, 'dup');
+  const notifyFn = async () => ({ sent: false, reason: 'duplicate' });
+  const result = await scanOnce({ queueDirs: [queueDir], seenPath, notifyFn, readTask: (f) => fs.readFileSync(f, 'utf8'), homeDir: home, logFn: () => {} });
+  assert.equal(result.notified, 1);
+  assert.equal(wakeLog(home).length, 0);
+  assert.equal(openStallQuestions(home).length, 0);
+});
+
+test('FF-38: a question store that throws does not stop the notices; the log line keeps ceo', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'stuck-test-wake-throw-'));
+  const queueDir = path.join(home, 'queue');
+  const seenPath = path.join(home, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  premiumBlocked(queueDir, 'a');
+  premiumBlocked(queueDir, 'b');
+  const broken = {
+    listOpen() { throw new Error('store unreadable'); },
+    fileQuestion() { throw new Error('store unreadable'); },
+  };
+  const notifyFn = makeNotifyFn();
+  const logged = [];
+  const result = await scanOnce({
+    queueDirs: [queueDir], seenPath, notifyFn, readTask: (f) => fs.readFileSync(f, 'utf8'),
+    homeDir: home, logFn: (line) => logged.push(line), wake: { questions: broken },
+  });
+  assert.equal(result.notified, 2);
+  assert.equal(notifyFn.calls.length, 2);
+  assert.equal(logged.length, 2);
+  assert.ok(logged.every((l) => /ceo/.test(l) && /store unreadable/.test(l)));
+});
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `stuck-test-${prefix}-`));
@@ -251,4 +332,36 @@ test('notify failure does not mark task as seen', async () => {
   // Key NOT recorded.
   const seen = JSON.parse(fs.readFileSync(seenPath, 'utf8'));
   assert.equal(seen.entries[seenKey(queueDir, 'fail', stat.mtimeMs)], undefined);
+});
+
+test('FF-41: scanOnce calls the loop reader once per call', async () => {
+  const dir = tmpDir('loops-once');
+  const queueDir = path.join(dir, 'queue');
+  const seenPath = path.join(dir, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  let calls = 0;
+  await scanOnce({
+    queueDirs: [queueDir], seenPath, notifyFn: makeNotifyFn(), readTask: (f) => fs.readFileSync(f, 'utf8'),
+    homeDir: dir, logFn: () => {}, readLoops: () => { calls += 1; return []; }, wakeForLoops: () => [],
+  });
+  assert.equal(calls, 1);
+});
+
+test('FF-41: a throwing loop reader does not stop the stalled-task notices', async () => {
+  const dir = tmpDir('loops-throw');
+  const queueDir = path.join(dir, 'queue');
+  const seenPath = path.join(dir, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  premiumBlocked(queueDir, 'a');
+  const notifyFn = makeNotifyFn();
+  const logged = [];
+  const result = await scanOnce({
+    queueDirs: [queueDir], seenPath, notifyFn, readTask: (f) => fs.readFileSync(f, 'utf8'),
+    homeDir: dir, logFn: (l) => logged.push(l),
+    readLoops: () => { throw new Error('ledger unreadable'); }, wakeForLoops: () => [],
+  });
+  assert.equal(result.notified, 1);
+  assert.equal(notifyFn.calls.length, 1);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /ledger unreadable/);
 });

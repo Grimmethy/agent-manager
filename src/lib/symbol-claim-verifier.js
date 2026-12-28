@@ -39,26 +39,30 @@ function extractSymbolFromClaim(blockReason) {
   return null;
 }
 
-// Run git grep to check if a symbol exists in the base branch
-function checkSymbolInBaseBranch(repoRoot, symbol, baseRef = 'origin/master') {
+// Source files searched for symbol definitions; docs and other file types never count as code.
+const CODE_FILE_PATHSPECS = ['*.js', '*.mjs', '*.cjs', '*.ts', '*.py', '*.sh'];
+
+// Run git grep to check if a symbol exists in the base branch.
+// Returns { status: 'found' | 'absent' | 'unknown', found, evidence, error? }.
+function checkSymbolInBaseBranch(repoRoot, symbol, baseRef = 'origin/master', execImpl = execFileSync) {
   try {
     // Definition match only: a bare mention of the name must not count as existence.
     const defPattern = `(\\b(def|function|func|fn|class|sub)\\s+${symbol}\\b|^\\s*(async\\s+)?${symbol}\\s*\\([^)]*\\)\\s*\\{)`;
-    const result = execFileSync('git', ['grep', '-n', '-E', defPattern, baseRef], {
+    const result = execImpl('git', ['grep', '-n', '-E', defPattern, baseRef, '--', ...CODE_FILE_PATHSPECS], {
       cwd: repoRoot,
       encoding: 'utf8',
       timeout: 5000, // 5 second timeout
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    // If git grep returns 0, the symbol was found
-    return { found: true, evidence: result.trim().split('\n').slice(0, 3) }; // Limit evidence to 3 lines
+    // git grep returned 0: the symbol was found in a code file
+    return { status: 'found', found: true, evidence: result.trim().split('\n').slice(0, 3) }; // Limit evidence to 3 lines
   } catch (err) {
     // git grep returns 1 if not found, 0 if found, >1 on error
     if (err.status === 1) {
-      return { found: false, evidence: [] };
+      return { status: 'absent', found: false, evidence: [] };
     }
-    // Other errors (timeout, git not available, etc.) - assume not found to be safe
-    return { found: false, evidence: [], error: err.message };
+    // Timeout, spawn error, or other failure: unknown, so the claim is kept
+    return { status: 'unknown', found: false, evidence: [], error: err.message };
   }
 }
 
@@ -79,7 +83,7 @@ function verifySymbolClaims(blockReasons, repoRoot, baseRef = 'origin/master') {
     // Check if symbol exists in base branch
     const checkResult = checkSymbolInBaseBranch(repoRoot, symbol, baseRef);
     
-    if (checkResult.found) {
+    if (checkResult.status === 'found') {
       // Symbol exists - drop this claim
       droppedClaims.push({
         originalReason: reason,

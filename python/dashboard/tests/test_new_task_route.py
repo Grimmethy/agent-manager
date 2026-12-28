@@ -140,6 +140,24 @@ class NewTaskRoute(unittest.TestCase):
         self.assertEqual(self._queued(self.active_pipe), [])
         self.assertEqual(self._queued(self.other_pipe), [])
 
+    def test_description_alias_files_a_task(self):
+        resp = self._post(title="Fix the thing", description="  via description field ",
+                          repo="other-repo", raisedFrom="new-task-form")
+        self.assertEqual(resp.status_code, 200)
+        files = self._queued(self.other_pipe)
+        self.assertEqual(len(files), 1)
+        record = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(record["promptContext"]["text"], "via description field")
+        self.assertEqual(resp.get_json()["id"], record["id"])
+
+    def test_missing_title_or_description_is_400_with_message(self):
+        for fields in ({"text": "x", "repo": "other-repo"},
+                       {"title": "t", "repo": "other-repo"}):
+            resp = self._post(**fields)
+            self.assertEqual(resp.status_code, 400, fields)
+            self.assertIn("title and text are required", resp.get_data(as_text=True), fields)
+        self.assertEqual(self._queued(self.other_pipe), [])
+
 
 if __name__ == "__main__":
     unittest.main()

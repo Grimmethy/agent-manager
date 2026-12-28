@@ -102,6 +102,14 @@ test('a confident APPROVE approves: verdict text with the first approving respon
   assert.equal(ev.detail, 'votes: 3/3 real');
 });
 
+test('blockedReasons lists each distinct REJECT reason once, and blockedReason keeps the joined string', async () => {
+  const vote = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT', 'REJECT', 'REJECT'], ['REJECT: same', 'REJECT: same', 'REJECT: other']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const ctx = Fx.ctx(vote);
+  const r = await voteDecision.runVoteAndDecide(ctx);
+  assert.deepEqual(r.blockedReasons, ['same', 'other']);
+  assert.equal(r.blockedReason, 'same; other');
+});
+
 test('hard-failed votes are named in the summary', async () => {
   const vote = { confident: true, verdict: 'APPROVE', votes: Fx.votes(['APPROVE', 'APPROVE'], ['a', 'b']), realVoteCount: 2, requestedVotes: 3, voteErrors: ['boom'] };
   const ctx = Fx.ctx(vote);
@@ -113,7 +121,7 @@ test('a confident REJECT blocks with the reasons after each REJECT: marker, and 
   const withReason = { confident: true, verdict: 'REJECT', votes: Fx.votes(['APPROVE', 'REJECT', 'REJECT'], ['ok', 'REJECT: the claim is stale', 'REJECT: other']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
   const ctx1 = Fx.ctx(withReason);
   const r1 = await voteDecision.runVoteAndDecide(ctx1);
-  assert.deepEqual(r1, { succeeded: true, verdict: 'blocked', blockedReason: 'the claim is stale; other', blockedStage: 'review', factCheckVerdict: 'flagged' });
+  assert.deepEqual(r1, { succeeded: true, verdict: 'blocked', blockedReason: 'the claim is stale; other', blockedStage: 'review', blockedReasons: ['the claim is stale', 'other'], factCheckVerdict: 'flagged' });
   assert.equal(ctx1.task.reviewProvider, 'local');
   assert.equal(ctx1.task.localVotes, withReason.votes);
   assert.deepEqual(ctx1.outcomes, [{ callId: 'call-vd', outcome: 'rejected', outcomeStage: 'review', outcomeReason: 'the claim is stale; other' }]);
@@ -257,6 +265,66 @@ test('a failed finished-diff run keeps the claim reject exactly as before', asyn
   const seen = [];
   const task = Fx.task({ executedVerification: { ran: true, result: 'failed', tests: { ran: ['a.test.js'], passed: false } } });
   const ctx = Fx.ctx(first, { task, repoRootForCheck: f.repoRoot, resolvedMajorityVote: async (opts) => { seen.push(opts); return first; } });
+  const r = await voteDecision.runVoteAndDecide(ctx);
+  assert.equal(seen.length, 1);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.blockedReason.includes('a blocked piece is not dispatched fails'));
+});
+
+test('both votes dropped and a new REJECT of the same kind -> review-inconclusive: not blocked, not approved', async () => {
+  const f = Fx.fixture();
+  fs.writeFileSync(path.join(f.repoRoot, 'a.test.js'), "test('a blocked piece is not dispatched', () => {});\n");
+  const claim = JSON.stringify({ verdict: 'REJECT', reasoning: 'a blocked piece is not dispatched fails', category: 'claim-contradicts-output' });
+  const first = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT', 'REJECT', 'APPROVE'], [claim, claim, 'ok']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const extra = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT'], [claim]), realVoteCount: 1, requestedVotes: 1, voteErrors: [] };
+  const seen = [];
+  const task = Fx.task({ executedVerification: { ran: true, result: 'passed', tests: { ran: ['a.test.js'], passed: true } } });
+  const ctx = Fx.ctx(first, { task, repoRootForCheck: f.repoRoot, resolvedMajorityVote: async (opts) => { seen.push(opts); return seen.length === 1 ? first : extra; } });
+  await assert.rejects(voteDecision.runVoteAndDecide(ctx), (e) => /^review-inconclusive/.test(e.message));
+  assert.equal(seen.length, 2);
+  assert.equal(ctx.outcomes.length, 0);
+  assert.ok(!ctx.task.history.some((h) => h.stage === 'blocked' || h.stage === 'approved'));
+});
+
+test('the new vote after a claim drop names the covering test and says PASSED before the question; a new APPROVE approves', async () => {
+  const f = Fx.fixture();
+  fs.writeFileSync(path.join(f.repoRoot, 'a.test.js'), "test('a blocked piece is not dispatched', () => {});\n");
+  const claim = JSON.stringify({ verdict: 'REJECT', reasoning: 'a blocked piece is not dispatched fails', category: 'claim-contradicts-output' });
+  const first = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT', 'REJECT', 'APPROVE'], [claim, claim, 'ok']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const extra = { confident: true, verdict: 'APPROVE', votes: Fx.votes(['APPROVE'], ['fine']), realVoteCount: 1, requestedVotes: 1, voteErrors: [] };
+  const seen = [];
+  const task = Fx.task({ executedVerification: { ran: true, result: 'passed', tests: { ran: ['a.test.js'], passed: true } } });
+  const ctx = Fx.ctx(first, { task, repoRootForCheck: f.repoRoot, resolvedMajorityVote: async (opts) => { seen.push(opts); return seen.length === 1 ? first : extra; } });
+  const r = await voteDecision.runVoteAndDecide(ctx);
+  assert.equal(r.verdict, 'approved');
+  const p = seen[1].prompt;
+  assert.ok(p.includes('a blocked piece is not dispatched'));
+  assert.ok(p.includes('PASSED'));
+  assert.ok(p.indexOf('PASSED') < p.indexOf('THE PROMPT'));
+});
+
+test('a new REJECT in another category after a claim drop still blocks', async () => {
+  const f = Fx.fixture();
+  fs.writeFileSync(path.join(f.repoRoot, 'a.test.js'), "test('a blocked piece is not dispatched', () => {});\n");
+  const claim = JSON.stringify({ verdict: 'REJECT', reasoning: 'a blocked piece is not dispatched fails', category: 'claim-contradicts-output' });
+  const real = JSON.stringify({ verdict: 'REJECT', reasoning: 'missing null check on the queue', category: 'code-defect' });
+  const first = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT', 'REJECT', 'APPROVE'], [claim, claim, 'ok']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const extra = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT'], [real]), realVoteCount: 1, requestedVotes: 1, voteErrors: [] };
+  const seen = [];
+  const task = Fx.task({ executedVerification: { ran: true, result: 'passed', tests: { ran: ['a.test.js'], passed: true } } });
+  const ctx = Fx.ctx(first, { task, repoRootForCheck: f.repoRoot, resolvedMajorityVote: async (opts) => { seen.push(opts); return seen.length === 1 ? first : extra; } });
+  const r = await voteDecision.runVoteAndDecide(ctx);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.blockedReason.includes('missing null check on the queue'));
+});
+
+test('an absent finished-diff run leaves the claim reject as before: blocked, no new vote', async () => {
+  const f = Fx.fixture();
+  fs.writeFileSync(path.join(f.repoRoot, 'a.test.js'), "test('a blocked piece is not dispatched', () => {});\n");
+  const claim = JSON.stringify({ verdict: 'REJECT', reasoning: 'a blocked piece is not dispatched fails', category: 'claim-contradicts-output' });
+  const first = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT', 'REJECT', 'APPROVE'], [claim, claim, 'ok']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const seen = [];
+  const ctx = Fx.ctx(first, { task: Fx.task(), repoRootForCheck: f.repoRoot, resolvedMajorityVote: async (opts) => { seen.push(opts); return first; } });
   const r = await voteDecision.runVoteAndDecide(ctx);
   assert.equal(seen.length, 1);
   assert.equal(r.verdict, 'blocked');

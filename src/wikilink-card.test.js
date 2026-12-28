@@ -32,7 +32,7 @@ process.exit(out && out.ok === false ? 1 : 0);
   const repo = path.join(dir, 'repo-a');
   fs.mkdirSync(path.join(repo, 'docs', 'agents'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'docs', 'agents', 'codebase-map.md'), '# Map\n');
-  const cfg = config({ WIKILINK_BIN: bin, WIKILINK_STATE_DIR: path.join(dir, 'state'), WIKILINK_MAP_REPO: repo, WIKILINK_SKILLS_DIR: path.join(dir, 'skills-src') });
+  const cfg = config({ WIKILINK_BIN: bin, WIKILINK_STATE_DIR: path.join(dir, 'state'), WIKILINK_MAP_REPO: repo, WIKILINK_SKILLS_DIR: path.join(dir, 'skills-src'), WIKI_INDEX_STATE_DIR: path.join(dir, 'wiki-index-state') });
   const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : []);
   return { dir, repo, cfg, calls };
 }
@@ -252,4 +252,26 @@ test('the card lists repos without a map and failing maps from the recorded stat
 
 test('the counts file is the one the reach count writes', () => {
   assert.strictEqual(config({ WIKI_INDEX_STATE_DIR: '/s/i' }).reach, '/s/i/reach.json');
+});
+
+test('the card lists the skipped copies from the refresh store, one per skipped result', (t) => {
+  const w = world(t, { card: { ok: true, folders: [], callers: [], batch: null } });
+  const store = path.join(w.dir, 'wiki-index-state');
+  fs.mkdirSync(store, { recursive: true });
+  fs.writeFileSync(path.join(store, 'node-refresh-skipped.json'), JSON.stringify({
+    n1: { a: { status: 'skipped', reason: 'clone is dirty' }, b: { status: 'ok', reason: '' } },
+    n2: { c: { status: 'skipped', reason: 'no clone here' }, d: { status: 'failed', reason: 'pull failed' } },
+  }));
+  assert.deepStrictEqual(card(w.cfg).skipped, [
+    { nodeId: 'n1', repo: 'a', reason: 'clone is dirty' },
+    { nodeId: 'n2', repo: 'c', reason: 'no clone here' },
+  ]);
+});
+
+test('a missing or unreadable refresh store gives no skipped copies and does not throw', (t) => {
+  const w = world(t, { card: { ok: true, folders: [], callers: [], batch: null } });
+  assert.deepStrictEqual(card(w.cfg).skipped, []);
+  const store = path.join(w.dir, 'wiki-index-state');
+  fs.mkdirSync(path.join(store, 'node-refresh-skipped.json'), { recursive: true });
+  assert.deepStrictEqual(card(w.cfg).skipped, []);
 });

@@ -87,18 +87,29 @@ async function runVoteAndDecide(ctx) {
   // claim-contradicts-output (src/review-claim-verdict.js): a REJECT that names a test which passes on the finished diff does not count. One new vote is
   // taken when no REJECT is left. Only the finished-diff run decides here; a failed, inconclusive or absent run changes nothing.
   if (voteResult.verdict === 'REJECT' && task.executedVerification) {
-    const claimCheck = applyClaimVerification({ votes: voteResult.votes, executedVerification: task.executedVerification,
-      testTexts: testTextsFor(task.executedVerification, ctx.repoRootForCheck, task.rawDiff) });
+    const testTexts = testTextsFor(task.executedVerification, ctx.repoRootForCheck, task.rawDiff);
+    const claimCheck = applyClaimVerification({ votes: voteResult.votes, executedVerification: task.executedVerification, testTexts });
     if (claimCheck.dropped.length) {
       for (const d of claimCheck.dropped) {
         appendHistoryEvent(task, 'advisory', `claim-contradicts-output dropped: ${d.by} passes on the finished diff -- ${d.reason}`.slice(0, 600));
       }
       voteResult.votes = claimCheck.votes;
       if (claimCheck.needNewVote) {
-        const extra = await resolvedMajorityVote({ prompt: verdictPrompt, classify: classifyVote(['APPROVE', 'REJECT'], 20, voteOpts), n: 1, minAgreeing: 1,
+        // The new vote is asked the same question, so it is told which covering tests the dropped REJECTs named and that they PASSED on the finished diff.
+        const droppedBy = [...new Set(claimCheck.dropped.map((d) => d.by))];
+        const newVotePrompt = `Note before the question: the test(s) ${droppedBy.map((t) => `"${t}"`).join(', ')} named by the REJECT votes already set aside were run on the finished diff and PASSED. Output in the grounding that shows them failing comes from the code before this change, not from the finished diff.\n\n${verdictPrompt}`;
+        const extra = await resolvedMajorityVote({ prompt: newVotePrompt, classify: classifyVote(['APPROVE', 'REJECT'], 20, voteOpts), n: 1, minAgreeing: 1,
           format: REVIEW_VOTE_FORMAT, temperature: 0.2, source: task.source, taskId: task.id, stage: 'review-vote' });
         if (extra.realVoteCount > 0) {
-          voteResult.votes = [...voteResult.votes, ...extra.votes];
+          // The new vote goes through the same claim check as the first ones. A claim drop again is not a verdict: review-inconclusive keeps the task in review.
+          const second = applyClaimVerification({ votes: extra.votes, executedVerification: task.executedVerification, testTexts });
+          for (const d of second.dropped) {
+            appendHistoryEvent(task, 'advisory', `claim-contradicts-output dropped: ${d.by} passes on the finished diff -- ${d.reason}`.slice(0, 600));
+          }
+          if (second.dropped.length) {
+            throw new Error(`review-inconclusive: the new vote after the drop repeated a claim the finished diff contradicts (${second.dropped.map((d) => d.by).join(', ')}) (${voteSummary}) -- reviewer fault, retry`);
+          }
+          voteResult.votes = [...voteResult.votes, ...second.votes];
           const anyReject = voteResult.votes.some((v) => !!v && v.verdict === 'REJECT');
           voteResult.verdict = !anyReject && extra.verdict === 'APPROVE' ? 'APPROVE' : 'REJECT';
           voteResult.confident = true;
@@ -172,7 +183,7 @@ async function runVoteAndDecide(ctx) {
   task.voteErrors = voteResult.voteErrors;
   recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
   appendHistoryEvent(task, 'blocked', reason);
-  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', blockedReasons: [...new Set(reasons)], factCheckVerdict };
 }
 
 module.exports = { runVoteAndDecide, rejectReason };

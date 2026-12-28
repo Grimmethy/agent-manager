@@ -47,9 +47,12 @@ function writeLedger(pipelineDir, ledger) {
 }
 
 const FINISHED_REVIEW_STAGES = ['approved', 'needs-work', 'blocked'];
-const STOP_STAGES = ['blocked', 'needs-clarification', 'prerequisite-stop'];
+// node-stop-received is a node's question (src/package-intake-server.js); node-blocked is left out on purpose: it brings nothing new.
+const STOP_STAGES = ['blocked', 'needs-clarification', 'prerequisite-stop', 'node-stop-received'];
 // The detail the guard writes on its own blocked entry; that entry never finishes a claim.
 const GUARD_DETAIL = 'claim-repeat-guard';
+// A release or result record on the task (a history stage) resets the unprogressed-claim count: claims at or before the newest one no longer count.
+const RESET_STAGES = ['released', 'result'];
 
 // The task record, or null when it is missing or unreadable (the guard then counts every claim, as before).
 function lookupTask(taskId, pipelineDir) {
@@ -64,6 +67,22 @@ function lookupTask(taskId, pipelineDir) {
 // A draft's result is its implementResponse: a draft-done on a record with no draft text is an empty draft, not a finished one.
 function hasDraftResult(record) {
   return typeof record.implementResponse === 'string' && record.implementResponse.trim() !== '';
+}
+
+// True when the claim made at claimStamp (ms) ended in a verdict in FINISHED_REVIEW_STAGES. History rule: lastOutcome is only written by update() when a caller
+// passes opts.outcome, skips an unchanged fingerprint, and keeps just the latest outcome with no link to a claim, so it cannot say which claim ended in a verdict.
+// A split draft with no implementResponse text counts, so this does not look at hasDraftResult. The guard's own blocked entry (GUARD_DETAIL) is ignored.
+function endedInReviewedDraft(record, claimStamp) {
+  const history = record && Array.isArray(record.history) ? record.history : null;
+  if (!history || !Number.isFinite(claimStamp)) return false;
+  for (const entry of history) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.detail === 'string' && entry.detail.includes(GUARD_DETAIL)) continue;
+    const t = typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
+    if (!Number.isFinite(t) || t < claimStamp) continue;
+    if (FINISHED_REVIEW_STAGES.includes(entry.stage)) return true;
+  }
+  return false;
 }
 
 // What a requeue or an answer brings that is new, as a comparable text, or null when it brings nothing.
@@ -131,11 +150,25 @@ function finishedStamps(stamps, record) {
   return done;
 }
 
+// The time of the newest release or result record on the task, or -Infinity when there is none.
+function lastResetAt(record) {
+  const history = record && Array.isArray(record.history) ? record.history : [];
+  let at = -Infinity;
+  for (const entry of history) {
+    if (!entry || !RESET_STAGES.includes(entry.stage)) continue;
+    const t = typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
+    if (Number.isFinite(t) && t > at) at = t;
+  }
+  return at;
+}
+
 // Records one claim of taskId. -> { trip, count, limit }. A trip moves the record to blocked (best effort: a failed move never throws) and clears the task's count.
 function noteClaim(taskId, opts = {}) {
   const pipelineDir = opts.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR || process.cwd();
   const env = opts.env || process.env;
   const now = opts.now === undefined ? Date.now() : opts.now;
+  // The claim record's id for the block reason; a caller that has none gets one built from the task and the claim time.
+  const claimId = opts.claimId || `${taskId}@${new Date(now).toISOString()}`;
   const limit = limitOf(env);
   if (limit === 0) return { trip: false, count: 0, limit };
   const windowMs = windowMsOf(env);
@@ -150,7 +183,8 @@ function noteClaim(taskId, opts = {}) {
   kept[taskId] = stamps;
   const loc = lookupTask(taskId, pipelineDir);
   const done = finishedStamps(stamps, loc && loc.data);
-  const count = stamps.filter((t) => !done.has(t)).length;
+  const resetAt = lastResetAt(loc && loc.data);
+  const count = stamps.filter((t) => t > resetAt && !done.has(t)).length;
   const trip = count >= limit;
   if (trip) delete kept[taskId];
   const ids = Object.keys(kept);
@@ -158,7 +192,7 @@ function noteClaim(taskId, opts = {}) {
   try { writeLedger(pipelineDir, kept); } catch { /* the guard must never stop a lane by itself */ }
 
   if (trip) {
-    const detail = `claimed ${count} times in ${Math.round(windowMs / 60000)} minutes with no result (claim-repeat-guard)`;
+    const detail = `claim-repeat-guard: claim ${claimId} had no result (3 claims in 15 min)`;
     try {
       if (loc) {
         const at = new Date(now).toISOString();
@@ -172,7 +206,7 @@ function noteClaim(taskId, opts = {}) {
   return { trip, count, limit };
 }
 
-module.exports = { noteClaim, limitOf, DEFAULT_LIMIT, DEFAULT_WINDOW_MIN };
+module.exports = { noteClaim, endedInReviewedDraft, limitOf, DEFAULT_LIMIT, DEFAULT_WINDOW_MIN };
 
 // CLI: node src/claim-repeat-guard.js <id>   exit 3 = tripped (skip the claim), 0 = proceed, 2 = usage or read error.
 if (require.main === module) {

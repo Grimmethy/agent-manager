@@ -125,7 +125,7 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     state: 'up',
     load: Math.round((deps.loadavg || os.loadavg)()[0] * 100) / 100,
     freeRamGb: freeRamGb(deps.readMeminfo, deps.freemem),
-    paused: readPause('node', env, now) !== null,
+    paused: pausesWholeNode(readPause('node', env, now)),
     at: new Date(now).toISOString(),
     codeSha,
     loadedSha,
@@ -137,11 +137,17 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   };
   // the pause's source (src/worker-switch.js marker.source), only while paused, so wok keeps lending cloud work under a site-traffic pause (src/node-registry.js pauseHoldsNodeWork)
   const nodePause = readPause('node', env, now);
-  if (nodePause && typeof nodePause.source === 'string' && nodePause.source) payload.pauseSource = nodePause.source;
+  if (pausesWholeNode(nodePause) && typeof nodePause.source === 'string' && nodePause.source) payload.pauseSource = nodePause.source;
   if (inFlight !== null) payload.inFlight = inFlight;
   if (blocked !== null) payload.blocked = blocked;
   if (cfg.address) payload.address = cfg.address;
   return payload;
+}
+
+// A node pause whose lanes list is non-empty holds only those lanes, not the whole node, so it is not reported as a node pause.
+function pausesWholeNode(marker) {
+  if (!marker) return false;
+  return !(Array.isArray(marker.lanes) && marker.lanes.length);
 }
 
 function defaultPost(url, token, body, timeoutMs) {
