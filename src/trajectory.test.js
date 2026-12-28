@@ -110,6 +110,21 @@ test('pruneTrajectories removes files past retention and empty task dirs; maybeP
   assert.equal(tj.maybePrune(pd, now + tj.PRUNE_INTERVAL_MS + 1000), true);
 });
 
+test('maybePrune runs at most once a day: a call within 24 hours returns false and removes nothing', () => {
+  const pd = tmpDir('traj-throttle-');
+  const now = Date.now();
+  const dir = path.join(pd, 'instances', 'trajectories', 'task-t');
+  fs.mkdirSync(dir, { recursive: true });
+  assert.equal(tj.maybePrune(pd, now), true, 'first call runs and writes the marker');
+  const old = path.join(dir, `${stampAt(now - 400 * 86400000)}-agentic-write-4.json.gz`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(old, 'x');
+  assert.equal(tj.maybePrune(pd, now + 23 * 3600000), false, 'within 24 hours: no run');
+  assert.equal(fs.existsSync(old), true, 'nothing removed within 24 hours');
+  assert.equal(tj.maybePrune(pd, now + 25 * 3600000), true, 'after 24 hours: runs');
+  assert.equal(fs.existsSync(old), false, 'expired file removed after the interval');
+});
+
 test('buildTrajectory appends the final response when the loop returned it without pushing it onto messages', () => {
   const t = tj.buildTrajectory({ messages: [{ role: 'system', content: 's' }, { role: 'tool', content: '{}' }], result: { response: 'final answer' } });
   assert.deepEqual(t.messages[t.messages.length - 1], { role: 'assistant', final: true, content: 'final answer' });

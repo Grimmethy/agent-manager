@@ -15,7 +15,7 @@
 // 28 active days to 2026-10-18): ~113 agentic runs/day mean, 254 peak; final context p50 ~21k
 // tokens, p90 ~32k, max ~49k, i.e. roughly 85-195 KB of text per run before gzip. Each message
 // is capped at MAX_MESSAGE_CHARS; files older than the retention window (default 365 days,
-// AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS) are pruned at most once an hour.
+// AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS) are pruned at most once a day.
 //
 // On by default; AGENT_MANAGER_TRAJECTORY=off (or 0/false) disables it, read at write time.
 // Best-effort: a write failure must never break the run.
@@ -29,7 +29,7 @@ const zlib = require('zlib');
 const TRAJECTORY_DIRNAME = 'trajectories';
 const MAX_MESSAGE_CHARS = 20000;
 const DEFAULT_RETENTION_DAYS = 365;
-const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const PRUNE_MARKER = '.last-prune';
 
 function isTrajectoryEnabled() {
