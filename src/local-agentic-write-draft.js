@@ -32,7 +32,7 @@ const { isForgePause } = require('./gpu-guard.js');
 const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
 const { recordIfThrows } = require('./partial-usage.js');
-const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, formatSubTaskProposalsForReview, askBackAllowed, buildChoiceNote } = require('./agentic-draft-common.js');
+const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, formatSubTaskProposalsForReview, askBackAllowed, buildChoiceNote, readResolution } = require('./agentic-draft-common.js');
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const { detectContradictoryLiteralAcceptance } = require('./acceptance-criteria.js');
 const { detectStaleDecomposePremise } = require('./decompose-premise-check.js');
@@ -1092,10 +1092,11 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     const askBackLine = 'adhoc: the build pass asked how to build it -- asked once more to choose';
     const askBackDone = Array.isArray(task.history) && task.history.some((e) => JSON.stringify(e).includes(askBackLine));
     const firstText = String(result.response || result.text || '');
-    if (!askBackDone && /RESOLUTION:\s*needs-human-decision\b/i.test(firstText)) {
+    const firstRead = readResolution(firstText);
+    if (!askBackDone && firstRead && firstRead.verdict === 'needs-human-decision') {
       const blockerMatch = /BLOCKER-TYPE:\s*([a-z-]+)/i.exec(firstText);
       const firstBlocker = blockerMatch ? blockerMatch[1].toLowerCase() : undefined;
-      const question = firstText.replace(/^[\s\S]*?RESOLUTION:\s*needs-human-decision[^\n]*\n?/i, '').trim().slice(0, 600);
+      const question = firstRead.tail.trim().slice(0, 600);
       if (!askBackAllowed(question, firstBlocker)) {
         appendHistoryEvent(task, 'implement-started', `adhoc: ask-back skipped -- ${firstBlocker && firstBlocker !== 'design-question' ? `blocker ${firstBlocker}` : 'not a how-to question'}`);
       } else {
@@ -1124,7 +1125,8 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         } catch (e) { if (isForgePause(e)) throw e; asked = null; }
         const askedText = asked ? String(asked.response || asked.text || '') : '';
         // implemented is used; a second needs-human-decision parks with the second question (it flows on to resolveNeedsHuman); anything else keeps the first result.
-        if (/RESOLUTION:\s*(implemented|needs-human-decision)\b/i.test(askedText)) {
+        const askedRead = readResolution(askedText);
+        if (askedRead && (askedRead.verdict === 'implemented' || askedRead.verdict === 'needs-human-decision')) {
           result = {
             ...asked,
             turnsUsed: (Number(result.turnsUsed) || 0) + (Number(asked.turnsUsed) || 0),
@@ -1166,7 +1168,8 @@ async function draftAdhocViaLocalAgenticWrite(task, {
           startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
         }));
       } catch (e) { if (isForgePause(e)) throw e; followed = null; task.followUp.error = String((e && e.message) || e).slice(0, 300); }
-      if (followed && /RESOLUTION:\s*implemented/i.test(String(followed.response || followed.text || ''))) {
+      const followedRead = followed ? readResolution(String(followed.response || followed.text || '')) : null;
+      if (followedRead && followedRead.verdict === 'implemented') {
         task.followUp.outcome = 'replaced';
         appendHistoryEvent(task, 'implement-started', `adhoc: one more pass before review for ${followNote.split('\n')[0].slice(0, 160)}`);
         result = {
@@ -1270,7 +1273,8 @@ const WHOLE_DIFF_NOTE = 'The uncommitted changes in this worktree are this task\
 function checkFollowUpNote(task, result) {
   if (!task || !Array.isArray(task.acceptanceCriteria) || !task.acceptanceCriteria.length) return '';
   const text = String((result && (result.response || result.text || result.summary)) || '');
-  if (!/RESOLUTION:\s*implemented/i.test(text)) return '';
+  const textRead = readResolution(text);
+  if (!textRead || textRead.verdict !== 'implemented') return '';
   const lines = couldNotCheckLines(text);
   const stale = editedAfterLastRun(result && result.toolCallLog);
   // Acceptance bullets the draft itself marked FAIL / PARTIAL / NOT MET / UNMET,
