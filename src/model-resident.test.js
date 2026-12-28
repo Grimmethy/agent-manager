@@ -11,7 +11,7 @@ function harness({ psSequence }) {
   const calls = { ps: 0, warm: [], locks: 0 };
   let i = 0;
   const fetchFn = async () => { calls.ps += 1; const m = psSequence[Math.min(i++, psSequence.length - 1)]; return m === null ? { ok: false } : { ok: true, json: async () => ({ models: m }) }; };
-  const post = async (u, body, timeoutMs) => { calls.warm.push({ u, body, timeoutMs }); };
+  const post = async (u, body, timeoutMs, headers, opts) => { calls.warm.push({ u, body, timeoutMs, opts }); };
   const withLock = async (dir, fn, key, opts) => { calls.locks += 1; calls.lockKey = key; calls.lockOpts = opts; return fn(); };
   return { calls, args: { url: 'http://x:1', model: MODEL, numCtx: 49152, instancesDir: '/i', fetchFn, post, withLock, log: () => {} } };
 }
@@ -36,6 +36,13 @@ test('not resident: exactly one warm-up under the model-warmup lock, never-expir
   assert.equal(h.calls.warm[0].body.keep_alive, '8760h');
   assert.equal(h.calls.warm[0].body.options.num_ctx, 49152);
   assert.equal(h.calls.warm[0].timeoutMs, 30 * 60 * 1000);
+});
+
+test('the warm-up passes its own 30-minute whole-call deadline as opts.deadlineMs (fifth argument)', async () => {
+  const h = harness({ psSequence: [[], []] });
+  await R.ensureResident(h.args);
+  assert.equal(h.calls.warm.length, 1);
+  assert.equal(h.calls.warm[0].opts.deadlineMs, 1800000);
 });
 
 test('loaded at a DIFFERENT context counts as not resident', async () => {
