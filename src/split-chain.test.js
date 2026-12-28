@@ -26,7 +26,7 @@ test('last step rawText contains the caller sentence', () => {
 test('earlier step rawText does not contain the caller sentence', () => {
   const record = { id: 'STEP-1', promptContext: { rawText: 'Do the first part.\nFiles: src/a.js' } };
   linkPiece(record, { nested: false, branch: null, seq: 1, total: 2, step: 1, steps: 2, prevId: null });
-  assert.ok(record.promptContext.rawText.includes('Step 1 of 2 of a chain'));
+  assert.ok(!record.promptContext.rawText.includes('of a chain'));
   assert.ok(!record.promptContext.rawText.includes(SENTENCE));
 });
 
@@ -64,6 +64,24 @@ test('linkPiece throws when a later step has no previous step', () => {
     () => linkPiece(record, { nested: false, branch: null, seq: 2, total: 2, step: 2, steps: 2, prevId: null }),
     /has no previous step/
   );
+});
+
+test('a three-piece split where only the second names an earlier step gives the third no chain note and no already-merged text', () => {
+  const second = { id: 'STEP-2', promptContext: { rawText: 'Move callers.\nFiles: src/b.js' } };
+  const third = { id: 'STEP-3', promptContext: { rawText: 'Remove the old thing.\nFiles: src/c.js' } };
+  linkPiece(second, { nested: false, branch: null, seq: 2, total: 3, step: 2, steps: 3, prevId: 'STEP-1' });
+  linkPiece(third, { nested: false, branch: null, seq: 3, total: 3, step: 3, steps: 3, prevId: null });
+  const task = request();
+  becomeLastStep(task, third, ['STEP-1', 'STEP-2']);
+  assert.doesNotMatch(task.promptContext.rawText, /of a chain/);
+  assert.doesNotMatch(task.promptContext.rawText, /already merged/);
+});
+
+test('a piece with a prevId keeps its dependsOn and its chain note', () => {
+  const record = { id: 'STEP-2', promptContext: { rawText: 'Move callers.\nFiles: src/b.js' } };
+  linkPiece(record, { nested: false, branch: null, seq: 2, total: 3, step: 2, steps: 3, prevId: 'STEP-1' });
+  assert.deepStrictEqual(record.dependsOn, ['STEP-1']);
+  assert.match(record.promptContext.rawText, /Step 2 of 3 of a chain/);
 });
 
 test('linkPiece keeps Files: as the last line of an earlier step', () => {
@@ -121,6 +139,18 @@ test('markSeparate sets decomposeHub on the parent', () => {
   const parent = { id: 'P' };
   markSeparate(parent);
   assert.strictEqual(parent.decomposeHub, true);
+});
+
+test('becomeLastStep says the earlier steps are merged only when the piece depends on one', () => {
+  const withDep = { promptContext: { rawText: 'Remove the old thing.\nFiles: src/c.js', acceptanceCriteria: ['the step works'] }, acceptanceCriteria: ['the step works'], dependsOn: ['STEP-2'] };
+  const t1 = request();
+  becomeLastStep(t1, withDep, ['STEP-1', 'STEP-2']);
+  assert.match(t1.promptContext.rawText, /already merged/);
+  assert.deepStrictEqual(t1.dependsOn, ['STEP-2']);
+  const noDep = { promptContext: { rawText: 'Remove the old thing.\nFiles: src/c.js', acceptanceCriteria: ['the step works'] }, acceptanceCriteria: ['the step works'] };
+  const t2 = request();
+  becomeLastStep(t2, noDep, ['STEP-1', 'STEP-2']);
+  assert.doesNotMatch(t2.promptContext.rawText, /already merged/);
 });
 
 test('markSeparate does nothing and does not throw without a parent', () => {

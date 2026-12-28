@@ -24,6 +24,7 @@ function linkPiece(record, { nested, branch, seq, total, step, steps, prevId }) 
   // Before a closing `Files:` line, which stays the last line of the step's text.
   const note = parseStepNote(record.promptContext.rawText);
   if (note && note.n > 1 && !prevId) throw new Error(`linkPiece: step ${note.n} of ${note.m} has no previous step to link to (prevId is ${prevId})`);
+  if (!prevId) return true; // no earlier step: no chain note, and the text is left untouched
   record.promptContext.rawText = record.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => stepNote(step, steps) + (files || ''));
   return true;
 }
@@ -60,7 +61,7 @@ function becomeLastStep(task, piece, siblingIds = []) {
   task.promptContext = {
     ...task.promptContext,
     // Before a closing `Files:` line, which stays the last line of the step's text.
-    rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}\n\nIn this chain, every file the earlier steps added has a caller after this step.${files || ''}`),
+    rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${piece.dependsOn ? '\n\nThe earlier steps of this chain are already merged; do what is left of it.' : ''}\n\nIn this chain, every file the earlier steps added has a caller after this step.${files || ''}`),
     acceptanceCriteria: ownCriteria || [],
   };
   if (piece.dependsOn) task.dependsOn = piece.dependsOn;
