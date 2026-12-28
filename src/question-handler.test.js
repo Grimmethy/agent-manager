@@ -17,6 +17,11 @@ modelProvider.providerFor = () => ({
   call: async () => { throw new Error('a real model call was attempted'); },
 });
 
+// Nor the live queue: a held question reports its cause as a concern, and a read that worked offers held questions again.
+const faultReports = [];
+const questionFault = require('./question-fault.js');
+questionFault.reportFault = (fault) => { faultReports.push(fault); return 'concern-test'; };
+questionFault.callsWorkAgain = () => [];
 const questions = require('./question.js');
 const { handleQuestion, parseReply, rolePageOf, referencePages, settleMovedOn, settleStalledByRule } = require('./question-handler.js');
 const { isValidConsumer } = require('./usage-headers.js');
@@ -1069,22 +1074,57 @@ test('a question with no critical stalled task keeps the provider call and an un
   }
 }));
 
-test('an unregistered project moves the question up with its reason and does not throw', () => withModel(undefined, async () => {
+test('an unregistered project holds the question with its holder, reports the cause and asks nobody', () => withModel(undefined, async () => {
   const task = stalledClaim();
   const calls = [];
+  const holder = task.question.holder;
+  faultReports.length = 0;
   const res = await runStalled(task, fakeClaude(GOOD, calls), []);
-  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(res.outcome, 'held');
   assert.strictEqual(calls.length, 0);
-  assert.match(task.question.passes[0].reason, /project not registered/);
-  assert.strictEqual(task.question.passes[0].recommendation, 'nothing was read');
+  assert.deepStrictEqual([task.question.holder, task.question.state, task.question.passes.length], [holder, 'waiting', 0]);
+  assert.strictEqual(task.question.held.kind, 'project');
+  assert.match(task.question.held.cause, /^project not registered: /);
+  assert.deepStrictEqual(faultReports.map((f) => [f.cause, f.questionId]), [[task.question.held.cause, task.id]]);
 }));
 
-test('a throwing claude call moves the question up with its error and does not throw', () => withModel(undefined, async () => {
-  const task = stalledClaim();
-  const res = await runStalled(task, fakeClaude(GOOD, [], new Error('boom')));
-  assert.strictEqual(res.outcome, 'passed-up');
-  assert.match(task.question.passes[0].reason, /claude call failed: boom/);
-  assert.strictEqual(task.question.passes[0].recommendation, 'boom');
+test('a claude call that throws, or gives no reply, holds the question with its holder and reports the cause', () => withModel(undefined, async () => {
+  for (const [claude, cause] of [[fakeClaude(GOOD, [], new Error('boom')), 'claude call failed: boom'], [{ callOnce: async () => ({ response: ' ' }) }, 'claude call failed: claude gave no reply']]) {
+    const task = stalledClaim();
+    const holder = task.question.holder;
+    faultReports.length = 0;
+    const res = await runStalled(task, claude);
+    assert.strictEqual(res.outcome, 'held');
+    assert.deepStrictEqual([task.question.holder, task.question.state, task.question.passes.length], [holder, 'waiting', 0]);
+    assert.strictEqual(task.question.held.cause, cause);
+    assert.strictEqual(faultReports.length, 1);
+  }
+}));
+
+test('a call that ran out of output goes up one step, but is held instead of going to the owner', () => withModel(undefined, async () => {
+  const ran = () => Object.assign(new Error('Claude output token limit exceeded'), { kind: 'max_tokens' });
+  const low = stalledClaim();
+  low.question.holder = 'dev-manager';
+  assert.strictEqual((await runStalled(low, fakeClaude(GOOD, [], ran()))).outcome, 'passed-up');
+  assert.strictEqual(low.question.holder, 'ceo');
+  const top = stalledClaim();
+  top.question.holder = 'ceo';
+  assert.strictEqual((await runStalled(top, fakeClaude(GOOD, [], ran()))).outcome, 'held');
+  assert.strictEqual(top.question.holder, 'ceo');
+}));
+
+test('a read that worked offers the questions held on a failed call again; a failed one does not', () => withModel(undefined, async () => {
+  let offered = 0;
+  const before = questionFault.callsWorkAgain;
+  questionFault.callsWorkAgain = () => { offered += 1; return []; };
+  try {
+    await runStalled(stalledClaim(), fakeClaude(GOOD, [], new Error('boom')));
+    assert.strictEqual(offered, 0);
+    await runStalled(stalledClaim(), fakeClaude(GOOD));
+    assert.strictEqual(offered, 1);
+  } finally {
+    questionFault.callsWorkAgain = before;
+  }
 }));
 
 test('a reply that is not one JSON object moves the question up with the response and does not throw', () => withModel(undefined, async () => {
@@ -1142,6 +1182,9 @@ function homeFixture(registered) {
 }
 
 const CHILD = `
+const fault = require(process.env.QF_PATH);
+fault.reportFault = () => 'concern-test';
+fault.callsWorkAgain = () => [];
 const { handleQuestion } = require(process.env.QH_PATH);
 const questions = require(process.env.Q_PATH);
 const pipelineDir = process.env.QH_PIPELINE_DIR;
@@ -1150,12 +1193,12 @@ task.question.stalledTask = { id: 'HUB0042', project: pipelineDir, stage: 'pendi
 const calls = [];
 const claude = { callOnce: async (opts) => { calls.push({ cwd: opts.cwd, addDirs: opts.addDirs }); return { response: JSON.stringify({ kind: 'other', action: 'up', reason: 'the stall is a bad path', recommendation: 'Fix the path.', evidence: 'src/q.js:12' }) }; } };
 handleQuestion(task, { env: { QUESTION_ROLE_SKILLS_DIR: process.env.QH_PAGES_DIR }, claude }).then((res) => {
-  console.log('RESULT ' + JSON.stringify({ outcome: res.outcome, calls, passes: task.question.passes }));
+  console.log('RESULT ' + JSON.stringify({ outcome: res.outcome, calls, passes: task.question.passes, held: task.question.held }));
 }, (e) => { console.error(e); process.exit(1); });
 `;
 
 function runChild(fx) {
-  const env = { ...process.env, AGENT_MANAGER_PROJECTS_PATH: fx.projectsFile, AGENT_MANAGER_REPO_ROOT: fx.repoRoot, AGENT_MANAGER_PIPELINE_DIR: fx.pipelineDir, QH_PIPELINE_DIR: fx.pipelineDir, QH_PAGES_DIR: fx.pagesDir, QH_PATH: path.join(__dirname, 'question-handler.js'), Q_PATH: path.join(__dirname, 'question.js') };
+  const env = { ...process.env, AGENT_MANAGER_PROJECTS_PATH: fx.projectsFile, AGENT_MANAGER_REPO_ROOT: fx.repoRoot, AGENT_MANAGER_PIPELINE_DIR: fx.pipelineDir, QH_PIPELINE_DIR: fx.pipelineDir, QH_PAGES_DIR: fx.pagesDir, QH_PATH: path.join(__dirname, 'question-handler.js'), QF_PATH: path.join(__dirname, 'question-fault.js'), Q_PATH: path.join(__dirname, 'question.js') };
   const out = execFileSync(process.execPath, ['-e', CHILD], { encoding: 'utf8', env });
   const line = out.split('\n').find((l) => l.startsWith('RESULT '));
   assert.ok(line, 'the child printed a result, got: ' + out);
@@ -1171,11 +1214,12 @@ test('with no ctx.projects, the home project of the lane is read in its repo and
   assert.match(got.passes[0].reason, /the stall is a bad path/);
 });
 
-test('a stalled project not in projects.json goes up as project not registered, with no read', () => {
+test('a stalled project not in projects.json is held as project not registered, with no read', () => {
   const fx = homeFixture(false);
   const got = runChild(fx);
   assert.strictEqual(got.calls.length, 0);
-  assert.match(got.passes[0].reason, /project not registered/);
+  assert.strictEqual(got.passes.length, 0);
+  assert.match(got.held.cause, /project not registered/);
 });
 
 // FF-3: the plain rules settle a stalled dev-manager question before any model is called.

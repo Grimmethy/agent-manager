@@ -1,33 +1,63 @@
-// A failed model call on a question is held here, not passed up the chain as if it were a question.
-// One open fault record exists per cause. A second failure with the same cause adds its question id to that record.
-// The record is written only through deps.writeFriction(record). The writer keeps one record per cause (upsert by cause).
-// Nothing here decides a question; it makes no decision call of its own, and no file is written directly.
+'use strict';
 
-// cause -> the question ids waiting on that cause, in the order they were held.
-const openByCause = new Map();
+// A stalled-task question whose reader never ran (the project is not registered, the claude call threw) is held, not passed up: it is no decision, and
+// the next holder's call would fail the same way. The question keeps its holder and its state and carries question.held { kind, cause, at, detail? }; question.js
+// places it in queue/questions/, where no lane claims it. The cause is reported as ONE concern while an earlier one with that title is still open.
+// A held question is offered again by an event, never a timer: a stalled read that worked releases the 'call' holds, and a lane's start releases all of them.
 
-function holdOnFault(q, cause, deps) {
-  const id = q && typeof q.id === 'string' ? q.id : '';
-  const why = typeof cause === 'string' ? cause.trim() : '';
-  if (!id || !why) {
-    console.error(`question-fault: cannot hold a question with no id or no cause (${id || 'no id'})`);
-    return { held: false, reason: 'no id or no cause' };
-  }
-  const writer = deps && deps.writeFriction;
-  if (typeof writer !== 'function') {
-    console.error(`question-fault: no friction writer; ${id} stays held on cause: ${why}`);
-    return { held: false, reason: 'no friction writer' };
-  }
-  const ids = openByCause.get(why) || [];
-  if (!ids.includes(id)) ids.push(id);
-  openByCause.set(why, ids);
-  try {
-    writer({ cause: why, reason: `model call failed; questions held until the cause clears`, ids: [...ids] });
-  } catch (e) {
-    console.error(`question-fault: friction writer threw; ${id} stays held on cause: ${why}: ${(e && e.message) || e}`);
-    return { held: true, written: false, reason: 'writer threw' };
-  }
-  return { held: true, written: true, ids: [...ids] };
+const { appendHistoryEvent } = require('./task-history.js');
+
+// The model did run on these and could not finish, so waiting clears nothing: the question goes up as before, but never to the owner.
+const RAN_KINDS = ['max_tokens', 'turn_limit'];
+const CAUSE_CHARS = 160;
+
+// One cause, one text: numbers (exit codes, durations, ids) and everything after 'stdout:' differ from call to call. A known error kind is its own cause.
+function causeOf(error) {
+  if (error && error.kind === 'credentials') return 'claude call failed: Claude authentication failed';
+  const message = String((error && error.message) || error).split(/\bstdout:/)[0];
+  return `claude call failed: ${message}`.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, CAUSE_CHARS);
 }
 
-module.exports = { holdOnFault };
+const ranAndFailed = (error) => Boolean(error) && RAN_KINDS.includes(error.kind);
+
+// Files the concern unless one with this title is open (anywhere but done/). Returns the open or new concern's id.
+function reportFault({ cause, questionId, taskId }, { pipelineDir, concerns = require('./concern.js'), concernOpts = {} } = {}) {
+  const dir = pipelineDir || require('./question.js').defaultPipelineDir();
+  const title = `Questions are held: ${cause}`;
+  const open = concerns.list(dir).find((c) => c.title === title && c.where !== 'done');
+  if (open) return open.id;
+  const body = [
+    `A manager's question could not be read, so it is held and nobody was asked. Cause: ${cause}`,
+    `First held question: ${questionId}, about the stalled task ${taskId}. Every question held on this cause has question.held.cause in queue/questions/.`,
+    'Wanted: the cause fixed. The held questions are offered again when a later read works and when a lane starts.',
+  ].join('\n');
+  return concerns.file(dir, { title, body, premium: true, by: 'question-handler' }, concernOpts).id;
+}
+
+// Holds the question in memory (local-worker.sh then settles the record) and reports the cause. A report that cannot be written is logged and noted on the
+// question; the question is held all the same. Never throws.
+function holdOnFault(task, { kind, cause, detail }, opts = {}) {
+  task.question.held = { kind, cause, at: new Date().toISOString() };
+  if (detail) task.question.held.detail = String(detail).slice(0, 300);
+  appendHistoryEvent(task, 'question-held', cause.slice(0, 200));
+  try {
+    const stalled = task.question.stalledTask || {};
+    task.question.held.concern = module.exports.reportFault({ cause, questionId: task.id, taskId: stalled.id }, opts);
+  } catch (e) {
+    const why = String((e && e.message) || e).slice(0, 200);
+    appendHistoryEvent(task, 'question-held-not-reported', why);
+    console.error(`question-fault: ${task.id} is held but its cause was not reported: ${why}`);
+  }
+}
+
+// A read worked, so calls work again: the questions held on a failed call go back to the lanes. A problem here never undoes the read. Returns the ids.
+function callsWorkAgain(opts = {}) {
+  try {
+    return require('./question.js').releaseHeld('call', opts);
+  } catch (e) {
+    console.error(`question-fault: the held questions were not offered again: ${(e && e.message) || e}`);
+    return [];
+  }
+}
+
+module.exports = { causeOf, ranAndFailed, reportFault, holdOnFault, callsWorkAgain };
