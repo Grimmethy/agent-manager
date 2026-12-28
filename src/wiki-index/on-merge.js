@@ -29,7 +29,7 @@ const { mapStatus } = require('./map-status.js');
 const { writeFeatureStatus } = require('./feature-status.js');
 const { add: addPending } = require('./node-refresh-pending.js');
 const state = require('./state.js');
-const { resolveHead, hasFile } = require('./remote-head.js');
+const { resolveHead, hasFile, fetchCounts } = require('./remote-head.js');
 const { MAP_REL } = require('../codebase-map-check.js');
 const { subscribeFeatureCompleted } = require('../post-op/completion-events.js');
 const { onFeatureCompleted } = require('../post-op/completion.js');
@@ -194,6 +194,8 @@ async function runOnMerge(repoRoot, options = {}) {
   } catch (e) {
     problems.push(`a step failed: ${String((e && e.message) || e).slice(0, 300)}`);
   }
+  // Of this process so far: how many repos it fetched itself, and how many it read from the fetch of a run that overlapped.
+  row.fetches = { ...fetchCounts };
   row.clean = problems.length === 0;
   if (problems.length) {
     row.problems = problems;
