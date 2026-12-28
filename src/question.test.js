@@ -39,6 +39,65 @@ const ask = (box, extra = {}) => questions.fileQuestion({
   ...extra,
 }, box.opts);
 
+const ledgerFile = (box) => path.join(box.dir, 'instances', 'question-answers.ndjson');
+const ledgerLines = (box) => (fs.existsSync(ledgerFile(box)) ? fs.readFileSync(ledgerFile(box), 'utf8').split('\n').filter((l) => l.trim()) : []);
+
+test('answering through change saves one ledger line naming the answerer', () => {
+  const box = sandbox();
+  const r = ask(box);
+  questions.answerQuestion(r.id, { by: 'owner', answer: '7420' }, box.opts);
+  const lines = ledgerLines(box);
+  assert.strictEqual(lines.length, 1);
+  assert.strictEqual(JSON.parse(lines[0]).by, 'owner');
+  assert.strictEqual(JSON.parse(lines[0]).answer, '7420');
+});
+
+test('answering through settle saves one ledger line, not two, when change already saved it', () => {
+  const box = sandbox();
+  const r = ask(box);
+  questions.answerQuestion(r.id, { by: 'owner', answer: '7420' }, box.opts);
+  questions.settle(path.join(box.dir, 'queue', 'done', `${r.id}.json`), box.opts);
+  assert.strictEqual(ledgerLines(box).length, 1);
+});
+
+test('settle saves the ledger line for an answer that change did not save', () => {
+  const box = sandbox();
+  const r = ask(box);
+  const rec = box.read('pending', r.id);
+  questions.decide(rec, { action: 'answer', answer: 'Use 7420.' }, { by: 'owner' });
+  const done = path.join(box.dir, 'queue', 'done', `${r.id}.json`);
+  fs.mkdirSync(path.dirname(done), { recursive: true });
+  fs.writeFileSync(done, JSON.stringify(rec));
+  fs.rmSync(path.join(box.dir, 'queue', 'pending', `${r.id}.json`));
+  questions.settle(done, box.opts);
+  const lines = ledgerLines(box);
+  assert.strictEqual(lines.length, 1);
+  assert.strictEqual(JSON.parse(lines[0]).answer, 'Use 7420.');
+});
+
+test('passing a question up leaves no ledger line', () => {
+  const box = sandbox();
+  const r = ask(box);
+  questions.passUp(r.id, { by: 'dev-manager', reason: 'unsure' }, box.opts);
+  assert.strictEqual(ledgerLines(box).length, 0);
+});
+
+test('an unwritable ledger does not stop the answer: it stays answered and one log line is written', () => {
+  const box = sandbox();
+  const r = ask(box);
+  fs.mkdirSync(ledgerFile(box), { recursive: true });
+  const logged = [];
+  const realError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    questions.answerQuestion(r.id, { by: 'owner', answer: '7420' }, box.opts);
+  } finally {
+    console.error = realError;
+  }
+  assert.strictEqual(box.read('done', r.id).question.state, 'answered');
+  assert.strictEqual(logged.length, 1);
+});
+
 test('a developer question is held by the dev manager, in pending/ with a dispatch entry', () => {
   const box = sandbox();
   const r = ask(box);

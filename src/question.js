@@ -42,6 +42,7 @@ const { KINDS: KNOWN_KINDS, classifyQuestion } = require('./grill/question-kinds
 const concerns = require('./concern.js');
 const notify = require('./question-notify.js');
 const manager = require('./manager-report.js');
+const { saveAnswer } = require('./question-answers.js');
 
 const SOURCE = 'role_question';
 const PREFIX = 'question-';
@@ -279,6 +280,27 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry, kind 
   return record;
 }
 
+// Saves an answer to the saved-answers ledger (question-answers.js), once: the answer's ledgered mark says it is saved. A save that fails writes one
+// log line and returns false; the answer stands either way. Returns true when it saved now.
+function ledgerAnswer(record, pipelineDir) {
+  const answer = record.question.answer;
+  if (!answer || answer.ledgered) return false;
+  try {
+    saveAnswer({
+      question: `${record.title}\n${(record.promptContext && record.promptContext.rawText) || ''}`,
+      answer: answer.text,
+      by: answer.by,
+      basis: '',
+      pipelineDir,
+    });
+  } catch (e) {
+    console.error(`question: the answer to ${record.id} was not saved to the ledger: ${e && e.message ? e.message : e}`);
+    return false;
+  }
+  answer.ledgered = true;
+  return true;
+}
+
 // A change from a person or a chat. Refused while a lane holds the question (it is then in drafting/, which is not searched).
 function change(id, decision, by, opts, hooks = {}) {
   if (typeof id !== 'string' || !/^question-[a-z0-9-]+$/.test(id)) throw new Error('question: bad id');
@@ -294,7 +316,8 @@ function change(id, decision, by, opts, hooks = {}) {
     delete record.blockedReason;
     delete record.blockedStage;
     delete record.terminalDisposition;
-    place(pipelineDir, record, file, opts);
+    const target = place(pipelineDir, record, file, opts);
+    if (decision.action === 'answer' && ledgerAnswer(record, pipelineDir)) writeJsonAtomicSync(target, record);
     return record;
   }
   throw new Error('question: not open to change right now (a lane may have it, or there is no such question)');
@@ -398,6 +421,7 @@ function settle(recordFile, opts = {}) {
   const pipelineDir = path.resolve(path.dirname(recordFile), '..', '..');
   delete record.terminalDisposition;
   const target = place(pipelineDir, record, recordFile, opts);
+  if (record.question.state === 'answered' && ledgerAnswer(record, pipelineDir)) writeJsonAtomicSync(target, record);
   const reportDir = opts.reportDir || process.env.AGENT_MANAGER_REPORT_DIR;
   if (reportDir && path.basename(path.dirname(target)) === 'done') {
     try {
