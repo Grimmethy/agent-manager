@@ -70,22 +70,64 @@ const replaceable = (found) => !!found && (found.verdict === 'needs-work'
 
 // A branch like that which conflicts with main is passed over: it can never land as it is, and the pages are generated again from main, so the new branch replaces it.
 // An earlier index branch that is still not on main, with the verdict recorded for it: { branch, sha, verdict } or null.
-function waitingBranch(repoRoot, repoName, base, pipelineDir) {
+// An index branch a newer one took over. The label is a discard verdict with this first reason: nothing is deleted, and it never stops the next publish.
+const REPLACED = 'Replaced by the newer index branch';
+const replaced = (found) => !!found && found.verdict === 'discard' && [].concat(found.reasons || []).some((r) => String(r).startsWith(REPLACED));
+// A verdict a person gave (the dashboard stores those as 'chat' or 'manual') is never written over.
+const byPerson = (found) => !!found && (found.owner_decision === true || found.source === 'chat' || found.source === 'manual');
+
+function openBranches(repoRoot, repoName, base, pipelineDir) {
   const own = new RegExp(`^${branchPrefix(repoName)}\\d+$`);
-  for (const line of git(repoRoot, ['ls-remote', '--heads', 'origin', `refs/heads/${branchPrefix(repoName)}*`]).split('\n')) {
+  const store = state.readJson(path.join(pipelineDir, 'queue', 'branch-verdicts.json'), {});
+  return git(repoRoot, ['ls-remote', '--heads', 'origin', `refs/heads/${branchPrefix(repoName)}*`]).split('\n').map((line) => {
     const [sha, ref] = line.split('\t');
     const branch = String(ref || '').replace('refs/heads/', '');
-    if (!own.test(branch) || merged(repoRoot, sha, `refs/remotes/origin/${base}`)) continue;
-    const store = state.readJson(path.join(pipelineDir, 'queue', 'branch-verdicts.json'), {});
-    const found = store[branch] && store[branch][sha];
+    return { branch, sha, found: (store[branch] && store[branch][sha]) || null };
+  }).filter((b) => own.test(b.branch) && !merged(repoRoot, b.sha, `refs/remotes/origin/${base}`));
+}
+
+function waitingBranch(repoRoot, repoName, base, pipelineDir) {
+  for (const { branch, sha, found } of openBranches(repoRoot, repoName, base, pipelineDir)) {
+    if (replaced(found)) continue;
     if (replaceable(found) && conflicts(repoRoot, branch, sha, `refs/remotes/origin/${base}`)) continue;
     return { branch, sha, verdict: found ? found.verdict : null };
   }
   return null;
 }
 
-// The base the index branch is made from and the check reads: the remote's own default (origin/HEAD), main then master only when origin/HEAD is absent.
-// detectDefaultBranch tries main first, which picked a stray main over a real master. The base is fetched from origin.
+// What the next branch takes over: the waiting branches no person judged and that hold only generated pages, and from them the pages main has not touched since, so the new
+// branch holds all of it. Oldest first, so the newest version of a page wins; the pages of this run win over all.
+function takeOver(repoRoot, repoName, base, pipelineDir, pages, hasMap) {
+  const ref = `refs/remotes/origin/${base}`;
+  const blob = (at, file) => spawnSync('git', ['-C', repoRoot, 'rev-parse', '-q', '--verify', `${at}:${file}`], { encoding: 'utf8' }).stdout.trim();
+  const older = [];
+  const carried = new Map();
+  const mine = new Set(pages.map((p) => p.path));
+  const stamp = (b) => Number(b.branch.slice(b.branch.lastIndexOf('-') + 1));
+  for (const b of openBranches(repoRoot, repoName, base, pipelineDir).sort((x, y) => stamp(x) - stamp(y))) {
+    if (byPerson(b.found) || replaced(b.found)) continue;
+    git(repoRoot, ['fetch', '-q', 'origin', b.branch]);
+    const from = git(repoRoot, ['merge-base', ref, b.sha]);
+    const files = git(repoRoot, ['diff', '--name-only', from, b.sha]).split('\n').filter(Boolean);
+    if (files.some((f) => !PAGE_PATH.test(f) && f !== MAP_REL)) continue;
+    older.push(b);
+    for (const file of files) {
+      if (mine.has(file) || (file === MAP_REL && hasMap) || blob(from, file) !== blob(ref, file) || !blob(b.sha, file)) continue;
+      carried.set(file, gitRaw(repoRoot, ['show', `${b.sha}:${file}`]));
+    }
+  }
+  return { older, carried: [...carried].map(([p, text]) => ({ path: p, text })) };
+}
+
+// Records the label through the dashboard's verdict route, as source 'worker': the route itself refuses to write over a person. True when it was recorded.
+function postVerdict({ repoRoot, branch, sha, reasons, env }) {
+  const url = env.AGENT_MANAGER_URL || (env === process.env ? 'http://127.0.0.1:7420' : '');
+  if (!url) return false;
+  const body = JSON.stringify({ verdicts: [{ branch, project: repoRoot, sha, verdict: 'discard', reasons, source: 'worker' }] });
+  const script = "fetch(process.argv[1],{method:'POST',headers:{'Content-Type':'application/json'},body:process.argv[2]}).then(async r=>process.exit(r.ok&&(await r.json()).results[0].succeeded?0:1)).catch(()=>process.exit(1))";
+  return spawnSync(process.execPath, ['-e', script, `${url.replace(/\/+$/, '')}/api/git/branches/verdicts`, body], { timeout: 30000 }).status === 0;
+}
+
 function baseBranch(repoRoot) {
   const baseRef = baseRefOf(repoRoot);
   const base = baseRef ? baseRef.replace(/^refs\/remotes\/origin\//, '') : detectDefaultBranch(repoRoot);
@@ -160,8 +202,12 @@ function publishPages(repoRoot, pages, options = {}) {
     git(repoRoot, ['worktree', 'add', '-q', '--detach', '--no-checkout', worktree, `refs/remotes/origin/${base}`]);
     git(worktree, ['reset', '-q']);
     const hasMap = spawnSync('git', ['-C', repoRoot, 'cat-file', '-e', `refs/remotes/origin/${base}:${MAP_REL}`]).status === 0;
-    const writing = hasMap ? pages.filter((p) => p.path !== MAP_REL) : pages;
-    if (!writing.length) return { ok: true, action: 'none' };
+    const current = hasMap ? pages.filter((p) => p.path !== MAP_REL) : pages;
+    if (!current.length) return { ok: true, action: 'none' };
+    const { older, carried } = takeOver(repoRoot, namePart(repoName), base, options.pipelineDir, current, hasMap);
+    const privacy = carried.length ? refusedByPrivacy(repoName, carried, env) : null;
+    if (privacy) return { ok: false, reason: privacy };
+    const writing = [...current, ...carried];
     for (const page of writing) {
       const to = path.join(worktree, page.path);
       fs.mkdirSync(path.dirname(to), { recursive: true });
@@ -175,7 +221,13 @@ function publishPages(repoRoot, pages, options = {}) {
     const rawDiff = gitRaw(repoRoot, ['diff', `refs/remotes/origin/${base}...${git(worktree, ['rev-parse', 'HEAD'])}`]);
     git(worktree, ['push', '-q', 'origin', `HEAD:refs/heads/agent/${id}`]);
     writeRecord(options.pipelineDir, repoRoot, id, repoName, changed, new Date(stamp).toISOString(), rawDiff);
-    return { ok: true, action: 'published', branch: `agent/${id}` };
+    const record = options.record || postVerdict;
+    const reasons = [`${REPLACED} agent/${id}, which supersede(s) this branch. Label only: the branch is kept.`];
+    const labelled = [];
+    for (const old of older) {
+      try { if (record({ repoRoot, branch: old.branch, sha: old.sha, reasons, env })) labelled.push(old.branch); } catch (_) { /* the next publish labels it */ }
+    }
+    return { ok: true, action: 'published', branch: `agent/${id}`, ...(labelled.length ? { replaced: labelled } : {}) };
   } catch (e) {
     return { ok: false, reason: `the index branch was not made: ${e.message}` };
   } finally {

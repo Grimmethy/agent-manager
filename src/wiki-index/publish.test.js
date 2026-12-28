@@ -303,3 +303,105 @@ test('behind a conflicting branch, one that was rejected for its content still h
   put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify({ ...verdicts, [second.branch]: { [sha]: { verdict: 'needs-work' } } }) });
   assert.match(publishPages(w.repo, [{ ...PAGE, text: '# newer\n' }], { ...w.options, now: () => 3000 }).reason, /pages-of-sample-2000 was rejected \(needs-work\)/);
 });
+
+// A record function that writes the verdict file, as the dashboard route does.
+function recorder(w) {
+  const file = path.join(w.pipelineDir, 'queue', 'branch-verdicts.json');
+  const read = () => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {});
+  return {
+    read,
+    set: (branch, verdict) => { const all = read(); all[branch] = { [git(w.repo, 'ls-remote', 'origin', `refs/heads/${branch}`).split('\t')[0]]: verdict }; put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify(all) }); },
+    record: ({ branch, sha, reasons }) => { const all = read(); all[branch] = { [sha]: { verdict: 'discard', reasons, source: 'worker' } }; put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify(all) }); return true; },
+  };
+}
+const page = (name, text) => ({ path: `docs/index/${name}.md`, text });
+const run = (w, at, pages, r) => publishPages(w.repo, pages, { ...w.options, now: () => at, record: r.record });
+const shown = (w, branch, name) => git(w.repo, 'show', `origin/${branch}:docs/index/${name}.md`);
+const b = (n) => `agent/adhoc-wiki-index-pages-of-sample-${n}`;
+const labelOf = (r, n) => Object.values(r.read()[b(n)] || {})[0];
+
+test('one competes: the older waiting branch is labelled replaced and kept', (t) => {
+  const w = world(t);
+  const r = recorder(w);
+  run(w, 1000, [page('a', '# a\n')], r);
+  const out = run(w, 2000, [page('b', '# b\n')], r);
+  assert.deepStrictEqual(out.replaced, [b(1000)]);
+  assert.strictEqual(labelOf(r, 1000).verdict, 'discard');
+  assert.match(labelOf(r, 1000).reasons[0], /^Replaced by the newer index branch agent\/adhoc-wiki-index-pages-of-sample-2000, which supersede\(s\) this branch\. Label only/);
+  assert.strictEqual(heads(w).length, 3);
+});
+
+test('the new branch holds the pages of the older ones, and the newest version of a page wins', (t) => {
+  const w = world(t);
+  const r = recorder(w);
+  run(w, 1000, [page('a', '# a1\n'), page('c', '# c\n')], r);
+  run(w, 2000, [page('a', '# a2\n')], r);
+  run(w, 3000, [page('b', '# b\n')], r);
+  assert.deepStrictEqual([shown(w, b(3000), 'a'), shown(w, b(3000), 'b'), shown(w, b(3000), 'c')], ['# a2\n', '# b\n', '# c\n']);
+});
+
+test('a page main has changed since the older branch is not carried back', (t) => {
+  const w = world(t);
+  const r = recorder(w);
+  run(w, 1000, [page('a', '# old\n')], r);
+  put(w.repo, { 'docs/index/a.md': '# main\n' });
+  git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-q', '-m', 'main page'); git(w.repo, 'push', '-q', 'origin', 'main');
+  run(w, 2000, [page('b', '# b\n')], r);
+  assert.strictEqual(shown(w, b(2000), 'a'), '# main\n');
+});
+
+test('a branch a person judged is never labelled', (t) => {
+  for (const source of ['chat', 'manual']) {
+    const w = world(t);
+    const r = recorder(w);
+    run(w, 1000, [page('a', '# a\n')], r);
+    r.set(b(1000), { verdict: 'hold', reasons: ['mine'], source });
+    const out = run(w, 2000, [page('b', '# b\n')], r);
+    assert.strictEqual(out.replaced, undefined);
+    assert.strictEqual(labelOf(r, 1000).reasons[0], 'mine');
+  }
+});
+
+test('a branch that holds anything but generated pages is left alone', (t) => {
+  const w = world(t);
+  const r = recorder(w);
+  run(w, 1000, [page('a', '# a\n')], r);
+  git(w.repo, 'checkout', '-q', '-b', 'hand', `origin/${b(1000)}`);
+  put(w.repo, { ['a.' + 'js']: 'by hand\n' });
+  git(w.repo, 'commit', '-q', '-am', 'hand'); git(w.repo, 'push', '-q', 'origin', `HEAD:refs/heads/${b(1000)}`); git(w.repo, 'checkout', '-q', 'main');
+  assert.strictEqual(run(w, 2000, [page('b', '# b\n')], r).replaced, undefined);
+  assert.strictEqual(r.read()[b(1000)], undefined);
+});
+
+test('a replaced label never stops the next publish, even when the branch still merges cleanly', (t) => {
+  const w = world(t);
+  const r = recorder(w);
+  run(w, 1000, [page('a', '# a\n')], r);
+  run(w, 2000, [page('b', '# b\n')], r);
+  assert.strictEqual(run(w, 3000, [page('c', '# c\n')], r).action, 'published');
+});
+
+test('a label that cannot be recorded does not fail the publish, and the next run tries again', (t) => {
+  const w = world(t);
+  const r = recorder(w);
+  run(w, 1000, [page('a', '# a\n')], r);
+  const failed = run(w, 2000, [page('b', '# b\n')], { record: () => { throw new Error('down'); } });
+  assert.deepStrictEqual([failed.ok, failed.action, failed.replaced], [true, 'published', undefined]);
+  assert.deepStrictEqual(run(w, 3000, [page('c', '# c\n')], r).replaced, [b(1000), b(2000)]);
+});
+
+test('a carried page that fails the privacy check makes the publish refused', (t) => {
+  const w = world(t);
+  const r = recorder(w);
+  run(w, 1000, [page('a', '# a\n')], r);
+  git(w.repo, 'fetch', '-q', 'origin');
+  git(w.repo, 'checkout', '-q', '-b', 'leak', `origin/${b(1000)}`);
+  put(w.repo, { 'docs/index/a.md': '# a\nPRIVATEWORD\n' });
+  git(w.repo, 'commit', '-q', '-am', 'leak'); git(w.repo, 'push', '-q', 'origin', `HEAD:refs/heads/${b(1000)}`); git(w.repo, 'checkout', '-q', 'main');
+  const before = heads(w);
+  const out = run(w, 2000, [page('b', '# b\n')], r);
+  assert.strictEqual(out.ok, false);
+  assert.match(out.reason, /nothing is published: the privacy check has 1 hit\(s\)/);
+  assert.deepStrictEqual(heads(w), before);
+  assert.strictEqual(r.read()[b(1000)], undefined);
+});
