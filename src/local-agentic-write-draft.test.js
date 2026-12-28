@@ -393,6 +393,36 @@ test('python test command note: the built write prompt contains pythonTestComman
   });
 });
 
+test('draft python: a worktree with a .venv interpreter gets .venv/bin/python, otherwise python3', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { draftPython } = require('./review-verify.js');
+  const withVenv = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-py-venv-'));
+  fs.mkdirSync(path.join(withVenv, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(withVenv, '.venv', 'bin', 'python'), '');
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-py-bare-'));
+  assert.equal(draftPython(withVenv), '.venv/bin/python');
+  assert.equal(draftPython(bare), 'python3');
+  assert.equal(draftPython(undefined), 'python3');
+});
+
+test('draft python: the test note uses the worktree interpreter only when a root is given', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { pythonTestCommandNote } = require('./review-verify.js');
+  const withVenv = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-py-note-'));
+  fs.mkdirSync(path.join(withVenv, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(withVenv, '.venv', 'bin', 'python'), '');
+  const withRoot = pythonTestCommandNote(withVenv).split('\n').filter((l) => l.includes(' -m unittest'));
+  assert.ok(withRoot.length > 0);
+  assert.ok(withRoot.every((l) => l.startsWith('.venv/bin/python ')), withRoot.join(' | '));
+  const noRoot = pythonTestCommandNote().split('\n').filter((l) => l.includes(' -m unittest'));
+  assert.ok(noRoot.length > 0);
+  assert.ok(noRoot.every((l) => l.startsWith('python3 ')), noRoot.join(' | '));
+});
+
 test('write tier: buildWriteAgenticPrompt holds the split-copy sentence for an ordinary task', () => {
   const { buildWriteAgenticPrompt } = freshModule();
   const p = buildWriteAgenticPrompt({ id: 'x', title: 'Fix countPending', promptContext: { rawText: 'narrow the catch' } });
