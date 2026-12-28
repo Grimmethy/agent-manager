@@ -45,7 +45,7 @@ const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { notify } = require('./notify.js');
 const { normalizeIp, bearer, TASK_ID_RE } = require('./node-intake-server.js');
 const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
-const { storeNodeReview, onPrimaryVerdict } = require('./node-review-ledger.js');
+const { storeNodeReview } = require('./node-review-ledger.js');
 const { duplicateGate } = require('./local-tool-task-tools.js');
 const { queueAdhocTask } = require('./queue-adhoc-task.js');
 const { mergeNodeWorkLog } = require('./work-log.js');
@@ -221,6 +221,7 @@ function validateNodeReview(nodeReview) {
   if (typeof nodeReview.taskId !== 'string' || nodeReview.taskId.length === 0) return 'nodeReview.taskId must be a non-empty string';
   if (typeof nodeReview.diffSha !== 'string' || !/^[0-9a-f]{64}$/.test(nodeReview.diffSha)) return 'nodeReview.diffSha must be a 64-char hex string';
   if (!nodeReview.claims || typeof nodeReview.claims !== 'object') return 'nodeReview.claims must be an object';
+  if (!['approved', 'rejected'].includes(nodeReview.claims.verdict)) return 'nodeReview.claims.verdict must be approved or rejected';
   if (!nodeReview.derivedFacts || typeof nodeReview.derivedFacts !== 'object') return 'nodeReview.derivedFacts must be an object';
   return '';
 }
@@ -274,12 +275,8 @@ function takeShadowReview(pipelineDir, pkg) {
   const hasTests = Array.isArray(touchedFiles) && touchedFiles.some((f) => /(^|\/)test[^/]*\.test\.(js|ts|py|mjs)$/.test(f));
   const claims = nodeReview.claims || {};
   const derivedFacts = { touchedFiles, hasTests, codeSha, baseSha };
-  const stored = storeNodeReview(pipelineDir, pkg.taskId, { claims, derivedFacts, diffSha, submittedAt: new Date().toISOString() });
+  const stored = storeNodeReview(pipelineDir, pkg.taskId, { verdict: claims.verdict, claims, derivedFacts, diffSha, submittedAt: new Date().toISOString() });
   if (!stored) return { ok: false, reason: 'storeNodeReview failed' };
-  // If a primary verdict already exists for this diffSha, append a ledger line.
-  if (record && typeof record.primaryVerdict === 'string') {
-    onPrimaryVerdict(pipelineDir, pkg.taskId, diffSha, record.primaryVerdict, record.primaryReasons);
-  }
   const prompt = buildReviewPrompt(pkg.taskId, touchedFiles, hasTests, codeSha, baseSha, diffSha);
   return { ok: true, prompt };
 }
@@ -383,7 +380,8 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
       const registry = loadNodes(env);
       const nodeReviewMode = reviewCapableMode(registry, nodeId);
       if (nodeReviewMode === 'shadow' && pkg.nodeReview) {
-        const result = takeShadowReview(pipelineDir, pkg);
+        // Beside the queue the task's own reviewer works in: another project's review looks in its own pipeline folder.
+        const result = takeShadowReview(original ? pipelineOfOriginal(original, pipelineDir) : pipelineDir, pkg);
         if (!result.ok) {
           // Failure is non-fatal: the draft is still accepted through storePackage below.
         }

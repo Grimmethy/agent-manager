@@ -234,7 +234,7 @@ test('wrong diffSha: one log line, draft accepted, no ledger entry', () => {
   const rawDiff = 'diff content';
   const record = makeRecord(rawDiff);
   // Correct shape but wrong diffSha
-  const nodeReview = makeNodeReview('task-1', rawDiff, {});
+  const nodeReview = makeNodeReview('task-1', rawDiff, { verdict: 'approved' });
   nodeReview.diffSha = 'b'.repeat(64); // wrong sha
   const pkg = makePackage('task-1', 'node-a', record, nodeReview);
   // Capture stderr

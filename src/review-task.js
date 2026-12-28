@@ -783,6 +783,8 @@ async function main() {
       if (contradiction) { task.blockedLabel = contradiction.blockedLabel; task.blockedLabelQuotes = contradiction.quotes; } else { delete task.blockedLabel; delete task.blockedLabelQuotes; }
     }
     writeTaskJson(taskPath, task);
+    // Shadow comparison with a node's review of the same diff. It never changes the verdict and never throws.
+    require('./node-review-ledger.js').recordPrimaryVerdict(pipelineDir, task, result);
   }
   process.stdout.write(JSON.stringify(result));
 }
