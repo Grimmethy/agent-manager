@@ -14,6 +14,10 @@ modelProvider.providerFor = () => ({
   call: async () => { throw new Error('a real model call was attempted'); },
 });
 
+// Nor the live queue: a held question reports its cause as a concern, and a read that worked offers held questions again.
+const questionFault = require('./question-fault.js');
+questionFault.reportFault = () => 'concern-test';
+questionFault.callsWorkAgain = () => [];
 const questions = require('./question.js');
 const { handleQuestion } = require('./question-handler.js');
 
@@ -100,7 +104,7 @@ test('a read that fails in the claude call still saves an entry, with no usage',
   delete process.env.STALLED_CRITICAL_MODEL;
   const task = stalledClaim();
   const res = await readWith(task, claudeReturning(new Error('boom')));
-  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(res.outcome, 'held');
   const log = bigReads(task);
   assert.strictEqual(log.length, 1);
   assert.strictEqual(log[0].model, 'sonnet');

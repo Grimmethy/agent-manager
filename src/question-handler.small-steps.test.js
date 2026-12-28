@@ -7,6 +7,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+// Nor the live queue: a held question reports its cause as a concern, and a read that worked offers held questions again.
+const questionFault = require('./question-fault.js');
+questionFault.reportFault = () => 'concern-test';
+questionFault.callsWorkAgain = () => [];
 const questions = require('./question.js');
 const { handleQuestion } = require('./question-handler.js');
 

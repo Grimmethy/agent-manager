@@ -14,6 +14,7 @@
 //     answer  null | { text, by, at }
 //     closed  when the owner closed it without an answer (a test or a duplicate), or by 'claim-check' when a stalled task moved on before a lane read it: { reason, by, at }
 //     stalledTask  only on a stalled-task question: { id, project, stage, reason, critical, folder?, lastHistoryAt? } (folder and lastHistoryAt: the task when asked)
+//     held  only while waiting, when the reader could not run (question-fault.js): { kind: 'call' | 'project', cause, at, detail?, concern? }; no lane claims it
 //     delivery  only when answered and chatId is set: { state: 'pending' | 'delivered' | 'failed' | 'closed', at, attempts, reason }
 //   }
 //
@@ -84,7 +85,7 @@ function workerRegistered() {
 }
 
 function laneMayClaim(question, opts = {}) {
-  if (question.state !== 'waiting' || question.holder === OWNER) return false;
+  if (question.state !== 'waiting' || question.holder === OWNER || question.held) return false;
   return (opts.workerRegistered || workerRegistered)();
 }
 
@@ -102,6 +103,7 @@ function decide(record, decision, { by, now = new Date().toISOString() } = {}) {
   if (q.state === 'closed') throw new Error('question: already closed');
   const who = need(by, 'by');
   const action = text(decision && decision.action);
+  const held = q.held;
   if (action === 'answer') {
     const answer = need(decision.answer, 'answer');
     if (q.holder === OWNER && who !== OWNER) throw new Error('question: the owner holds it, only the owner answers');
@@ -129,6 +131,7 @@ function decide(record, decision, { by, now = new Date().toISOString() } = {}) {
   } else {
     throw new Error(`question: unknown action "${action}" (one of answer, up, close)`);
   }
+  if (held) delete q.held; // decided, so nothing waits on the cause any more
   return record;
 }
 
@@ -429,6 +432,7 @@ function view(record, where) {
   const stalled = q.stalledTask ? { stalledTask: q.stalledTask } : {};
   return {
     ...stalled,
+    ...(q.held ? { held: q.held } : {}),
     id: record.id,
     title: record.title,
     body: (record.promptContext && record.promptContext.rawText) || '',
@@ -614,11 +618,28 @@ function release(opts = {}) {
   for (const from of ['questions', 'done']) {
     for (const file of questionFiles(path.join(pipelineDir, 'queue', from))) {
       const { record } = readRecord(file);
-      if (!record || dirFor(record.question, opts) === from) continue;
+      if (!record) continue;
+      delete record.question.held; // a lane starts: a held question is tried again
+      if (dirFor(record.question, opts) === from) continue;
       delete record.terminalDisposition;
       place(pipelineDir, record, file, opts);
       moved.push(record.id);
     }
+  }
+  return moved;
+}
+
+// Offers the questions held on this kind of cause to the lanes again (question-fault.js calls it when a read worked). Returns their ids.
+function releaseHeld(kind, opts = {}) {
+  const pipelineDir = opts.pipelineDir || defaultPipelineDir();
+  const moved = [];
+  for (const file of questionFiles(path.join(pipelineDir, 'queue', 'questions'))) {
+    const { record } = readRecord(file);
+    if (!record || !record.question.held || record.question.held.kind !== kind) continue;
+    delete record.question.held;
+    appendHistoryEvent(record, 'question-released', `a read worked again (${kind})`);
+    place(pipelineDir, record, file, opts);
+    moved.push(record.id);
   }
   return moved;
 }
@@ -654,6 +675,7 @@ function restall(questionId, { stage, reason, ...snapshot } = {}, bodyText, opts
       q.stalledTask = { ...q.stalledTask, stage: newStage, reason: newReason, ...snapshotOf(snapshot) };
       q.holder = holder;
       q.since = now;
+      delete q.held;
       delete record.blockedReason;
       delete record.blockedStage;
       record.status = 'waiting';
@@ -667,7 +689,7 @@ function restall(questionId, { stage, reason, ...snapshot } = {}, bodyText, opts
   }
 }
 
-module.exports = { SOURCE, defaultPipelineDir, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor, restall, MOVED_ON_STAGES, closeMovedOn, stalledTaskMovedOn };
+module.exports = { SOURCE, defaultPipelineDir, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, releaseHeld, deliverPending, isQuestion, dirFor, restall, MOVED_ON_STAGES, closeMovedOn, stalledTaskMovedOn };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);

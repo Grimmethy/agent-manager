@@ -23,6 +23,7 @@ const { registerScriptHandler } = require('./script-handler-registry.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { readChain, roleOf, nextHolder, isOwnerOnly } = require('./chain.js');
 const questions = require('./question.js');
+const questionFault = require('./question-fault.js');
 const { KINDS, NEVER_AUTO, classifyQuestion } = require('./grill/question-kinds.js');
 const { isTrusted, recordCheck } = require('./question-trust.js');
 const { ACTIONS, takeAction } = require('./manager-action.js');
@@ -243,6 +244,12 @@ function stalledUp(task, by, reason, what) {
   const holder = task.question.holder;
   questions.decide(task, { action: 'up', reason, recommendation: found(what) }, { by });
   return outcomeOf(task, holder, 'passed-up');
+}
+
+// The reader never ran: the question stays with its holder and the cause is reported (question-fault.js).
+function heldOnFault(task, fault, ctx) {
+  questionFault.holdOnFault(task, fault, { pipelineDir: ctx.pipelineDir });
+  return outcomeOf(task, task.question.holder, 'held');
 }
 
 // FF-44: the "do" the dev manager gave, when its action is one of ACTIONS; otherwise null.
@@ -479,7 +486,7 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   const q = task.question;
   const defaultModel = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
   const project = registeredFor(stalled, ctx);
-  if (!project) return stalledUp(task, `${q.holder} (${defaultModel})`, `project not registered: ${stalled.project}`, NOTHING_READ);
+  if (!project) return heldOnFault(task, { kind: 'project', cause: `project not registered: ${stalled.project}` }, ctx);
   // FF-45: a dev manager's stall is read on the default model first, on Opus after one manager action, and goes to the CEO after two.
   let attempts = [];
   if (q.holder === 'dev-manager') {
@@ -540,11 +547,15 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
     const result = await claude.callOnce({ prompt, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER, subscriptionLogin: true });
     response = result && result.response;
     usage = result && result.usage;
+    if (!text(response)) throw new Error('claude gave no reply');
   } catch (e) {
     const msg = (e && e.message) || String(e);
     recordUsage(task, 'bigger read', model, undefined, false);
-    return stalledUp(task, by, `claude call failed: ${msg}`, msg);
+    // The model ran and could not finish: up one step, but the owner is never asked about a technical failure.
+    if (questionFault.ranAndFailed(e) && nextHolder(q.holder) !== OWNER) return stalledUp(task, by, `claude call failed: ${msg}`, msg);
+    return heldOnFault(task, { kind: 'call', cause: questionFault.causeOf(e), detail: msg }, ctx);
   }
+  questionFault.callsWorkAgain({ pipelineDir: ctx.pipelineDir });
   let reply;
   try {
     reply = parseReply(response, asksCheck(q), true);
