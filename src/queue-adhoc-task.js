@@ -111,7 +111,7 @@ function normalizeFriction({ kind, blocks, severity }) {
 // Folders that may hold a replaced task's <id>.json: each queue state under the pipeline dir and under queue/, plus every done/_archived* folder.
 // Folders that do not exist are skipped, so a missing archive folder never refuses a valid target.
 function replacesSearchDirs(pipelineDir) {
-  const states = ['pending', 'review', 'approved', 'blocked', 'done', 'coordinating'];
+  const states = ['pending', 'review', 'approved', 'blocked', 'done', 'coordinating', 'needs-clarification'];
   const dirs = [];
   for (const root of [pipelineDir, path.join(pipelineDir, 'queue')]) {
     for (const state of states) dirs.push(path.join(root, state));

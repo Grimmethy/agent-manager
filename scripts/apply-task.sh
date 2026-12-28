@@ -208,6 +208,9 @@ BLOCKED_DIR="${QUEUE_DIR}/blocked"
 AWAITING_CONFIRM_DIR="${QUEUE_DIR}/awaiting-confirm"
 COORDINATING_DIR="${QUEUE_DIR}/coordinating"
 
+# Once per pipeline: rebuild the stacked conflicts parked before the hook below existed. Before the early exits, so it runs with nothing approved.
+node "${REPO_DIR}/src/stacked-conflict-refile.js" "$PIPELINE_DIR" --backlog >&2 || true
+
 if [[ ! -d "$APPROVED_DIR" ]]; then
   printf '[apply-task] nothing to do: %s does not exist yet.\n' "$APPROVED_DIR"
   exit 0
@@ -431,6 +434,8 @@ for file in "${other_files[@]}"; do
     ensure_blocked_reason "$file" "apply failed" "$apply_stderr"
     move_task_file_locked "$task_id" "$file" "${BLOCKED_DIR}/${task_id}.json"
     printf '[apply-task] %s: FAILED -> %s\n' "$task_id" "$result" >&2
+    # A stacked repair whose branch conflicts with main can never apply: file it again as one task on main.
+    node "${REPO_DIR}/src/stacked-conflict-refile.js" "$PIPELINE_DIR" "${BLOCKED_DIR}/${task_id}.json" >&2 || printf '[apply-task] %s: the stacked-conflict rebuild failed; the record stays in blocked/\n' "$task_id" >&2
   fi
 done
 
