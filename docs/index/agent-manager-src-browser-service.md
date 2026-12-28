@@ -11,8 +11,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## service
 
-- `src/browser-service/service.js`
-- `src/browser-service/service.test.js`
+- `src/browser-service/service.js` -- The file is JavaScript that starts an HTTP browser job service on 127.0.0.1, validates navigate and press steps against allowlists, queues jobs in FIFO order, and links to a browser extension.
+- `src/browser-service/service.test.js` -- A Node.js test file that uses node:test and assert to check that a browser service refuses jobs with URL credentials, disallowed origins, disallowed press kinds, and invalid or missing navigate URLs, and accepts valid ones.
 
 ## other
 
