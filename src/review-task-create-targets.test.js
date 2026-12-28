@@ -59,6 +59,22 @@ test('two create edits yield both paths as bullets in a single create-target blo
   assert.ok(block.includes(PRE_APPLY_WORDING), 'pre-apply wording present in the block');
 });
 
+test('two create edits: exactly one header, one bullet per created file, bullets in edit order', () => {
+  const task = taskWith(JSON.stringify([
+    { mode: 'create', file: 'src/first-new.js', content: '1' },
+    { mode: 'create', file: 'src/second-new.js', content: '2' },
+  ]));
+  const prompt = buildVerdictPrompt(task, { flags: [] }, '');
+  assert.strictEqual(prompt.split(BLOCK_HEADER).length - 1, 1, 'exactly one create-target header');
+  const block = prompt.slice(prompt.indexOf(BLOCK_HEADER));
+  const bulletCounts = ['src/first-new.js', 'src/second-new.js'].map((p) => block.split(`- ${p}`).length - 1);
+  assert.deepStrictEqual(bulletCounts, [1, 1], 'exactly one bullet per created file');
+  const first = block.indexOf('- src/first-new.js');
+  const second = block.indexOf('- src/second-new.js');
+  assert.ok(first > -1 && second > -1, 'both bullets present');
+  assert.ok(first < second, 'bullets appear in the order the create edits appear in the response');
+});
+
 test('a mixed create and edit response lists only the create path in the block', () => {
   const task = taskWith(JSON.stringify([
     { mode: 'create', file: 'src/new-file.js', content: 'x' },
