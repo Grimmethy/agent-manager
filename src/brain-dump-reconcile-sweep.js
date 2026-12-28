@@ -22,7 +22,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { loadDoneFacts } = require('./done-record-index.js');
+const finishedRecords = require('./finished-records.js');
 
 // poll-ok: two stat calls + this node start per tick; reconcile itself only runs when one
 // of them moved. Slow full run (every RECONCILE_EVERY_MS) is the counted safety net.
@@ -34,8 +34,22 @@ const STATE_FILE = 'brain-dump-reconcile-state.json';
 const FLAT_TASK_DIRS = ['adhoc', 'derived', 'pending', 'review', 'approved', 'blocked',
   'needs-clarification', 'awaiting-confirm', 'coordinating', 'research'];
 const NESTED_TASK_DIRS = ['drafting'];
-// The done folders (queue/done, its archive subfolders, each month under done/_archived) are read through done-record-index.js in buildTaskIndex.
+// The done folders (queue/done, its archive subfolders, each month under done/_archived) are read through finished-records.js in buildTaskIndex.
 const ARCHIVED_SUBDIRS = ['_archived_no_action', '_superseded'];
+
+// Reads the facts of the records in one done folder straight from the files, used when the shared index cannot open. Same facts as the index.
+function readFolderDirectly(dir, read) {
+  const facts = [];
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort(); } catch { return facts; }
+  for (const name of names) {
+    const file = path.join(dir, name);
+    let task;
+    try { task = read ? read(file) : JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    if (task && typeof task === 'object') facts.push(finishedRecords.factsOfRecord(task, name));
+  }
+  return facts;
+}
 
 // Build one index of every task in the queue (by id, brainDumpEntryId, raisedFrom) in a
 // single pass over the on-disk files. O(m) where m = number of task files.
@@ -44,11 +58,11 @@ const ARCHIVED_SUBDIRS = ['_archived_no_action', '_superseded'];
 //   byId:              task.id           -> task    (for queuedTaskId lookups)
 //   byBrainDumpEntryId: promptContext.brainDumpEntryId -> task
 //   byRaisedFrom:      normalized "brain-dump-<id|serial>" -> task
-function buildTaskIndex(pipelineDir, { indexDir, read, log } = {}) {
+function buildTaskIndex(pipelineDir, { indexDir, read, log = (l) => console.error(l), runId = null } = {}) {
   const queueDir = path.join(pipelineDir, 'queue');
   const index = { byId: new Map(), byBrainDumpEntryId: new Map(), byRaisedFrom: new Map() };
 
-  // One record's facts (from done-record-index.js) into the three maps. Same rules as the file walk below.
+  // One record's facts (from finished-records.js) into the three maps. Same rules as the file walk below.
   const addFact = (f) => {
     if (f.source === 'brain_dump_sort' || f.domain === 'brain_dump_sort') return;
     if (f.id) index.byId.set(f.id, f);
@@ -58,7 +72,24 @@ function buildTaskIndex(pipelineDir, { indexDir, read, log } = {}) {
       if (m) index.byRaisedFrom.set(m[1], f);
     }
   };
-  const addDoneFolder = (doneDir) => { for (const f of loadDoneFacts(doneDir, { indexDir, read, log })) addFact(f); };
+  // Facts of every existing folder in `folders`, read through ONE finished-records handle. If the index cannot open, one log line names the run and the folders are read directly.
+  const addDoneFolders = (folders) => {
+    const projects = {};
+    for (const dir of folders) if (fs.existsSync(dir)) projects[dir] = dir;
+    const names = Object.keys(projects);
+    if (names.length === 0) return;
+    let handle = null;
+    try {
+      handle = finishedRecords.openFinishedRecords({ indexDir, projects, runId, log, readRecord: read });
+      for (const dir of names) for (const f of handle.readFactsByProject(dir)) addFact(f);
+    } catch (err) {
+      if (!err || err.code !== 'FINISHED_RECORDS_OPEN') throw err;
+      log(`[brain-dump-reconcile] finished-records index unavailable (run ${runId}); reading ${names.length} done folder(s) directly: ${err.message}`);
+      for (const dir of names) for (const f of readFolderDirectly(dir, read)) addFact(f);
+    } finally {
+      if (handle) handle.close();
+    }
+  };
 
   const walk = (baseDir, stateLabel) => {
     let names;
@@ -93,13 +124,11 @@ function buildTaskIndex(pipelineDir, { indexDir, read, log } = {}) {
     try { subs = fs.readdirSync(path.join(queueDir, rel), { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { continue; }
     for (const d of subs) walk(path.join(queueDir, rel, d.name), path.join(rel, d.name));
   }
-  // The done folders: queue/done, each month under done/_archived, then the archive subfolders. Read through the done-record index.
+  // The done folders: queue/done, each month under done/_archived, then the archive subfolders. Read through the finished-records index.
   const doneDir = path.join(queueDir, 'done');
-  addDoneFolder(doneDir);
   let months = [];
   try { months = fs.readdirSync(path.join(doneDir, '_archived'), { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { /* no archive yet */ }
-  for (const d of months) addDoneFolder(path.join(doneDir, '_archived', d.name));
-  for (const sub of ARCHIVED_SUBDIRS) addDoneFolder(path.join(doneDir, sub));
+  addDoneFolders([doneDir, ...months.map((d) => path.join(doneDir, '_archived', d.name)), ...ARCHIVED_SUBDIRS.map((sub) => path.join(doneDir, sub))]);
 
   return index;
 }
@@ -162,7 +191,7 @@ function readState(file) {
   } catch { return {}; }
 }
 
-function sweepBrainDumpReconcile({ reconcile, env = process.env, now = Date.now(), pipelineDir, brainDumpPath, indexDir, log = (l) => console.error(l) } = {}) {
+function sweepBrainDumpReconcile({ reconcile, env = process.env, now = Date.now(), pipelineDir, brainDumpPath, indexDir, log = (l) => console.error(l), runId = `brain-dump-reconcile-${now}-${process.pid}` } = {}) {
   const m = mode(env);
   const summary = { mode: m, ran: false };
   if (m === 'off') return summary;
@@ -184,7 +213,7 @@ function sweepBrainDumpReconcile({ reconcile, env = process.env, now = Date.now(
   const indexStart = Date.now();
   let taskIndex;
   try {
-    taskIndex = buildTaskIndex(pipelineDir, { indexDir, log });
+    taskIndex = buildTaskIndex(pipelineDir, { indexDir, log, runId });
   } catch (e) {
     log(`[brain-dump-reconcile] could not build task index: ${e.message}`);
     return { ...summary, error: e.message };
