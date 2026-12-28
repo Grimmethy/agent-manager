@@ -745,7 +745,9 @@ function adhocDiffSubstanceProblem(task, rawDiff, summary = '') {
     // 2. An imperative verb aimed at a code path
     // 3. A declared target that is a code file
     // 4. A declared target that doesn't match the diff (task says create X, diff creates Y)
-    const hasCodeInFilesLine = extractDeclaredFiles(rawText) && extractDeclaredFiles(rawText).some((p) => !isDocPath(p));
+    // A Files: list may also stand inside a line ("Add a health check. Files: python/dashboard/app.py, docs/x.md."), where extractDeclaredFiles does not look.
+    const inlineFiles = [...rawText.matchAll(/(?<=[.!?]\s)Files:\s+([^\n]+?)(?=\.\s|\.?$)/gm)].flatMap((m) => m[1].split(/,\s*|\s+/)).map((p) => p.replace(/^[`'"(]+|[`'").,;:]+$/g, '')).filter((p) => /^[\w./-]+\.\w+$/.test(p));
+    const hasCodeInFilesLine = (extractDeclaredFiles(rawText) || inlineFiles).some((p) => !isDocPath(p));
     const hasCodeImperative = scanForCodeSignals(rawText).tripping.some(opensWithImperative);
     const allTargets = extractDeclaredTargets(task, planText, { includeCreated: true });
     const hasCodeTarget = allTargets.length > 0 && allTargets.some((t) => !isDocPath(t));
