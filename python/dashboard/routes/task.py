@@ -1176,7 +1176,15 @@ def api_task_requeue(state, task_id):
         # A branch other live work sits on (a hub's shared branch) is KEPT: deleting it destroyed the siblings' approved, unmerged commits (HUB0018-01,
         # 2026-10-07; src/lib/shared-branch.js is the single implementation, reached through its CLI). A failing check also keeps the branch -- a stale
         # pushed branch is the cheap mistake, a deleted shared one the expensive one. The redraft stacks on top of the kept branch.
-        shared = _shared_branch_siblings(qdir, applied_branch, task_id) if applied_branch else {"siblings": []}
+        shared = {"siblings": []}
+        if applied_branch:
+            shared = _shared_branch_siblings(qdir, applied_branch, task_id)
+            if shared.get("error"):
+                # One retry: a single timed-out or failed check (a busy disk) must not decide the requeue on its own.
+                shared = _shared_branch_siblings(qdir, applied_branch, task_id)
+            if shared.get("error"):
+                # Refused before any write or branch removal: the record stays where it is and the caller can send the task back again.
+                return jsonify({"ok": False, "id": task_id, "reason": f"sibling check failed twice for {applied_branch}: {shared['error']}; nothing was changed, try again"}), 503
         if applied_branch and (shared.get("error") or shared.get("siblings")):
             why = (f"sibling check failed ({shared['error']})" if shared.get("error")
                    else "shared with " + ", ".join(s["id"] for s in shared["siblings"]))

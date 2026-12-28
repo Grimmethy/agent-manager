@@ -348,12 +348,23 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
     }
     // A branch other live work sits on (a hub's shared branch) is KEPT: deleting it destroyed the siblings' approved, unmerged commits (HUB0018-01,
     // 2026-10-07; see lib/shared-branch.js). A failing sibling check also keeps it -- a stale pushed branch is the cheap mistake. The redraft stacks on top.
-    const shared = appliedBranch ? liveSiblingsOnBranch({ pipelineDir, branch: appliedBranch, selfId: data.id }) : { siblings: [] };
-    if (appliedBranch && (shared.error || shared.siblings.length)) {
+    let shared = { siblings: [] };
+    if (appliedBranch) {
+      shared = liveSiblingsOnBranch({ pipelineDir, branch: appliedBranch, selfId: data.id });
+      if (shared.error) {
+        // One retry: a single failed check must not decide the requeue on its own.
+        shared = liveSiblingsOnBranch({ pipelineDir, branch: appliedBranch, selfId: data.id });
+      }
+      if (shared.error) {
+        // Refused before any write or branch removal: the record stays where it is and the caller can send the task back again.
+        return { ok: false, error: `sibling check failed twice for ${appliedBranch}: ${shared.error}; nothing was changed, try again` };
+      }
+    }
+    if (appliedBranch && shared.siblings.length) {
       data.history = data.history || [];
       data.history.push({
         stage: 'branch-kept', at: nowIso(),
-        detail: `requeue (via Chat) kept ${appliedBranch}: ${shared.error ? `sibling check failed (${shared.error})` : `shared with ${shared.siblings.map((x) => x.id).join(', ')}`}; the redraft stacks on it`,
+        detail: `requeue (via Chat) kept ${appliedBranch}: shared with ${shared.siblings.map((x) => x.id).join(', ')}; the redraft stacks on it`,
       });
     } else if (appliedBranch && repoRoot) {
       try {
