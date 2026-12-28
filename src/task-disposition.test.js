@@ -588,3 +588,29 @@ test("'recorded' (a script-handled task) is terminal and stable, so the reconcil
   assert.ok(TERMINAL_STAGES.has('recorded'));
   if (STABLE_TERMINAL_STAGES) assert.ok(STABLE_TERMINAL_STAGES.has('recorded'));
 });
+
+// --- terminal-stage vocabulary and the never-reopen guard (strengthened coverage) ---
+test('TERMINAL_STAGES recognises all ten terminal stages', () => {
+  for (const s of ['merged', 'applied-direct', 'filed', 'dismissed', 'noop', 'pending-merge', 'abandoned', 'superseded', 'aged-out', 'recorded']) {
+    assert.ok(TERMINAL_STAGES.has(s), `${s} must be a terminal stage`);
+  }
+});
+
+test('TERMINAL_STAGES does not recognise an unknown stage', () => {
+  assert.equal(TERMINAL_STAGES.has('bogus-stage'), false);
+});
+
+test('aged-out and recorded tails are stable: resolveDisposition leaves them alone', () => {
+  for (const stage of ['aged-out', 'recorded']) {
+    const r = { id: 't', history: [{ stage: 'applied', detail: 'agent/t' }, { stage }] };
+    assert.equal(resolveDisposition(r, { ctx: ctx() }), null, `${stage} tail must be left alone`);
+  }
+});
+
+test('never-reopen guard refuses a closed tail, but allowReopenFrom lets that stage re-resolve', () => {
+  const r = { id: 'x1', history: [{ stage: 'applied', detail: 'agent/x1' }, { stage: 'filed', detail: 'old' }] };
+  const c = ctx({ onMain: { x1: 'abcdef012345' } });
+  assert.equal(resolveDisposition(r, { ctx: c }), null);
+  const out = resolveDisposition(r, { ctx: c, allowReopenFrom: new Set(['filed']) });
+  assert.equal(out.stage, 'merged');
+});
