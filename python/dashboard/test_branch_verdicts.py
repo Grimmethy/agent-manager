@@ -837,3 +837,76 @@ def test_redundant_snapshot_extra_deletion_not_discarded():
 
 def test_redundant_snapshot_git_failure_returns_none():
     assert _rs_check(RuntimeError("boom"), "+a\n") is None
+
+
+class SupersedeGuard(unittest.TestCase):
+    """A merge may replace a person's standing needs-work or hold only by naming its exact time and giving a non-blank reason."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.q = Path(self.tmp.name)
+        bv.record_verdict(self.q, "agent/s", "sha1", "needs-work", ["fix the test"], "manual")
+        self.standing = bv.get_verdict(self.q, "agent/s", "sha1")
+
+    def _merge(self, source="manual", replaces_time=None, reason=None):
+        return bv.record_verdict(self.q, "agent/s", "sha1", "merge", ["ok"], source, replaces_time=replaces_time, supersede_reason=reason)
+
+    def _still_needs_work(self):
+        return bv.get_verdict(self.q, "agent/s", "sha1")["verdict"] == "needs-work"
+
+    def test_wrong_replaced_time_is_refused(self):
+        with self.assertRaises(bv.VerdictSupersedeRefused):
+            self._merge(replaces_time="2000-01-01T00:00:00Z", reason="fixed")
+        self.assertTrue(self._still_needs_work())
+
+    def test_missing_replaced_time_is_refused(self):
+        with self.assertRaises(bv.VerdictSupersedeRefused):
+            self._merge(reason="fixed")
+        self.assertTrue(self._still_needs_work())
+
+    def test_exact_time_with_reason_is_allowed(self):
+        rec, written = self._merge(replaces_time=self.standing["verifiedAt"], reason="fixed")
+        self.assertTrue(written)
+        self.assertEqual(rec["verdict"], "merge")
+
+    def test_whitespace_only_reason_is_refused_even_with_exact_time(self):
+        with self.assertRaises(bv.VerdictSupersedeRefused):
+            self._merge(replaces_time=self.standing["verifiedAt"], reason="   ")
+        self.assertTrue(self._still_needs_work())
+
+    def test_non_human_source_is_refused_even_with_exact_time_and_reason(self):
+        for source in ("deterministic", "worker"):
+            with self.subTest(source=source):
+                with self.assertRaises(bv.VerdictSupersedeRefused):
+                    self._merge(source, replaces_time=self.standing["verifiedAt"], reason="fixed")
+        self.assertTrue(self._still_needs_work())
+
+    def test_history_names_the_replaced_verdict_first(self):
+        prior = {"verdict": "needs-work", "verifiedAt": "T0", "source": "manual", "reasons": ["bad one", "bad two"]}
+        out = bv.history_reasons(["note"], "merge", prior, "it is fixed")
+        self.assertEqual(out[0], "replaced needs-work verdict from T0 (manual), because: it is fixed -- it said: bad one; bad two")
+        self.assertEqual(out[1:], ["note"])
+
+    def test_history_is_unchanged_for_a_non_merge_verdict(self):
+        prior = {"verdict": "needs-work", "verifiedAt": "T0", "source": "manual", "reasons": ["bad"]}
+        self.assertEqual(bv.history_reasons(["note"], "hold", prior, "why"), ["note"])
+        self.assertEqual(bv.history_reasons(["note"], "needs-work", prior, "why"), ["note"])
+
+    def test_check_supersede_refuses_a_parked_human_needs_work_until_its_time_is_named(self):
+        import branch_verdicts_pending as bvp
+        bvp.store_pending_verdict(self.q, "agent/p", "sha9", "needs-work", ["parked defect"], "manual")
+        parked = bvp.get_pending_verdict(self.q, "agent/p")
+        with self.assertRaises(bv.VerdictSupersedeRefused):
+            bv.check_supersede(self.q, "agent/p", "sha9", "merge", "manual")
+        bv.check_supersede(self.q, "agent/p", "sha9", "merge", "manual", replaces_time=parked["parkedAt"], supersede_reason="fixed")
+
+    def test_check_supersede_refuses_a_non_human_source_over_a_parked_human_needs_work(self):
+        import branch_verdicts_pending as bvp
+        bvp.store_pending_verdict(self.q, "agent/n", "sha8", "needs-work", ["parked defect"], "manual")
+        parked = bvp.get_pending_verdict(self.q, "agent/n")
+        for source in ("deterministic", "worker"):
+            with self.subTest(source=source):
+                with self.assertRaises(bv.VerdictSupersedeRefused):
+                    bv.check_supersede(self.q, "agent/n", "sha8", "merge", source, replaces_time=parked["parkedAt"], supersede_reason="fixed")
+
