@@ -63,7 +63,12 @@ function conflicts(repoRoot, branch, sha, ref) {
   return spawnSync('git', ['-C', repoRoot, 'merge-tree', '--write-tree', ref, sha], { stdio: 'ignore' }).status === 1;
 }
 
-// A needs-work branch that conflicts with main is passed over: it can never land as it is, and the pages are generated again from main, so the new branch replaces it.
+// Needs-work, or discarded only because newer index branches replaced it (the Needs-Work worker's words, agent-manager-pipeline-ops src/nw-judge.js).
+// A discard for any other reason judged the pages themselves and keeps holding.
+const replaceable = (found) => !!found && (found.verdict === 'needs-work'
+  || (found.verdict === 'discard' && [].concat(found.reasons || []).some((r) => /\bsupersede\(s\) this branch\b/.test(String(r)))));
+
+// A branch like that which conflicts with main is passed over: it can never land as it is, and the pages are generated again from main, so the new branch replaces it.
 // An earlier index branch that is still not on main, with the verdict recorded for it: { branch, sha, verdict } or null.
 function waitingBranch(repoRoot, repoName, base, pipelineDir) {
   const own = new RegExp(`^${branchPrefix(repoName)}\\d+$`);
@@ -73,7 +78,7 @@ function waitingBranch(repoRoot, repoName, base, pipelineDir) {
     if (!own.test(branch) || merged(repoRoot, sha, `refs/remotes/origin/${base}`)) continue;
     const store = state.readJson(path.join(pipelineDir, 'queue', 'branch-verdicts.json'), {});
     const found = store[branch] && store[branch][sha];
-    if (found && found.verdict === 'needs-work' && conflicts(repoRoot, branch, sha, `refs/remotes/origin/${base}`)) continue;
+    if (replaceable(found) && conflicts(repoRoot, branch, sha, `refs/remotes/origin/${base}`)) continue;
     return { branch, sha, verdict: found ? found.verdict : null };
   }
   return null;

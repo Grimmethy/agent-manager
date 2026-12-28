@@ -251,14 +251,14 @@ test('rejectedIndexBranch gives the reason publishPages refuses with, null when 
 function spawnGitDeleteHead(repo) { try { git(repo, 'remote', 'set-head', 'origin', '-d'); } catch { /* none set */ } }
 
 // An index branch with the given verdict, and a different version of the same page on main since: the branch conflicts with main.
-function conflicting(w, verdict) {
+function conflicting(w, verdict, reasons) {
   const first = publishPages(w.repo, [PAGE], w.options);
   const sha = git(w.repo, 'rev-parse', `origin/${first.branch}`).trim();
   put(w.repo, { [PAGE.path]: '# other\n' });
   git(w.repo, 'add', '-A');
   git(w.repo, 'commit', '-q', '-m', 'other page');
   git(w.repo, 'push', '-q', 'origin', 'main');
-  const verdicts = { [first.branch]: { [sha]: { verdict } } };
+  const verdicts = { [first.branch]: { [sha]: { verdict, reasons } } };
   put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify(verdicts) });
   return verdicts;
 }
@@ -275,6 +275,24 @@ test('a discarded branch holds a new publish even when it conflicts with main', 
   const w = world(t);
   conflicting(w, 'discard');
   assert.match(publishPages(w.repo, [NEW_PAGE], { ...w.options, now: () => 2000 }).reason, /was rejected \(discard\)/);
+});
+
+test('a conflicting branch discarded because newer ones replaced it does not hold a new publish; one discarded for its content does', (t) => {
+  const w = world(t);
+  const verdicts = conflicting(w, 'discard', ['Needs-Work worker (discard decision): agent/b, agent/c supersede(s) this branch (newer, mergeable)', 'trial merge into the base: clean']);
+  assert.strictEqual(rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }), null);
+  const [byHead] = Object.values(verdicts);
+  Object.values(byHead)[0].reasons = ['the pages name a private address'];
+  put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify(verdicts) });
+  assert.match(rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }), /was rejected \(discard\)/);
+});
+
+test('a replaced branch that does not conflict with main still holds a new publish', (t) => {
+  const w = world(t);
+  const first = publishPages(w.repo, [PAGE], w.options);
+  const sha = git(w.repo, 'rev-parse', `origin/${first.branch}`).trim();
+  put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify({ [first.branch]: { [sha]: { verdict: 'discard', reasons: ['agent/b supersede(s) this branch (newer, mergeable)'] } } }) });
+  assert.match(rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }), /was rejected \(discard\)/);
 });
 
 test('behind a conflicting branch, one that was rejected for its content still holds a new publish', (t) => {
