@@ -304,3 +304,30 @@ test('a whitespace-only diff never reaches the verify or provider path', () => {
     assert.equal(task.reviewProvider, undefined);
   } finally { fx.cleanup(); }
 });
+
+test('a github-sourced task with a diff and no adhocResolution calls the verifier exactly once', () => {
+  const task = Fx.task({ source: 'github', domain: 'github', adhocResolution: undefined });
+  const { calls } = Fx.run(task, { status: 'passed', reasons: [], tests: { ran: [], passed: true, failures: [] }, commands: [] });
+  assert.equal(calls.verify.length, 1);
+});
+
+test('an adhoc task with adhocResolution implemented calls the verifier exactly once', () => {
+  const { calls } = Fx.run(Fx.task(), { status: 'passed', reasons: [], tests: { ran: [], passed: true, failures: [] }, commands: [] });
+  assert.equal(calls.verify.length, 1);
+});
+
+test('an adhoc task whose adhocResolution is discarded never calls the verifier', () => {
+  const { result, calls } = Fx.run(Fx.task({ adhocResolution: 'discarded' }), { status: 'passed', reasons: [], tests: { ran: [], passed: true, failures: [] }, commands: [] });
+  assert.equal(result, null);
+  assert.equal(calls.verify.length, 0);
+});
+
+test('a syntax result with more than six failures keeps at most six entries, each at most 160 characters', () => {
+  const failed = [];
+  for (let i = 0; i < 9; i += 1) failed.push('file' + i + '.js: ' + 'x'.repeat(300));
+  const task = Fx.task();
+  Fx.run(task, { status: 'passed', reasons: [], tests: { ran: [], passed: true, failures: [] }, commands: [], syntax: { checked: ['a.js'], failed, preexisting: [], skipped: [] } });
+  const syn = task.executedVerification.syntax;
+  assert.equal(syn.failed.length, 6);
+  for (const f of syn.failed) assert.ok(f.length <= 160, 'entry is ' + f.length + ' chars');
+});
