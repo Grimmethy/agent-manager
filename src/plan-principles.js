@@ -440,6 +440,6 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 }
 
 module.exports = {
-  MISSING_REASON, P4_REASON, P4_EXAMPLE, checkP4, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
+  MISSING_REASON, P4_REASON, P5_REASON, P4_EXAMPLE, checkP4, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
   parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate, isTestFile, taskNamedNewModules,
 };

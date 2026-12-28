@@ -188,8 +188,52 @@ function settlesByTrust(task, reply) {
   return isTrusted(reply.kind);
 }
 
+// A stall whose stop reason is only a missing plan answer line (P-4 or P-5, the planner's own reasons, joined with '; ' when both) is a format
+// stop, never an owner-only kind, whatever label the model gives (2026-12-28: a filled P-5 line went to the owner as a product choice).
+// Returns the missing ids, e.g. ['P-5'], or [] for any other stop. Decided by script, not by the model.
+function planLineStall(task) {
+  const st = task && task.question && task.question.stalledTask;
+  const reason = text(st && st.reason);
+  if (!reason) return [];
+  const { P4_REASON, P5_REASON } = require('./plan-principles.js');
+  const idOf = { [P4_REASON]: 'P-4', [P5_REASON]: 'P-5' };
+  const ids = reason.split(';').map((part) => idOf[part.trim()]);
+  return ids.every(Boolean) ? [...new Set(ids)] : [];
+}
+
+// The filled plan lines in a reply ('P-5: ...'), one per wanted id, from do.text, the answer or the recommendation. '' unless every id has one.
+function filledPlanLines(reply, ids) {
+  const found = new Map();
+  for (const source of [reply.do && reply.do.text, reply.answer, reply.recommendation]) {
+    for (const raw of text(source).split('\n')) {
+      const line = raw.trim().replace(/^[-*]\s*/, '');
+      const m = line.match(/^(P-[45])\s*:\s*\S/);
+      if (m && ids.includes(m[1]) && !found.has(m[1])) found.set(m[1], line);
+    }
+  }
+  return ids.every((id) => found.has(id)) ? ids.map((id) => found.get(id)).join('\n') : '';
+}
+
+// The reply with an owner-only label replaced by 'other' on a plan-line stall (noted on the question's history); any other reply unchanged.
+function relabelPlanLine(task, reply) {
+  const ids = planLineStall(task);
+  if (!ids.length || !isOwnerOnly(reply.kind)) return reply;
+  appendHistoryEvent(task, 'question-kind-ignored', `${reply.kind} ignored: the stall is only a missing plan line (${ids.join(', ')})`.slice(0, 200));
+  return { ...reply, kind: OTHER_KIND };
+}
+
+// The action that carries a filled plan line to the stalled task: an 'answer', checked there by the existing plan check. null when none is filled.
+function planLineWanted(task, reply) {
+  const ids = planLineStall(task);
+  if (!ids.length || reply.action !== 'answer') return null;
+  const lines = filledPlanLines(reply, ids);
+  if (!lines) return null;
+  return { action: 'answer', text: lines, reason: text(reply.do && reply.do.reason) || `the missing ${ids.join(' and ')} line, filled` };
+}
+
 // Records a checked reply on the claimed record. Returns 'answered', 'suggested' or 'passed-up'.
 function record(task, reply, label) {
+  reply = relabelPlanLine(task, reply);
   const holder = task.question.holder;
   const by = `${holder} (${label})`;
   const suggestion = reply.action === 'answer' ? reply.answer : reply.recommendation;
@@ -507,7 +551,7 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   if (attempts.length >= 2) return stalledUp(task, `${q.holder} (${defaultModel})`, 'stalled again after two manager actions', triedText(attempts, stalled));
   // FF-3: the plain rules go first for a dev manager's stall; a null result (no rule fits, or a rule threw) takes the model read below.
   // FF-13: an owner-only kind held by the CEO goes to the owner before any rule or small step runs.
-  if (q.holder === 'ceo' && q.kind && isOwnerOnly(q.kind)) {
+  if (q.holder === 'ceo' && q.kind && isOwnerOnly(q.kind) && !planLineStall(task).length) {
     questions.decide(task, { action: 'up', reason: `only the owner decides this kind: ${q.kind}`, recommendation: '', kind: q.kind }, { by: q.holder });
     return outcomeOf(task, task.question.holder, 'passed-up');
   }
@@ -531,9 +575,12 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
     }
     if (!small.escalate) {
       // The action the steps chose is carried out like the bigger model's, through the same gate. Owner-only kinds and 'up' keep the path below.
-      const wanted = small.action === 'answer' && !isOwnerOnly(small.kind) ? usableDo(small) : null;
-      if (wanted) return actOnStalled(task, stalled, small, wanted, ctx, project, `${q.holder} (steps: ${label})`);
-      return outcomeOf(task, q.holder, record(task, small, `steps: ${label}`));
+      const settled = relabelPlanLine(task, small);
+      const wanted = planLineWanted(task, settled) || (settled.action === 'answer' && !isOwnerOnly(settled.kind) ? usableDo(settled) : null);
+      if (wanted) return actOnStalled(task, stalled, settled, wanted, ctx, project, `${q.holder} (steps: ${label})`);
+      const over = await overtakenNow(task, ctx);
+      if (over) return over;
+      return outcomeOf(task, q.holder, record(task, settled, `steps: ${label}`));
     }
     findings = Object.keys(small.found || {}).length ? small.found : null;
     missed = { taskId: stalled.id, step: small.step, model: label, reply: small.reply, reason: small.reason };
@@ -578,8 +625,14 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
     recordUsage(task, 'bigger read', model, usage, false);
     const msg = (e && e.message) || String(e);
     const reason = /"evidence"/.test(msg) ? `evidence missing: ${msg}` : `reply not one valid JSON object: ${msg}`;
+    const over = await overtakenNow(task, ctx);
+    if (over) return over;
     return stalledUp(task, by, reason, response);
   }
+  // A stall that is only a missing plan line: the model's owner-only label is ignored, and a filled line goes to the stalled task.
+  reply = relabelPlanLine(task, reply);
+  const planWanted = planLineWanted(task, reply);
+  if (planWanted && (q.holder === 'dev-manager' || q.holder === 'ceo')) return actOnStalled(task, stalled, reply, planWanted, ctx, project, by, retry);
   // FF-44: a dev manager's answer with a usable "do" is carried out at once; owner-only kinds, "up" and a missing or unknown "do" keep the path below.
   if (q.holder === 'dev-manager' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
     const wanted = usableDo(reply);
@@ -596,12 +649,33 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
       return stalledUp(task, by, 'none given with no reason', response);
     }
     const ceoWanted = usableDo(reply);
-    if (!ceoWanted) return stalledUp(task, by, 'no usable "do" from the ceo', response);
+    if (!ceoWanted) {
+      const over = await overtakenNow(task, ctx);
+      if (over) return over;
+      return stalledUp(task, by, 'no usable "do" from the ceo', response);
+    }
     return actOnStalled(task, stalled, reply, ceoWanted, ctx, project, by, retry);
   }
   if (reply.action === 'answer') reply.basis = `evidence: ${reply.evidence} | ${reply.basis}`;
   else reply.reason = `${reply.reason} (evidence: ${reply.evidence})`;
+  const over = await overtakenNow(task, ctx);
+  if (over) return over;
   return outcomeOf(task, q.holder, record(task, reply, model));
+}
+
+// Before a stalled-task question is passed up or answered after a read: a task that moved on meanwhile (requeued, merged) closes the question as
+// overtaken instead, so nobody is asked about it. Returns the closed outcome, or null to go on as before (also when the check itself fails).
+async function overtakenNow(task, ctx) {
+  const out = {};
+  let result;
+  try {
+    result = await settleMovedOn(task.question, task, ctx, out);
+  } catch (e) {
+    console.error(`question worker: ${task.id} overtaken check failed (${(e && e.message) || e}); going on as before`);
+    return null;
+  }
+  if (result !== 'closed') return null;
+  return { outcome: 'closed', summary: `closed, overtaken: the task moved on: ${out.folder}: ${task.title}`.slice(0, 300), detail: { state: task.question.state, holder: task.question.holder, folder: out.folder } };
 }
 
 
