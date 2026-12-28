@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { publishPages } = require('./publish.js');
+const { publishPages, rejectedIndexBranch } = require('./publish.js');
 const { tempDir, git, put, makeRepo, fakeChecker } = require('./fixture.js');
 
 function world(t) {
@@ -233,6 +233,19 @@ test('a waiting branch whose task record is missing gets one, with its diff and 
   const back = JSON.parse(fs.readFileSync(recordOf(w, first.branch), 'utf8'));
   assert.strictEqual(back.rawDiff, git(w.repo, 'diff', 'origin/main', `origin/${first.branch}`));
   assert.deepStrictEqual(back.promptContext.rawText.split('\n').slice(1), [PAGE.path]);
+});
+
+test('rejectedIndexBranch gives the reason publishPages refuses with, null when nothing is rejected, and throws without origin', (t) => {
+  const w = world(t);
+  const first = publishPages(w.repo, [PAGE], w.options);
+  assert.strictEqual(rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }), null);
+  const sha = git(w.repo, 'rev-parse', `origin/${first.branch}`).trim();
+  put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify({ [first.branch]: { [sha]: { verdict: 'needs-work' } } }) });
+  const reason = `the earlier index branch ${first.branch} was rejected (needs-work)`;
+  assert.strictEqual(rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }), reason);
+  assert.deepStrictEqual(publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], { ...w.options, now: () => 2000 }), { ok: false, reason });
+  git(w.repo, 'remote', 'remove', 'origin');
+  assert.throws(() => rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }));
 });
 
 function spawnGitDeleteHead(repo) { try { git(repo, 'remote', 'set-head', 'origin', '-d'); } catch { /* none set */ } }

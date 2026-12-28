@@ -20,7 +20,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { generateRepoIndex } = require('./generate.js');
-const { publishPages } = require('./publish.js');
+const { publishPages, rejectedIndexBranch } = require('./publish.js');
 const { writeSystemIndex } = require('./system.js');
 const { measureReach } = require('./reach.js');
 const { pagePath } = require('./plan.js');
@@ -143,13 +143,17 @@ async function handleCompletion(env, options, featureId) {
   }
 }
 
-// One run. -> a row, also appended to on-merge.log in the state folder.
-async function runOnMerge(repoRoot, options = {}) {
-  const env = options.env || process.env;
-  const mode = state.indexMode(env);
-  const repoName = state.repoNameFor(repoRoot);
-  const row = { at: new Date().toISOString(), repo: repoName, mode };
-  const problems = [];
+// An earlier index branch of this repo that was rejected, as the reason text, or null. A check that throws (offline, no origin) is not a rejection: the run goes on as it always did.
+function earlierRejected(repoRoot, options) {
+  try {
+    return (options.rejected || rejectedIndexBranch)(repoRoot, { pipelineDir: options.pipelineDir });
+  } catch {
+    return null;
+  }
+}
+
+// The index steps of one run: generate, map, publish, status, system index, reach. Fills row and problems; a failing step files a problem and never throws.
+async function indexAndPublish(repoRoot, options, { env, mode, repoName, row, problems }) {
   try {
     const built = await (options.generate || generateRepoIndex)(repoRoot, { env, call: options.call });
     row.changed = built.changed.length;
@@ -193,6 +197,23 @@ async function runOnMerge(repoRoot, options = {}) {
     }
   } catch (e) {
     problems.push(`a step failed: ${String((e && e.message) || e).slice(0, 300)}`);
+  }
+}
+
+// One run. -> a row, also appended to on-merge.log in the state folder. With publishing on, an earlier rejected index branch is found first, and then no step runs.
+async function runOnMerge(repoRoot, options = {}) {
+  const env = options.env || process.env;
+  const mode = state.indexMode(env);
+  const repoName = state.repoNameFor(repoRoot);
+  const row = { at: new Date().toISOString(), repo: repoName, mode };
+  const problems = [];
+  const rejected = mode === 'on' ? earlierRejected(repoRoot, options) : null;
+  if (rejected) {
+    row.published = { ok: false, reason: rejected };
+    row.skipped = true;
+    problems.push(rejected);
+  } else {
+    await indexAndPublish(repoRoot, options, { env, mode, repoName, row, problems });
   }
   row.clean = problems.length === 0;
   if (problems.length) {
