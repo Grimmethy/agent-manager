@@ -13,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import app  # noqa: E402
+from routes.task import REQUEUE_FEEDBACK_MAX_CHARS, _clean_requeue_feedback  # noqa: E402
 
 # Longer than the 220-character repeated-blocker preview, so the test proves the reason is kept whole.
 LONG_REASON = (
@@ -130,6 +131,36 @@ class TestRequeueRedoSplit(unittest.TestCase):
         rec = self.pending("split-one")
         self.assertNotIn("redoSplit", rec)
         self.assertNotIn("priorRejectionFeedback", rec)
+
+
+    # (e) typed control characters are stripped on a split route (the route-level twin of the helper test below)
+    def test_e_typed_control_chars_are_stripped_on_a_split(self):
+        self.put("blocked", "split-ctrl", **self.split_block())
+        r = self.requeue("blocked", "split-ctrl", {"feedback": "split\x00 by\x07 layer"})
+        self.assertEqual(r.status_code, 200)
+        rec = self.pending("split-ctrl")
+        self.assertEqual(rec["priorRejectionFeedback"], [LONG_REASON, "split by layer"])
+
+    # (f) blank typed feedback on a plain record stores no entry (kills the `or None` mutant: "" would be stored)
+    def test_f_blank_typed_feedback_on_a_plain_record_adds_no_entry(self):
+        self.put("needs-clarification", "plain-blank", blockedReason="needs info")
+        r = self.requeue("needs-clarification", "plain-blank", {"feedback": "  \x01  "})
+        self.assertEqual(r.status_code, 200)
+        rec = self.pending("plain-blank")
+        self.assertNotIn("priorRejectionFeedback", rec)
+
+
+class TestCleanRequeueFeedback(unittest.TestCase):
+    def test_control_chars_and_del_are_removed(self):
+        self.assertEqual(_clean_requeue_feedback("split\x00 by\x07 layer"), "split by layer")
+        self.assertEqual(_clean_requeue_feedback("\x7fgo\x1f"), "go")
+
+    def test_result_is_capped_at_the_max_length(self):
+        self.assertEqual(len(_clean_requeue_feedback("x" * 2500)), REQUEUE_FEEDBACK_MAX_CHARS)
+
+    def test_empty_after_cleaning_is_none_not_empty_string(self):
+        self.assertIsNone(_clean_requeue_feedback(""))
+        self.assertIsNone(_clean_requeue_feedback("  \x01  "))
 
 
 if __name__ == "__main__":
