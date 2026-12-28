@@ -23,6 +23,7 @@ const { detectDefaultBranch } = require('./git-runner.js');
 const { execFileSync, spawnSync } = require('child_process');
 const { rankForTask } = require('./feature-rank.js');
 const { onPieceFinished } = require('./manager-check.js');
+const { closeSettled } = require('./question-settled.js');
 const { fileDesignQuestion } = require('./design-question-file.js');
 const { triageMode, isDesignPark } = require('./design-question-settle.js');
 
@@ -585,6 +586,7 @@ function start(opts = {}) {
     }
     if (allHandled) drained.commit();
     runNextSteps(pipelineDir, { events, fs, log, onCheckFailed });
+    try { closeSettled(homeDir, { fs, log }); } catch (e) { log(`stalled-task-question: ended questions not closed: ${e.message}`); }
   }
 
   // P-4: a failed manager check files one question for the dev manager. The marker names the task and the error, so the same failure while its question is open files nothing more.
