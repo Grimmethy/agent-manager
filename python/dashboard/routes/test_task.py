@@ -145,6 +145,63 @@ class AnswerClarificationTest(unittest.TestCase):
         body = json.loads(resp.get_data(as_text=True))
         self.assertNotIn("answered", body, "must not report answered:true for a rejected answer")
 
+    # --- Moved deliverables: a 'queue X separately in <repo>' answer is recorded on the task ---
+
+    _REGISTRY = [{"label": "agent-manager", "repoRoot": "/tmp/agent-manager"}]
+
+    def _moved_events(self, data):
+        return [h for h in data.get("history") or [] if h.get("stage") == "deliverable-moved"]
+
+    def test_answer_moving_a_deliverable_records_the_follow_up(self):
+        self._write_held_task("t1")
+        with mock.patch.object(app, "read_project_registry", return_value=self._REGISTRY):
+            resp = self.client.post(
+                "/api/task/needs-clarification/t1/answer",
+                json={"answer": "Build the filter here first.\nqueue the dashboard wiring separately in agent-manager"},
+            )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        events = self._moved_events(data)
+        self.assertEqual(len(events), 1)
+        self.assertIn("dashboard wiring", events[0]["detail"])
+        self.assertIn("agent-manager", events[0]["detail"])
+        self.assertIn("not filed: follow-up needed", events[0]["detail"])
+        self.assertEqual(resp.get_json()["movedDeliverables"][0]["repo"], "agent-manager")
+
+    def test_unregistered_repo_is_named_as_nobody_filed_it(self):
+        self._write_held_task("t1")
+        with mock.patch.object(app, "read_project_registry", return_value=self._REGISTRY):
+            resp = self.client.post(
+                "/api/task/needs-clarification/t1/answer",
+                json={"answer": "queue the export job separately in no-such-repo"},
+            )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        events = self._moved_events(data)
+        self.assertEqual(len(events), 1)
+        self.assertIn("nobody has filed it", events[0]["detail"])
+
+    def test_answer_without_a_move_adds_no_deliverable_event(self):
+        self._write_held_task("t1")
+        with mock.patch.object(app, "read_project_registry", return_value=self._REGISTRY):
+            resp = self.client.post(
+                "/api/task/needs-clarification/t1/answer",
+                json={"answer": "use option A"},
+            )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        self.assertEqual(self._moved_events(data), [])
+        self.assertEqual(resp.get_json()["movedDeliverables"], [])
+        self.assertEqual(data["promptContext"]["movedDeliverables"], [])
+
+    def test_find_moved_deliverables_finds_the_move_on_the_second_line_only(self):
+        from routes import task as task_routes
+        answer = "Use the pure filter module.\nqueue the dashboard wiring separately in agent-manager"
+        hits = task_routes.find_moved_deliverables(answer, self._REGISTRY)
+        self.assertEqual(hits, [{"what": "the dashboard wiring", "repo": "agent-manager", "resolved": True}])
+        none = task_routes.find_moved_deliverables("use option A", self._REGISTRY)
+        self.assertEqual(none, [])
+
 
 
 class RequeueFeatureSlugTest(AnswerClarificationTest):
