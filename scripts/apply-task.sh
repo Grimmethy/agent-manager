@@ -431,6 +431,8 @@ for file in "${other_files[@]}"; do
     ensure_blocked_reason "$file" "apply failed" "$apply_stderr"
     move_task_file_locked "$task_id" "$file" "${BLOCKED_DIR}/${task_id}.json"
     printf '[apply-task] %s: FAILED -> %s\n' "$task_id" "$result" >&2
+    # A stacked repair whose branch conflicts with main can never apply: file it again as one task on main.
+    node "${REPO_DIR}/src/stacked-conflict-refile.js" "$PIPELINE_DIR" "${BLOCKED_DIR}/${task_id}.json" >&2 || printf '[apply-task] %s: the stacked-conflict rebuild failed; the record stays in blocked/\n' "$task_id" >&2
   fi
 done
 
