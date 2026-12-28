@@ -94,11 +94,12 @@ test('writeTrajectory never throws on an unwritable pipeline dir or a missing on
 
 test('pruneTrajectories removes files past retention and empty task dirs; maybePrune runs at most once per interval', () => {
   const pd = tmpDir('traj-prune-');
-  const oldFp = tj.writeTrajectory(pd, { ...sample(), taskId: 'old-task' });
   const newFp = tj.writeTrajectory(pd, { ...sample(), taskId: 'new-task' });
   const now = Date.now();
-  const old = new Date(now - (tj.DEFAULT_RETENTION_DAYS + 1) * 86400000);
-  fs.utimesSync(oldFp, old, old);
+  const oldDir = path.join(pd, 'instances', 'trajectories', 'old-task');
+  fs.mkdirSync(oldDir, { recursive: true });
+  const oldFp = path.join(oldDir, `${stampAt(now - (tj.DEFAULT_RETENTION_DAYS + 1) * 86400000)}-agentic-write-1.json.gz`);
+  fs.writeFileSync(oldFp, zlib.gzipSync(Buffer.from('{}')));
   assert.equal(tj.pruneTrajectories(pd, { now }), 1);
   assert.equal(fs.existsSync(oldFp), false);
   assert.equal(fs.existsSync(path.dirname(oldFp)), false, 'empty task dir removed');
@@ -112,4 +113,60 @@ test('pruneTrajectories removes files past retention and empty task dirs; maybeP
 test('buildTrajectory appends the final response when the loop returned it without pushing it onto messages', () => {
   const t = tj.buildTrajectory({ messages: [{ role: 'system', content: 's' }, { role: 'tool', content: '{}' }], result: { response: 'final answer' } });
   assert.deepEqual(t.messages[t.messages.length - 1], { role: 'assistant', final: true, content: 'final answer' });
+});
+
+const stampAt = (ms) => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+
+test('pruning judges by the name date: keeps a 364-day-old file and removes a 366-day-old one, ignoring file mtime', () => {
+  const pd = tmpDir('traj-name-');
+  const now = Date.parse('2026-12-28T00:00:00Z');
+  const dir = path.join(pd, 'instances', 'trajectories', 'task-n');
+  fs.mkdirSync(dir, { recursive: true });
+  const keep = path.join(dir, `${stampAt(now - 364 * 86400000)}-agentic-write-1.json.gz`);
+  const drop = path.join(dir, `${stampAt(now - 366 * 86400000)}-agentic-write-2.json.gz`);
+  for (const f of [keep, drop]) { fs.writeFileSync(f, 'x'); fs.utimesSync(f, new Date(now), new Date(now)); }
+  withEnv('AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS', undefined, () => tj.pruneTrajectories(pd, { now }));
+  assert.equal(fs.existsSync(keep), true);
+  assert.equal(fs.existsSync(drop), false);
+});
+
+test('AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS overrides the default in both directions', () => {
+  const pd = tmpDir('traj-env-');
+  const now = Date.parse('2026-12-28T00:00:00Z');
+  const dir = path.join(pd, 'instances', 'trajectories', 'task-e');
+  fs.mkdirSync(dir, { recursive: true });
+  const at = (d) => path.join(dir, `${stampAt(now - d * 86400000)}-agentic-write-${d}.json.gz`);
+  const f20 = at(20);
+  const f40 = at(40);
+  fs.writeFileSync(f20, 'x');
+  fs.writeFileSync(f40, 'x');
+  withEnv('AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS', '30', () => tj.pruneTrajectories(pd, { now }));
+  assert.equal(fs.existsSync(f20), true, '20 days old kept under a 30-day window');
+  assert.equal(fs.existsSync(f40), false, '40 days old removed under a 30-day window');
+  fs.writeFileSync(f40, 'x');
+  withEnv('AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS', '60', () => tj.pruneTrajectories(pd, { now }));
+  assert.equal(fs.existsSync(f40), true, '40 days old kept under a 60-day window');
+});
+
+test('pruning makes no fs.statSync call for a dated file, and judges an undated file by its own mtime without throwing', () => {
+  const pd = tmpDir('traj-stat-');
+  const now = Date.parse('2026-12-28T00:00:00Z');
+  const dir = path.join(pd, 'instances', 'trajectories', 'task-s');
+  fs.mkdirSync(dir, { recursive: true });
+  const dated = path.join(dir, `${stampAt(now - 10 * 86400000)}-agentic-write-3.json.gz`);
+  const undated = path.join(dir, 'undated-run.json.gz');
+  fs.writeFileSync(dated, 'x');
+  fs.writeFileSync(undated, 'x');
+  const old = new Date(now - 400 * 86400000);
+  fs.utimesSync(undated, old, old);
+  const orig = fs.statSync;
+  const seen = [];
+  fs.statSync = function (p, ...rest) { seen.push(String(p)); return orig.call(fs, p, ...rest); };
+  let removed;
+  try { removed = tj.pruneTrajectories(pd, { now }); } finally { fs.statSync = orig; }
+  assert.equal(seen.includes(dated), false, 'dated file: no statSync call');
+  assert.equal(seen.includes(undated), true, 'undated file: statSync used');
+  assert.equal(removed, 1);
+  assert.equal(fs.existsSync(undated), false);
+  assert.equal(fs.existsSync(dated), true);
 });
