@@ -2,7 +2,27 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { capFailureMessages } = require('./review-verify.js');
+const { capFailureMessages, pythonTestArgs, pythonTestCommandNote } = require('./review-verify.js');
+
+describe('python test command note', () => {
+  it('each command line is the reviewer pythonTestArgs for the same placeholder path', () => {
+    const lines = pythonTestCommandNote().split('\n').filter((l) => l.startsWith('python3 '));
+    assert.deepEqual(lines, [
+      'python3 ' + pythonTestArgs(['<folder>/<test_file>.py'], () => '').join(' '),
+      'python3 ' + pythonTestArgs(['test/<test_file>.py'], () => '').join(' '),
+      'python3 ' + pythonTestArgs(['<folder>/<test_file>.py'], () => 'import pytest\n').join(' '),
+    ]);
+  });
+
+  it('states the repo root, no cd, no PYTHONPATH, and fixing imports inside the test file', () => {
+    const note = pythonTestCommandNote();
+    assert.match(note, /repo root/);
+    assert.match(note, /no cd/);
+    assert.match(note, /no PYTHONPATH/);
+    assert.match(note, /sys\.path/);
+    assert.match(note, /never by changing the command/);
+  });
+});
 
 describe('capFailureMessages', () => {
   it('returns empty array unchanged when given empty array', () => {
