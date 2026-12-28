@@ -446,7 +446,9 @@ function createServer({
       console.error(`node-registry: ${payload.id} closed its claim connection before the answer; nothing was lent`);
       return;
     }
-    const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, REGISTRY_MAX_HELD_IDS) : [];
+    const claimIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
+    const held = claimIds(payload.held, REGISTRY_MAX_HELD_IDS);
+    const inflight = claimIds(payload.inflight, MAX_INFLIGHT_IDS); // a stamped task in this list is not lent again (src/node-claim.js)
     // A busy dispatch queue lock is retried inside this request (CLAIM_LOCK_ATTEMPTS tries, CLAIM_LOCK_WAIT_MS apart); still busy, the node gets the idle answer with retryAfterSec 5.
     // Any other error reaches the catch-all (500, one log line).
     let result = null;
@@ -458,7 +460,7 @@ function createServer({
     for (let attempt = 1; ; attempt += 1) {
       skipped.length = 0;
       try {
-        result = (named ? claimNamedFn : claim)({ ...(named ? { taskId: payload.task } : {}), nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+        result = (named ? claimNamedFn : claim)({ ...(named ? { taskId: payload.task } : {}), nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, inflight, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
         break;
       } catch (e) {
         if (!isBusyLock(e)) throw e;

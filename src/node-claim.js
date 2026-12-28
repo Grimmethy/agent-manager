@@ -25,6 +25,8 @@
 // Exception (owner 2026-12-10, escalations to grimm): a task stamped for this claimant (pinnedWorker equals the claimant, src/node-stamp-task.js) is offered even when
 // the node holds it. The primary sends a task to a node on purpose, usually BECAUSE earlier drafts failed (often on that node), so the held rule would block exactly
 // the escalations; the node archives its old copies when it takes the claim (src/node-pull.js, archiveTerminalCopies in src/node-stale-copies.js).
+// `inflight` (array of task ids, default []) is what the node is working on or about to send (src/node-pull-entry.js inFlightTaskIds). Such a task is skipped as 'node-holds-it' even when it is
+// stamped: its lease can run out before the draft is home (src/lease-ledger.js RENEW_CAP), and lending it again would have the node set the finished draft aside and draft it twice.
 
 const fs = require('fs');
 const path = require('path');
@@ -376,7 +378,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
   return null;
 }
 
-function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [], dispatchQueue = false, recordLookup, releaseClaims, instancesDir } = {}) {
+function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [], inflight = [], dispatchQueue = false, recordLookup, releaseClaims, instancesDir } = {}) {
   if (!claimant) return null;
   // Dispatch-queue mode (laneType 'node'): claim the first usable 'node' entry from the dispatch queue and hand the node the REAL record, its repo and a leasedTo stamp.
   // Opt-in only (the registry passes it for the nodes it is told to serve from the queue). No lease row, no expireLeases, no lendLease: the claim lives on the queue entry and the node's heartbeat
@@ -503,7 +505,7 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
       skipped.push({ taskId: c.taskId, reason: 'no-remote' });
       continue;
     }
-    if (held.includes(c.taskId) && !c.stamped) { // a task stamped for this node is offered anyway (see the header)
+    if (inflight.includes(c.taskId) || (held.includes(c.taskId) && !c.stamped)) { // a task stamped for this node is offered anyway, unless the node has it in flight (see the header)
       skipped.push({ taskId: c.taskId, reason: 'node-holds-it' });
       heldSkips++;
       continue;
