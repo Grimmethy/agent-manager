@@ -833,6 +833,34 @@ test('a repair already merged in done/ does not hold: the original is requeued',
   assert.equal(s.held.length, 0);
 });
 
+test('a second repair that is open holds the original although the first repair is done', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }, { kind: 'repaired-by', taskId: 'R2' }] });
+  const put = (dir, rec) => { fs.mkdirSync(path.join(w.pipelineDir, 'queue', dir), { recursive: true }); fs.writeFileSync(path.join(w.pipelineDir, 'queue', dir, `${rec.id}.json`), JSON.stringify(rec)); };
+  put('done', { id: 'R1', status: 'done' });
+  put('pending', { id: 'R2', status: 'pending' });
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(calls.length, 0);
+  assert.equal(s.held.length, 1);
+  assert.equal(s.held[0].repair, 'R2');
+});
+
+test('a second repair whose record cannot be read holds the original', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }, { kind: 'repaired-by', taskId: 'R3' }] });
+  fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'done'), { recursive: true });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'done', 'R1.json'), JSON.stringify({ id: 'R1', status: 'done' }));
+  // R3 has no record in any queue folder
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(calls.length, 0);
+  assert.equal(s.held.length, 1);
+  assert.equal(s.held[0].repair, 'R3');
+});
+
 test('a repair that is archived does not hold: the original is requeued as before', async () => {
   const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
   fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'done', '_archived', '2026-01'), { recursive: true });
