@@ -716,11 +716,13 @@ function cutRequestIntoChain(task, subTasks, pipelineDir) {
   const queued = queueSubTasks(checkedSubTasks, pipelineDir, task.id, task, { plain: true });
   // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
   const fileOf = (id) => path.join(pipelineDir, 'queue', 'adhoc', `${id}.json`);
-  const last = [...queued].reverse().find((t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc');
+  const isCode = (t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc';
+  const code = queued.filter(isCode).map((t) => t.id); // only code work ends in a merge, so only that is waited for
+  const last = [...queued].reverse().find((t) => t.id === code[code.length - 1]);
   if (!last) return { skipped: true, reason: 'no proposed step is code work -- nothing left for this task to do' };
   const piece = JSON.parse(fs.readFileSync(fileOf(last.id), 'utf8'));
   fs.rmSync(fileOf(last.id));
-  becomeLastStep(task, piece, queued.map((t) => t.id).filter((id) => id !== last.id));
+  becomeLastStep(task, piece, queued.map((t) => t.id).filter((id) => id !== last.id), code.slice(0, -1));
   // Steps that wait on the owner are listed on this record, where a hub would have listed them; its own is under its own id.
   const ownerGates = (queued.ownerGates || []).map((g) => (g.id === last.id ? { ...g, id: task.id } : g));
   if (ownerGates.length) task.ownerGates = ownerGates;

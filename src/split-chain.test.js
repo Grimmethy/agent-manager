@@ -146,11 +146,24 @@ test('becomeLastStep says the earlier steps are merged only when the piece depen
   const t1 = request();
   becomeLastStep(t1, withDep, ['STEP-1', 'STEP-2']);
   assert.match(t1.promptContext.rawText, /already merged/);
-  assert.deepStrictEqual(t1.dependsOn, ['STEP-2']);
+  assert.deepStrictEqual(t1.dependsOn, ['STEP-1', 'STEP-2']);
   const noDep = { promptContext: { rawText: 'Remove the old thing.\nFiles: src/c.js', acceptanceCriteria: ['the step works'] }, acceptanceCriteria: ['the step works'] };
   const t2 = request();
   becomeLastStep(t2, noDep, ['STEP-1', 'STEP-2']);
   assert.doesNotMatch(t2.promptContext.rawText, /already merged/);
+});
+
+test('becomeLastStep waits for every sibling, though its own plan names only the first', () => {
+  const task = request();
+  becomeLastStep(task, { promptContext: { rawText: 'Use both.' }, dependsOn: ['STEP-1'] }, ['STEP-1', 'STEP-2', 'STEP-3']);
+  assert.deepStrictEqual(task.dependsOn, ['STEP-1', 'STEP-2', 'STEP-3']);
+});
+
+test('becomeLastStep names every sibling but waits only for the ones the caller gives', () => {
+  const task = request();
+  becomeLastStep(task, { promptContext: { rawText: 'Use it.' } }, ['STEP-1', 'NOTE-2'], ['STEP-1']);
+  assert.deepStrictEqual(task.dependsOn, ['STEP-1']);
+  assert.match(task.promptContext.rawText, /STEP-1, NOTE-2/);
 });
 
 test('markSeparate does nothing and does not throw without a parent', () => {

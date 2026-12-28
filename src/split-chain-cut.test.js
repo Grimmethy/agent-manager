@@ -62,7 +62,7 @@ test('a split request is filed as ordinary tasks in order with its own record as
   const [first, second] = steps;
   assert.deepEqual(first.dependsOn, ['adhoc-something-earlier'], 'the first step waits for what the request waited for');
   assert.deepEqual(second.dependsOn, [first.id]);
-  assert.deepEqual(task.dependsOn, [second.id]);
+  assert.deepEqual(task.dependsOn, [first.id, second.id]);
   for (const s of steps) {
     assert.doesNotMatch(`${s.id} ${s.title}`, /HUB\d/, 'no hub labels');
     assert.equal(s.stacked, undefined);
@@ -108,7 +108,7 @@ test('a step that is split again leaves no hub and stays under the original requ
   assert.equal(steps.length, 2);
   for (const s of steps) assert.equal(s.promptContext.decomposedFrom, 'the-request');
   assert.deepEqual(steps[0].dependsOn, ['adhoc-step-1']);
-  assert.deepEqual(task.dependsOn, [steps[1].id]);
+  assert.deepEqual(task.dependsOn, steps.map((s) => s.id));
   assert.equal(steps[0].priorPartialDiff, 'diff --git a/x b/x', 'earlier work moves to the new first step');
   assert.equal(task.priorPartialDiff, undefined);
   assert.equal(task.promptContext.decomposedFrom, 'the-request');
@@ -142,6 +142,8 @@ test('a brain-dump disposition step is left as filed and the step before it is t
   applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
   const filed = queued(pipelineDir);
   assert.equal(filed.filter((r) => r.domain === 'brain_dump_disposition').length, 1);
+  const note = filed.find((r) => r.domain === 'brain_dump_disposition');
+  assert.ok(!task.dependsOn.includes(note.id), 'only code work ends in a merge, so only that is waited for');
   assert.doesNotMatch(task.promptContext.rawText.split('The whole request')[0], /brain-dump entry/);
 });
 

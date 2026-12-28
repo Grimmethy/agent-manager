@@ -26,10 +26,10 @@ test('linkPiece links Step 2 of 3 to its previous step id', () => {
   assert.deepEqual(r.dependsOn, ['adhoc-a']);
 });
 
-test('becomeLastStep depends on the last sibling when the piece carries the note', () => {
+test('becomeLastStep depends on every sibling when the piece carries the note', () => {
   const task = { id: 'adhoc-req', promptContext: { rawText: 'Req.' }, dependsOn: ['old'] };
   becomeLastStep(task, piece('Do it.' + stepNote(3, 3)), ['adhoc-a', 'adhoc-b']);
-  assert.deepEqual(task.dependsOn, ['adhoc-b']);
+  assert.deepEqual(task.dependsOn, ['adhoc-a', 'adhoc-b']);
 });
 
 test('becomeLastStep with no sibling leaves dependsOn unset and drops the note', () => {
