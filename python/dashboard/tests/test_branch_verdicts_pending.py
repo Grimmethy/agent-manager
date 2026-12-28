@@ -575,6 +575,32 @@ class TestDirectSaveForUnlistedBranch(unittest.TestCase):
         self.assertIn("reason", resp.get_json())
         self.assertEqual(store.read_text(encoding="utf-8"), "{not json")
 
+    def test_an_automatic_verdict_does_not_replace_a_persons_parked_verdict_on_a_listed_branch(self):
+        self.listing = [{"branch": self.BRANCH, "headSha": S1, "mainBranch": "master"}]
+        bvp.store_pending_verdict(str(self.q), self.BRANCH, S1, "hold", ["defect"], "chat")
+        for source in ("worker", "deterministic"):
+            resp = self._post({"verdict": "merge", "reasons": ["tests pass"], "source": source, "sha": S1})
+            self.assertEqual(resp.status_code, 409)
+            self.assertIn("a person's parked verdict stands", resp.get_json()["reason"])
+        self.assertIsNone((bv.load_verdicts(str(self.q)).get(self.BRANCH) or {}).get(S1))
+        self.assertEqual(self._parked()["verdict"], "hold")
+        self.assertEqual(self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": S1}).status_code, 200)
+
+    def test_a_parked_verdict_for_another_commit_or_from_a_worker_does_not_stop_a_listed_automatic_verdict(self):
+        self.listing = [{"branch": self.BRANCH, "headSha": S1, "mainBranch": "master"}]
+        for parked_sha, parked_by in ((S2, "chat"), (S1, "worker")):
+            bvp.store_pending_verdict(str(self.q), self.BRANCH, parked_sha, "hold", ["defect"], parked_by)
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "worker", "sha": S1})
+            self.assertEqual(resp.status_code, 200, (parked_sha, parked_by))
+
+    def test_an_unreadable_parked_file_answers_500_to_a_worker_and_does_not_stop_a_person(self):
+        self.listing = [{"branch": self.BRANCH, "headSha": S1, "mainBranch": "master"}]
+        bvp.store_pending_verdict(str(self.q), self.BRANCH, S1, "hold", ["defect"], "chat")
+        bvp._pending_path(str(self.q), self.BRANCH).write_text("{broken")
+        self.assertEqual(self._post({"verdict": "merge", "reasons": ["ok"], "source": "worker", "sha": S1}).status_code, 500)
+        self.assertIsNone((bv.load_verdicts(str(self.q)).get(self.BRANCH) or {}).get(S1))
+        self.assertEqual(self._post({"verdict": "hold", "reasons": ["no"], "source": "chat", "sha": S1}).status_code, 200)
+
     def test_a_listed_branch_never_drops_a_persons_parked_verdict(self):
         self.listing = [{"branch": self.BRANCH, "headSha": S1, "mainBranch": "master"}]
         bvp.store_pending_verdict(str(self.q), self.BRANCH, S1, "hold", ["defect"], "chat")
@@ -665,10 +691,10 @@ class TestUnlistedSaveAndParkedCopy(unittest.TestCase):
         self.listing = [{"branch": self.BRANCH, "headSha": self.SHA, "mainBranch": "master"}]
         bvp.store_pending_verdict(self.q, self.BRANCH, self.SHA, "hold", ["defect"], "chat")
         # an automatic merge
-        self.assertEqual(self._post({"verdict": "merge", "reasons": ["tests pass"], "source": "worker", "sha": self.SHA}).status_code, 200)
+        self.assertEqual(self._post({"verdict": "merge", "reasons": ["tests pass"], "source": "worker", "sha": self.SHA}).status_code, 409)
         self.assertIsNotNone(self._parked())
         # an automatic needs-work
-        self.assertEqual(self._post({"verdict": "needs-work", "reasons": ["x"], "source": "worker", "sha": self.SHA}).status_code, 200)
+        self.assertEqual(self._post({"verdict": "needs-work", "reasons": ["x"], "source": "worker", "sha": self.SHA}).status_code, 409)
         self.assertIsNotNone(self._parked())
         # a person's merge that does not name the parked hold
         self.assertEqual(self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": self.SHA}).status_code, 200)
