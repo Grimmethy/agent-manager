@@ -208,15 +208,16 @@ function runSandboxed({ worktreeDir, bin, args, timeoutMs, pythonBin, mainRepoRo
 
 // Detects a run in which no test actually executed. Returns { noTestRan: true, reason } on detection, or null otherwise.
 // A pytest-style run whose interpreter has no pytest answers with only the interpreter's own 'No module named pytest' line (anchored, so a real FAILED run that mentions it is not misread).
-// Exit 5 counts as no test ran only when the output says so in words.
+// Exit 5 counts as no test ran only on the runner's own summary line ('NO TESTS RAN', 'no tests ran in 0.01s') and never beside a listed failure or error:
+// unittest also exits 5 when setUpClass fails, and the code under test can print the same words.
 function classifyNoTestRan(r, args) {
   if (!r || typeof r.exitCode !== 'number') return null;
   const raw = String(r.fullOutput || r.output || '');
-  const out = raw.toLowerCase();
   const mod = args && args.includes('-m') ? args[args.indexOf('-m') + 1] : null;
   if (mod === 'pytest' && r.exitCode !== 0 && /^(?:\S*python\S*:\s*|ModuleNotFoundError:\s*)no module named ['"]?pytest['"]?\s*$/i.test(raw.trim())) return { noTestRan: true, reason: 'pytest is not installed for this python' };
   if (r.exitCode !== 5) return null;
-  if (!out.includes('no tests ran') && !out.includes('no test ran')) return null;
+  if (/^(?:FAILED|ERROR|FAIL)\b/m.test(raw)) return null;
+  if (!(mod === 'pytest' ? /^[= ]*no tests ran(?: in \d.*)?[= ]*$/m : /^NO TESTS RAN\b/m).test(raw)) return null;
   return { noTestRan: true, reason: `no tests ran (${mod || 'python'})` };
 }
 
@@ -955,7 +956,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
           if (!r.ran) continue;
           result.tests.dependents = [...(result.tests.dependents || []), file];
           if (r.timedOut) { result.tests.dependentsUnverified = [...(result.tests.dependentsUnverified || []), file]; continue; }
-          if (r.exitCode !== 0) failedSuites.push({ s: one, dependent: true, exitCode: r.exitCode, args: one.buildArgs(one.files), names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] });   // result.tests.passed is only touched once the failure is attributed to the diff
+          if (r.exitCode !== 0) failedSuites.push({ s: one, dependent: true, names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] });   // result.tests.passed is only touched once the failure is attributed to the diff
         }
       }
     }
@@ -991,11 +992,6 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         if (result.tests && failedSuites.some((f) => !f.dependent)) result.tests.passed = null;
       } else {
         for (const f of failedSuites) {
-          const noTestRan = classifyNoTestRan({ exitCode: f.exitCode, fullOutput: f.raw }, f.args);
-          if (noTestRan) {
-            unverifiedOrUnattributable(f, `covering ${f.s.label} tests (${f.s.files.join(', ')}) could not run: ${noTestRan.reason}`);
-            continue;
-          }
           const unresolved = f.s.label === 'js' ? sandboxUnresolvedDependency(f.missing, repoRoot) : f.s.label === 'py' ? pythonSandboxUnresolvedDependency(f.missing, repoRoot, d.pyProbe(py, repoRoot)) : null;
           if (unresolved) {
             unverifiedOrUnattributable(f, `covering ${f.s.label} tests (${f.s.files.join(', ')}) could not run: sandbox cannot resolve ${unresolved} (present on the host, missing in the review sandbox), so the failure says nothing about the diff`);
@@ -1079,15 +1075,14 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
       const onlySandbox = !reasons.length || reasons.every((x) => x === 'bwrap sandbox unavailable');
       return inconclusive(onlySandbox ? 'the bwrap sandbox is unavailable, so nothing was executed' : `nothing was executed: ${reasons.join('; ')}`);
     }
-    if (anyTimeout) {
-      const unverified = (result.tests && result.tests.timedOutFiles) || [];
-      return inconclusive(unverified.length
-        ? `covering tests timed out after ${Math.round(TEST_TIMEOUT_MS / 1000)}s or the review budget (${unverified.length} file(s) unverified, not a failure: ${unverified.join(', ')})`
-        : 'a check timed out, which is not a failure');
-    }
-    // A covering file that could not run (no test ran, or pytest missing) is never a pass: the reviewers get the file, runner and reason.
-    if (result.tests && result.tests.couldNotRun && result.tests.couldNotRun.length) {
-      return inconclusive(result.tests.couldNotRun.map((c) => `covering ${c.runner} tests could not run on ${c.file}: ${c.reason}`).join('; '));
+    // A covering file that could not run (no test ran, or pytest missing) is never a pass: the reviewers get the file, runner and reason, also beside a timeout.
+    const couldNotRun = ((result.tests && result.tests.couldNotRun) || []).map((c) => `covering ${c.runner} tests could not run on ${c.file}: ${c.reason}`);
+    const unverified = (result.tests && result.tests.timedOutFiles) || [];
+    if (anyTimeout || couldNotRun.length) {
+      const late = unverified.length
+        ? [`covering tests timed out after ${Math.round(TEST_TIMEOUT_MS / 1000)}s or the review budget (${unverified.length} file(s) unverified, not a failure: ${unverified.join(', ')})`]
+        : anyTimeout ? ['a check timed out, which is not a failure'] : [];
+      return inconclusive([...couldNotRun, ...late].join('; '));
     }
     const confirmed = (result.tests && result.tests.passed === true) || result.commands.some((c) => c.outcome === 'confirmed');
     if (!confirmed) return inconclusive('no covering tests and no runnable acceptance commands were found');

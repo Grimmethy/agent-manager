@@ -132,6 +132,16 @@ test('diff that does not apply: draft stays in blocked/ with the reason in its h
   assertHeldWithReason(dir, 'no-apply-1', reason);
 });
 
+test('a covering file in which no test ran keeps the draft for a reviewer, also beside a file that passed', async () => {
+  ensureTestSourceRegistered();
+  verdictBox.verdict = 'ok';
+  verifyStub.result = { status: 'inconclusive', reasons: ['covering py tests could not run on test_a.py: no tests ran (unittest)'], commands: [],
+    tests: { ran: ['test_b.py'], passed: null, failures: [], couldNotRun: [{ file: 'test_a.py', runner: 'py', reason: 'no tests ran (unittest)' }] } };
+  const dir = pipeline([['blocked', blocked({ id: 'could-not-run-1' })]]);
+  await run(dir);
+  assert.equal(has(dir, 'approved', 'could-not-run-1'), false);
+});
+
 test('passed verification still auto-approves', async () => {
   ensureTestSourceRegistered();
   verdictBox.verdict = 'ok';

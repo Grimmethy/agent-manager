@@ -256,4 +256,35 @@ describe('verifyDiff: a covering file that runs no test is inconclusive, never p
     assert.equal(r.status, 'inconclusive');
     assert.ok(r.reasons.join('\n').includes('no tests ran (unittest)'), `reasons: ${r.reasons.join(' | ')}`);
   });
+
+  const statusOf = (runner, out, code = 5) => verifyDiff({ taskId: `nt-line-${process.pid}`, rawDiff: PY_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main',
+    deps: noTestDeps({ runner, fileText: `import ${runner}\n`, out, code }) });
+
+  it('only the summary line of the runner counts: a failing setUpClass or an error that prints the words is not read as no test ran', () => {
+    const setUp = 'ERROR: setUpClass (test_a.T)\nValueError: no tests ran for this id\n\nRan 0 tests in 0.001s\n\nFAILED (errors=1)\n';
+    assert.equal((statusOf('unittest', setUp).tests || {}).couldNotRun, undefined);
+    assert.equal((statusOf('unittest', `NO TESTS RAN\n${setUp}`).tests || {}).couldNotRun, undefined);
+    assert.equal((statusOf('unittest', 'the code said: no tests ran\n').tests || {}).couldNotRun, undefined);
+    assert.equal((statusOf('pytest', 'ERROR src/test_a.py::test_x - ValueError\nno tests ran in 0.01s\n').tests || {}).couldNotRun, undefined);
+    assert.equal(statusOf('unittest', '\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n').tests.couldNotRun.length, 1);
+    assert.equal(statusOf('pytest', '\n===== no tests ran in 0.01s =====\n').tests.couldNotRun.length, 1);
+  });
+
+  it('a file in which no test ran is never in ran or passedFiles, and a failure that names the pytest module is not read as pytest missing', () => {
+    const none = statusOf('unittest', 'NO TESTS RAN\n');
+    assert.deepEqual(none.tests.ran, []);
+    assert.deepEqual(none.tests.passedFiles || [], []);
+    assert.equal((statusOf('pytest', 'FAILED src/test_a.py::test_x - ImportError: No module named pytest\n1 failed\n', 1).tests || {}).couldNotRun, undefined);
+    assert.equal(statusOf('pytest', '/usr/bin/python3: No module named pytest\n', 1).tests.couldNotRun.length, 1);
+  });
+
+  it('beside a timed-out file the reason of the file that could not run is kept', () => {
+    const base = noTestDeps({ runner: 'unittest', fileText: 'import unittest\n', out: 'NO TESTS RAN\n', code: 5 });
+    const deps = { ...base, findTests: () => ({ js: [], py: ['src/test_a.py', 'src/test_b.py'] }),
+      prepare: (root, main, dir) => { const ok = base.prepare(root, main, dir); fs.writeFileSync(path.join(dir, 'src', 'test_b.py'), 'import unittest\n'); return ok; },
+      run: (o) => ((o.args || []).some((x) => String(x).includes('test_b')) ? { ran: true, exitCode: null, timedOut: true, output: '', fullOutput: '', missingModules: [] } : base.run(o)) };
+    const r = verifyDiff({ taskId: `nt-timeout-${process.pid}`, rawDiff: PY_DIFF + PY_DIFF.replaceAll('src/a.py', 'src/b.py'), repoRoot: '/nonexistent-repo', mainBranch: 'main', deps });
+    assert.equal(r.status, 'inconclusive');
+    assert.match(r.reasons.join('\n'), /could not run on src\/test_a\.py: no tests ran \(unittest\).*timed out/);
+  });
 });

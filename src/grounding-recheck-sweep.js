@@ -64,6 +64,7 @@ function isAdhocTask(task) { return task && task.domain === 'adhoc'; }
 // claimed command was actually executed. An inconclusive verification with neither checked nothing.
 function testStageRan(ev) {
   if (!ev || typeof ev !== 'object') return false;
+  if (ev.tests && Array.isArray(ev.tests.couldNotRun) && ev.tests.couldNotRun.length > 0) return false;   // a covering file ran no test: a reviewer decides
   if (ev.tests && Array.isArray(ev.tests.ran) && ev.tests.ran.length > 0) return true;
   if (Array.isArray(ev.commands) && ev.commands.some((c) => ['confirmed', 'contradicted', 'confirmed-fail', 'inconclusive'].includes(c.outcome))) return true;
   return false;
