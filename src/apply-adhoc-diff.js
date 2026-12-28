@@ -476,7 +476,12 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   }
   survivingIndices.forEach((i, k) => {
     seqOf.set(i, firstSeq + k);
-    if (independent) { if (depsOf.get(i).length) prevOf.set(i, depsOf.get(i)[0]); }
+    if (independent) {
+      // Sequential: the piece names an `after`, or it shares a file with the piece immediately before it. Only those get prevId (and so the step note).
+      const prev = k > 0 ? survivingIndices[k - 1] : null;
+      const sequential = afterIndices(subTasks[i]).length > 0 || (prev !== null && depsOf.get(i).includes(prev));
+      if (sequential && depsOf.get(i).length) prevOf.set(i, depsOf.get(i)[0]);
+    }
     else if (k > 0) prevOf.set(i, survivingIndices[k - 1]);
   });
 
