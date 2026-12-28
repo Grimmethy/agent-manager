@@ -168,6 +168,8 @@ function sandboxEnv(tmpDir, sandboxRoot) {
     // The differential check reverses the diff in this same worktree and re-runs. Python's .pyc cache is keyed on source mtime (whole seconds) and size, so a
     // file rewritten within the same second to a same-size variant would keep serving the DIFF's bytecode on the "base" run and blame the base for the diff's failure.
     PYTHONDONTWRITEBYTECODE: '1',
+    // This sandbox shares the network: without this a test that forgot its stub reaches the real model with no lock. Nothing listens here.
+    OLLAMA_URL: 'http://127.0.0.1:9',
   };
 }
 
