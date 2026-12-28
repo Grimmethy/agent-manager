@@ -481,6 +481,32 @@ class TestDirectSaveForUnlistedBranch(unittest.TestCase):
                 self.assertIn("verdict", result["reason"])
                 self.assertEqual((self._parked()["verdict"], self._parked()["source"]), (verdict, "chat"))
 
+    def test_an_unreadable_parked_file_of_a_listed_branch_fails_that_item_only(self):
+        self.listing = [{"branch": b, "headSha": S1, "mainBranch": "master"} for b in (self.BRANCH, "agent/next")]
+        bvp.store_pending_verdict(str(self.q), self.BRANCH, S1, "discard", ["defect"], "chat")
+        bvp._pending_path(str(self.q), self.BRANCH).write_text("{broken")
+        resp = self._batch({"verdict": "merge", "source": "worker", "sha": S1}, {"branch": "agent/next", "verdict": "merge", "source": "worker", "sha": S1})
+        self.assertEqual(resp.status_code, 200)
+        failed, saved = resp.get_json()["results"]
+        self.assertEqual((failed["succeeded"], failed["status"]), (False, 500))
+        self.assertTrue(saved["succeeded"])
+
+    def test_an_unreadable_parked_file_does_not_stop_a_persons_verdict_on_a_listed_branch(self):
+        self.listing = [{"branch": self.BRANCH, "headSha": S1, "mainBranch": "master"}]
+        bvp.store_pending_verdict(str(self.q), self.BRANCH, S1, "discard", ["defect"], "chat")
+        bvp._pending_path(str(self.q), self.BRANCH).write_text("{broken")
+        with mock.patch.object(bvp, "parked_for_supersede", side_effect=AssertionError("not read for a person")):
+            resp = self._batch({"verdict": "hold", "source": "chat", "sha": S1})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["results"][0]["succeeded"])
+        self.assertEqual(self._saved(), "hold")
+
+    def test_a_parked_discard_for_another_commit_or_from_a_worker_does_not_stop_a_listed_batch_merge(self):
+        self.listing = [{"branch": self.BRANCH, "headSha": S1, "mainBranch": "master"}]
+        for parked_sha, parked_by in ((S2, "chat"), (S1, "worker")):
+            bvp.store_pending_verdict(str(self.q), self.BRANCH, parked_sha, "discard", ["defect"], parked_by)
+            self.assertTrue(self._batch({"verdict": "merge", "source": "worker", "sha": S1}).get_json()["results"][0]["succeeded"], (parked_sha, parked_by))
+
     def test_a_listed_branch_batch_merge_does_not_replace_a_persons_parked_discard(self):
         self.listing = [{"branch": self.BRANCH, "headSha": S1, "mainBranch": "master"}]
         bvp.store_pending_verdict(str(self.q), self.BRANCH, S1, "discard", ["defect"], "chat")
