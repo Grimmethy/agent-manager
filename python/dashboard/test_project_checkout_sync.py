@@ -136,5 +136,55 @@ class SyncProjectCheckout(unittest.TestCase):
         self.assertNotIn("reset", calls); self.assertNotIn("checkout", calls); self.assertNotIn("stash", calls)
 
 
+class SameOriginSiblings(unittest.TestCase):
+    def sibling(self, w, name="am"):
+        return w.clone(w.live.parent / name)
+
+    def test_two_clones_of_one_origin_are_both_at_the_merged_main_after_one_sync(self):
+        w = World(); am = self.sibling(w)
+        tip = w.merged_on_origin({"src/worker.js": "new code\n"})
+        out = pcs.sync_project_checkout(w.live, "main", run_git, env={}, siblings=[{"path": str(am)}])
+        self.assertTrue(out["synced"]); self.assertEqual(out["to"], tip)
+        self.assertEqual(len(out["checkouts"]), 1)
+        self.assertEqual((out["checkouts"][0]["synced"], out["checkouts"][0]["to"]), (True, tip))
+        self.assertEqual(git(["rev-parse", "HEAD"], am).strip(), tip)
+        self.assertEqual((am / "src" / "worker.js").read_text(), "new code\n")
+
+    def test_a_sibling_with_a_modified_tracked_file_is_left_and_named(self):
+        w = World(); am = self.sibling(w); before = git(["rev-parse", "HEAD"], am).strip()
+        (am / "a.txt").write_text("edit\n")
+        w.merged_on_origin({"src/worker.js": "x\n"})
+        out = pcs.sync_project_checkout(w.live, "main", run_git, env={}, siblings=[{"path": str(am)}])
+        self.assertTrue(out["synced"])
+        sib = out["checkouts"][0]
+        self.assertEqual((sib["synced"], sib["reason_code"]), (False, "tracked-dirty"))
+        self.assertEqual(git(["rev-parse", "HEAD"], am).strip(), before)
+        self.assertEqual((am / "a.txt").read_text(), "edit\n")
+
+    def test_a_sibling_on_another_branch_is_left_as_it_is(self):
+        w = World(); am = self.sibling(w)
+        git(["checkout", "-q", "-b", "agent/x"], am); before = git(["rev-parse", "HEAD"], am).strip()
+        w.merged_on_origin({"src/worker.js": "x\n"})
+        out = pcs.sync_project_checkout(w.live, "main", run_git, env={}, siblings=[{"path": str(am)}])
+        sib = out["checkouts"][0]
+        self.assertEqual((sib["synced"], sib["reason_code"]), (False, "other-branch"))
+        self.assertEqual(git(["rev-parse", "HEAD"], am).strip(), before)
+
+    def test_one_clone_with_no_siblings_behaves_as_before(self):
+        w = World(); tip = w.merged_on_origin({"src/worker.js": "x\n"})
+        out = pcs.sync_project_checkout(w.live, "main", run_git, env={}, siblings=[])
+        self.assertEqual((out["synced"], out["to"]), (True, tip))
+        self.assertNotIn("checkouts", out)
+
+    def test_a_checkout_of_another_origin_is_not_a_sibling(self):
+        w = World()
+        other = Path(tempfile.mkdtemp(prefix="other-")) / "other"
+        git(["init", "-q", "-b", "main", str(other)], other.parent)
+        git(["remote", "add", "origin", "/nonexistent/elsewhere.git"], other)
+        w.merged_on_origin({"src/worker.js": "x\n"})
+        out = pcs.sync_project_checkout(w.live, "main", run_git, env={}, siblings=[{"path": str(other)}])
+        self.assertEqual(out["checkouts"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
