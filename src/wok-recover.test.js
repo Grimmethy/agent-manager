@@ -143,3 +143,29 @@ test('a malformed AGENT_MANAGER_WAKE_MAC sends no packet and names the bad value
   assert.equal(h.calls.notify.length, 1);
   assert.match(h.calls.notify[0].text, /not-a-mac/);
 });
+
+test('readState drops a negative or fractional stored count to zero', () => {
+  const h = harness();
+  fs.writeFileSync(h.stateFile, JSON.stringify({ count: -2 }));
+  assert.equal(readState(h.stateFile).count, 0);
+  fs.writeFileSync(h.stateFile, JSON.stringify({ count: 1.5 }));
+  assert.equal(readState(h.stateFile).count, 0);
+});
+
+test('unset MAC with a rejecting notify returns notify-failed and logs the exact rejection text', async () => {
+  const h = harness({ mac: null });
+  const logs = [];
+  const deps = { ...h.deps, log: (m) => logs.push(m), notify: async () => { throw null; } };
+  const r = await makeWokRecover(deps).recover();
+  assert.equal(r.action, 'wake-mac-unset-notify-failed');
+  assert.ok(logs.includes('wok-recover: notify failed: null'), JSON.stringify(logs));
+});
+
+test('malformed MAC with a rejecting notify returns notify-failed and logs the exact rejection text', async () => {
+  const h = harness({ mac: 'zz' });
+  const logs = [];
+  const deps = { ...h.deps, log: (m) => logs.push(m), notify: async () => { throw null; } };
+  const r = await makeWokRecover(deps).recover();
+  assert.equal(r.action, 'wake-mac-malformed-notify-failed');
+  assert.ok(logs.includes('wok-recover: notify failed: null'), JSON.stringify(logs));
+});
