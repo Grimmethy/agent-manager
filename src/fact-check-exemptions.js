@@ -150,4 +150,36 @@ function fsConstantsAliasNames(addedLines, fileText) {
   return out;
 }
 
-module.exports = { hostOf, isTemplateHostUrl, isLoopbackUrl, isCodeAddressUrl, extractStdlibConstants, STDLIB_MODULES, namesOnUnchangedOrRemovedLines, errorCodeNames, tupleDeclaredNames, NODE_ERROR_CODES, fsConstantsAliasNames };
+// A quoted UPPER_CASE label that an added line of a non-test source file clearly WRITES. An allow-list on purpose: everything else stays flagged, because the check exists for names a
+// model invents to READ (outFields: 'OWNER_X', getenv('X'), filter(status='X')).
+const LABEL_RE = /(['"`])([A-Z][A-Z0-9]*_[A-Z0-9_]+)\1/g;
+const COMMENT_LINE_RE = /^\s*(?:\/\/|\/\*|\*|#)/;
+const SOURCE_FILE_RE = /\.(?:js|cjs|mjs|ts|py)$/;
+const SUPPORT_FILE_RE = /(?:^|\/)(?:__mocks__|fixtures?|tests?)\/|(?:^|\/)conftest\.py$|test[-_]?helpers?\./i;
+const WRITE_CALL_RE = /(?<![\w$])(?:remember|record|issue|fail|emit|mark|write|report)(?![a-z])[\w$]*\s*\((?:[^()'"`]|'[^']*'|"[^"]*"|`[^`]*`)*$/;
+const LABEL_KEY_RE = /(?:^|[{,(\s.])(?:code|status|state|kind|verdict|reason|outcome|decision)\s*(?::|(?<![=!<>])=)\s*$/;
+const QUERY_CALL_RE = /\b(?:filter|find|get|select|where|query|exclude|match|search|has|is|count|update|delete)[\w$]*\s*\([^()]*$/i;
+const RETURN_RE = /(?:^|[\s;{)])return\s+$/;
+
+function isWrittenLabel(name, addedFiles) {
+  if (typeof name !== 'string' || !Array.isArray(addedFiles)) return false;
+  for (const f of addedFiles) {
+    if (!f || typeof f.file !== 'string' || !SOURCE_FILE_RE.test(f.file) || TEST_FILE_RE.test(f.file) || SUPPORT_FILE_RE.test(f.file)) continue;
+    for (const raw of Array.isArray(f.lines) ? f.lines : []) {
+      if (typeof raw !== 'string') continue;
+      const line = raw.startsWith('+') && !raw.startsWith('+++') ? raw.slice(1) : raw;
+      if (COMMENT_LINE_RE.test(line)) continue;
+      for (const m of line.matchAll(LABEL_RE)) {
+        if (m[2] !== name) continue;
+        const before = line.slice(0, m.index);
+        if (/(?:^|\s)(?:\/\/|#)\s/.test(before)) continue;   // a comment at the end of the line
+        if (/^\s*(?:===?|!==?)/.test(line.slice(m.index + m[0].length))) continue;
+        if (WRITE_CALL_RE.test(before) || RETURN_RE.test(before)) return true;
+        if (LABEL_KEY_RE.test(before) && !QUERY_CALL_RE.test(before)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+module.exports = { hostOf, isTemplateHostUrl, isLoopbackUrl, isCodeAddressUrl, extractStdlibConstants, STDLIB_MODULES, namesOnUnchangedOrRemovedLines, errorCodeNames, tupleDeclaredNames, NODE_ERROR_CODES, fsConstantsAliasNames, isWrittenLabel };
