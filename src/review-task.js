@@ -241,9 +241,10 @@ function formatExecutedVerificationSection(ev) {
   if (Array.isArray(tests.ran) && tests.ran.length) {
     const verdict = tests.passed === true ? 'all PASSED' : tests.passed === false ? 'FAILED' : 'no clean result';
     out.push(`- Covering test files run (${tests.ran.length}): ${evList(tests.ran, EV_MAX_FILES)} -- ${verdict}.`);
-  } else {
+  } else if (!(Array.isArray(tests.couldNotRun) && tests.couldNotRun.length)) {
     out.push('- No covering test file could be found for the changed files.');
   }
+  if (Array.isArray(tests.couldNotRun) && tests.couldNotRun.length) out.push(`- Covering test files in which NO test ran (${tests.couldNotRun.length}), so they show nothing about this change: ${evList(tests.couldNotRun.map((c) => `${c.file} (${c.runner}): ${c.reason}`), EV_MAX_FILES)}.`);
   // Per-file evidence (review-verify runs each covering file in its own process): what FINISHED and passed is separated from what could not finish, so one
   // slow file no longer reads as "nothing was verified".
   if (Array.isArray(tests.passedFiles) && tests.passedFiles.length) out.push(`- Covering test files that ran to completion and PASSED (${tests.passedFiles.length}): ${evList(tests.passedFiles, EV_MAX_FILES)}.`);
