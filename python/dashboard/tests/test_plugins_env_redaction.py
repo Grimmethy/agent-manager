@@ -83,8 +83,12 @@ class PluginsEnvRedactionTests(unittest.TestCase):
         resp = self.client.get("/api/plugins")
         self.assertEqual(resp.status_code, 200)
         body = resp.get_data(as_text=True)
-        self.assertNotIn(SECRET, body)
-        proc = resp.get_json()["plugins"][0]["process"]
+        # assertFalse with a fixed message: assertNotIn would print the whole body (secret included) on failure.
+        self.assertFalse(SECRET in body, "env value present in response")
+        entry = resp.get_json()["plugins"][0]
+        self.assertEqual(entry["name"], "chat")
+        self.assertIn("running", entry)
+        proc = entry["process"]
         self.assertNotIn("env", proc)
         self.assertEqual(proc["envNames"], ["GATEWAY_SECRET", "PORT"])
 
