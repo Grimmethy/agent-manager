@@ -44,8 +44,8 @@ def _load_route_module():
 route = _load_route_module()
 
 
-def _record(source, sha):
-    return {'verdict': 'merge', 'source': source, 'verifiedAt': '2026-01-01T00:00:00Z', 'sha': sha}
+def _record(source, sha, verdict='hold'):
+    return {'verdict': verdict, 'source': source, 'verifiedAt': '2026-01-01T00:00:00Z', 'sha': sha}
 
 
 class MergeHoldGateTests(unittest.TestCase):
@@ -84,6 +84,30 @@ class MergeHoldGateTests(unittest.TestCase):
             self._call({_A: {_CURRENT: _record('manual', _CURRENT)}}, force=True)
         self.assertIn('manual', str(cm.exception))
         self.assertIn(_CURRENT, str(cm.exception))
+
+    # A person's merge verdict on the current head is the yes to merge, never a hold.
+    def test_a_persons_merge_verdict_proceeds(self):
+        for source in ('chat', 'manual'):
+            with self.subTest(source=source):
+                ctx = self._call({_A: {_CURRENT: _record(source, _CURRENT, 'merge')}})
+                self.assertEqual(ctx['match']['branch'], _A)
+
+    # Every other verdict of a person refuses, also a missing or unknown one, and force does not bypass it.
+    def test_every_other_verdict_of_a_person_refuses(self):
+        for source in ('chat', 'manual'):
+            for verdict in ('hold', 'needs-work', 'discard', '', None, 'MERGE', 'maybe'):
+                for force in (False, True):
+                    with self.subTest(source=source, verdict=verdict, force=force), self.assertRaises(PermissionError):
+                        self._call({_A: {_CURRENT: _record(source, _CURRENT, verdict)}}, force=force)
+        no_verdict = _record('chat', _CURRENT)
+        del no_verdict['verdict']
+        with self.assertRaises(PermissionError):
+            self._call({_A: {_CURRENT: no_verdict}})
+
+    # An older merge verdict does not lift a hold on the current head.
+    def test_a_merge_verdict_on_an_older_sha_does_not_lift_a_current_hold(self):
+        with self.assertRaises(PermissionError):
+            self._call({_A: {_OLD: _record('chat', _OLD, 'merge'), _CURRENT: _record('chat', _CURRENT)}})
 
     # 3. A hold recorded only on an older sha does not refuse.
     def test_hold_only_on_older_sha_does_not_refuse(self):

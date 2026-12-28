@@ -803,7 +803,8 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
             '{"force": true} only if you have verified the branch is actually complete.'
         )
 
-    # A chat or manual hold recorded on this branch's CURRENT head blocks the merge, even when forced.
+    # A person's record (chat or manual) on this branch's CURRENT head blocks the merge, even when forced, unless its verdict is "merge":
+    # a hold, needs-work, discard, or a record whose verdict is missing or unknown.
     # The store is {branch: {sha: record}}, so only the record for match's headSha can match; a hold
     # on an older sha does not.
     head_sha = match.get("headSha")
@@ -811,10 +812,10 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
         from verdict_store import _read_verdicts_strict
         qdir = (scope or {}).get("qdir") or queue_dir()
         hold = (_read_verdicts_strict(qdir).get(branch) or {}).get(head_sha)
-        if isinstance(hold, dict) and hold.get("source") in ("chat", "manual"):
+        if isinstance(hold, dict) and hold.get("source") in ("chat", "manual") and hold.get("verdict") != "merge":
             raise PermissionError(
-                f"'{branch}' carries a {hold['source']} hold on its current head {head_sha}, so it "
-                "cannot be merged. Clear the hold first."
+                f"'{branch}' carries a {hold['source']} {hold.get('verdict') or 'record without a verdict'} on its current head {head_sha}, so it "
+                "cannot be merged. A person has to replace it with a merge verdict first."
             )
 
     return {"match": match, "main_branch": match["mainBranch"], "repo_root": repo_root, "scope": scope, "fetchedAt": fetched_at, "skippedWaivedPieces": skipped_waived}
