@@ -143,6 +143,8 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
   readOnlyBinds = [...readOnlyBinds, ...wt.readOnlyBinds];
   writableBinds = [...writableBinds, ...wt.writableBinds];
   const args = [];
+  // Before the binds: a later --dev would hide a work or temp folder under /dev/shm (the merge checker's trials use one).
+  args.push('--dev', '/dev');
   for (const p of readOnlyBinds) {
     if (fs.existsSync(p)) args.push('--ro-bind', p, p);
   }
@@ -163,7 +165,6 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
   args.push(
     '--tmpfs', '/tmp/sandbox-home',
     '--proc', '/proc',
-    '--dev', '/dev',
     '--unshare-pid',
     // A PID namespace does not contain signal 0 / kill(-pgrp): without its own session the command stays in the caller's process group.
     '--new-session',

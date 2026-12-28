@@ -101,6 +101,23 @@ test('buildBwrapArgs clears the environment before setting explicit env entries 
   assert.equal(args[fooIndex + 1], 'bar');
 });
 
+test('buildBwrapArgs puts --dev /dev before the first bind, exactly once', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-dev-order-'));
+  const ro = path.join(dir, 'ro');
+  const rw = path.join(dir, 'rw');
+  fs.mkdirSync(ro);
+  fs.mkdirSync(rw);
+
+  const args = buildArgs({ workDir: rw, readOnlyBinds: [ro], writableBinds: [rw] });
+
+  const devIdx = args.indexOf('--dev');
+  assert.notEqual(devIdx, -1, '--dev must be present');
+  assert.equal(args[devIdx + 1], '/dev');
+  assert.equal(args.indexOf('--dev', devIdx + 1), -1, '--dev must appear exactly once');
+  assert.ok(devIdx < args.indexOf('--ro-bind'), '--dev must come before the first --ro-bind');
+  assert.ok(devIdx < args.indexOf('--bind'), '--dev must come before the first --bind');
+});
+
 test('buildBwrapArgs omits an env entry whose value is null/undefined', () => {
   const args = buildArgs({ workDir: os.tmpdir(), env: { FOO: null, BAR: undefined, BAZ: 'x' } });
   assert.equal(args.includes('FOO'), false);
