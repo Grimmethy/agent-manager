@@ -201,6 +201,24 @@ lane_take_review() {
   [[ $rc -eq 10 ]]
 }
 
+# node_review_tick <instance_id> -> always 0. On a node with AGENT_MANAGER_NODE_REVIEWS shadow or on, handles the drafts waiting in queue/node-review/ (src/node-review-run.js):
+# a cloud lane that may review (the same lane rule as cloud_take_review) reviews one; any other lane only moves them on unreviewed while no such cloud lane is alive.
+# A tick that exists for one task (dispatch child, pin-only, or a lane with a pin record) leaves them alone. The heartbeat is written before the review; the review's own time
+# limit is under the watchdog's zombie threshold. No spawn when nothing waits. No timer: the caller's tick is the trigger.
+node_review_tick() {
+  local id="${1:-}" mode="--hand-on"
+  case "${AGENT_MANAGER_NODE_REVIEWS:-}" in shadow|on) ;; *) return 0 ;; esac
+  [[ -z "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" && "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 0
+  [[ ! -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] || return 0
+  compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/node-review/*.json" >/dev/null || return 0
+  if [[ "$id" =~ ^worker-cloud[0-9]*$ && "${LANE_RULES_CLOUD_REVIEWS:-true}" != "false" ]]; then
+    mode=""
+    write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
+  fi
+  node "${PACKAGE_SRC_DIR}/node-review-run.js" "${PIPELINE_DIR:-}" ${mode:+"$mode"} 2>>"${LOG_FILE:-/dev/null}" || true
+  return 0
+}
+
 # cloud_take_critical_review <instance_id> -> exit 0 when this free cloud lane just reviewed an unclaimed CRITICAL item waiting in ANOTHER registered project (src/critical-review-pick.js;
 # critical = the critical list's task, feature piece or chain step), run as review-runner.sh reviewer-<gpu> --once in that project's env the way review-runner.sh borrows. 1 otherwise.
 # No node spawn at all when there is no critical list file. No timer: the caller's tick is the trigger.

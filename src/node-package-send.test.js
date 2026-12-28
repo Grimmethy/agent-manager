@@ -43,6 +43,23 @@ async function run(s, { post, extra, now } = {}) {
 const ok = async () => ({ status: 200 });
 const REC = (id) => ({ id, title: 'T', rawDiff: 'diff --git a b', implementResponse: 'did it', leasedTo: 'grimm', localVotes: [1], history: [2], apiToken: 'x' });
 
+test('a record with nodeReview is packaged as pkg.nodeReview with none on pkg.record; a record without it is sent unchanged', async () => {
+  const s = setup();
+  const NR = { taskId: 'a', diffSha: 'a'.repeat(64), claims: { verdict: 'approved' }, derivedFacts: {} };
+  put(s, 'a.json', { ...REC('a'), nodeReview: NR });
+  put(s, 'b.json', REC('b'));
+  const seen = [];
+  const post = async (url, headers, body) => { seen.push(JSON.parse(body)); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.deepEqual(r.result, { sent: 2, failed: 0, refused: 0, remaining: 0 });
+  const withNr = seen.find((p) => p.taskId === 'a');
+  assert.deepEqual(withNr.nodeReview, NR);
+  assert.equal('nodeReview' in withNr.record, false);
+  const without = seen.find((p) => p.taskId === 'b');
+  assert.equal('nodeReview' in without, false);
+  assert.equal('nodeReview' in without.record, false);
+});
+
 test('flag returns the value after a flag and nothing for an absent, last or flag-followed flag', () => {
   assert.equal(flag(['--url', 'u'], '--url'), 'u');
   assert.equal(flag(['--url'], '--url'), undefined);
