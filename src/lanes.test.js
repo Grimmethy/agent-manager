@@ -142,6 +142,58 @@ test('CLI: --ids and --env print the registry lane for launch.sh', () => {
   assert.deepEqual(lines, ['OLLAMA_URL=http://100.96.112.78:11434', 'LOCAL_MODEL=qwen3-vl:8b-instruct', 'AGENT_MANAGER_GPU_YIELD_APPS=', 'LANE_TASK_CLASSES=', 'LANE_PROJECTS=', 'LANE_RAISED_FROM_PREFIX=', 'LANE_REVIEWS=']);
 });
 
+// --validate: the CLI and validateLanesFile (src/lanes.js). Fixtures are in test/fixtures; every run is isolated from the live registry.
+const LANES_JS = path.join(__dirname, 'lanes.js');
+const FIXTURE = (name) => path.join(__dirname, '..', 'test', 'fixtures', name);
+function runValidate(file) {
+  const { spawnSync } = require('node:child_process');
+  return spawnSync(process.execPath, [LANES_JS, '--validate', file], { env: { ...process.env, ...noRegistry, AGENT_MANAGER_LOCAL_GPU: '3090' }, encoding: 'utf8' });
+}
+
+test('--validate: the valid fixture exits 0 and every entry is accepted', () => {
+  const r = runValidate(FIXTURE('lanes-valid.json'));
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.entries.length, 2);
+  assert.ok(out.entries.every((e) => e.accept === true));
+});
+
+test('--validate: the colliding fixture exits non-zero; the shared ollamaUrl is refused and the replacing id is flagged', () => {
+  const r = runValidate(FIXTURE('lanes-colliding.json'));
+  assert.notEqual(r.status, 0);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.entries[1].accept, false);
+  assert.ok(out.entries[1].reason.includes('ollamaUrl'));
+  assert.ok(out.entries[1].reason.includes('http://10.0.0.1:11434'));
+  assert.equal(out.entries[2].accept, true);
+  assert.equal(out.entries[2].replaces, true, 'worker-rx580 replaces the earlier rx580 lane');
+});
+
+test('--validate: a missing file and a non-JSON file exit non-zero with a file-level error', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lanes-test-'));
+  const missing = runValidate(path.join(dir, 'nope.json'));
+  assert.notEqual(missing.status, 0);
+  assert.equal(JSON.parse(missing.stdout).error, 'file not found');
+  const bad = path.join(dir, 'bad.json');
+  fs.writeFileSync(bad, '{ not json');
+  const nonJson = runValidate(bad);
+  assert.notEqual(nonJson.status, 0);
+  assert.ok(JSON.parse(nonJson.stdout).error.startsWith('not valid JSON'));
+});
+
+test('validateLanesFile: a rejected entry is accept:false with the reason laneFromEntry gave; a valid sibling is still accepted', () => {
+  const { validateLanesFile } = require('./lanes.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lanes-test-'));
+  const file = path.join(dir, 'lanes.json');
+  fs.writeFileSync(file, JSON.stringify([{ gpu: 'bad1', model: 'm' }, RX580]));
+  const res = validateLanesFile(file);
+  assert.equal(res.error, undefined);
+  assert.equal(res.entries[0].accept, false);
+  assert.ok(res.entries[0].reason.includes('ollamaUrl'));
+  assert.equal(res.entries[1].accept, true);
+  assert.equal(res.entries[1].replaces, undefined);
+});
+
 test('slow: a registry lane may be marked slow (true/false only); the P40 always is; the host never is', () => {
   const env = withRegistry([{ ...RX580, slow: true }, { gpu: 'a770', ollamaUrl: 'http://b:11434', model: 'm', slow: 'yes' }]);
   const lanes = getLanes(env);
