@@ -5,12 +5,12 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## apply
 
-- `src/lib/apply-clone-dirt.js`
-- `src/lib/apply-clone-dirt.test.js`
+- `src/lib/apply-clone-dirt.js` -- This JavaScript file defines helpers that classify git status output, restore generated Python cache files ('__pycache__' and '.pyc'/'.pyo') in an apply clone, and sort other dirty paths as unattributable.
+- `src/lib/apply-clone-dirt.test.js` -- The file is a Node.js test suite with cases for healing generated '.pyc' and '__pycache__' changes in a git clone, covering modes, staged files, and error handling.
 - `src/lib/apply-commit-guard.js` -- Guards the apply step by quarantining any staged files not in the reviewed diff before 'git commit', so unreviewed changes can't reach the pushed branch.
-- `src/lib/apply-core.js` -- Core logic module that dispatches task-output writes: it applies candidate splits (plain or hub-routed) and groups A/B patches to the right task source.
-- `src/lib/apply-core.test.js` -- Unit tests for the 'assertStageableFiles' guard in 'src/lib/apply-core.js', which rejects invalid file paths before any git subprocess runs, to prevent a 'git add [undefined]' failure.
-- `src/lib/apply-main-batch.js`
+- `src/lib/apply-core.js` -- This file is a JavaScript module that manages a hook registry, task-source dispatch, and helpers for applying task results, and it is cut off mid-comment at the end.
+- `src/lib/apply-core.test.js` -- This file holds Node.js unit tests for the assertStageableFiles guard and related apply-core.js helpers, covering path validation, child_process mocking, co-author trailers, and task-source registry branches.
+- `src/lib/apply-main-batch.js` -- The file is a JavaScript module that exports helpers for applying a batch of tasks directly to main, with a gitRunner pre-flight check that validates required methods.
 - `src/lib/apply-main-batch.test.js` -- Unit tests pinning how applyDirectToMainBatch records stale, skipped, and normal directToMain artifacts, plus a gated-triage pruning check.
 
 ## archived
@@ -46,6 +46,12 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/context-provenance.js` -- Builds a small, size-capped JSON "provenance stamp" recording which grounding sources (anchor files, grep hits, codebase-map paths) fed a task's plan draft.
 - `src/lib/context-provenance.test.js` -- Unit tests for 'buildContextProvenance', checking that it builds the context-provenance stamp correctly from grounding, orient, and task data, including size limits and handling of malformed input.
 
+## decompose
+
+- `src/lib/decompose-context.js` -- The file defines and exports two helpers, hasDecomposeContext and getDecomposePieces, which read decompose-context fields from a task object.
+- `src/lib/decompose-context.test.js` -- The file contains Node.js tests, using the node:test and assert modules, for the hasDecomposeContext and getDecomposePieces functions in ./decompose-context.js.
+- `src/lib/decompose-draft-gate.js` -- Validates whether a decompose draft contains a well-formed JSON array of sub-task proposals, flagging prose-only or wrong-shape drafts, and defines a shared schema error class.
+
 ## deliberate
 
 - `src/lib/deliberate-pattern-prefilter.js` -- Decides whether to auto-dismiss flagged sequential-await or sync-IO loop findings, using pure, fail-open rules for bounded loops or deliberate markers.
@@ -54,15 +60,15 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## draft
 
 - `src/lib/draft-context-images.test.js` -- This test checks that the draft context sends task images to the local Ollama model and that a missing image file makes resolution throw an error.
-- `src/lib/draft-context-skip.test.js`
-- `src/lib/draft-context.js`
+- `src/lib/draft-context-skip.test.js` -- This test file checks that a preliminary decompose gate skips the size check for rejected or pre-resolved tasks, folds test-only pieces into code pieces, and leaves splits without test-only pieces unchanged.
+- `src/lib/draft-context.js` -- This file is a JavaScript module, "draft-context.js", that resolves the local model call for a task by merging model-profile settings, vision images, and side-finding options, and it imports many other modules.
 - `src/lib/draft-context.test.js` -- The file is a Node.js test suite that checks how 'runPreliminaryDecomposeGate' and 'draftAdhocBranch' handle feature-forge items, size-check failures, owner questions, and how-to-build questions using mocked contexts.
 - `src/lib/draft-lifecycle.js` -- Shared helpers for the local draft workflow: writing task JSON atomically while keeping premium flags, checking whether Claude research drafting is enabled, and marking drafts as needing review.
 - `src/lib/draft-lifecycle.test.js` -- Tests that verify the Claude pause mechanism is removed and that research_task drafting requires both AGENT_MANAGER_CLAUDE_SOURCES and CLAUDE_CODE_OAUTH_TOKEN.
 - `src/lib/draft-sandbox.js` -- The file is a JavaScript module, src/lib/draft-sandbox.js, that gives draft worktrees a private copy of the repo's node_modules or strips criteria that need a toolchain, and its text is cut off mid-comment at the end.
 - `src/lib/draft-sandbox.test.js` -- This test file checks how a draft sandbox copies node_modules into a git worktree, strips plan-derived criteria, and cleans up temporary folders.
-- `src/lib/draft-side-effects.js`
-- `src/lib/draft-side-effects.test.js`
+- `src/lib/draft-side-effects.js` -- This JavaScript module defines helpers that keep side-effect files like lockfiles, node_modules, and Python bytecode out of a draft's staged diff, and flag unnamed deletions and saved test runs.
+- `src/lib/draft-side-effects.test.js` -- A JavaScript test file, cut off mid-assertion, that checks path matching for lockfiles and node_modules and tests stageDraftChanges, isSavedTestRun, and changedFilesOfDiff behavior using a temporary git repo and a fake git helper.
 
 ## drafting
 
@@ -81,22 +87,22 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## fabricated
 
-- `src/lib/fabricated-path-retry.js`
-- `src/lib/fabricated-path-retry.test.js`
+- `src/lib/fabricated-path-retry.js` -- This file is a JavaScript module containing recovery steps for implement drafts that cite nonexistent repository file paths, including a grounded redraft, a degenerate-revision retry, and recorded blocking.
+- `src/lib/fabricated-path-retry.test.js` -- This file is a Node.js test suite with tests for functions that find correction candidates for fabricated file paths, run grounded and degenerate revision retries, and block tasks with fabricated paths.
 
 ## fact
 
-- `src/lib/fact-checker-paths.js`
-- `src/lib/fact-checker-paths.test.js`
+- `src/lib/fact-checker-paths.js` -- A JavaScript module that exports four helper functions for checking negated headings, validating and normalizing split paths, and listing split pieces from a task object.
+- `src/lib/fact-checker-paths.test.js` -- This file contains Node.js tests for fact-checker path and split-piece helpers, covering unsafe path detection, path normalization, negated headings, and list parsing.
 - `src/lib/fact-checker-text-utils.js` -- Utility functions for fact-checker text handling: locating line ranges of a substring, extracting the changed span between two texts, and normalizing whitespace in code.
 - `src/lib/fact-checker-url-utils.js` -- Extracts the domain root label from a URL's hostname, returning null for IP literals and invalid URLs, so named-service checks never exempt IP addresses.
-- `src/lib/fact-checker-urls.js`
-- `src/lib/fact-checker-urls.test.js`
+- `src/lib/fact-checker-urls.js` -- It exports an isNamedServiceUrl function that checks whether a URL's domain root (at least 3 characters) appears as a whole word in source text, case-insensitively.
+- `src/lib/fact-checker-urls.test.js` -- This file contains Node.js tests, using the node:test runner, for an isNamedServiceUrl function, checking that a URL's domain root is named in source text, with cases for short roots, substring matches, and unparseable URLs.
 
 ## failure
 
-- `src/lib/failure-reader.js` -- Reads task records across all registered projects and reports failure causes, counts, and resolution status for the dashboard's Failures tab.
-- `src/lib/failure-reader.test.js` -- Tests for src/lib/failure-reader.js, which classify pipeline failures and count them across temporary record folders, projects, and a friction ledger.
+- `src/lib/failure-reader.js` -- This file is a Node.js module that reads task-failure records across registered projects, classifies failure causes, and produces summary reports for a Failures tab, with the file text stating it is read-only and makes no model call.
+- `src/lib/failure-reader.test.js` -- A JavaScript test file that requires a failure-reader module and tests its classify and readFailures functions against temporary pipeline folders, projects.json, and a friction ledger, with the file text cut off mid-assertion.
 
 ## failures
 
@@ -117,7 +123,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/find-polluter.js` -- Finds the test file that first leaves a shared clone dirty by binary-searching prefixes of the file list, using injected run, check, and reset functions.
 - `src/lib/find-polluter.test.js` -- Tests for findPolluter, which bisects a list of test files to find the one that leaves shared state dirty, and checks it returns inconclusive for flaky cases.
 - `src/lib/find-recheck.js` -- Checks whether the final set of edits to a draft change will apply cleanly by replaying them in order against in-memory copies of the files, flagging any edit whose find string is missing or ambiguous.
-- `src/lib/find-recheck.test.js`
+- `src/lib/find-recheck.test.js` -- The file is a Node.js test suite that checks edit-simulation and recheck functions (find-recheck.js and recheckFinalEdits) by creating temporary repositories and asserting on edit results, but its text is cut off mid-assertion.
 
 ## gate
 
@@ -127,8 +133,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## git
 
-- `src/lib/git-diff-capture.js`
-- `src/lib/git-diff-capture.test.js`
+- `src/lib/git-diff-capture.js` -- Captures a git diff by having git write it to a file, reads it back as utf8, and removes the file in a finally block.
+- `src/lib/git-diff-capture.test.js` -- Test file that checks captureWorktreeDiff against a 45,000-line git diff, verifying full output without ENOBUFS, outFile cleanup on success, and a git "fatal" error for a missing worktree.
 - `src/lib/git-empty-files.js` -- Moves empty (0-byte) git ref and loose-object files left by crashes aside into a dated quarantine folder so fetches can work again.
 - `src/lib/git-empty-files.test.js` -- Test file for git empty-file healing: it checks that 0-byte refs and loose objects break fetch, get moved to quarantine, and fetch recovers.
 - `src/lib/git-lock-utils.js` -- Removes stale git ref lock files in an apply clone, judging staleness by age and whether any git process is running in the repo.
@@ -150,13 +156,13 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## harness
 
-- `src/lib/harness-search.js` -- This module is a helper that searches and refreshes a task's fetched file context, such as declared and cited source files, for candidate drafts.
+- `src/lib/harness-search.js` -- This JavaScript module exports helpers that refresh a task's fetched file context by healing declared files, adding cited context files, and relocating missing files within the repository.
 - `src/lib/harness-search.test.js` -- This is a Node.js test file that checks the offline and failure handling of the project-search step in 'harness-search.js', including that searches where every query hits a transient network error are treated as network unavailable rather than as zero results.
 
 ## implement
 
 - `src/lib/implement-critique-find.test.js` -- Unit tests verifying that the checkFindStrings function correctly flags missing, ambiguous, or valid find strings in edit items.
-- `src/lib/implement-critique.js`
+- `src/lib/implement-critique.js` -- This JavaScript module exports a critique-and-revision workflow for drafted code changes, with checks for missing files, find-string uniqueness, and test frameworks, but the text is truncated.
 
 ## inert
 
@@ -192,10 +198,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## no
 
-- `src/lib/no-split-correction.js`
-- `src/lib/no-split-correction.test.js`
-- `src/lib/no-split-directive.js`
-- `src/lib/no-split-directive.test.js`
+- `src/lib/no-split-correction.js` -- Exports noSplitReason, which returns a reason string when a newest correction or request text forbids splitting a task, else null.
+- `src/lib/no-split-correction.test.js` -- A Node.js test file for a 'noSplitReason' function that checks whether a task's correction or request text forbids splitting the work, covering commit-apply directives, "build it whole" directives, and edge cases like short hex strings and mid-sentence phrases.
+- `src/lib/no-split-directive.js` -- A JavaScript module that exports detectNoSplitDirective, which scans text line by line for the phrases "Do NOT split" or "DO NOT SPLIT" outside backtick spans and double quotation marks.
+- `src/lib/no-split-directive.test.js` -- This file is a Node.js test suite with cases checking that a 'detectNoSplitDirective' function flags a "Do NOT split" phrase on unquoted lines, reporting its line number, and ignores it when quoted, in backticks, lowercase, or part of a longer word.
 
 ## outcome
 
@@ -204,15 +210,16 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## path
 
-- `src/lib/path-validator.js`
-- `src/lib/path-validator.test.js`
+- `src/lib/path-validator.js` -- JavaScript module that checks whether file paths mentioned in a draft exist in a repository, suggests close matches for missing ones, and exports helper functions for path extraction and revision checks.
+- `src/lib/path-validator.test.js` -- A Node.js test file that uses node:test and node:assert to check validateDraftPaths, findCloseMatch, isDegenerateRevision, and missingBacktickPaths from ./path-validator.js through a series of test cases, ending in an incomplete test.
 
 ## plan
 
 - `src/lib/plan-needs-facts.js` -- Decides whether a plan-pass response is degenerate (empty, tool-call markup, or a stop-to-read phrase) and needs a re-orient pass, and builds the focus question for that re-orient.
 - `src/lib/plan-needs-facts.test.js` -- Test file for the plan-needs-facts module, checking that plans needing codebase reads are flagged and buildReorientFocus picks the right file or fallback question.
+- `src/lib/plan-presence.js` -- A JavaScript module exporting a presenceCheck function that reports whether planned paths and symbols are already present in a repository, using an injected search function and returning a status with evidence.
 - `src/lib/plan-retry-strategy.js` -- Retries a degenerate or incomplete planner output with three progressively stronger prompt modifications before marking the plan as exhausted.
-- `src/lib/plan-target-resolve.js`
+- `src/lib/plan-target-resolve.js` -- A pure JavaScript module that resolves a missing plan target path to create, correct, or block, using explicit create markers and repo-file candidate matching by basename, case-insensitive equality, or single-segment difference.
 - `src/lib/plan-validation.js` -- Detects degenerate, incomplete, or exploratory planner output so it can be filtered before reaching the retry pipeline.
 
 ## poll
@@ -249,8 +256,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## shared
 
-- `src/lib/shared-branch.js`
-- `src/lib/shared-branch.test.js`
+- `src/lib/shared-branch.js` -- JavaScript code that finds other tasks with applied work on the same agent/* branch, so requeue paths avoid deleting it.
+- `src/lib/shared-branch.test.js` -- This JavaScript test file checks the behavior of shared-branch sibling detection, pipeline queue snapshots, and a CLI across multiple Node.js test cases.
 
 ## source
 
@@ -301,7 +308,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/lib/tests-only-fold-draft.test.js` -- This file contains Node.js test cases, run with node:test, for a foldDraftSplit function and an isVerificationOnlyPiece check that merge tests-only pieces into code pieces.
 - `src/lib/tests-only-fold.js` -- This JavaScript module folds tests-only planned pieces into the code pieces they test, exporting helpers such as isTestFile, isTestsOnlyProposal, planTestsOnlyFolds, and foldedText.
-- `src/lib/tests-only-fold.test.js`
+- `src/lib/tests-only-fold.test.js` -- It is a JavaScript test file using node:test and assert that checks the behaviour of a tests-only proposal folding module, './tests-only-fold.js'.
 
 ## verification
 
@@ -315,17 +322,21 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/verification-patch-precheck.js` -- The file is a JavaScript module with comments and functions that pre-check a diff with git apply before tests run, returning status kinds and conflict details.
 - `src/lib/verification-patch-precheck.test.js` -- Tests for the 'precheckPatch' function, checking that it correctly reports empty diffs, patches that fail to apply, valid patches, and 3-way merge fallback behavior on drifted worktrees.
 
+## whole
+
+- `src/lib/whole-suite-criteria.js` -- Defines helpers that replace whole-suite test criteria with covering-test criteria unless the task asks for the whole suite.
+- `src/lib/whole-suite-criteria.test.js` -- This file is a Node.js test suite with tests for replacing whole-suite test criteria with covering-tests criteria, checking the plan prompt, and verifying input handling.
+
 ## other
 
 - `src/lib/claim-audit.js` -- Three helpers that append best-effort JSON audit-log lines when hub-tier or feature-rank tasks displace others at the head of a claim queue, and when cloud lanes skip tasks due to the pass cap.
 - `src/lib/continuation-isolation.js` -- JavaScript module exporting helpers to validate rejects, read and write a JSON handoff file, and list uncommitted paths.
 - `src/lib/create-intent.js` -- Classifies whether a missing file path is meant to be created, using pure string and regex checks on the task and plan text.
-- `src/lib/decompose-draft-gate.js` -- Validates whether a decompose draft contains a well-formed JSON array of sub-task proposals, flagging prose-only or wrong-shape drafts, and defines a shared schema error class.
 - `src/lib/deep-dive-exhausted.js` -- Stamps a deep-dive community as exhausted in the coverage file when its retries run out, so the rotation stops reselecting it.
 - `src/lib/deterministic-extract.js` -- Thin wrappers and helpers that route a task to the matching deterministic draft handler (script-extract, one-pass, node-module, blueprint decompose, and literal find/replace) and compute the plan token budget.
 - `src/lib/dismissal-history.ts` -- Tracks task plan dismissals as structured audit events and provides lookup by task or bucket for retry and observability.
 - `src/lib/escalate-oversized-draft.js` -- Escalates structurally oversized draft-call failures to a needs-clarification directory for a human to decide how to split or narrow the task.
-- `src/lib/escalation-record.js`
+- `src/lib/escalation-record.js` -- Defines a buildEscalation function that validates a single-statement decision and a non-empty array of evidence strings, then returns them as a record.
 - `src/lib/fetched-content-set.js` -- The file defines JavaScript helpers that build a set of fetched content paths, extract backticked path citations from a draft, and find citations not present in that set.
 - `src/lib/file-resolver.js` -- Resolves a bare filename to its full path(s) in a repository by case-insensitive basename search, reporting an exact match, candidates, or nothing.
 - `src/lib/gpu-broker-url.js` -- Resolves the GPU broker base URL from the 'GPU_BROKER_URL' environment variable, falling back to a caller-provided value and stripping any trailing slash.
@@ -340,9 +351,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/proposal-accounting.js` -- Computes counts, dropped proposals, and unmatched titles for a decomposition by comparing proposals against children, refusals, and folds.
 - `src/lib/rebuildStaleSharedDocs.test.js` -- Tests that verify a stacked-branch rebuild auto-resolves cherry-pick conflicts on the shared generated docs file Docs/ARCH_IMPORT_CANDIDATES.md.
 - `src/lib/rebuildStaleStackedBranch.js` -- Rebuilds a stale stacked git branch from current main by replaying its unique commits, rescuing the old tip first.
-- `src/lib/reject-retry-check.js` -- This module is a helper library for the reject-retry feature, providing classification checks such as deterministic-block fingerprinting and one-shot clean-slate re-admission guards for blocked tasks.
-- `src/lib/repo-apply-hold.js`
+- `src/lib/reject-retry-check.js` -- This JavaScript module, decomposed from a larger file, contains helper functions that classify rejected-task retries, fingerprint deterministic blocks, and guard one-shot clean-slate re-admission.
+- `src/lib/repo-apply-hold.js` -- The file defines functions to set, get, and clear a per-repo apply hold record stored at .git/agent-manager-repo-apply-hold.json, written atomically via writeJsonAtomicSync.
 - `src/lib/require-scan.js` -- Scans JavaScript source text to list module specifiers from require, import, and from statements while ignoring comments and literal contents.
+- `src/lib/review-capacity.js` -- Helpers that classify provider capacity limits (HTTP 429, plan limits, five-hour limits) apart from ordinary review failures, and compute retry or resume times.
 - `src/lib/runtime-data-paths.js` -- Maps per-repo runtime data files that pipeline runs write, so they stay exempt from blocking an apply.
 - `src/lib/rust-detect.js` -- Checks whether a repository is a Rust project by testing for a Cargo.toml file at its root.
 - `src/lib/size-check-policy.js` -- This JavaScript module exports a pure function, decideSizeCheck, that decides whether the preliminary size check runs, based on an env flag and a model-ID prefix.

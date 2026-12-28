@@ -5,8 +5,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## needs
 
-- `src/pipeline-ops/needs-work-handler.js`
-- `src/pipeline-ops/needs-work-handler.test.js`
+- `src/pipeline-ops/needs-work-handler.js` -- Handles needs-work tasks by applying the best review's suggested changes, re-running verification, and retrying up to three times.
+- `src/pipeline-ops/needs-work-handler.test.js` -- The file is a Node.js test suite with 9 tests covering a needs-work handler's apply, verification, retry-cap, capability-gate, and highest-quality-review behaviors.
 
 ## other
 
