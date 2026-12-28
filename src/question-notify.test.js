@@ -160,6 +160,12 @@ test('the address is the environment, else plugins.json in the pipeline folder, 
   assert.strictEqual(notify.chatPluginUrl(box.dir, { AGENT_MANAGER_CHAT_PLUGIN_URL: 'http://localhost:3' }), 'http://localhost:3');
 });
 
+test('an undefined environment falls back to process.env and does not throw', () => {
+  const box = sandbox();
+  const url = notify.chatPluginUrl(box.dir, undefined);
+  assert.strictEqual(typeof url, 'string');
+});
+
 const recorded = {
   id: 'question-a',
   title: 'Which port',
