@@ -380,7 +380,7 @@ require('./deterministic-draft-registry.js').registerDeterministicDraft('script-
     appendHistoryEvent(task, 'plan-done', 'deterministic script-extract, no model call');
 
     task.implementResponse = JSON.stringify(groupBChanges);
-    task.rawDiff = rawDiff;
+    require('./first-build.js').setDraftDiff(task, rawDiff);
     task.adhocResolution = 'implemented';
     recordImplement(attempt, { text: task.implementResponse, note: `deterministic script-extract move (${ctx.symbols.length} symbol(s), V8-parser-verified)` });
     appendHistoryEvent(task, 'implement-done', `deterministic script-extract move: ${ctx.symbols.length} symbol(s) moved to ${ctx.newFile}, no model call`);
