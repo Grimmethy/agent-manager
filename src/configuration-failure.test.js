@@ -35,6 +35,11 @@ test('empty and non-string input is never a configuration failure', () => {
   assert.equal(isConfigurationFailure(42), false);
 });
 
+test('the unapproved-pass message is classified and an unrelated message is not', () => {
+  assert.equal(isConfigurationFailure('writeHeartbeatFile: unapproved currentPass "plan-x"'), true);
+  assert.equal(isConfigurationFailure('writeHeartbeatFile: something else went wrong'), false);
+});
+
 test('finds the message in any of several texts', () => {
   assert.equal(isConfigurationFailure('connect ECONNREFUSED', 'writeHeartbeatFile: unapproved currentPass "x"'), true);
 });
