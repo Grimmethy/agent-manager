@@ -2040,6 +2040,52 @@ test('runAgenticDraftInWorktree with no prior diff behaves as before (partialDif
   });
 });
 
+test('runAgenticDraftInWorktree records a venv-copy history event and passes venv to runInWorktree (AGENT_MANAGER_DRAFT_VENV=false)', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const prev = process.env.AGENT_MANAGER_DRAFT_VENV;
+  process.env.AGENT_MANAGER_DRAFT_VENV = 'false';
+  try {
+    await withOriginAndClone(async (clone) => {
+      const task = { id: 'venv-hist-1', history: [] };
+      let info = null;
+      await runAgenticDraftInWorktree(task, {
+        repoRoot: clone, modelLabel: 'm',
+        runInWorktree: async (wtDir, i) => { info = i; return { response: 'RESOLUTION: no-changes-needed\nAlready covered: none' }; },
+      });
+      assert.ok(info && info.venv, 'info.venv is passed to runInWorktree');
+      assert.equal(info.venv.copied, false);
+      assert.ok(info.venv.reason, 'a reason is carried');
+      const ev = task.history.find((h) => h.stage === 'venv-copy');
+      assert.ok(ev, 'a venv-copy history event is written');
+      assert.match(ev.detail, /copied=false/);
+      assert.ok(ev.detail.includes(`reason=${info.venv.reason}`), ev.detail);
+    });
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_DRAFT_VENV; else process.env.AGENT_MANAGER_DRAFT_VENV = prev;
+  }
+});
+
+test('runAgenticDraftInWorktree: a venv-copy history write that throws does not fail the draft', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  await withOriginAndClone(async (clone) => {
+    let reads = 0;
+    let history = [];
+    const task = { id: 'venv-hist-2' };
+    Object.defineProperty(task, 'history', {
+      get() { reads++; if (reads === 1) throw new Error('boom'); return history; },
+      set(v) { history = v; },
+      enumerable: true, configurable: true,
+    });
+    let ran = false;
+    const out = await runAgenticDraftInWorktree(task, {
+      repoRoot: clone, modelLabel: 'm',
+      runInWorktree: async () => { ran = true; return { response: 'RESOLUTION: no-changes-needed\nAlready covered: none' }; },
+    });
+    assert.equal(ran, true, 'the run callback still runs');
+    assert.notEqual(out.succeeded, false, `draft failed: ${out.reason}`);
+  });
+});
+
 test('parseSubTaskProposals keeps a valid prerequisiteHubs array and drops an invalid one', () => {
   const out = parseSubTaskProposals('[{"title":"a","rawText":"x","prerequisiteHubs":["HUB0006","oops"]},{"title":"b","rawText":"y","prerequisiteHubs":"HUB0006"}]');
   assert.deepEqual(out[0].prerequisiteHubs, ['HUB0006']);
