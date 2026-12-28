@@ -8,7 +8,7 @@
 
 ## Areas
 
-- [[doc/index/agent-manager-root|./]] -- 24 files
+- [[doc/index/agent-manager-root|./]] -- 25 files
 - [[doc/index/agent-manager-docs|Docs/]] -- 12 files
 - [[doc/index/agent-manager-projects|Projects/]] -- 1 file
 - [[doc/index/agent-manager-references|References/]] -- 1 file

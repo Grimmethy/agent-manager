@@ -35,6 +35,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `CONTEXT.md` -- This file is the glossary of shared terms and their definitions for the agent pipeline repository, with pointers to design docs for longer incident write-ups.
 - `LICENSE` -- MIT license granting free permission to use, copy, modify, and distribute the Software, with no warranty.
 - `README.md` -- A local-LLM task pipeline that plans, drafts, reviews, and deterministically applies coding and documentation tasks from a filesystem queue.
+- `_moved-on.patch`
 - `agent-manager.env.example` -- A template env file that tells the user to copy it to agent-manager.env and set values for an agent pipeline's repo root, paths, Ollama, and optional lanes and services.
 - `deep-dive-grounding-test.out` -- This is a TAP (Test Anything Protocol) test output file listing 25 passing subtests for a grounding-check module, including checks for fabricated symbols, file paths, '__all__' lists, and the 'runGroundingCheck' and 'parseGroundingVerdict' functions.
 - `lanes.example.json` -- Configuration file that defines which GPU or provider lanes (Ollama endpoints, cloud, or scripts) handle which task classes.

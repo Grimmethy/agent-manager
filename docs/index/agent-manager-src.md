@@ -976,7 +976,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/local-tool-fs-tools.js`
 - `src/local-tool-fs-tools.test.js`
 - `src/local-tool-task-tools-dismissal.test.js` -- Tests that verify when a reviewed task tool should dismiss a new task as a duplicate of an existing queued candidate and when it should queue the task instead.
-- `src/local-tool-task-tools.js` -- Helper module that provides the task-related local tools (read, search, and summarize pipeline tasks) split out of the local tool client.
+- `src/local-tool-task-tools.js`
 - `src/local-tool-task-tools.test.js` -- Tests for the searchTasksTool function, covering the similar option's ranking, body matching, and no-close-match notes for a fixture task queue.
 
 ## loop
@@ -1267,7 +1267,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/package-intake-code-bundle.test.js` -- Tests that verify the package intake server's GET /code/<name>.bundle endpoint serves only listed bundles, blocks path traversal, and returns the correct bytes.
 - `src/package-intake-server-multi.test.js` -- This test file checks that a draft whose original task sits in one of several extra node pipeline directories is filed in the main pipeline's review queue, and that the original is removed, with a 409 error when no extra pipeline directories are configured.
 - `src/package-intake-server.js`
-- `src/package-intake-server.test.js` -- This is a Node.js test file that checks a package intake HTTP server's handling of authenticated package uploads, lease returns, notices, and error responses (401, 403, 400).
+- `src/package-intake-server.test.js`
 
 ## partial
 
@@ -1485,7 +1485,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/question-trust.test.js` -- Node.js test file that uses the built-in test runner to check the isTrusted and recordCheck functions, which track clean checks per kind against a configurable threshold, with each test using a temporary trust file.
 - `src/question-usage.test.js`
 - `src/question.js`
-- `src/question.test.js` -- This JavaScript test file sets up temporary scratch pipelines and checks how developer and role questions are filed, routed to holders, released, and passed up.
+- `src/question.test.js`
 
 ## queue
 
