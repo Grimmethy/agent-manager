@@ -102,6 +102,30 @@ test('a task with no feature and an unknown taskId is filed with no entry and a 
   assert.match(r.history.find((h) => h.stage === 'entry-not-resolved').detail, /entry: not resolved \(task not found\)/);
 });
 
+test('an entry survives a pass up and an answer', () => {
+  const r = world().file({ entry: 'my-entry' });
+  questions.decide(r, { action: 'up', reason: 'not mine' }, { by: 'developer:my-entry' });
+  assert.strictEqual(r.question.entry, 'my-entry');
+  assert.strictEqual(r.question.holder, 'dev-manager');
+  questions.decide(r, { action: 'answer', answer: 'a' }, { by: 'dev-manager' });
+  assert.strictEqual(r.question.state, 'answered');
+  assert.strictEqual(r.question.entry, 'my-entry');
+});
+
+test('an empty, blank or null entry is no entry', () => {
+  for (const entry of ['', '   ', null]) {
+    const r = world().file({ entry });
+    assert.strictEqual(r.question.holder, 'developer');
+    assert.ok(!('entry' in r.question));
+  }
+});
+
+test('surrounding spaces are trimmed off an entry', () => {
+  const r = world().file({ entry: '  my-entry  ' });
+  assert.strictEqual(r.question.entry, 'my-entry');
+  assert.strictEqual(r.question.holder, 'developer:my-entry');
+});
+
 test('a stalled-task question with a resolved entry keeps the dev manager as holder', () => {
   const w = world();
   taskRecord(w.pipelineDir, 'pending', 'stalled-1', { featureSlug: 'my-entry' });
