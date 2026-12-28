@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { publishPages } = require('./publish.js');
+const { publishPages, rejectedIndexBranch } = require('./publish.js');
 const { tempDir, git, put, makeRepo, fakeChecker } = require('./fixture.js');
 
 function world(t) {
@@ -235,4 +235,53 @@ test('a waiting branch whose task record is missing gets one, with its diff and 
   assert.deepStrictEqual(back.promptContext.rawText.split('\n').slice(1), [PAGE.path]);
 });
 
+test('rejectedIndexBranch gives the reason publishPages refuses with, null when nothing is rejected, and throws without origin', (t) => {
+  const w = world(t);
+  const first = publishPages(w.repo, [PAGE], w.options);
+  assert.strictEqual(rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }), null);
+  const sha = git(w.repo, 'rev-parse', `origin/${first.branch}`).trim();
+  put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify({ [first.branch]: { [sha]: { verdict: 'needs-work' } } }) });
+  const reason = `the earlier index branch ${first.branch} was rejected (needs-work)`;
+  assert.strictEqual(rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }), reason);
+  assert.deepStrictEqual(publishPages(w.repo, [{ ...PAGE, text: '# new\n' }], { ...w.options, now: () => 2000 }), { ok: false, reason });
+  git(w.repo, 'remote', 'remove', 'origin');
+  assert.throws(() => rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }));
+});
+
 function spawnGitDeleteHead(repo) { try { git(repo, 'remote', 'set-head', 'origin', '-d'); } catch { /* none set */ } }
+
+// An index branch with the given verdict, and a different version of the same page on main since: the branch conflicts with main.
+function conflicting(w, verdict) {
+  const first = publishPages(w.repo, [PAGE], w.options);
+  const sha = git(w.repo, 'rev-parse', `origin/${first.branch}`).trim();
+  put(w.repo, { [PAGE.path]: '# other\n' });
+  git(w.repo, 'add', '-A');
+  git(w.repo, 'commit', '-q', '-m', 'other page');
+  git(w.repo, 'push', '-q', 'origin', 'main');
+  const verdicts = { [first.branch]: { [sha]: { verdict } } };
+  put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify(verdicts) });
+  return verdicts;
+}
+const NEW_PAGE = { ...PAGE, text: '# new\n' };
+
+test('a needs-work branch that conflicts with main does not hold a new publish', (t) => {
+  const w = world(t);
+  conflicting(w, 'needs-work');
+  assert.strictEqual(rejectedIndexBranch(w.repo, { pipelineDir: w.pipelineDir }), null);
+  assert.deepStrictEqual(publishPages(w.repo, [NEW_PAGE], { ...w.options, now: () => 2000 }), { ok: true, action: 'published', branch: 'agent/adhoc-wiki-index-pages-of-sample-2000' });
+});
+
+test('a discarded branch holds a new publish even when it conflicts with main', (t) => {
+  const w = world(t);
+  conflicting(w, 'discard');
+  assert.match(publishPages(w.repo, [NEW_PAGE], { ...w.options, now: () => 2000 }).reason, /was rejected \(discard\)/);
+});
+
+test('behind a conflicting branch, one that was rejected for its content still holds a new publish', (t) => {
+  const w = world(t);
+  const verdicts = conflicting(w, 'needs-work');
+  const second = publishPages(w.repo, [NEW_PAGE], { ...w.options, now: () => 2000 });
+  const sha = git(w.repo, 'rev-parse', `origin/${second.branch}`).trim();
+  put(w.pipelineDir, { 'queue/branch-verdicts.json': JSON.stringify({ ...verdicts, [second.branch]: { [sha]: { verdict: 'needs-work' } } }) });
+  assert.match(publishPages(w.repo, [{ ...PAGE, text: '# newer\n' }], { ...w.options, now: () => 3000 }).reason, /pages-of-sample-2000 was rejected \(needs-work\)/);
+});

@@ -86,6 +86,64 @@ test('a step that throws files the task and leaves the counts as they were', asy
   assert.ok(!fs.existsSync(path.join(w.env.WIKI_INDEX_STATE_DIR, 'reach.json')));
 });
 
+test('a rejected earlier index branch stops the run before anything is generated, and files the friction task once', async (t) => {
+  const w = world(t);
+  const env = { ...w.env, WIKI_INDEX: 'on' };
+  const reason = 'the earlier index branch agent/adhoc-wiki-index-pages-of-sample-1000 was rejected (needs-work)';
+  const seen = [];
+  const run = () => runOnMerge(w.repo, {
+    ...w.options,
+    env,
+    rejected: () => reason,
+    generate: async () => { seen.push('generate'); return { changed: [], failed: [], missing: [] }; },
+    writeMap: async () => { seen.push('writeMap'); return { ok: true, written: false }; },
+    publish: () => { seen.push('publish'); return { ok: true, action: 'none' }; },
+  });
+  const row = await run();
+  assert.deepStrictEqual(seen, []);
+  assert.deepStrictEqual([row.skipped, row.published, row.problems, row.reach], [true, { ok: false, reason }, [reason], undefined]);
+  assert.ok(row.friction.filed);
+  assert.strictEqual(filed(w).length, 1);
+  assert.deepStrictEqual((await run()).friction, { open: true });
+  assert.strictEqual(filed(w).length, 1);
+  assert.ok(fs.readFileSync(path.join(env.WIKI_INDEX_STATE_DIR, 'on-merge.log'), 'utf8').includes('"skipped":true'));
+  assert.deepStrictEqual(seen, []);
+});
+
+test('a check that throws, or finds no rejection, leaves the full run as it is', async (t) => {
+  const w = world(t);
+  const env = { ...w.env, WIKI_INDEX: 'on' };
+  const { generateRepoIndex } = require('./generate.js');
+  let checks = 0;
+  let generated = 0;
+  const publishes = [];
+  const run = (verdict) => runOnMerge(w.repo, {
+    ...w.options,
+    env,
+    rejected: () => { checks += 1; return verdict(); },
+    generate: async (...args) => { generated += 1; return generateRepoIndex(...args); },
+    publish: (repo, pages) => { publishes.push(pages.length); return { ok: true, action: 'none' }; },
+  });
+  const thrown = await run(() => { throw new Error('no origin'); });
+  const none = await run(() => null);
+  assert.strictEqual(checks, 2);
+  assert.strictEqual(generated, 2);
+  assert.strictEqual(publishes.length, 2);
+  for (const row of [thrown, none]) {
+    assert.strictEqual(row.skipped, undefined);
+    assert.strictEqual(row.published.ok, true);
+  }
+});
+
+test('with publishing off the earlier index branch is not looked at', async (t) => {
+  const w = world(t);
+  let checks = 0;
+  const row = await runOnMerge(w.repo, { ...w.options, rejected: () => { checks += 1; return 'x'; } });
+  assert.strictEqual(checks, 0);
+  assert.strictEqual(row.skipped, undefined);
+  assert.strictEqual(row.mode, 'dry-run');
+});
+
 test('the task for this repo carries the reasons', (t) => {
   const w = world(t);
   const out = fileFriction(PACKAGE_ROOT, ['page not generated: x: planted reason'], w.env);
