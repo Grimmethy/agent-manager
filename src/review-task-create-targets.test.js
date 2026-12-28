@@ -85,3 +85,18 @@ test('a mixed create and edit response lists only the create path in the block',
   assert.match(block, /- src\/new-file\.js/);
   assert.doesNotMatch(block, /- src\/existing\.js/);
 });
+
+test('a create-only edit: the create-target block carries the pre-apply wording and never the fabrication sentence', () => {
+  const task = taskWith(JSON.stringify([{ mode: 'create', file: 'src/only-new.js', content: 'module.exports = 1;' }]));
+  const prompt = buildVerdictPrompt(task, { flags: [] }, '');
+  assert.ok(prompt.includes(BLOCK_HEADER), 'create-target block header present');
+  const start = prompt.indexOf(BLOCK_HEADER);
+  const preApplyAt = prompt.indexOf(PRE_APPLY_WORDING, start);
+  assert.ok(preApplyAt > -1, 'pre-apply wording present after the header');
+  // The block ends at the end of the pre-apply line; the fabrication rule follows it in the prompt and is not part of the block.
+  const lineEnd = prompt.indexOf('\n', preApplyAt);
+  const block = prompt.slice(start, lineEnd === -1 ? prompt.length : lineEnd);
+  assert.match(block, /- src\/only-new\.js/);
+  assert.ok(block.includes(PRE_APPLY_WORDING), 'pre-apply wording present in the block');
+  assert.ok(!block.includes(FABRICATION_WORDING), 'fabrication sentence must not appear inside the create-target block');
+});
