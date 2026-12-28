@@ -65,10 +65,59 @@ test('failed verify throws and leaves no bundle', (t) => {
   assert.deepEqual(fs.readdirSync(s.outDir), []);
 });
 
+test('a scratch ref that does not match after fetch names the sha it has', (t) => {
+  const s = setup(t);
+  const run = (args, cwd) => {
+    if (cmdOf(args) === 'rev-parse' && args[2] === 'refs/heads/master') return OTHER + '\n';
+    return s.run(args, cwd);
+  };
+  assert.throws(() => buildBundle({ repoDir: s.repoDir, outDir: s.outDir, run }),
+    new RegExp(`scratch refs/heads/master is ${OTHER} after fetch but expected ${SHA}`));
+  assert.deepEqual(fs.readdirSync(s.outDir), []);
+});
+
 test('ls-remote mismatch refuses and leaves no bundle', (t) => {
   const s = setup(t, { lsSha: OTHER });
   assert.throws(() => buildBundle({ repoDir: s.repoDir, outDir: s.outDir, run: s.run }), /refusing/);
   assert.deepEqual(fs.readdirSync(s.outDir), []);
+});
+
+test('scratch ref not at the expected sha after fetch names the actual sha', (t) => {
+  const s = setup(t);
+  const run = (args, cwd) => {
+    if (args[0] === 'rev-parse' && args[2] === 'refs/heads/master') return OTHER + '\n';
+    return s.run(args, cwd);
+  };
+  assert.throws(
+    () => buildBundle({ repoDir: s.repoDir, outDir: s.outDir, run }),
+    (err) => /scratch refs\/heads\/master is ffffffff\S* after fetch but expected a1b2c3d4/.test(err.message),
+  );
+  assert.deepEqual(fs.readdirSync(s.outDir), []);
+});
+
+test('scratch ref missing after fetch says missing', (t) => {
+  const s = setup(t);
+  const run = (args, cwd) => {
+    if (args[0] === 'rev-parse' && args[2] === 'refs/heads/master') return '';
+    return s.run(args, cwd);
+  };
+  assert.throws(
+    () => buildBundle({ repoDir: s.repoDir, outDir: s.outDir, run }),
+    /scratch refs\/heads\/master is missing after fetch/,
+  );
+  assert.deepEqual(fs.readdirSync(s.outDir), []);
+});
+
+test('empty or non-string repoDir is refused and writes nothing', (t) => {
+  const s = setup(t);
+  for (const bad of ['', 42]) {
+    assert.throws(
+      () => buildBundle({ repoDir: bad, outDir: s.outDir, run: s.run }),
+      /repoDir is required/,
+    );
+  }
+  assert.deepEqual(fs.readdirSync(s.outDir), []);
+  assert.deepEqual(s.calls, []);
 });
 
 test('scratch dir is removed on failure', (t) => {
