@@ -147,6 +147,17 @@ test('clearIfTaskFinished: a chain of two replacements is followed to its end; a
   assert.deepEqual(listedIds(dir), []);
 }));
 
+test('clearIfTaskFinished: a replacement archived with no action does not clear the item; a merged one still does', () => withInstances((dir) => {
+  const q = chainPipe();
+  q.put('done/adhoc-n-1', { ...link('adhoc-n-2'), stacked: null });
+  q.put('done/_archived_no_action/adhoc-n-2', { status: 'done' });
+  cs.setCritical(owner('adhoc-n-1'), dir, NOW);
+  assert.equal(tick(dir, q.pipe), false, 'the replacement did nothing');
+  assert.deepEqual(listedIds(dir), ['adhoc-n-1']);
+  q.put('done/adhoc-n-1', { mergedAt: '2026-12-28T00:00:00Z' });
+  assert.equal(tick(dir, q.pipe), true, 'the listed task itself is merged');
+}));
+
 test('clearIfTaskFinished: a loop of replacements does not clear the item', () => withInstances((dir) => {
   const q = chainPipe();
   q.put('pending/adhoc-l-1', link('adhoc-l-2'));

@@ -507,7 +507,9 @@ function replacementChainFinished(pipelineDir, id) {
     if (record) idOf.set(record, rid);
     return record;
   };
-  const isFinished = (record) => taskFinishState(pipelineDir, idOf.get(record)) === 'done';
+  // A replacement archived with no action did nothing: the listed work is still open (2026-12-28: an unmerged item left the list this way).
+  const noAction = (rid) => fs.existsSync(path.join(pipelineDir, 'queue', 'done', '_archived_no_action', `${rid}.json`));
+  const isFinished = (record) => taskFinishState(pipelineDir, idOf.get(record)) === 'done' && !noAction(idOf.get(record));
   return resolveChainEnd(id, loadRecord, isFinished).status === 'finished';
 }
 
