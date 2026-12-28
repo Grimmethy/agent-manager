@@ -26,6 +26,11 @@ test('a later unquoted line still counts after a quoted line', () => {
   assert.deepEqual(detectNoSplitDirective('He wrote "Do NOT split"\nDo NOT split'), { forbidden: true, line: 2 });
 });
 
+test('the all-capitals form at the top of a one-piece task is a directive', () => {
+  assert.deepEqual(detectNoSplitDirective('ONE PIECE, DO NOT SPLIT. Hand in the code, not a plan.\nFiles: src/a.js'), { forbidden: true, line: 1 });
+  assert.deepEqual(detectNoSplitDirective('DO NOT SPLIT-OFF the parts'), { forbidden: false, line: null });
+});
+
 test('lowercase do not split is not a directive', () => {
   assert.deepEqual(detectNoSplitDirective('do not split this'), { forbidden: false, line: null });
 });

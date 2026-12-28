@@ -533,6 +533,7 @@ function hubStatusGroundingBlock(task) {
 // "decompose / too large" escape hatch (which it then over-picks and dead-ends on) is
 // exactly wrong.
 const { isLeafTask } = require('./lib/task-leaf.js');
+const { detectNoSplitDirective } = require('./lib/no-split-directive.js');
 
 // A leaf is normally forbidden RESOLUTION: decompose (a prior split supposedly made it
 // atomic). But that assumption is disproven the moment the leaf blows a full 35-turn pass
@@ -541,7 +542,10 @@ const { isLeafTask } = require('./lib/task-leaf.js');
 // still bound runaway splitting.
 function leafDecomposeLocked(task) {
   // A one-file-fix (task-shape.js) is treated like a confirmed-atomic leaf: decompose is off the table until it has burned a full turn budget.
-  return (isLeafTask(task) || shapeBlocksDecompose(task))
+  // So is a task whose text says "do not split" (lib/no-split-directive.js): the size check already obeys that line, and the builder could still cut it
+  // (2026-12-28: a tested one-piece patch came back as five steps).
+  const saysOnePiece = detectNoSplitDirective(task && task.promptContext && task.promptContext.rawText).forbidden;
+  return (isLeafTask(task) || shapeBlocksDecompose(task) || saysOnePiece)
     && !(task && task.autoDecomposeCount)
     && !(task && task.turnBudgetExhaustedBefore)
     && !(task && Number(task.decomposeBlockCount) > 0);
