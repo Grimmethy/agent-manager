@@ -269,12 +269,21 @@ function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS, log = noop) {
   return ids;
 }
 
+// True when a waiting record is a leftover copy of work this node already ended: the rule countHeldTasks counts by. An unreadable record is not judged.
+function isEndedCopy(pipelineDir, dir, name) {
+  const terminal = terminalStampsFor(String(pipelineDir || ''), name);
+  if (terminal === undefined) return false;
+  try { return !isNewerAttempt(JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')), terminal); } catch (e) { return false; }
+}
+
+// A leftover copy in adhoc/ or pending/ (isEndedCopy) is left out: naming it kept the claim of a task this node will never start (2026-12-28: 54 claims, three days).
 // The ids of the records a node is working or about to ship: queue/adhoc, queue/pending, queue/drafting/<lane> and queue/node-outbox, each once, at most `limit`. The registry reads it as `inflight`
 // and releases the node's dispatch claims for any other task. Missing folders count as empty; never throws.
 const MAX_INFLIGHT_IDS = 200;
 function inFlightTaskIds(pipelineDir, limit = MAX_INFLIGHT_IDS) {
   const queue = path.join(String(pipelineDir || ''), 'queue');
   const dirs = [...claimDirs(pipelineDir), path.join(queue, 'node-outbox')];
+  const waiting = new Set([path.join(queue, 'adhoc'), path.join(queue, 'pending')]);
   const ids = [];
   const seen = new Set();
   for (const dir of dirs) {
@@ -284,6 +293,7 @@ function inFlightTaskIds(pipelineDir, limit = MAX_INFLIGHT_IDS) {
       if (!name.endsWith('.json')) continue;
       const id = name.slice(0, -5);
       if (seen.has(id)) continue;
+      if (waiting.has(dir) && isEndedCopy(pipelineDir, dir, name)) continue;
       seen.add(id);
       ids.push(id);
       if (ids.length >= limit) return ids;
