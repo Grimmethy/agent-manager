@@ -221,6 +221,7 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
       warm_elapsed=$(( $(date +%s) - warm_started_at ))
       if [[ "$warm_code" == "200" ]]; then
         printf '[launch] local model pre-warm succeeded (HTTP 200, %ss) -- %s is now resident and protected by keep_alive=-1\n' "$warm_elapsed" "$LOCAL_MODEL"
+        timeout 10 python3 "${SCRIPT_DIR}/release-model-cache.py" || printf '[launch] model file cache release did not finish; the start goes on\n'
       else
         printf '[launch] local model pre-warm returned HTTP %s after %ss -- continuing anyway, workers will load it lazily on first real use\n' "$warm_code" "$warm_elapsed"
       fi

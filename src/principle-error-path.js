@@ -89,11 +89,11 @@ function findErrorPaths(diffText) {
       if (!ERROR_PATH_RE.test(entries[k].text)) continue;
       let hasResponse = false;
       for (let j = k; j < entries.length; j++) {
-        if (j > k && ERROR_PATH_RE.test(entries[j].text)) break;
         if (RESPONSE_RE.test(entries[j].text)) {
           hasResponse = true;
           break;
         }
+        if (j > k && ERROR_PATH_RE.test(entries[j].text)) break;
       }
       records.push({ file: hunk.file, line: entries[k].lineNo, hasResponse, hasRoute: hunkHasRoute });
     }
