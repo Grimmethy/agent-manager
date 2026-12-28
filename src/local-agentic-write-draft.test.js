@@ -384,6 +384,15 @@ test('the implement prompt offers BLOCKER-TYPE: missing-prerequisite and defines
   assert.match(prompt, /BLOCKER-TYPE: infra-error/);
 });
 
+test('python test command note: the built write prompt contains pythonTestCommandNote() exactly', async () => {
+  await withRepo(async () => {
+    const { buildWriteAgenticPrompt } = freshModule();
+    const { pythonTestCommandNote } = require('./review-verify.js');
+    const p = buildWriteAgenticPrompt({ title: 'T', promptContext: { rawText: 'the ask' } });
+    assert.ok(p.includes(pythonTestCommandNote()));
+  });
+});
+
 test('write tier: buildWriteAgenticPrompt holds the split-copy sentence for an ordinary task', () => {
   const { buildWriteAgenticPrompt } = freshModule();
   const p = buildWriteAgenticPrompt({ id: 'x', title: 'Fix countPending', promptContext: { rawText: 'narrow the catch' } });

@@ -529,6 +529,20 @@ function pythonTestArgs(files, readText) {
   return ['-m', 'unittest', ...list.map((f) => f.replace(/\.py$/, '').replace(/\//g, '.'))];
 }
 
+// The paragraph the write draft gets about its own Python test check. Its commands are built by pythonTestArgs (the reviewer's own rule), never copied.
+function pythonTestCommandNote() {
+  const cmd = (files, readText) => `python3 ${pythonTestArgs(files, readText).join(' ')}`;
+  const unit = cmd(['<folder>/<test_file>.py'], () => '');
+  const discover = cmd(['test/<test_file>.py'], () => '');
+  const pytestForm = cmd(['<folder>/<test_file>.py'], () => 'import pytest\n');
+  return [
+    'If you add or change a Python test, your last check of it is the exact command below, run from the repo root, with no cd and no PYTHONPATH. If that command cannot import a module, fix it inside the test file (put the folder on sys.path there), never by changing the command. Report this command and its output.',
+    unit,
+    discover,
+    pytestForm,
+  ].join('\n');
+}
+
 // A hunk whose changed lines are all blank, comments, imports/requires or module.exports lines cannot change behavior a test could observe.
 function isTrivialHunk(changed) {
   return (changed || []).every((line) => {
@@ -1153,7 +1167,7 @@ module.exports = {
   deriveVerdict,
   unpinnedBlockDecision,
   extraCoveringMax,
-  pythonTestArgs, checkChangedFilesSyntax, splitCoveringTiers, extractChangedSymbols, findSymbolCoveringTests, selectCoveringTests, DEFAULT_VERIFY_DEPS,
+  pythonTestArgs, pythonTestCommandNote, checkChangedFilesSyntax, splitCoveringTiers, extractChangedSymbols, findSymbolCoveringTests, selectCoveringTests, DEFAULT_VERIFY_DEPS,
   verifyDiff, addedTestNames, relinkExternalDependencies, sandboxUnresolvedDependency, pythonSandboxUnresolvedDependency, unapplyPartialDiff, parseModifiedHunks, isTrivialHunk, isTestFile, checkUnpinnedHunks, MAX_UNPINNED_HUNKS, extractChangedFiles, extractRunnableCommands, classifyCommand, tokenize, runSandboxed, worktreePaths, capFailureMessages,
   COMMAND_TIMEOUT_MS, TEST_TIMEOUT_MS, TOTAL_BUDGET_MS, resolveTestTimeoutMs, DEFAULT_TEST_TIMEOUT_MS,
   checkFailsOnBase, splitDiffFiles, checkTestPinning,
