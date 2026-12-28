@@ -46,7 +46,8 @@ function cutsIntoChain(task) {
 const KEPT = ['id', 'domain', 'source', 'title', 'promptContext', 'history', 'premiumPriority', 'featureSlug', 'humanQueued', 'createdAt', 'autoDecomposeCount'];
 
 // Turns the request's record into the last step. `piece` is the record queueSubTasks wrote for that step.
-function becomeLastStep(task, piece, siblingIds = []) {
+// `waitIds` are the siblings it waits for: all of them, unless the caller names the ones that end in a merge.
+function becomeLastStep(task, piece, siblingIds = [], waitIds = siblingIds) {
   // The whole-feature criteria the request carried are kept aside for the record; the step gets only its own.
   const oldCriteria = task.acceptanceCriteria;
   const oldPromptCriteria = task.promptContext && task.promptContext.acceptanceCriteria;
@@ -64,8 +65,9 @@ function becomeLastStep(task, piece, siblingIds = []) {
     rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${piece.dependsOn ? '\n\nThe earlier steps of this chain are already merged; do what is left of it.' : ''}\n\nIn this chain, every file the earlier steps added has a caller after this step.${files || ''}`),
     acceptanceCriteria: ownCriteria || [],
   };
-  if (piece.dependsOn) task.dependsOn = piece.dependsOn;
-  else if (parseStepNote(piece.promptContext.rawText) && siblingIds.length) task.dependsOn = [siblingIds[siblingIds.length - 1]];
+  // The last step ends the request: it waits for every other step, not only for the ones its own plan names (a folded-in tests piece loses its waits).
+  const waits = [...new Set([...waitIds, ...(piece.dependsOn || [])])];
+  if (waits.length) task.dependsOn = waits;
   task.acceptanceCriteria = piece.acceptanceCriteria || [];
   if (piece.prerequisiteHubs) task.prerequisiteHubs = piece.prerequisiteHubs;
   if (piece.autoDecomposeCount) task.autoDecomposeCount = piece.autoDecomposeCount; // one level deeper, so re-splits stay bounded
