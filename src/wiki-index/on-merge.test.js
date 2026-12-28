@@ -228,3 +228,26 @@ test('the status page is refreshed by one run at a time; a merge meanwhile makes
   assert.strictEqual(runs, 2);
   assert.ok(!fs.existsSync(lock) && !fs.existsSync(`${lock}.again`));
 });
+
+const logRows = (stateDir) => fs.readFileSync(path.join(stateDir, 'on-merge.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+
+test('runOnMerge appends a JSON row with clean true to on-merge.log', async (t) => {
+  const w = world(t);
+  const row = await runOnMerge(w.repo, w.options);
+  assert.strictEqual(row.clean, true, JSON.stringify(row.problems));
+  const rows = logRows(w.env.WIKI_INDEX_STATE_DIR);
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].clean, true);
+  assert.strictEqual(rows[0].repo, 'sample');
+});
+
+test('a failed run appends a row with clean false and no clean true entry to on-merge.log', async (t) => {
+  const w = world(t);
+  const stateDir = path.join(w.dir, 'state-fail');
+  const row = await runOnMerge(w.repo, { ...w.options, env: { ...w.env, WIKI_INDEX_STATE_DIR: stateDir }, call: async () => ({ response: '' }) });
+  assert.strictEqual(row.clean, false);
+  const rows = logRows(stateDir);
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].clean, false);
+  assert.strictEqual(rows.filter((r) => r.clean === true).length, 0);
+});
