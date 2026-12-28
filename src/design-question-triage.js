@@ -11,24 +11,26 @@ const path = require('node:path');
 const Q1_TEXT = 'Is there anything to do?';
 const Q3_TEXT = 'Is the open question a fact the repo can answer, and where?';
 
-function stop(ledger, step, action, reason, quote) {
+// `fact` ({ file, line, fact }) goes on the row and the result of an answered question only.
+function stop(ledger, step, action, reason, quote, fact) {
   const row = {
     step,
     action,
     reason,
     quote: quote ? quote : null,
     at: new Date().toISOString(),
+    ...(fact || {}),
   };
   ledger.append(JSON.stringify(row) + '\n');
-  return { action, reason };
+  return { action, reason, ...(fact || {}) };
 }
 
-// True only when `file` is a relative path inside `root` and `line` is an
-// integer within the file's line range.
-function verifyFact(root, file, line) {
+// True only when `file` is a relative path inside `root` and `fact` (the text the model quotes) stands on that line of it: a line number alone proves nothing.
+function verifyFact(root, file, line, fact) {
   if (typeof root !== 'string' || !root) return false;
   if (typeof file !== 'string' || !file) return false;
-  if (!Number.isInteger(line)) return false;
+  if (typeof fact !== 'string' || !fact.trim()) return false;
+  if (!Number.isInteger(line) || line < 1) return false;
   if (path.isAbsolute(file)) return false;
   const abs = path.resolve(root, file);
   const rel = path.relative(path.resolve(root), abs);
@@ -40,8 +42,8 @@ function verifyFact(root, file, line) {
   } catch (err) {
     return false;
   }
-  const count = text.split('\n').length;
-  return line >= 1 && line <= count;
+  const onLine = text.split('\n')[line - 1];
+  return onLine !== undefined && onLine.includes(fact.trim());
 }
 
 async function runDesignQuestionTriage({ task, ask, registeredFor, isOwnerOnly, stalledCritical, ledger }) {
@@ -91,7 +93,7 @@ async function runDesignQuestionTriage({ task, ask, registeredFor, isOwnerOnly, 
   // Q3: is the open question a fact the repo can answer, and where?
   let r3;
   try {
-    r3 = await ask({ question: Q3_TEXT, body, task });
+    r3 = await ask({ question: Q3_TEXT, body, task, repoRoot: reg.repoRoot });
   } catch (err) {
     return stop(ledger, 'Q3', 'up', 'model error: ' + err.message, quote);
   }
@@ -99,10 +101,10 @@ async function runDesignQuestionTriage({ task, ask, registeredFor, isOwnerOnly, 
   if (!isFact) {
     return stop(ledger, 'Q3', 'up', 'not a fact the repo can answer', quote);
   }
-  if (!verifyFact(reg.repoRoot, r3.file, r3.line)) {
-    return stop(ledger, 'Q3', 'up', 'file and line not verified in registered repo', quote);
+  if (!verifyFact(reg.repoRoot, r3.file, r3.line, r3.fact)) {
+    return stop(ledger, 'Q3', 'up', 'the quoted text does not stand on that file and line in the registered repo', quote);
   }
-  return stop(ledger, 'Q3', 'answered', 'fact verified at file and line', quote);
+  return stop(ledger, 'Q3', 'answered', 'fact verified at file and line', quote, { file: r3.file, line: r3.line, fact: r3.fact.trim() });
 }
 
-module.exports = { runDesignQuestionTriage };
+module.exports = { runDesignQuestionTriage, Q1_TEXT, Q3_TEXT };
