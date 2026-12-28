@@ -262,6 +262,17 @@ test('a person hold on a critical task files no question', () => sandbox((dir, s
   assert.equal(openQuestions(dir).length, 0);
 }));
 
+test('task-text-only stall: the question says the file names stand only in the task text and names the missing path', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'TX1', title: 'Task text only', developer: 'dev-x', blockedReason: 'plan cites missing-file target(s): src/task-only-phantom.js' });
+  putCritical(stateDir, ['TX1']);
+  queueEvents.append(dir, { type: 'task_stalled', taskId: 'TX1', project: dir, stage: 'blocked', reason: 'plan cites missing-file target(s): src/task-only-phantom.js', since: null, fromTask: ['src/task-only-phantom.js'] });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const body = openQuestions(dir)[0].body;
+  assert.match(body, /stand only in the task text/);
+  assert.match(body, /src\/task-only-phantom\.js/);
+}));
+
 const positionFile = (dir) => path.join(dir, 'queue-events', 'positions', 'stalled-task-question.json');
 
 // Critical items: tasks as { type: 'task', id }, features as { type: 'feature', id }.

@@ -402,7 +402,9 @@ function start(opts = {}) {
     }
   }
 
-  function bodyOf(pipelineDir, taskId, stage, reason, record, key) {
+  function bodyOf(pipelineDir, taskId, stage, reason, record, key, fromTask) {
+    // Paths the plan does not name, only the task text does (plan-target-guard.js fromTask). Missing or malformed: no line.
+    const taskOnly = Array.isArray(fromTask) ? fromTask.filter((p) => typeof p === 'string' && p) : [];
     const history = Array.isArray(record.history) ? record.history.slice(-HISTORY_LINES) : [];
     const waiting = waitingOn(pipelineDir, taskId);
     return [
@@ -413,6 +415,7 @@ function start(opts = {}) {
       'History (last five):',
       ...history.map((h) => `- ${h.at || ''} | ${h.stage || ''} | ${oneLine(h.detail || '')}`),
       `Tasks waiting on this task: ${waiting.length ? waiting.join(', ') : 'none'}`,
+      ...(taskOnly.length ? [`These file names stand only in the task text, not in the plan: ${taskOnly.join(', ')}`] : []),
       key,
     ].join('\n');
   }
@@ -495,7 +498,7 @@ function start(opts = {}) {
       dismiss(pipelineDir, ev, 'already-asked', reason);
       return true;
     }
-    const body = bodyOf(pipelineDir, taskId, stage, reason, record, key);
+    const body = bodyOf(pipelineDir, taskId, stage, reason, record, key, ev.fromTask);
     // The task as it stands when asked: its folder and the time of its last dated history entry (null when it has none). The claim compares them.
     const snapshot = { folder: found.folder, lastHistoryAt: lastHistoryAt(record) };
     const flag = top ? { topFeature: true, rank: top.rank } : { critical: true };
