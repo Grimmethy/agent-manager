@@ -73,3 +73,60 @@ test('heartbeat with an unknown intake status keeps the previous intake value', 
     store.cleanup();
   }
 });
+
+test('heartbeat with intake.status listening replaces a stored bind-failed status', () => {
+  const store = fakeStore(seedRecord({ intake: { status: 'bind-failed' } }));
+  try {
+    recordHeartbeat(
+      { id: NODE_ID, state: 'up', paused: false, intake: { status: 'listening', host: '192.0.2.40', port: 7472 } },
+      store.env,
+      NOW,
+    );
+    assert.equal(loadNodes(store.env)[NODE_ID].intake.status, 'listening');
+  } finally {
+    store.cleanup();
+  }
+});
+
+test('stored intake keeps only the status, not the host, port or timestamp', () => {
+  const store = fakeStore(seedRecord());
+  try {
+    recordHeartbeat(
+      {
+        id: NODE_ID,
+        state: 'up',
+        paused: false,
+        intake: { status: 'bind-failed', host: '192.0.2.40', port: 7472, timestamp: '2026-12-25T10:01:00.000Z' },
+      },
+      store.env,
+      NOW,
+    );
+    assert.deepEqual(loadNodes(store.env)[NODE_ID].intake, { status: 'bind-failed' });
+  } finally {
+    store.cleanup();
+  }
+});
+
+test('an unknown intake status with no previous intake stores no intake', () => {
+  const store = fakeStore(seedRecord());
+  try {
+    recordHeartbeat(
+      { id: NODE_ID, state: 'up', paused: false, intake: { status: 'something-else' } },
+      store.env,
+      NOW,
+    );
+    assert.equal(loadNodes(store.env)[NODE_ID].intake, undefined);
+  } finally {
+    store.cleanup();
+  }
+});
+
+test('a heartbeat without an intake field leaves the stored intake alone', () => {
+  const store = fakeStore(seedRecord({ intake: { status: 'listening' } }));
+  try {
+    recordHeartbeat({ id: NODE_ID, state: 'up', paused: false }, store.env, NOW);
+    assert.equal(loadNodes(store.env)[NODE_ID].intake.status, 'listening');
+  } finally {
+    store.cleanup();
+  }
+});
