@@ -1330,6 +1330,14 @@ while :; do                                                                     
 
   if ! "$ONCE" && ! "$PREMIUM_ONLY" && urgent_before_review_tick; then end_of_tick_pause; continue; fi   # a pinned or critical task before an ordinary review
 
+  # Node review (src/node-review-run.js): with AGENT_MANAGER_NODE_REVIEWS 'shadow' or 'on', reviews the oldest draft in queue/node-review/ and moves it to queue/node-outbox/
+  # with its nodeReview. Off by default; it never ends the tick, and its log lines go to the lane log.
+  if ! "$PREMIUM_ONLY"; then
+    case "${AGENT_MANAGER_NODE_REVIEWS:-}" in
+      shadow|on) node "${PACKAGE_SRC_DIR}/node-review-run.js" "$PIPELINE_DIR" 2>>"$LOG_FILE" || true ;;
+    esac
+  fi
+
   # Cloud agents review before they draft (cloud_take_review, scripts/agent-manager-common.sh): when queue/review/ holds an item no live reviewer has claimed, this cloud lane
   # reviews ONE item and ends the tick; when every waiting review is already claimed (or there is none) it goes on to draft. A premium-only borrowed tick never reviews.
   if ! "$PREMIUM_ONLY" && [[ -z "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]] && cloud_take_review "$INSTANCE_ID"; then
