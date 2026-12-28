@@ -236,11 +236,17 @@ def api_git_record_branch_verdicts_batch():
                 replaces = {"replaces_time": item.get("replaces_time"), "supersede_reason": item.get("supersede_reason")}
                 try:
                     bv.check_supersede(item_qdir, branch, head_sha, verdict, source, **replaces)
+                    parked = bvp.parked_for_supersede(item_qdir, branch)
                 except bv.VerdictStoreCorruptError as e:
                     results.append({"branch": branch, "succeeded": False, "reason": str(e), "status": 500})
                     continue
                 except bv.VerdictSupersedeRefused as e:
                     results.append({"branch": branch, "succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()})
+                    continue
+                # Same rule as the single route: an automatic verdict does not replace a person's parked verdict for the same commit.
+                if (source not in bv.HUMAN_SOURCES and parked and parked.get("headSha") == head_sha
+                        and parked.get("source") in bv.HUMAN_SOURCES):
+                    results.append({"branch": branch, "succeeded": False, "reason": "a person's parked verdict stands for this commit; an automatic verdict does not replace it", "headSha": head_sha})
                     continue
                 saved = (bv.load_verdicts(item_qdir).get(branch) or {}).get(head_sha)
                 if saved and verdict != "merge" and source in bv.HUMAN_SOURCES:
@@ -271,6 +277,18 @@ def api_git_record_branch_verdicts_batch():
             results.append({"branch": branch, "succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": head_sha})
             continue
 
+        # A person's parked verdict for the same commit is not replaced by an automatic one. A person's own verdict does not read the parked file here.
+        import branch_verdicts_pending as bvp
+        try:
+            parked_listed = None if source in bv.HUMAN_SOURCES else bvp.parked_for_supersede(item_qdir, branch)
+        except bv.VerdictStoreCorruptError as e:
+            results.append({"branch": branch, "succeeded": False, "reason": str(e), "status": 500})
+            continue
+        if (parked_listed and parked_listed.get("headSha") == head_sha
+                and parked_listed.get("source") in bv.HUMAN_SOURCES):
+            results.append({"branch": branch, "succeeded": False, "reason": "a person's parked verdict stands for this commit; an automatic verdict does not replace it", "headSha": head_sha})
+            continue
+
         # Record the verdict
         prior = (bv.load_verdicts(item_qdir).get(branch) or {}).get(head_sha)
         try:
@@ -281,6 +299,9 @@ def api_git_record_branch_verdicts_batch():
             continue
         except bv.VerdictSupersedeRefused as e:
             results.append({"branch": branch, "succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()})
+            continue
+        except OSError as e:
+            results.append({"branch": branch, "succeeded": False, "reason": f"could not record the verdict for '{branch}': {e}", "status": 500})
             continue
         except ValueError as e:
             results.append({"branch": branch, "succeeded": False, "reason": str(e)})
