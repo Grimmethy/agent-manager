@@ -137,7 +137,16 @@ function recordFiles(qdir) {
 }
 
 function loadRecords(projectsPath) {
-  const projects = readJson(projectsPath);
+  return loadRecordsForProjects(readJson(projectsPath));
+}
+
+// The records of one pipelineDir's queue, for the sweep: the same reader as loadRecords, with a single project whose queue is <pipelineDir>/queue.
+// A pipelineDir with no queue/ folder gives an empty map (recordFiles reads nothing), not an error.
+function loadRecordsFromPipelineDir(pipelineDir) {
+  return loadRecordsForProjects([{ repoRoot: pipelineDir, pipelineDir }]);
+}
+
+function loadRecordsForProjects(projects) {
   const seenQueues = new Set();
   const byId = new Map();
   for (const p of Array.isArray(projects) ? projects : []) {
@@ -328,4 +337,4 @@ async function readDraftingReport(opts = {}) {
   return { from: new Date(since).toISOString().slice(0, 10), to: new Date(until).toISOString().slice(0, 10), ...grouped };
 }
 
-module.exports = { readFailures, readFailureReport, readDraftingReport, classify, CATEGORIES, FAIL_STAGES, NO_REASON };
+module.exports = { readFailures, readFailureReport, readDraftingReport, loadRecordsFromPipelineDir, classify, CATEGORIES, FAIL_STAGES, NO_REASON };
