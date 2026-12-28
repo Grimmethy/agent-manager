@@ -101,11 +101,28 @@ test('a write failure is logged and does not throw', () => {
   );
   assert.equal(store.result, false);
   assert.ok(store.logged.length >= 1);
+  assert.ok(store.logged[0].includes('storeNodeReview failed for T1: '));
+  assert.equal(store.logged[0].includes('Error:'), false);
 
   const verdict = withSilencedConsoleError(() =>
     onPrimaryVerdict(badPipelineDir, 'T1', 's', 'approved', []),
   );
   assert.equal(verdict.result, false);
+});
+
+test('storeNodeReview refuses an empty taskId, a missing diffSha, or a null nodeReview and writes nothing', () => {
+  const dir = tmpDir();
+  const cases = [
+    ['', { diffSha: 's', verdict: 'approved' }],
+    ['T1', { verdict: 'approved' }],
+    ['T1', null],
+  ];
+  for (const [taskId, nr] of cases) {
+    const { result, logged } = withSilencedConsoleError(() => storeNodeReview(dir, taskId, nr));
+    assert.equal(result, false);
+    assert.ok(logged.length >= 1);
+    assert.equal(fs.existsSync(path.join(dir, 'node-reviews')), false);
+  }
 });
 
 test('CLI prints the three agreement lines in order for a fixture ledger', () => {
