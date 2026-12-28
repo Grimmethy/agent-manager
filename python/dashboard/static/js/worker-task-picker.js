@@ -27,7 +27,8 @@ function buildTaskPickerHtml(inst, items, selectedType, fetchFailed, loading) {
             <option value="">${loading && !items.length ? '(loading tasks…)' : fetchFailed && !items.length ? "(couldn't load tasks, open again to retry)" : '(assign a task…)'}</option>
             ${sourceKeys.map(k => `<option value="${escapeAttr(k)}" ${k === selectedType ? 'selected' : ''}>${escapeHtml(k)} (${(bySource[k] || []).length})</option>`).join('')}
           </select>`;
-          if (!selectedType) return typeSelect;
+          const pickBtn = `<button type="button" class="task-picker" data-instance-id="${escapeAttr(inst.instanceId)}" onclick="event.stopPropagation()">Pick task</button>`;
+          if (!selectedType) return typeSelect + pickBtn;
           const tasksOfSelectedType = bySource[selectedType] || [];
           // A native <select> sizes itself to its widest <option> text -- an untruncated
           // task title (adhoc/decompose titles especially routinely run 80-100+ chars)
@@ -68,8 +69,17 @@ function buildTaskPickerHtml(inst, items, selectedType, fetchFailed, loading) {
               return `<option value="${escapeAttr(t.id)}" data-title="${escapeAttr(t.title || t.id)}" data-source-lane="${escapeAttr(t.location && t.location !== 'pending' ? t.location.replace(/^drafting:/, '') : '')}" title="${escapeAttr(t.title || t.id)}">${escapeHtml(optionLabel(t))}${badgeHtml}</option>`;
             }).join('')}
           </select>`;
-          return typeSelect + taskSelect;
+          return typeSelect + pickBtn + taskSelect;
 
 }
 
-if (typeof module !== 'undefined') module.exports = { buildTaskPickerHtml };
+// Wires the Pick task button under `card` (class task-picker): one click calls the loader for this worker's list.
+// Only the click triggers a fetch; no timer, and nothing here runs on redraw. Re-wiring the same button is a no-op.
+function wirePickTaskButton(card, inst, fetchFn, onDone) {
+  const btn = card && card.querySelector ? card.querySelector('.task-picker') : null;
+  if (!btn || (btn.dataset && btn.dataset.wired === '1')) return;
+  if (btn.dataset) btn.dataset.wired = '1';
+  btn.addEventListener('click', () => loadWorkerAssignable(inst.instanceId, fetchFn, onDone));
+}
+
+if (typeof module !== 'undefined') module.exports = { buildTaskPickerHtml, wirePickTaskButton };
