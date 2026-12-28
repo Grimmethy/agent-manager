@@ -10,7 +10,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
-const COMMON = path.resolve(__dirname, 'agent-manager-common.sh');
+const COMMON = process.env.AGENT_MANAGER_COMMON_UNDER_TEST || path.resolve(__dirname, 'agent-manager-common.sh');
 const PID_CHECK = path.resolve(__dirname, '..', 'src', 'pid-check.js');
 
 function run(dir, script, env = {}) {
@@ -117,4 +117,50 @@ test('a half-written file, a file that names no process and the lane own pid all
   }
   const own = run(dir, 'printf \'{"daemonPid": %s, "lastHeartbeat": "2099-01-01T00:00:00.000Z"}\' "$$" > "$INSTANCES_DIR/lane-a.json"; check_instance_liveness lane-a; echo "rc=$?"');
   assert.match(own.stdout, /rc=0/);
+});
+
+test('a live owner recorded only in daemonPid still refuses the duplicate', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liveness-'));
+  fs.writeFileSync(path.join(dir, 'lane-a.json'), JSON.stringify({
+    pid: 0,
+    daemonPid: process.pid,
+    lastHeartbeat: new Date().toISOString(),
+    startedAt: new Date(Date.now() - 1000).toISOString(),
+    laneScript: 'node',
+    instanceId: 'lane-a',
+  }, null, 2));
+  const r = run(dir, `check_instance_liveness lane-a; echo "rc=$?"`);
+  assert.match(r.stdout, /rc=1/);
+  assert.match(r.stderr, /refusing to start/);
+});
+
+test('a dead daemonPid lets the lane start even when pid names a live process', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liveness-'));
+  fs.writeFileSync(path.join(dir, 'lane-a.json'), JSON.stringify({
+    pid: process.pid,
+    daemonPid: 999999,
+    lastHeartbeat: new Date().toISOString(),
+    startedAt: new Date(Date.now() - 1000).toISOString(),
+    laneScript: 'node',
+    instanceId: 'lane-a',
+  }, null, 2));
+  const r = run(dir, `check_instance_liveness lane-a; echo "rc=$?"`);
+  assert.match(r.stdout, /rc=0/);
+});
+
+test('a liveness check that cannot load pid-check refuses rather than letting a duplicate start', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liveness-'));
+  fs.writeFileSync(path.join(dir, 'lane-a.json'), JSON.stringify({
+    pid: process.pid,
+    daemonPid: process.pid,
+    lastHeartbeat: new Date().toISOString(),
+    startedAt: new Date(Date.now() - 1000).toISOString(),
+    laneScript: 'node',
+    instanceId: 'lane-a',
+  }, null, 2));
+  const r = run(dir, `check_instance_liveness lane-a; echo "rc=$?"`, {
+    PACKAGE_SRC_DIR: path.join(dir, 'no-such-src'),
+  });
+  assert.match(r.stdout, /rc=1/);
+  assert.match(r.stderr, /refusing to start/);
 });
