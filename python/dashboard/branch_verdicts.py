@@ -366,6 +366,72 @@ def _check_conflicts(run_git, repo_root, main_branch, branch, past_limit=False):
     return ("needs-work", ["conflicts with " + main_branch + " on: " + (", ".join(files))])
 
 
+def _check_repo_named_new_folder(run_git, repo_root, main_branch, branch):
+    # A draft that prefixes the repo name into its paths (agent-manager/src/...) adds files under a folder
+    # that master does not have. Deterministic: no model call, no added bounds.
+    name = Path(repo_root).name
+    if not name:
+        return None
+    ok, top = _git_out(run_git, ["ls-tree", "--name-only", f"origin/{main_branch}"], repo_root)
+    if not ok or name in set(top.split()):
+        return None
+    ok, added = _git_out(run_git, ["diff", "--name-only", "--diff-filter=A", f"origin/{main_branch}...origin/{branch}"], repo_root)
+    if not ok:
+        return None
+    for path in sorted(p.strip() for p in added.splitlines() if p.strip()):
+        if "/" in path and path.split("/", 1)[0] == name:
+            return ("needs-work", [f"new files under a folder named after the repo: {path}; did the draft prefix the repo name?"])
+    return None
+
+
+def _grep_hits(run_git, args, cwd):
+    # git grep exits 1 when nothing matches, which the generic git helper reports as a failure. Here an empty
+    # failure (no stderr, no stdout) is a clean 'no hits'; any real error text still counts as a failed call.
+    try:
+        return True, run_git(args, cwd)
+    except Exception as exc:  # noqa: BLE001 -- best-effort: a failed call returns ok=False, never an exception
+        detail = str(exc).split("failed:", 1)[-1].strip()
+        return (True, "") if not detail else (False, str(exc))
+
+
+def _check_unused_duplicate_name(run_git, repo_root, main_branch, branch):
+    # A branch adding one new module that nothing calls, while another open branch adds a file with the exact same name.
+    # Deterministic: git only, no model call, no added bounds. Any failed git call returns None (never a guess).
+    ok, added = _git_out(run_git, ["diff", "--name-only", "--diff-filter=A", f"origin/{main_branch}...origin/{branch}"], repo_root)
+    if not ok:
+        return None
+    mods = [p.strip() for p in added.splitlines() if p.strip().endswith((".js", ".py"))]
+    if len(mods) != 1:
+        return None
+    mod = mods[0]
+    stem, fname = Path(mod).stem, Path(mod).name
+    # Called from master or from another file this branch adds? Then it is not unused.
+    ok, on_main = _grep_hits(run_git, ["grep", "-l", "-w", "-e", stem, f"origin/{main_branch}"], repo_root)
+    if not ok:
+        return None
+    if on_main.strip():
+        return None
+    ok, elsewhere = _grep_hits(run_git, ["grep", "-l", "-w", "-e", stem, f"origin/{branch}", "--", f":!{mod}"], repo_root)
+    if not ok:
+        return None
+    if elsewhere.strip():
+        return None
+    # Open branches: remote branches not yet merged into master (the git refs the checker already reads).
+    ok, refs = _git_out(run_git, ["branch", "-r", "--no-merged", f"origin/{main_branch}"], repo_root)
+    if not ok:
+        return None
+    for ref in refs.splitlines():
+        name = ref.strip()
+        if not name.startswith("origin/") or "->" in name or name in (f"origin/{branch}", f"origin/{main_branch}"):
+            continue
+        ok_other, their = _git_out(run_git, ["diff", "--name-only", "--diff-filter=A", f"origin/{main_branch}...{name}"], repo_root)
+        if not ok_other:
+            continue
+        if fname in {Path(p.strip()).name for p in their.splitlines() if p.strip()}:
+            return ("needs-work", [f"unused, and another open branch adds {fname}"])
+    return None
+
+
 def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reasons=(), past_limit=False):
     """(verdict|None, reasons). Never returns "merge". None means nothing decisive found (stays grey).
 
@@ -385,6 +451,12 @@ def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reas
     inert = branch_redundancy.check_inert_additions(run_git, repo_root, main_branch, branch)
     if inert:
         reasons.extend(inert[1])
+    misplaced = _check_repo_named_new_folder(run_git, repo_root, main_branch, branch)
+    if misplaced:
+        reasons.extend(misplaced[1])
+    unused_dupe = _check_unused_duplicate_name(run_git, repo_root, main_branch, branch)
+    if unused_dupe:
+        reasons.extend(unused_dupe[1])
     conflict = _check_conflicts(run_git, repo_root, main_branch, branch, past_limit)
     if conflict:
         reasons.extend(conflict[1])
