@@ -52,6 +52,8 @@ test('dry run generates and counts, publishes nothing and files nothing', async 
   const row = out.rows[0];
   assert.deepStrictEqual([out.action, row.mode, row.clean, row.reach.state], ['ran', 'dry-run', true, 'checked']);
   assert.ok(row.changed > 0 && !row.published);
+  assert.ok(row.fetches.fetched >= 1, 'the run says how many repos it fetched');
+  assert.strictEqual(row.fetches.shared, 0, 'and how many fetches it shared: none overlapped');
   assert.strictEqual(heads(w), 1);
   assert.ok(fs.readFileSync(path.join(w.env.WIKI_INDEX_STATE_DIR, 'on-merge.log'), 'utf8').includes('"clean":true'));
   const bad = await onBranchMerged(w.repo, { ...w.options, call: async () => ({ response: '' }), env: { ...w.env, WIKI_INDEX_STATE_DIR: path.join(w.dir, 'state2') } });
