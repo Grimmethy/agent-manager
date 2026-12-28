@@ -137,6 +137,46 @@ class ExpectedInstancesTest(unittest.TestCase):
         with mock.patch.object(app.subprocess, "run", side_effect=OSError("no node")):
             self.assertEqual(app.worker_lane_defs(), [{"id": "worker-3090", "preempt": "always"}])
 
+    def test_expected_ids_come_only_from_the_registry_definitions(self):
+        # worker_lane_ids() can name an id the registry defs do not (its 'worker-local' fallback). Placeholders must come from the defs only.
+        defs = [{"id": "worker-3090"}]
+        with mock.patch.object(app, "worker_lane_defs", return_value=defs), \
+             mock.patch.object(app, "worker_lane_ids", return_value=["worker-3090", "worker-local"]), \
+             mock.patch.object(app, "get_active_repo_root", return_value=None):
+            self.assertEqual(app._expected_instance_ids(), ["worker-3090"])
+
+    def _api_instances_with(self, defs, lane_ids, root=None):
+        """GET /api/instances through the Flask test client, with an empty temp instances dir (no heartbeat files). Returns the cards by instanceId."""
+        import tempfile
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        patches = [
+            mock.patch.object(app, "worker_lane_defs", return_value=defs),
+            mock.patch.object(app, "worker_lane_ids", return_value=lane_ids),
+            mock.patch.object(app, "get_active_repo_root", return_value=root),
+            mock.patch.object(app, "instances_dir", return_value=Path(td.name)),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        resp = app.app.test_client().get("/api/instances")
+        self.assertEqual(resp.status_code, 200)
+        return {r["instanceId"]: r for r in resp.get_json()}
+
+    def test_route_placeholders_come_only_from_this_machines_registry(self):
+        cards = self._api_instances_with(defs=[{"id": "worker-3090"}], lane_ids=["worker-3090", "worker-local"])
+        self.assertIn("worker-3090", cards)
+        self.assertEqual(cards["worker-3090"]["status"], "offline")
+        self.assertNotIn("worker-local", cards)
+        self.assertNotIn("reviewer", cards)
+        self.assertNotIn("watchdog", cards)
+
+    def test_empty_registry_gives_no_fallback_worker_card_through_the_route(self):
+        # worker_lane_ids() falls back to ['worker-local'] when node is unavailable; with an empty registry that fallback must never become a card.
+        cards = self._api_instances_with(defs=[], lane_ids=["worker-local"])
+        self.assertEqual(cards, {})
+        self.assertEqual(app._expected_instance_ids(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
