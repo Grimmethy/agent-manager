@@ -44,7 +44,7 @@ const { liveSiblingsOnBranch, buildQueueSnapshot, bare } = require('./lib/shared
 const queueEvents = require('./queue-events.js');
 const { requeueBlockedTask } = require('./chat-task-requeue.js');
 const { readBaseSha } = require('./base-ref-sha.js');
-const { loadDoneFacts } = require('./done-record-index.js');
+const finishedRecords = require('./finished-records.js');
 
 const SETTLE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 1;
@@ -147,7 +147,7 @@ function priorVerdictFor(task, branch, sha, files, mainBranch, nowIso, attempt) 
 // { pipelineDir, repoRoot, mainBranch?, now?, dryRun?, git?, requeue?, fetch?, modeOverride? } -> Promise<summary>
 async function sweepBranchConflicts({
   pipelineDir, repoRoot, mainBranch = 'main', now = Date.now(), dryRun = false,
-  git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs, allowHumanPrioritised = false, indexDir = null,
+  git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs, allowHumanPrioritised = false, indexDir = null, runId = String(now),
 } = {}) {
   const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], requeued: [], exhausted: [], cleared: [], skipped: [], errors: 0, journal: { events: journalOn(env), fullScan: false, mergeRun: false, pendingRun: false, idle: false, corrections: 0 } };
   if (summary.mode === 'off' || !pipelineDir || !repoRoot) return summary;
@@ -162,7 +162,16 @@ async function sweepBranchConflicts({
   const doneDir = path.join(queueDir, 'done');
   const listDone = () => {
     if (indexDir) {
-      try { return loadDoneFacts(doneDir, { indexDir, read: (p) => readJson(p, fsImpl) }).filter((f) => f.terminalDisposition === 'pending-merge').map((f) => f.file); } catch { return []; }
+      let handle = null;
+      try {
+        handle = finishedRecords.openFinishedRecords({ indexDir, projects: { [doneDir]: doneDir }, runId, readRecord: (p) => readJson(p, fsImpl) });
+      } catch (err) {
+        if (!err || err.code !== 'FINISHED_RECORDS_OPEN') throw err;
+        console.error(`branch-conflict-readmit: finished-records index unavailable (run ${runId}); reading ${doneDir} directly: ${err.message}`);
+      }
+      if (handle) {
+        try { return handle.readFactsByProject(doneDir).filter((f) => f.terminalDisposition === 'pending-merge').map((f) => f.file); } finally { handle.close(); }
+      }
     }
     try { return fsImpl.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch { return []; }
   };
