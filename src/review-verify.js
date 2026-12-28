@@ -825,6 +825,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     let flakyRetried = false;      // a failing file passed on a second run with the diff: the status is inconclusive, never failed or passed
     const failures = [];
     const failedSuites = [];       // suites that failed WITH the diff, pending attribution against the base
+    const ranNoTest = [];   // the covering files that could not run, kept apart from result.tests: a later file that cannot start sets that to null
     const contradictedCmds = [];   // claimed-PASS commands that exited non-zero WITH the diff, pending attribution
     const runOne = (bin, args, timeoutMs, { tolerateTimeout = false, cwd } = {}) => {
       const remaining = deadline - Date.now();
@@ -894,14 +895,19 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             }
           }
           const r = runOne(s.bin, one.buildArgs(one.files), TEST_TIMEOUT_MS, { cwd: s.cwd });
-          if (!r.ran) { result.tests = null; break; }
+          if (!r.ran) {
+            ranNoTest.push({ file, runner: s.label, reason: r.reason });   // a covering file that could not start is no pass either, also beside a confirmed command
+            result.tests = null;
+            break;
+          }
           result.tests.ran.push(file);
           if (r.timedOut) { result.tests.timedOut = true; if (result.tests.passed !== false) result.tests.passed = null; (result.tests.timedOutFiles = result.tests.timedOutFiles || []).push(file); continue; }
           if (r.exitCode !== 0) {
             const noTestRan = classifyNoTestRan(r, one.buildArgs(one.files));
             if (noTestRan) {
               result.tests.ran = result.tests.ran.filter((f) => f !== file);   // a file that ran no test is not in `ran`
-              (result.tests.couldNotRun = result.tests.couldNotRun || []).push({ file, runner: s.label, reason: noTestRan.reason });
+              ranNoTest.push({ file, runner: s.label, reason: noTestRan.reason });
+              result.tests.couldNotRun = ranNoTest;
               if (result.tests.passed !== false) result.tests.passed = null;   // never a pass; a real failure of another file stays a failure
             } else {
               result.tests.passed = false;
@@ -1070,7 +1076,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
       return result;
     }
     // A covering file that could not run (no test ran, or pytest missing) is never a pass: the reviewers get the file, runner and reason, also beside a timeout or a file that already fails on the base.
-    const couldNotRun = ((result.tests && result.tests.couldNotRun) || []).map((c) => `covering ${c.runner} tests could not run on ${c.file}: ${c.reason}`);
+    const couldNotRun = ranNoTest.map((c) => `covering ${c.runner} tests could not run on ${c.file}: ${c.reason}`);
     if (unattributable.length) return inconclusive([...couldNotRun, ...unattributable].join('; '));
     if (sandboxMissing && !anyExecuted) {
       const reasons = [...notRunReasons];

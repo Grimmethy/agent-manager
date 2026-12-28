@@ -288,6 +288,28 @@ describe('verifyDiff: a covering file that runs no test is inconclusive, never p
     assert.match(r.reasons.join('\n'), /could not run on src\/test_a\.py: no tests ran \(unittest\).*timed out/);
   });
 
+  it('a later covering file that cannot start does not wipe out the file that could not run: never passed, also beside a confirmed command', () => {
+    const base = noTestDeps({ runner: 'unittest', fileText: 'import unittest\n', out: 'NO TESTS RAN\n', code: 5 });
+    const deps = { ...base, findTests: () => ({ js: [], py: ['src/test_a.py', 'src/test_b.py'] }),
+      prepare: (root, main, dir) => { const ok = base.prepare(root, main, dir); fs.writeFileSync(path.join(dir, 'src', 'test_b.py'), `import unittest\n${'#'.repeat(200)}\n`); return ok; },
+      run: (o) => ((o.args || []).some((x) => String(x).includes('test_b')) ? { ran: false, reason: 'bwrap sandbox unavailable' } : base.run(o)) };
+    const r = verifyDiff({ taskId: `nt-nostart-${process.pid}`, rawDiff: PY_DIFF + PY_DIFF.replaceAll('src/a.py', 'src/b.py'), repoRoot: '/nonexistent-repo', mainBranch: 'main', deps,
+      acceptanceResults: [{ criterion: 'compiles', check: '`python3 -m py_compile src/a.py`', pass: true }] });
+    assert.ok(r.commands.some((c) => c.outcome === 'confirmed'), JSON.stringify(r.commands));
+    assert.equal(r.status, 'inconclusive');
+    assert.match(r.reasons.join('\n'), /could not run on src\/test_a\.py: no tests ran \(unittest\)/);
+  });
+
+  it('the only covering file cannot start (its first output line reads as a sandbox failure): never passed on the strength of a confirmed command', () => {
+    const base = noTestDeps({ runner: 'unittest', fileText: 'import unittest\n', out: '', code: 0 });
+    const deps = { ...base, run: (o) => ((o.args || []).includes('unittest') ? { ran: false, reason: 'no process isolation, so nothing was run: bwrap: x' } : base.run(o)) };
+    const r = verifyDiff({ taskId: `nt-onlyfile-${process.pid}`, rawDiff: PY_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps,
+      acceptanceResults: [{ criterion: 'compiles', check: '`python3 -m py_compile src/a.py`', pass: true }] });
+    assert.ok(r.commands.some((c) => c.outcome === 'confirmed'), JSON.stringify(r.commands));
+    assert.equal(r.status, 'inconclusive');
+    assert.match(r.reasons.join('\n'), /could not run on src\/test_a\.py: no process isolation/);
+  });
+
   it('beside a file that already fails on the base the reason of the file that could not run is kept', () => {
     const base = noTestDeps({ runner: 'unittest', fileText: 'import unittest\n', out: 'NO TESTS RAN\n', code: 5 });
     const failing = 'FAIL: test_x (test_b.T.test_x)\nAssertionError: 1 != 2\n\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n';
