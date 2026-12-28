@@ -103,6 +103,18 @@ function releasePipeline(depRecord) {
   return dir;
 }
 
+test('noop-done-report drops a stamped silent noop, keeps an unstamped one, and keeps the json row keys', () => {
+  const { silentNoopReport } = require('../scripts/noop-done-report.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'silent-noop-report-stamp-'));
+  for (const s of ['done', 'pending']) fs.mkdirSync(path.join(dir, 'queue', s), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'queue', 'done', 's.json'), JSON.stringify({ id: 's', ...STAMPED }));
+  fs.writeFileSync(path.join(dir, 'queue', 'done', 'u.json'), JSON.stringify({ id: 'u', ...STAMPED, builtElsewhere: undefined }));
+  fs.writeFileSync(path.join(dir, 'queue', 'pending', 'p.json'), JSON.stringify({ id: 'p', dependsOn: ['s', 'u'] }));
+  const rows = silentNoopReport(dir);
+  assert.deepEqual(rows.map((r) => r.id), ['u']);
+  assert.deepEqual(Object.keys(rows[0]).sort(), ['adhocResolution', 'id', 'title', 'waitingDependents']);
+});
+
 test('stamped silent noop: builtElsewhere.commit makes it not silent', () => {
   assert.equal(isSilentNoop(STAMPED), false);
 });
