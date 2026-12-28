@@ -23,7 +23,34 @@ const path = require('path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { KNOWN_FIXED } = require('./known-fixed-failures.js');
 const { isDesignDecisionReason } = require('./nc-reasons.js');
-const { loadDoneFacts } = require('./done-record-index.js');
+const finishedRecords = require('./finished-records.js');
+
+// The records of one done folder read directly, used when the shared finished-records index cannot open. Same facts as the index.
+function readFolderDirectly(dir) {
+  const facts = [];
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort(); } catch { return facts; }
+  for (const name of names) {
+    const task = readJson(path.join(dir, name));
+    if (task && typeof task === 'object') facts.push(finishedRecords.factsOfRecord(task, name));
+  }
+  return facts;
+}
+
+// The facts of the records in one done folder, through the shared finished-records index. If the index cannot open, one log line names the run and the folder is read directly.
+function doneFacts(doneDir, { indexDir = null, runId = null, log = (l) => console.error(l) } = {}) {
+  let handle = null;
+  try {
+    handle = finishedRecords.openFinishedRecords({ indexDir, projects: { [doneDir]: doneDir }, runId, log });
+    return handle.readFactsByProject(doneDir);
+  } catch (err) {
+    if (!err || err.code !== 'FINISHED_RECORDS_OPEN') throw err;
+    log(`[fix-signature-sweep] finished-records index unavailable (run ${runId}); reading the done folder directly: ${err.message}`);
+    return readFolderDirectly(doneDir);
+  } finally {
+    if (handle) handle.close();
+  }
+}
 
 const STATE_FILE = 'fix-signature-state.json';
 const COORDINATION_FIELDS = ['stacked', 'dependsOn', 'prerequisiteHubs', 'softDependsOn', 'atomic', 'noDecompose', 'parentHub', 'premiumPriority', 'hubPriority', 'humanQueued'];
@@ -134,7 +161,7 @@ function emitDiscardVerdictForBranch(queueDir, repoRoot, branch, headSha, reason
   return true;
 }
 
-async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new Date(), dryRun = false, indexDir = null } = {}) {
+async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new Date(), dryRun = false, indexDir = null, runId = null } = {}) {
   const summary = { checked: 0, emitted: [], skipped: 0 };
   if (!pipelineDir) return summary;
   const queueDir = path.join(pipelineDir, 'queue');
@@ -144,7 +171,7 @@ async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new
   const nowIso = now.toISOString();
   const doneDir = path.join(queueDir, 'done');
   try { fs.statSync(doneDir); } catch { return summary; }
-  for (const fact of loadDoneFacts(doneDir, { indexDir })) {
+  for (const fact of doneFacts(doneDir, { indexDir, runId })) {
     if (!fact.supersededBy) continue;
     const oldId = fact.id;
     if (state.mergedDiscardsSeen[oldId]) { summary.skipped += 1; continue; }
@@ -180,8 +207,8 @@ async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new
   return summary;
 }
 
-async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now = new Date(), dryRun = false, indexDir = null } = {}) {
-  const summary = { checked: 0, requeued: [], skipped: 0, newEntries: [], mergedDiscards: await emitDiscardVerdictsForMergedReplacements({ pipelineDir, now, dryRun, indexDir }) };
+async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now = new Date(), dryRun = false, indexDir = null, runId = `fix-signature-sweep-${now.getTime()}-${process.pid}` } = {}) {
+  const summary = { checked: 0, requeued: [], skipped: 0, newEntries: [], mergedDiscards: await emitDiscardVerdictsForMergedReplacements({ pipelineDir, now, dryRun, indexDir, runId }) };
   if (!enabled() || !pipelineDir) return summary;
   const queueDir = path.join(pipelineDir, 'queue');
   const statePath = path.join(queueDir, STATE_FILE);
@@ -233,12 +260,12 @@ async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now
     const appliesScope = entry.appliesScope || 'parked';
     if (appliesScope !== 'done-unmerged-branch' && appliesScope !== 'both') continue;
     const doneDir = path.join(queueDir, 'done');
-    let doneFacts;
-    try { fs.statSync(doneDir); doneFacts = loadDoneFacts(doneDir, { indexDir }); } catch { continue; }
+    let doneFactList;
+    try { fs.statSync(doneDir); doneFactList = doneFacts(doneDir, { indexDir, runId }); } catch { continue; }
     // Bounded: limit to 50 candidates per entry per sweep to prevent runaway behavior.
     let doneCount = 0;
     const MAX_DONE_CANDIDATES = 50;
-    for (const fact of doneFacts) {
+    for (const fact of doneFactList) {
       if (doneCount >= MAX_DONE_CANDIDATES) break;
       // Only a record the facts show as needs-work on an applied branch is read in full.
       if (!fact.priorVerdict || fact.priorVerdict.verdict !== 'needs-work' || !fact.appliedBranch) continue;
