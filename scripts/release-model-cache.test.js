@@ -58,3 +58,16 @@ test('release raising OSError: exit 0, one line containing the reason', () => {
   const line = oneLine(r.stdout);
   assert.ok(line.includes('boom'), 'line should carry the reason: ' + line);
 });
+
+test('launch.sh calls the release helper exactly once, after the pre-warm success printf and before the next else', () => {
+  const fs = require('node:fs');
+  const lines = fs.readFileSync(path.join(__dirname, 'launch.sh'), 'utf8').split('\n');
+  const okIdx = lines.findIndex((l) => l.includes('pre-warm succeeded'));
+  assert.ok(okIdx >= 0, 'pre-warm succeeded printf not found');
+  const helperIdxs = [];
+  lines.forEach((l, i) => { if (l.includes('release-model-cache.py')) helperIdxs.push(i); });
+  assert.equal(helperIdxs.length, 1, 'release helper must be called exactly once, got ' + helperIdxs.length);
+  const elseIdx = lines.findIndex((l, i) => i > okIdx && /^\s*else\s*$/.test(l));
+  assert.ok(elseIdx > okIdx, 'no else after the pre-warm success printf');
+  assert.ok(helperIdxs[0] > okIdx && helperIdxs[0] < elseIdx, 'release helper call must sit between the success printf and the next else');
+});
