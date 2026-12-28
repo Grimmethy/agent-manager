@@ -3,7 +3,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { extractFinalAnswer, gradeExact, gradeNumeric, gradeRegex, extractMetrics, summarize, slugify } = require('./reasoning-bench.js');
+const http = require('node:http');
+// reasoning-bench.js reads OLLAMA_URL once at load, so point it at a localhost capture server before requiring it.
+process.env.OLLAMA_URL = 'http://127.0.0.1:47391';
+const { PINNED_NUM_CTX } = require('./gpu-capacity.js');
+const { extractFinalAnswer, gradeExact, gradeNumeric, gradeRegex, extractMetrics, summarize, slugify, measureLoad } = require('./reasoning-bench.js');
 
 test('extractFinalAnswer pulls the answer after a rambling chain-of-thought', () => {
   const text = 'Let me think step by step... 1.10 - 1.00 = 0.10, divided by 2...\nFINAL ANSWER: 0.05';
@@ -122,4 +126,42 @@ test('extractMetrics tolerates a call result with no perf fields at all (e.g. a 
 test('slugify makes a model name safe for a filename', () => {
   assert.equal(slugify('qwen3.8:27b-q4_K_M'), 'qwen3.8-27b-q4_K_M');
   assert.equal(slugify('ornith:35b'), 'ornith-35b');
+});
+
+async function withServer(handler, fn) {
+  const server = http.createServer(handler);
+  await new Promise((resolve) => server.listen(47391, '127.0.0.1', resolve));
+  try {
+    await fn();
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test('measureLoad warm-up pins options.num_ctx to PINNED_NUM_CTX so a resident model is not reloaded', async () => {
+  let body = null;
+  await withServer((req, res) => {
+    let data = '';
+    req.on('data', (c) => { data += c; });
+    req.on('end', () => {
+      body = JSON.parse(data);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ load_duration: 2_000_000, done: true }));
+    });
+  }, async () => {
+    const r = await measureLoad('m1');
+    assert.equal(r.error, null);
+    assert.equal(r.loadDurationMs, 2);
+  });
+  assert.equal(body.options.num_ctx, PINNED_NUM_CTX);
+});
+
+test('measureLoad degrades to a null load time when the warm-up request fails', async () => {
+  await withServer((req) => { req.socket.destroy(); }, async () => {
+    const r = await measureLoad('m1');
+    assert.equal(r.loadDurationMs, null);
+    assert.equal(typeof r.error, 'string');
+    assert.ok(r.error.length > 0);
+  });
 });
