@@ -165,7 +165,7 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         """The branch is on origin but not listed yet, so its verdict is parked."""
         listing, self.listing = self.listing, []
         with mock.patch("app._run_git", return_value=SHA1 + "\n"):
-            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1, **body})
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", **body})
         self.listing = listing
         return resp
 
@@ -208,15 +208,28 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         self.assertFalse(uncached.called)
 
     def test_a_moved_head_is_parked_with_the_new_head_and_a_sha_that_is_neither_is_409(self):
+        # Only an unlisted branch parks; the branch is not listed here and origin has moved to SHA2. The parking post names no sha.
+        listing, self.listing = self.listing, []
         with mock.patch("app._run_git", return_value=SHA2 + "\n"):
             wrong = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": "c" * 40})
-            new = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA2})
+            new = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat"})
+        self.listing = listing
         self.assertEqual(wrong.status_code, 409)
         self.assertEqual(wrong.get_json()["headSha"], SHA2)
         self.assertEqual(new.status_code, 200)
         self.assertTrue(new.get_json()["pending"])
         self.assertEqual(new.get_json()["headSha"], SHA2)
         self.assertIsNotNone(bvp.get_pending_verdict(self.qdir, BRANCH))
+
+    def test_a_branch_listed_at_the_old_head_whose_origin_head_moved_saves_the_new_head(self):
+        with mock.patch("app._run_git", return_value=SHA2 + "\n"):
+            wrong = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": "c" * 40})
+            new = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA2})
+        self.assertEqual(wrong.status_code, 409)
+        self.assertEqual(wrong.get_json()["headSha"], SHA2)
+        self.assertEqual(new.status_code, 200)
+        self.assertTrue(new.get_json()["recorded"])
+        self.assertEqual(self._stored(SHA2)["verdict"], "merge")
 
     def test_the_listed_head_is_recorded_without_a_rev_parse(self):
         with mock.patch("app._run_git", return_value="") as git:
@@ -257,11 +270,22 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         self.assertEqual(self._park({"verdict": "hold", "source": "chat", "reasons": ["defect"]}).status_code, 200)
         listing, self.listing = self.listing, []
         with mock.patch("app._run_git", return_value=SHA2 + "\n"):
-            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "worker", "sha": SHA2})
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "worker"})
         self.listing = listing
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.get_json()["pending"])
         self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["headSha"], SHA2)
+
+    def test_a_listed_branch_whose_origin_head_moved_saves_the_new_head_and_a_sha_that_is_neither_is_409(self):
+        # Listed at SHA1; origin has moved to SHA2.
+        with mock.patch("app._run_git", return_value=SHA2 + "\n"):
+            neither = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": "c" * 40})
+            new = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA2})
+        self.assertEqual(neither.status_code, 409)
+        self.assertEqual(neither.get_json()["headSha"], SHA2)
+        self.assertEqual(new.status_code, 200)
+        self.assertTrue(new.get_json()["recorded"])
+        self.assertEqual(self._stored(SHA2)["verdict"], "merge")
 
     def test_a_branch_on_neither_the_list_nor_origin_answers_404(self):
         self.listing = []
