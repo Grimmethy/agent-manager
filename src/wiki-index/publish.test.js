@@ -331,25 +331,6 @@ test('one competes: the older waiting branch is labelled replaced and kept', (t)
   assert.strictEqual(heads(w).length, 3);
 });
 
-test('the new branch holds the pages of the older ones, and the newest version of a page wins', (t) => {
-  const w = world(t);
-  const r = recorder(w);
-  run(w, 1000, [page('a', '# a1\n'), page('c', '# c\n')], r);
-  run(w, 2000, [page('a', '# a2\n')], r);
-  run(w, 3000, [page('b', '# b\n')], r);
-  assert.deepStrictEqual([shown(w, b(3000), 'a'), shown(w, b(3000), 'b'), shown(w, b(3000), 'c')], ['# a2\n', '# b\n', '# c\n']);
-});
-
-test('a page main has changed since the older branch is not carried back', (t) => {
-  const w = world(t);
-  const r = recorder(w);
-  run(w, 1000, [page('a', '# old\n')], r);
-  put(w.repo, { 'docs/index/a.md': '# main\n' });
-  git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-q', '-m', 'main page'); git(w.repo, 'push', '-q', 'origin', 'main');
-  run(w, 2000, [page('b', '# b\n')], r);
-  assert.strictEqual(shown(w, b(2000), 'a'), '# main\n');
-});
-
 test('a branch a person judged is never labelled', (t) => {
   for (const source of ['chat', 'manual']) {
     const w = world(t);
@@ -385,23 +366,86 @@ test('a label that cannot be recorded does not fail the publish, and the next ru
   const w = world(t);
   const r = recorder(w);
   run(w, 1000, [page('a', '# a\n')], r);
+  const lines = [];
+  t.mock.method(console, 'warn', (line) => lines.push(line));
   const failed = run(w, 2000, [page('b', '# b\n')], { record: () => { throw new Error('down'); } });
+  assert.strictEqual(lines.length, 1);
+  assert.ok(lines[0].includes(`${b(1000)} was not labelled`), lines[0]);
   assert.deepStrictEqual([failed.ok, failed.action, failed.replaced], [true, 'published', undefined]);
   assert.deepStrictEqual(run(w, 3000, [page('c', '# c\n')], r).replaced, [b(1000), b(2000)]);
 });
 
-test('a carried page that fails the privacy check makes the publish refused', (t) => {
+const AUTO = 'Automated check (touched tests only): ';
+test('a verdict about what the branch holds is never written over, even when an unjudged branch sorts first', (t) => {
+  for (const verdict of [{ verdict: 'needs-work', reasons: ['the pages name a private address'], source: 'worker' },
+    { verdict: 'discard', reasons: ['the pages are wrong'], source: 'worker' },
+    { verdict: 'hold', reasons: [`${AUTO}it conflicts with 1 other open branch(es) x; keep one`, 'held for its content'], source: 'worker' }]) {
+    const w = world(t);
+    const r = recorder(w);
+    const unsent = { record: () => false };
+    t.mock.method(console, 'warn', () => {});
+    run(w, 1000, [page('a', '# a\n')], unsent);
+    run(w, 2000, [page('b', '# b\n')], unsent);
+    r.set(b(2000), verdict);
+    assert.deepStrictEqual(run(w, 3000, [page('c', '# c\n')], r).replaced, [b(1000)]);
+    assert.deepStrictEqual(labelOf(r, 2000).reasons, verdict.reasons);
+  }
+});
+
+test('a rival hold, a conflict with the base and a merge verdict are labelled over', (t) => {
+  for (const [verdict, reason] of [['hold', `${AUTO}it conflicts with 1 other open branch(es) that touch the same files (x); keep one`],
+    ['needs-work', `${AUTO}the branch conflicts with origin/main in docs/index/a.md; it must be rebased`],
+    ['needs-work', 'conflicts with main on: docs/index/a.md'], ['merge', 'docs only']]) {
+    const w = world(t);
+    const r = recorder(w);
+    run(w, 1000, [page('a', '# a\n')], r);
+    r.set(b(1000), { verdict, reasons: [reason], source: verdict === 'hold' ? 'worker' : 'deterministic' });
+    if (verdict === 'needs-work') { // a needs-work branch that merges cleanly stops publishing: make the conflict it speaks of
+      put(w.repo, { 'docs/index/a.md': '# main\n' });
+      git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-q', '-m', 'main page'); git(w.repo, 'push', '-q', 'origin', 'main');
+    }
+    assert.deepStrictEqual(run(w, 2000, [page('b', '# b\n')], r).replaced, [b(1000)], reason);
+  }
+});
+
+test('an owner decision is never written over, whatever its source', (t) => {
   const w = world(t);
   const r = recorder(w);
   run(w, 1000, [page('a', '# a\n')], r);
-  git(w.repo, 'fetch', '-q', 'origin');
-  git(w.repo, 'checkout', '-q', '-b', 'leak', `origin/${b(1000)}`);
-  put(w.repo, { 'docs/index/a.md': '# a\nPRIVATEWORD\n' });
-  git(w.repo, 'commit', '-q', '-am', 'leak'); git(w.repo, 'push', '-q', 'origin', `HEAD:refs/heads/${b(1000)}`); git(w.repo, 'checkout', '-q', 'main');
-  const before = heads(w);
-  const out = run(w, 2000, [page('b', '# b\n')], r);
-  assert.strictEqual(out.ok, false);
-  assert.match(out.reason, /nothing is published: the privacy check has 1 hit\(s\)/);
-  assert.deepStrictEqual(heads(w), before);
-  assert.strictEqual(r.read()[b(1000)], undefined);
+  r.set(b(1000), { verdict: 'merge', reasons: ['mine'], source: 'worker', owner_decision: true });
+  assert.strictEqual(run(w, 2000, [page('b', '# b\n')], r).replaced, undefined);
+  assert.strictEqual(labelOf(r, 1000).reasons[0], 'mine');
+});
+
+const { spawn } = require('child_process');
+const { postVerdict, verdictUrl } = require('./publish');
+
+// A stand-in for the dashboard in its own process (postVerdict blocks this one): it prints each body and answers with `ok`.
+async function fakeDashboard(t, ok) {
+  const code = "const s=require('http').createServer((q,a)=>{let d='';q.on('data',(c)=>d+=c);q.on('end',()=>{console.log(JSON.stringify({url:q.url,body:JSON.parse(d)}));a.end(JSON.stringify({results:[{succeeded:"
+    + ok + "}]}))})});s.listen(0,'127.0.0.1',()=>console.log(s.address().port))";
+  const child = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => child.kill());
+  const lines = require('readline').createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const port = (await lines.next()).value;
+  return { env: { AGENT_MANAGER_URL: `http://127.0.0.1:${port}/` }, next: async () => JSON.parse((await lines.next()).value) };
+}
+
+test('the label goes to the verdict route with source worker, the full sha and the project; a refusal is not a success', async (t) => {
+  const sha = 'a'.repeat(40);
+  const yes = await fakeDashboard(t, true);
+  assert.strictEqual(postVerdict({ repoRoot: '/r', branch: 'agent/x', sha, reasons: ['why'], env: yes.env }), true);
+  assert.deepStrictEqual(await yes.next(), { url: '/api/git/branches/verdicts', body: { verdicts: [{ branch: 'agent/x', project: '/r', sha, verdict: 'discard', reasons: ['why'], source: 'worker' }] } });
+  const no = await fakeDashboard(t, false);
+  assert.strictEqual(postVerdict({ repoRoot: '/r', branch: 'agent/x', sha, reasons: ['why'], env: no.env }), false);
+});
+
+test('the default dashboard address is used only for the real environment when none is given', (t) => {
+  const saved = process.env.AGENT_MANAGER_URL;
+  t.after(() => { if (saved === undefined) delete process.env.AGENT_MANAGER_URL; else process.env.AGENT_MANAGER_URL = saved; });
+  delete process.env.AGENT_MANAGER_URL;
+  assert.strictEqual(verdictUrl(process.env), 'http://127.0.0.1:7420');
+  assert.strictEqual(verdictUrl({}), '');
+  process.env.AGENT_MANAGER_URL = 'http://other:1';
+  assert.strictEqual(verdictUrl(process.env), 'http://other:1');
 });
