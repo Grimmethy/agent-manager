@@ -299,6 +299,12 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
       err(`work log not sent ${record.id}: ${String((e && e.message) || e)}\n`);
     }
     const pkg = buildRecordPackage({ record, nodeId, now: now(), workLog });
+    // A node review (src/node-review-run.js) travels as pkg.nodeReview and never on pkg.record: the primary's reviewer must not see it.
+    if (record.nodeReview !== undefined) {
+      pkg.nodeReview = record.nodeReview;
+      pkg.record = { ...pkg.record };
+      delete pkg.record.nodeReview;
+    }
     // buildRecordPackage already fits the log to the body limit; report it when it had to shorten or remove calls.
     if (workLog !== undefined && Array.isArray(pkg.workLogSkipped) && pkg.workLogSkipped.some((s) => s.reason === 'size')) {
       err(`work log not sent ${record.id}: ${pkg.workLog ? 'shortened' : 'removed'} to fit the body limit\n`);
