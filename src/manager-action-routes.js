@@ -51,7 +51,8 @@ function fixRawText(fix, blockedId) {
 }
 
 function defaultProjects() {
-  return require('./pool-projects.js').registeredProjects();
+  // active {}: every project, also the one this lane runs in. By default that one is left out, and a fix for it was refused as 'no registered queue owns repo' (2026-12-28).
+  return require('./pool-projects.js').registeredProjects({ active: {} });
 }
 
 // FF-47: the queue that owns fix.repo. The stalled task's own repo uses its own pipeline; any other repo uses the registered project whose label, repoRoot or folder name is fix.repo. Null when nobody owns it. Looked up before any search.
