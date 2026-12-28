@@ -146,20 +146,23 @@ test('the sweep step does nothing unless publishing is on, and only for the chec
   assert.deepEqual(w.audit(), []);
 });
 
-// The wiring: the sweep CLI, run from a checkout that holds this code, publishes after a push that no merge event announced.
-test('the branch sweep command publishes the moved master, and a dry run of it does not', (t) => {
-  const w = world(t, (work) => fs.cpSync(__dirname, path.join(work, 'src'), { recursive: true }));
+// The wiring: the watchdog's own publish step publishes after a push that no merge event announced; the re-admission sweep no longer does (one caller, 2026-12-28).
+test('the publish step publishes the moved master, and the branch sweep command does not', (t) => {
+  const w = world(t, (work) => {
+    fs.cpSync(__dirname, path.join(work, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(work, 'scripts'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, '..', 'scripts', 'publish-node-code.sh'), path.join(work, 'scripts', 'publish-node-code.sh'));
+  });
   const pushed = w.move();
   const env = { PATH: process.env.PATH, HOME: w.home, AGENT_MANAGER_REPO_ROOT: w.checkout, AGENT_MANAGER_PIPELINE_DIR: w.pipelineDir, AGENT_MANAGER_LIVE_CHECKOUT_SYNC: 'on' };
-  const sweep = (args) => spawnSync(process.execPath, [path.join(w.checkout, 'src', 'branch-conflict-readmit-sweep.js'), ...args], { env, encoding: 'utf8' });
-  const dry = sweep(['--dry-run']);
-  assert.equal(dry.status, 0, dry.stderr);
+  const sweep = spawnSync(process.execPath, [path.join(w.checkout, 'src', 'branch-conflict-readmit-sweep.js')], { env, encoding: 'utf8' });
+  assert.equal(sweep.status, 0, sweep.stderr);
+  assert.match(sweep.stdout, /^mode=/);
   assert.equal(w.sha(), null);
-  const real = sweep([]);
-  assert.equal(real.status, 0, real.stderr);
+  const step = spawnSync('bash', [path.join(w.checkout, 'scripts', 'publish-node-code.sh')], { env, encoding: 'utf8' });
+  assert.equal(step.status, 0, step.stderr);
+  assert.match(step.stdout, /^publish/m);
   assert.equal(w.sha(), pushed);
-  assert.match(real.stderr, /^code-publish: \{"action":"publish"/m);
-  assert.match(real.stdout, /^mode=/);
 });
 
 test('the hand command honours the HOLD file and records the publish no event announced', (t) => {
