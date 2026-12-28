@@ -283,6 +283,11 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
   start_bg "queue-watchdog" "${PID_DIR}/queue-watchdog.pid" "${LOG_DIR}/queue-watchdog.log" \
     bash "${SCRIPT_DIR}/queue-watcher.sh" watchdog
 
+  # Queue watcher (src/queue-watch.js): an fs.watch on queue/pending that rings the doorbell an idle lane waits on, so a new task wakes it in about a second instead of at the next poll.
+  # Same pid-file guard as the other instances. It takes the project root as its argument, which is where queue/pending lives.
+  start_bg "queue-watch" "${PID_DIR}/queue-watch.pid" "${LOG_DIR}/queue-watch.log" \
+    node "${SCRIPT_DIR}/queue-watch.js" "$AGENT_MANAGER_REPO_ROOT"
+
   # Ollama proxy (observe mode only: a streaming pass-through on a spare port, src/ollama-proxy.js). Same pid-file guard as the other instances; it never queues or rejects a call.
   start_bg "ollama-proxy" "${PID_DIR}/ollama-proxy.pid" "${LOG_DIR}/ollama-proxy.log" \
     node "${REPO_DIR}/src/ollama-proxy.js"
