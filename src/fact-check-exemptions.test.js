@@ -169,3 +169,12 @@ test('fsConstantsAliasNames: names bound from fs.constants, destructured or alia
   assert.deepEqual([...ex.fsConstantsAliasNames(added, '')].sort(), ['O_CREAT', 'O_RDONLY', 'fsc']);
   assert.deepEqual([...ex.fsConstantsAliasNames([], 'const c = fs.constants;')], ['c']);
 });
+
+test('extractStdlibConstants reads getattr on a standard-library module, and on nothing else', () => {
+  const names = (line) => [...ex.extractStdlibConstants(line)];
+  assert.deepEqual(names('+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)').sort(), ['O_NOFOLLOW', 'O_RDONLY']);
+  assert.deepEqual(names("+x = getattr( socket , 'SO_REUSEPORT', None)"), ['SO_REUSEPORT']);
+  assert.deepEqual(names('+x = getattr(settings, "MADE_UP_KEY", 0)'), [], 'not a standard-library module');
+  assert.deepEqual(names('+x = getattr(self.os, "MADE_UP_KEY", 0)'), [], 'an attribute that happens to be called os');
+  assert.deepEqual(names(' x = getattr(os, "O_NOFOLLOW", 0)'), [], 'only added lines count');
+});
