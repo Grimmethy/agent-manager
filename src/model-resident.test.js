@@ -130,6 +130,25 @@ test('after a kill, a later request with more memory loads and clears the hold',
   assert.equal(arb.status(inst, MODEL).loadGuard.killCount, 1);
 });
 
+test('a warm-up that times out (OLLAMA_TIMEOUT) rejects model-unavailable and sends no caller request', async () => {
+  const { OLLAMA_ERROR_CODES } = require('./ollama-http.js');
+  const h = harness({ psSequence: [[], []] });
+  let posts = 0;
+  const post = async () => { posts += 1; const e = new Error('Ollama request timed out after 1800000ms'); e.code = OLLAMA_ERROR_CODES.TIMEOUT; throw e; };
+  await assert.rejects(() => R.ensureResident({ ...h.args, post }),
+    (e) => { assert.equal(e.code, 'model-unavailable'); assert.match(e.reason, /timed out/); return true; });
+  assert.equal(posts, 1, 'only the warm-up was attempted; no caller request follows');
+});
+
+test('a warm-up that fails with another error still resolves resident false', async () => {
+  const { OLLAMA_ERROR_CODES } = require('./ollama-http.js');
+  const h = harness({ psSequence: [[], []] });
+  const post = async () => { const e = new Error('connection refused'); e.code = OLLAMA_ERROR_CODES.CONNECTION_ERROR; throw e; };
+  const r = await R.ensureResident({ ...h.args, post });
+  assert.equal(r.resident, false);
+  assert.match(r.error, /connection refused/);
+});
+
 test('degrades instead of throwing: unreachable /api/ps, no instancesDir, failed warm-up', async () => {
   const h1 = harness({ psSequence: [null] });
   assert.equal((await R.ensureResident(h1.args)).skipped, 'ps-unreachable');
