@@ -96,3 +96,13 @@ test('the side columns keep their fixed width and refuse to shrink, so main is t
   assert.match(baseRule('.plugin-sidebar') || '', /width:\s*380px/);
   assert.match(baseRule('.plugin-sidebar') || '', /flex-shrink:\s*0/);
 });
+
+// The Unmerged Branches cards (branch-verdicts.js / branches-joblist-hardware-tabs.js) all use the shared .worker-card .row line: it must wrap its badges and
+// let a long branch name break, or a wide card widens the tab past the main column (the 775px-in-754px sweep finding).
+test('the shared .worker-card .row rule wraps and can shrink, so a wide branch card cannot widen the page', () => {
+  const row = baseRule('.worker-card .row');
+  assert.ok(row, 'a base .worker-card .row rule exists');
+  assert.match(row, /flex-wrap:\s*wrap/, 'the row wraps its badges');
+  assert.match(row, /min-width:\s*0\b/, 'the row can shrink below its content');
+  assert.match(row, /overflow-wrap:\s*anywhere/, 'a long branch name can break');
+});
