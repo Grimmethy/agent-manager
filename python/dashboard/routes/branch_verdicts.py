@@ -107,6 +107,16 @@ def api_git_record_branch_verdict(branch):
     if claimed and claimed != head_sha:
         return jsonify({"succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": head_sha}), 409
 
+    # An automatic verdict does not replace a person's parked verdict for the same commit on a listed branch either. A person's own verdict does not read the parked file here.
+    if source not in bv.HUMAN_SOURCES:
+        import branch_verdicts_pending as bvp
+        try:
+            parked_listed = bvp.parked_for_supersede(qdir, branch)
+        except bv.VerdictStoreCorruptError as e:
+            return jsonify({"succeeded": False, "reason": str(e)}), 500
+        if parked_listed and parked_listed.get("headSha") == head_sha and parked_listed.get("source") in bv.HUMAN_SOURCES:
+            return jsonify({"succeeded": False, "reason": "a person's parked verdict stands for this commit; an automatic verdict does not replace it", "headSha": head_sha}), 409
+
     prior = (bv.load_verdicts(qdir).get(branch) or {}).get(head_sha)
     try:
         record, written = bv.record_verdict(qdir, branch, head_sha, verdict, reasons, source,
