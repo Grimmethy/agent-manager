@@ -89,3 +89,27 @@ test('two long names that differ only at the end are not taken for one: the regr
   assert.equal(r.tests.failures.length, 1);
   assert.ok(r.tests.failures[0].startsWith(longName('B').slice(0, MAX_OUTPUT_CHARS)));
 });
+
+function runFull(mode, id) {
+  const { deps, calls, cleanups } = makeDeps(mode);
+  const r = verifyDiff({ taskId: `endings-${id}-${process.pid}`, rawDiff: RAW_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps });
+  return { r, calls, cleanups };
+}
+
+test('the base re-run: a covering test that fails with the diff is run again with the diff reverted', () => {
+  const { r, calls } = runFull('fail-with-diff', 'basererun');
+  assert.equal(r.status, 'failed');
+  assert.ok(calls.some((c) => c.bin === 'node' && c.args[0] !== '--check' && c.applied === true), 'no run with the diff applied');
+  assert.ok(calls.some((c) => c.bin === 'node' && c.args[0] !== '--check' && c.applied === false), 'no run on the base with the diff reverted');
+});
+
+test('the scratch worktree is cleaned up once when it was prepared', () => {
+  const { cleanups } = runFull('pass', 'cleanup');
+  assert.equal(cleanups.length, 1);
+});
+
+test('an errored run is inconclusive and never classed as a verification failure', () => {
+  const { r } = runFull('throw', 'errclass');
+  assert.equal(r.status, 'inconclusive');
+  assert.notEqual(r.classification, 'verification-failure');
+});
