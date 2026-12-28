@@ -287,4 +287,23 @@ describe('verifyDiff: a covering file that runs no test is inconclusive, never p
     assert.equal(r.status, 'inconclusive');
     assert.match(r.reasons.join('\n'), /could not run on src\/test_a\.py: no tests ran \(unittest\).*timed out/);
   });
+
+  it('beside a file that already fails on the base the reason of the file that could not run is kept', () => {
+    const base = noTestDeps({ runner: 'unittest', fileText: 'import unittest\n', out: 'NO TESTS RAN\n', code: 5 });
+    const failing = 'FAIL: test_x (test_b.T.test_x)\nAssertionError: 1 != 2\n\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n';
+    const deps = { ...base, findTests: () => ({ js: [], py: ['src/test_a.py', 'src/test_b.py'] }),
+      prepare: (root, main, dir) => { const ok = base.prepare(root, main, dir); fs.writeFileSync(path.join(dir, 'src', 'test_b.py'), 'import unittest\n'); return ok; },
+      run: (o) => ((o.args || []).some((x) => String(x).includes('test_b')) ? { ran: true, exitCode: 1, timedOut: false, output: failing, fullOutput: failing, missingModules: [] } : base.run(o)) };
+    const r = verifyDiff({ taskId: `nt-onbase-${process.pid}`, rawDiff: PY_DIFF + PY_DIFF.replaceAll('src/a.py', 'src/b.py'), repoRoot: '/nonexistent-repo', mainBranch: 'main', deps });
+    assert.equal(r.status, 'inconclusive');
+    assert.match(r.reasons.join('\n'), /could not run on src\/test_a\.py: no tests ran \(unittest\)/);
+    assert.match(r.reasons.join('\n'), /already fail on main/);
+  });
+
+  it('a failure listed in colour, indented or only as a count is not read as no test ran', () => {
+    for (const listed of ['\x1b[31mFAILED\x1b[0m src/test_a.py::test_x', '  ERROR src/test_a.py', '=== 1 failed in 0.02s ===', '2 errors in 0.02s', 'progress\rERROR src/test_a.py']) {
+      assert.equal((statusOf('pytest', `${listed}\nno tests ran in 0.01s\n`).tests || {}).couldNotRun, undefined, listed);
+    }
+    assert.equal(statusOf('pytest', '\x1b[33mno tests ran\x1b[0m\x1b[33m in 0.01s\x1b[0m\n').tests.couldNotRun.length, 1);
+  });
 });

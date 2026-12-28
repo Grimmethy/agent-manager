@@ -212,11 +212,11 @@ function runSandboxed({ worktreeDir, bin, args, timeoutMs, pythonBin, mainRepoRo
 // unittest also exits 5 when setUpClass fails, and the code under test can print the same words.
 function classifyNoTestRan(r, args) {
   if (!r || typeof r.exitCode !== 'number') return null;
-  const raw = String(r.fullOutput || r.output || '');
+  const raw = String(r.fullOutput || r.output || '').replace(/\x1b\[[0-9;]*m/g, '').replace(/\r/g, '\n');   // colours and carriage returns must not hide a listed failure
   const mod = args && args.includes('-m') ? args[args.indexOf('-m') + 1] : null;
   if (mod === 'pytest' && r.exitCode !== 0 && /^(?:\S*python\S*:\s*|ModuleNotFoundError:\s*)no module named ['"]?pytest['"]?\s*$/i.test(raw.trim())) return { noTestRan: true, reason: 'pytest is not installed for this python' };
   if (r.exitCode !== 5) return null;
-  if (/^(?:FAILED|ERROR|FAIL)\b/m.test(raw)) return null;
+  if (/^[ \t]*(?:FAILED|ERROR|FAIL)\b/m.test(raw) || /\b[1-9]\d* (?:failed|errors?)\b/.test(raw)) return null;
   if (!(mod === 'pytest' ? /^[= ]*no tests ran(?: in \d.*)?[= ]*$/m : /^NO TESTS RAN\b/m).test(raw)) return null;
   return { noTestRan: true, reason: `no tests ran (${mod || 'python'})` };
 }
@@ -1069,14 +1069,14 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
       result.evidence = null;
       return result;
     }
-    if (unattributable.length) return inconclusive(unattributable.join('; '));
+    // A covering file that could not run (no test ran, or pytest missing) is never a pass: the reviewers get the file, runner and reason, also beside a timeout or a file that already fails on the base.
+    const couldNotRun = ((result.tests && result.tests.couldNotRun) || []).map((c) => `covering ${c.runner} tests could not run on ${c.file}: ${c.reason}`);
+    if (unattributable.length) return inconclusive([...couldNotRun, ...unattributable].join('; '));
     if (sandboxMissing && !anyExecuted) {
       const reasons = [...notRunReasons];
       const onlySandbox = !reasons.length || reasons.every((x) => x === 'bwrap sandbox unavailable');
       return inconclusive(onlySandbox ? 'the bwrap sandbox is unavailable, so nothing was executed' : `nothing was executed: ${reasons.join('; ')}`);
     }
-    // A covering file that could not run (no test ran, or pytest missing) is never a pass: the reviewers get the file, runner and reason, also beside a timeout.
-    const couldNotRun = ((result.tests && result.tests.couldNotRun) || []).map((c) => `covering ${c.runner} tests could not run on ${c.file}: ${c.reason}`);
     const unverified = (result.tests && result.tests.timedOutFiles) || [];
     if (anyTimeout || couldNotRun.length) {
       const late = unverified.length
