@@ -660,6 +660,58 @@ test('the prompt of a stalled read names both form limits of a rewrite, from the
   assert.ok(calls[0].prompt.includes(`1 to ${maxLines} lines, each at most ${maxLineChars} characters`));
 }));
 
+test('a rewrite whose list and drops stand beside "do" is carried out at once', () => withModel(undefined, async () => {
+  const calls = [];
+  const sent = [];
+  const reply = doReply({ do: { action: 'rewrite', text: RETRY_TEXT, reason: 'why' }, acceptanceCriteria: ['A returns 1'], dropped: RETRY_DROP });
+  const { res } = await retryRun([reply], RETRY_PC, calls, sent);
+  assert.strictEqual(calls.length, 1);
+  assert.deepStrictEqual(sent.map((s) => s.acceptanceCriteria), [['A returns 1']]);
+  assert.strictEqual(res.outcome, 'acted');
+}));
+
+test('a drop beside "do" without proof is still refused, and a list inside "do" wins over one beside it', () => withModel(undefined, async () => {
+  const calls = [];
+  const sent = [];
+  const noProof = doReply({ do: { action: 'rewrite', text: RETRY_TEXT, reason: 'why' }, acceptanceCriteria: ['A returns 1'], dropped: [{ line: 'B is wrong' }] });
+  const inside = doReply({ do: { action: 'rewrite', text: RETRY_TEXT, reason: 'why', acceptanceCriteria: ['A returns 1'], dropped: RETRY_DROP }, acceptanceCriteria: ['other'] });
+  await retryRun([noProof, inside], RETRY_PC, calls, sent);
+  assert.match(calls[1].prompt, /unlisted-drop/);
+  assert.deepStrictEqual(sent.map((s) => s.acceptanceCriteria), [['A returns 1']]);
+}));
+
+test('a file-fix draft beside "do" reaches the route', () => withModel(undefined, async () => {
+  const drafts = [];
+  const fix = { seen: 's', title: 't' };
+  await handleQuestion(stalledClaim(), {
+    env: pages(),
+    provider: { call: async () => { throw new Error('provider.call used for a stalled critical question'); } },
+    claude: retryClaude([doReply({ do: { action: 'file-fix', text: '', reason: 'why' }, fix })], []),
+    projects: OPS,
+    actionRoutes: (opts) => {
+      drafts.push(opts.fix);
+      return { readChain: () => ({ ownerOnlyKinds: [] }), appendHistory: () => true, 'file-fix': async () => ({ ok: true }) };
+    },
+    find: async () => ({ data: { history: [], promptContext: { rawText: 'Do A.' } }, state: 'blocked', path: '' }),
+  });
+  assert.deepStrictEqual(drafts, [fix]);
+}));
+
+test('a file-fix with no draft in either place is still refused by the real route, and goes up', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  const real = require('./manager-action-routes.js').actionRoutes;
+  const res = await handleQuestion(task, {
+    env: pages(),
+    provider: { call: async () => { throw new Error('provider.call used for a stalled critical question'); } },
+    claude: retryClaude([doReply({ do: { action: 'file-fix', text: '', reason: 'why' } })], []),
+    projects: OPS,
+    actionRoutes: (opts) => ({ readChain: () => ({ ownerOnlyKinds: [] }), appendHistory: () => true, 'file-fix': real(opts)['file-fix'] }),
+    find: async () => ({ data: { history: [], promptContext: { rawText: 'Do A.' } }, state: 'blocked', path: '' }),
+  });
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.match(task.question.passes[0].reason, /no fix draft \(do\.fix\) given/);
+}));
+
 test('two refusals of a rewrite for its form pass the question up with both reasons', () => withModel(undefined, async () => {
   const calls = [];
   const sent = [];

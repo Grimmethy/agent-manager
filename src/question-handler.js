@@ -43,7 +43,7 @@ function replyKinds() {
   return { ownerOnly: [...readChain().ownerOnlyKinds], settled: [...TRUSTABLE], other: OTHER_KIND };
 }
 // FF-44: the "do" field the read run gives for a stalled task. The action names come from ACTIONS, not typed again.
-const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. Use "leave" when the task is fine and needs nothing: give the reason and the event that would make it stall again. For "file-fix" (a fault behind the stalled task, in another repo), also give "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix. Use "rewrite" when the same line was refused twice or two instructions cannot both be met: "text" is the whole new task text, and also give "acceptanceCriteria": the whole new list (1 to ' + FORM.maxLines + ' lines, each at most ' + FORM.maxLineChars + ' characters), and "dropped": [{"line": the old acceptance line or old text line word for word (a text line is one whole paragraph), "shownBy": "path:number" that shows it is wrong about the code}]. Keep every other old line word for word; a line about the owner is never dropped.';
+const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. Use "leave" when the task is fine and needs nothing: give the reason and the event that would make it stall again. For "file-fix" (a fault behind the stalled task, in another repo), also give inside "do" "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix. Use "rewrite" when the same line was refused twice or two instructions cannot both be met: "text" is the whole new task text, and also give inside "do" "acceptanceCriteria": the whole new list (1 to ' + FORM.maxLines + ' lines, each at most ' + FORM.maxLineChars + ' characters), and "dropped": [{"line": the old acceptance line or old text line word for word (a text line is one whole paragraph), "shownBy": "path:number" that shows it is wrong about the code}]. Keep every other old line word for word; a line about the owner is never dropped.';
 
 function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
@@ -155,6 +155,15 @@ function checkOf(reply) {
 }
 
 // The checked reply: { kind, action, answer, basis } or { kind, action, reason, recommendation }, each with "check" when asked. Throws on anything else.
+// The fields a rewrite or a file-fix needs besides its action. Many real replies give them beside "do" instead of inside it: 12 of 40, 2026-12-26 to 28,
+// each refused as if they were missing. Both places count; a field inside "do" wins. Every check of the action still runs on the result.
+const DO_FIELDS = ['acceptanceCriteria', 'dropped', 'fix'];
+function doOf(reply) {
+  if (!reply.do || typeof reply.do !== 'object') return null;
+  const beside = DO_FIELDS.filter((k) => reply.do[k] === undefined && reply[k] !== undefined);
+  return { ...reply.do, ...Object.fromEntries(beside.map((k) => [k, reply[k]])) };
+}
+
 function parseReply(response, checkAsked = false, needEvidence = false) {
   const s = String(response || '');
   const start = s.indexOf('{');
@@ -166,7 +175,7 @@ function parseReply(response, checkAsked = false, needEvidence = false) {
   const action = need(reply, 'action');
   const check = checkAsked ? checkOf(reply) : undefined;
   const evidence = needEvidence ? need(reply, 'evidence') : undefined;
-  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis'), check, evidence, do: reply.do && typeof reply.do === 'object' ? reply.do : null };
+  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis'), check, evidence, do: doOf(reply) };
   if (action === 'up') return { kind, action, reason: need(reply, 'reason'), recommendation: need(reply, 'recommendation'), check, evidence };
   throw new Error(`question worker: unknown action "${action}" (one of answer, up)`);
 }
