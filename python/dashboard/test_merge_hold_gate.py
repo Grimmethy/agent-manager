@@ -55,6 +55,7 @@ class MergeHoldGateTests(unittest.TestCase):
         self.app_stub = types.ModuleType('app')
         self.app_stub._branch_cache_lock = threading.Lock()
         self.app_stub._branch_fetch_state = {'at': 1000.0}
+        self.app_stub.queue_dir = lambda: Path(self.qdir)
         self.bp_stub = types.ModuleType('branch_projects')
         self.bp_stub.refresh_branches = mock.MagicMock(return_value=[])
         patcher = mock.patch.dict(sys.modules, {'app': self.app_stub, 'branch_projects': self.bp_stub})
@@ -118,6 +119,20 @@ class MergeHoldGateTests(unittest.TestCase):
     def test_no_hold_proceeds(self):
         ctx = self._call({})
         self.assertEqual(ctx['match']['branch'], _A)
+
+    # The dashboard's own project comes without a queue folder in its scope: the check reads the dashboard's own queue (2026-12-28: every merge of it answered 500).
+    def test_a_project_without_a_queue_folder_in_its_scope_uses_the_dashboards_own(self):
+        listed = [{'branch': _A, 'mainBranch': 'main', 'title': _A, 'headSha': _CURRENT}]
+        rows = types.ModuleType('merge_gate_rows')
+        rows.merge_gate_rows = lambda branch: (listed, 1000.0)
+        patcher = mock.patch.dict(sys.modules, {'merge_gate_rows': rows})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        verdict_store._save_verdicts(self.qdir, {_A: {_CURRENT: _record('chat', _CURRENT, 'merge')}})
+        self.assertEqual(route._validate_and_authorize_merge(Path('/nonexistent-repo'), _A, False, scope=None)['match']['branch'], _A)
+        verdict_store._save_verdicts(self.qdir, {_A: {_CURRENT: _record('chat', _CURRENT)}})
+        with self.assertRaises(PermissionError):
+            route._validate_and_authorize_merge(Path('/nonexistent-repo'), _A, False, scope=None)
 
 
 if __name__ == '__main__':

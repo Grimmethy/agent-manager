@@ -809,6 +809,7 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
     # on an older sha does not.
     head_sha = match.get("headSha")
     if head_sha:
+        from app import queue_dir
         from verdict_store import _read_verdicts_strict
         qdir = (scope or {}).get("qdir") or queue_dir()
         hold = (_read_verdicts_strict(qdir).get(branch) or {}).get(head_sha)
