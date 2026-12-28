@@ -1231,3 +1231,39 @@ test('callOnce still maps a stdout turn-limit message to DRAFT_TURN_LIMIT_EXCEED
     );
   });
 });
+
+// A failure that names only the output token limit (no turn wording) still reaches the token branch.
+test('callOnce still reports a failure that names only the output token limit as the output token limit', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    await withMockedClient(
+      () => {
+        const e = new Error('Command failed: claude -p x');
+        e.status = 1;
+        e.stdout = '{"modelUsage":{"m":{"maxOutputTokens":128000}},"is_error":true,"stop_reason":"max_tokens"}';
+        throw e;
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), (err) => err.kind === 'max_tokens' && err.code === undefined);
+      },
+    );
+  });
+});
+
+// Seen live 2026-12-28 in a chat: the envelope of a call that ran out of turns also names maxOutputTokens, and was reported as an output token limit.
+test('callOnce reads the JSON envelope of a call that ran out of turns as the turn limit, not the output token limit', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    for (const said of ['"terminal_reason":"max_turns"', '"errors":["Reached maximum number of turns (20)"]']) {
+      await withMockedClient(
+        () => {
+          const e = new Error('Command failed: claude -p x');
+          e.status = 1;
+          e.stdout = `{"modelUsage":{"m":{"maxOutputTokens":128000}},"is_error":true,${said}}`;
+          throw e;
+        },
+        async ({ callOnce }) => {
+          await assert.rejects(() => callOnce({ prompt: 'hi' }), (err) => err.code === 'DRAFT_TURN_LIMIT_EXCEEDED' && err.kind === 'turn_limit');
+        },
+      );
+    }
+  });
+});

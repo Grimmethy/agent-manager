@@ -328,7 +328,9 @@ function spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns,
     // -- surface it as the same structured error as the JSON-parsed path below
     // so a caller can detect exhaustion uniformly instead of pattern-matching
     // free text.
-    if (/(?:max(?:imum)?[ -]?turns?|turn budget)/i.test(detail)) {
+    // The JSON envelope says it as terminal_reason "max_turns" and "Reached maximum number of turns (N)"; it also names maxOutputTokens for every
+    // call, so the turn limit is read first and the token test below never sees it.
+    if (/(?:max(?:imum)?(?:[ _-]| number of )?turns?|turn budget)/i.test(detail)) {
       const turnLimitErr = new Error(`Draft turn limit exceeded (claude -p non-zero exit): ${detail}`);
       turnLimitErr.code = 'DRAFT_TURN_LIMIT_EXCEEDED';
       turnLimitErr.maxTurns = effectiveMaxTurns;
