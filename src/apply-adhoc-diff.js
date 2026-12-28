@@ -29,7 +29,7 @@ const { ownerGateFor } = require('./owner-gates.js');
 const { validProposalFiles } = require('./proposal-files.js');
 const { targetHintForFailure } = require('./apply-target-hint.js');
 const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dependencies.js');
-const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
+const { mergeTestsOnlyFolds, foldedText, filesWithFolded, isVerificationOnlyPiece } = require('./lib/tests-only-fold.js');
 const { accountProposals } = require('./lib/proposal-accounting.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
 const { checkRequestPaths } = require('./request-path-check.js');
@@ -285,14 +285,6 @@ function inferMissingAfterLinks(subTasks) {
 // summary the decompose prompt already asks for, a far more reliable intent signal.
 // "gate"/"guard" deliberately excluded: both are extremely common NOUNS in this
 // codebase's own vocabulary ("the guard", "the gate") -- caught live via
-// "Confirm the guard rejects a duplicate event" and "Verify the gate rejects a bad
-// input", two real verification-only titles this word-boundary match cannot tell apart
-// from an actual "Gate the review on X" code-change title (which doesn't start with a
-// verification lead verb anyway, so losing this one word costs no real precision on the
-// other side).
-const CODE_CHANGE_VERB_RE = /\b(add|modify|change|fix|implement|create|write|remove|refactor|update|replace|wire|extract|rename|delete|insert|adjust|tighten|expand|introduce|migrate|split|merge|patch|restructure|drop|disable|enable)\b/i;
-const VERIFICATION_LEAD_RE = /^(run|confirm|verify|check|validate|ensure|audit|test)\b/i;
-
 // 2026-09-27 (HUB0119 2/4): a sub-task proposal whose title/description DISPOSES a
 // brain-dump entry (file/route/classify/archive/reject/approve/triage it) is a
 // brain_dump_disposition task, not adhoc work -- apply-task.js's brain_dump_disposition
@@ -310,12 +302,6 @@ const VERIFICATION_LEAD_RE = /^(run|confirm|verify|check|validate|ensure|audit|t
 // START a line with the disposition verb and reach the id through nothing but filler words (the, this, entry, brain-dump, on, for, of, as,
 // verification, evidence, note), so any other noun between the verb and the id means it is work, not a disposition.
 const BRAIN_DUMP_DISPOSITION_RE = /^\s*(?:please\s+)?(?:file|route|classify|archive|reject|approve|triage|mark|record|close|resolve|dismiss)\b(?:\s+(?:the|this|a|an|on|for|of|as|brain-dump|brain\s+dump|entry|note|verification|evidence))*\s+bd-(\d{13})\b/im;
-
-function isVerificationOnlySubTask(sub) {
-  const title = String((sub && sub.title) || '').trim();
-  if (!title) return false;
-  return VERIFICATION_LEAD_RE.test(title) && !CODE_CHANGE_VERB_RE.test(title);
-}
 
 // HUB0567: overlap warning for queue writes. A new piece whose (file, route) matches an open hub piece gets a warning naming that hub, e.g. 'overlaps HUB0542 piece 02'. The matcher is find_overlaps in python/dashboard/queue_overlap.py, run as a subprocess. A warning never blocks a write. Route is the record's domain.
 const OVERLAP_CHILD_STATES = ['adhoc', 'derived', 'pending', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'research', 'drafting', 'done'];
@@ -413,7 +399,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   // proposals in a row still lands on one real task rather than being silently dropped.
   const foldTargets = new Map(); // sub-task index -> surviving target index it folds into
   subTasks.forEach((sub, i) => {
-    if (!isVerificationOnlySubTask(sub)) return;
+    if (!isVerificationOnlyPiece(sub)) return;
     let targetIndex = Number.isInteger(sub.after) && sub.after >= 0 && sub.after < i ? sub.after : (i > 0 ? i - 1 : null);
     while (targetIndex !== null && foldTargets.has(targetIndex)) targetIndex = foldTargets.get(targetIndex);
     if (targetIndex !== null && targetIndex !== i) foldTargets.set(i, targetIndex);
@@ -423,7 +409,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   });
 
   // A tests-only piece is folded into the code piece it tests, forward when it was planned first; its text and files join the target's own (src/lib/tests-only-fold.js).
-  const { testsFolds, into: testsFoldedInto } = mergeTestsOnlyFolds(subTasks, foldTargets, isVerificationOnlySubTask);
+  const { testsFolds, into: testsFoldedInto } = mergeTestsOnlyFolds(subTasks, foldTargets, isVerificationOnlyPiece);
 
   const extraCriteria = new Map(); // surviving index -> string[] folded in from siblings
   foldTargets.forEach((targetIndex, i) => {
@@ -978,4 +964,4 @@ function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
 }
 
 module.exports = {
-  afterIndices, applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, isVerificationOnlySubTask, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply, discoverExportName, prerequisiteLine };
+  afterIndices, applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply, discoverExportName, prerequisiteLine };

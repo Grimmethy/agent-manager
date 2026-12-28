@@ -147,6 +147,7 @@ function slimCandidate(name, filePath, task, pv, branch) {
 const sameVerdict = (a, b) => !!a && !!b && a.verdict === b.verdict && a.kind === b.kind && a.source === b.source && a.sha === b.sha && a.at === b.at;
 // Repair tasks that are still open hold their original: a needs-work original linked to one by a repaired-by link is not requeued, because requeueing deletes the branch the repair adds its commit to. Archived or finished-without-merge repairs do not hold.
 const OPEN_REPAIR_STATUSES = new Set(['adhoc', 'pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating']);
+const REPAIR_DIRS = new Set([...OPEN_REPAIR_STATUSES, 'awaiting-confirm', 'done']);
 const HELD_STAGE = 'defect-readmit-held';
 // { id, status } of the repair task named by a repaired-by link on the original, or null when there is no such link. status is null when the repair cannot be read;
 // the caller then holds the original (a link that cannot be followed must not release the branch).
@@ -159,13 +160,15 @@ function linkedRepairOf(pipelineDir, task, fsImpl = fs) {
   const dirs = [];
   try {
     for (const f of fsImpl.readdirSync(queueDir)) {
+      if (!REPAIR_DIRS.has(f)) continue;   // worklogs/ and node-packages/ hold files with the task's name that are not its record
       dirs.push(path.join(queueDir, f));
+      if (f === 'drafting') { try { for (const lane of fsImpl.readdirSync(path.join(queueDir, f))) dirs.push(path.join(queueDir, f, lane)); } catch { /* no lane folders */ } }   // a claimed task sits in its lane's folder
       if (f === 'done') { try { for (const m of fsImpl.readdirSync(path.join(queueDir, 'done', '_archived'))) dirs.push(path.join(queueDir, 'done', '_archived', m)); } catch { /* none archived */ } }
     }
   } catch { /* no queue folder */ }
   for (const d of dirs) {
     const rec = readJson(path.join(d, `${id}.json`), fsImpl);
-    if (rec && typeof rec === 'object') return { id, status: rec.status };
+    if (rec && typeof rec === 'object') return { id, status: rec.status || null };
   }
   return { id, status: null };
 }

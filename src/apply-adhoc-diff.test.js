@@ -449,36 +449,37 @@ test('inferMissingAfterLinks: only links to an EARLIER index, never a later one'
   assert.equal(linked[0].after, undefined, 'the creator comes AFTER this proposal in the array -- nothing to link to yet');
 });
 
-// --- isVerificationOnlySubTask / fold-into-acceptanceCriteria (2026-09-12, real live
+// --- isVerificationOnlyPiece / fold-into-acceptanceCriteria (2026-09-12, real live
 // incident: "add a comment" + "run the test suite to confirm it" split into two
 // sub-tasks, the second had no diff of its own to offer any implementation tier and got
 // deadlocked on a dependency it never actually needed) ---
 
-const { isVerificationOnlySubTask, queueSubTasks } = require('./apply-adhoc-diff.js');
+const { queueSubTasks } = require('./apply-adhoc-diff.js');
+const { isVerificationOnlyPiece } = require('./lib/tests-only-fold.js');
 
-test('isVerificationOnlySubTask flags the real incident\'s exact title', () => {
-  assert.equal(isVerificationOnlySubTask({ title: 'Run the reconcile test module to confirm' }), true);
+test('isVerificationOnlyPiece flags the real incident\'s exact title', () => {
+  assert.equal(isVerificationOnlyPiece({ title: 'Run the reconcile test module to confirm' }), true);
 });
 
-test('isVerificationOnlySubTask flags other verification-leading titles with no code-change verb', () => {
-  assert.equal(isVerificationOnlySubTask({ title: 'Confirm the guard rejects a duplicate event' }), true);
-  assert.equal(isVerificationOnlySubTask({ title: 'Verify the migration is idempotent' }), true);
-  assert.equal(isVerificationOnlySubTask({ title: 'Check that the new endpoint returns 200' }), true);
+test('isVerificationOnlyPiece flags other verification-leading titles with no code-change verb', () => {
+  assert.equal(isVerificationOnlyPiece({ title: 'Confirm the guard rejects a duplicate event' }), true);
+  assert.equal(isVerificationOnlyPiece({ title: 'Verify the migration is idempotent' }), true);
+  assert.equal(isVerificationOnlyPiece({ title: 'Check that the new endpoint returns 200' }), true);
 });
 
-test('isVerificationOnlySubTask does NOT flag a real code-change title even when it mentions "verification"', () => {
+test('isVerificationOnlyPiece does NOT flag a real code-change title even when it mentions "verification"', () => {
   // The real incident's own sibling task -- must stay a real, independent task.
-  assert.equal(isVerificationOnlySubTask({ title: 'Add verification comment to task-log-reconcile test' }), false);
+  assert.equal(isVerificationOnlyPiece({ title: 'Add verification comment to task-log-reconcile test' }), false);
 });
 
-test('isVerificationOnlySubTask does NOT flag a title with a code-change verb anywhere, even alongside a verification lead-in', () => {
-  assert.equal(isVerificationOnlySubTask({ title: 'Run a check and fix the guard if it fails' }), false);
+test('isVerificationOnlyPiece does NOT flag a title with a code-change verb anywhere, even alongside a verification lead-in', () => {
+  assert.equal(isVerificationOnlyPiece({ title: 'Run a check and fix the guard if it fails' }), false);
 });
 
-test('isVerificationOnlySubTask does not throw and returns false for a missing/blank title', () => {
-  assert.equal(isVerificationOnlySubTask({}), false);
-  assert.equal(isVerificationOnlySubTask({ title: '' }), false);
-  assert.equal(isVerificationOnlySubTask(null), false);
+test('isVerificationOnlyPiece does not throw and returns false for a missing/blank title', () => {
+  assert.equal(isVerificationOnlyPiece({}), false);
+  assert.equal(isVerificationOnlyPiece({ title: '' }), false);
+  assert.equal(isVerificationOnlyPiece(null), false);
 });
 
 test('queueSubTasks folds a verification-only proposal into its `after` target\'s acceptanceCriteria instead of creating a standalone task', () => {
