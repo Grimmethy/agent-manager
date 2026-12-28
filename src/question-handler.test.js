@@ -1402,3 +1402,50 @@ test('FF-23: a newest message that does not fit by itself moves the question up'
   assert.strictEqual(seen.length, 0);
   assert.match(task.question.passes[0].reason, /does not fit/);
 });
+
+// 2026-12-28: a stall whose stop is only a missing plan line (P-4/P-5) is never an owner-only kind; the filled line goes to the stalled task.
+const P5_LINE = 'P-5: no person would ask: the state is internal to the planner';
+
+test('a missing-P-5 stall with a reply labelled product-choice and a filled P-5 line is not passed up: the line goes to the stalled task', () => withModel(undefined, async () => withTrust({}, async () => {
+  const task = stalledClaim({ reason: 'missing P-5 visibility answer' });
+  const takes = [];
+  const reply = doReply({ kind: 'product-choice', answer: P5_LINE, do: { action: 'answer', text: P5_LINE, reason: 'the plan lacks the line' } });
+  const res = await runActing(task, reply, async (a) => { takes.push(a); return { ok: true }; });
+  assert.strictEqual(res.outcome, 'acted');
+  assert.strictEqual(task.question.holder, 'dev-manager');
+  assert.deepStrictEqual(task.question.passes, []);
+  assert.strictEqual(takes.length, 1);
+  assert.strictEqual(takes[0].action, 'answer');
+  assert.strictEqual(takes[0].task.id, STALL.id);
+  assert.strictEqual(takes[0].task.question.kind, 'other');
+  assert.strictEqual(JSON.parse(task.question.answer.text).text, P5_LINE);
+  assert.ok(task.history.some((h) => h.stage === 'question-kind-ignored' && /product-choice/.test(h.detail)));
+})));
+
+test('a product-choice reply on a stall with another stop reason is still passed up', () => withModel(undefined, async () => withTrust({}, async () => {
+  const task = stalledClaim({ reason: 'blocked' });
+  const takes = [];
+  const reply = doReply({ kind: 'product-choice', answer: P5_LINE, do: { action: 'answer', text: P5_LINE, reason: 'why' } });
+  const res = await runActing(task, reply, async (a) => { takes.push(a); return { ok: true }; });
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(takes.length, 0);
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /only the owner decides this kind: product-choice/);
+})));
+
+test('a stalled task merged while the CEO read its question closes the question as overtaken, never to the owner', () => withModel(undefined, async () => withTrust({}, async () => {
+  const task = snapClaim();
+  task.question.holder = 'ceo';
+  let read = false;
+  const merged = { state: 'done', data: { mergedAt: '2026-12-24T23:20:00.000Z', history: [{ stage: 'merged', at: '2026-12-24T23:20:00.000Z' }] } };
+  const find = async () => (read ? merged : { state: 'pending', data: { history: [] }, path: '' });
+  const claude = { callOnce: async () => { read = true; return { response: JSON.stringify(doReply({ kind: 'product-choice' })) }; } };
+  const provider = { call: async () => { throw new Error('provider.call used for a stalled critical question'); } };
+  const res = await handleQuestion(task, { env: pages(), provider, claude, projects: OPS, find, takeAction: async () => ({ ok: true }) });
+  assert.ok(read, 'the CEO read ran');
+  assert.strictEqual(res.outcome, 'closed');
+  assert.strictEqual(task.question.state, 'closed');
+  assert.strictEqual(task.question.closed.reason, 'the task moved on: done');
+  assert.notStrictEqual(task.question.holder, 'owner');
+  assert.deepStrictEqual(task.question.passes, []);
+})));
