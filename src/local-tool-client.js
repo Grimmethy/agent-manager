@@ -27,7 +27,8 @@ const { logToolLoopEvent, buildTurnEndEntry, buildEmptyAttemptEntry, buildToolOu
 const { buildTrajectory, writeTrajectory } = require('./trajectory.js');
 const { withLock } = require('./single-flight-lock.js');
 const gpuArbiter = require('./gpu-arbiter.js');
-const { selectCoveringTests } = require('./review-verify.js');
+const { selectCoveringTests, pythonTestArgs } = require('./review-verify.js');
+const { partitionJsTests, vitestArgs } = require('./lib/js-test-runner.js');
 const { localOllamaLockKey } = require('./lib/ollama-lock-key.js');
 const { PINNED_NUM_CTX, laneNumBatch } = require('./gpu-capacity.js');
 const CHAT_OPTIONS = { num_ctx: PINNED_NUM_CTX, ...(laneNumBatch() ? { num_batch: laneNumBatch() } : {}) };
@@ -772,6 +773,16 @@ function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = [], o
   let lastCoveringKey = null;
   const repoRoot = allowedRoots[0];
   const repoRelative = (p) => { try { return path.relative(repoRoot, path.resolve(repoRoot, p)).split(path.sep).join('/'); } catch { return p; } };
+  // One command per listed file, built from the reviewer's own runner choice (partitionJsTests, vitestArgs, pythonTestArgs).
+  const testCommands = (js, py) => {
+    const read = (f) => { try { return fs.readFileSync(path.join(repoRoot, f), 'utf8'); } catch { return ''; } };
+    const plan = partitionJsTests(repoRoot, js);
+    return [
+      ...plan.nodeTest.map((f) => `node --test ${f}`),
+      ...[...plan.vitest].flatMap(([pkgRel, files]) => files.map((f) => `${pkgRel ? `(cd ${pkgRel} && ` : ''}node ${vitestArgs(pkgRel, [f]).join(' ')}${pkgRel ? ')' : ''}`)),
+      ...py.map((f) => `python3 ${pythonTestArgs([f], read).join(' ')}`),
+    ];
+  };
   const coveringTestsNote = () => {
     try {
       const rel = changedFiles.map(repoRelative);
@@ -784,7 +795,11 @@ function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = [], o
       const key = [...js].sort().join('\n') + '|' + [...py].sort().join('\n');
       if (key === lastCoveringKey) return null;
       lastCoveringKey = key;
-      return `Review will run these tests for your changes: ${files.join(', ')}`;
+      return [
+        `Review will run these tests for your changes: ${files.join(', ')}`,
+        'After your last edit, run each listed test, one command per file, and report each result. If one fails, fix it, or say why it already fails without your change.',
+        ...testCommands(js, py),
+      ].join('\n');
     } catch (e) {
       return `covering tests not listed: ${e && e.message ? e.message : String(e)}`;
     }

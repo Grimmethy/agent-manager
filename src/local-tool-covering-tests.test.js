@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { buildWriteToolHandlers } = require('./local-tool-client.js');
-const { selectCoveringTests } = require('./review-verify.js');
+const { selectCoveringTests, pythonTestArgs } = require('./review-verify.js');
 
 function git(root, args) {
   return execFileSync('git', args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -47,7 +47,7 @@ function namesOf(r) {
   const prefix = 'Review will run these tests for your changes: ';
   assert.ok(typeof r.coveringTests === 'string', 'coveringTests should be set');
   assert.ok(r.coveringTests.startsWith(prefix), r.coveringTests);
-  return r.coveringTests.slice(prefix.length).split(', ');
+  return r.coveringTests.split('\n')[0].slice(prefix.length).split(', ');
 }
 
 // The selector's own answer for the current working tree, computed the same way the handler does.
@@ -133,4 +133,41 @@ test('when the selection cannot run, the edit is still done and the field explai
   assert.strictEqual(r.edited, true);
   assert.ok(typeof r.coveringTests === 'string', 'coveringTests should be set');
   assert.ok(r.coveringTests.startsWith('covering tests not listed: '), r.coveringTests);
+});
+
+test('run listed tests: the note orders the run and gives one command per listed file', () => {
+  const root = makeRepoWith((r) => {
+    seedFiles(r);
+    fs.writeFileSync(path.join(r, 'src', 'other.test.js'), "require('./mod.js');\n");
+  });
+  const r = handlersFor(root).edit_file({ path: 'src/mod.js', find: 'value = 1', replace: 'value = 2' });
+  const [, order, ...commands] = r.coveringTests.split('\n');
+  assert.match(order, /After your last edit, run each listed test/);
+  assert.match(order, /fix it, or say why it already fails without your change/);
+  assert.deepStrictEqual([...commands].sort(), namesOf(r).map((f) => `node --test ${f}`).sort());
+});
+
+test('run listed tests: with many covering files the note lists all the review will run, one command each', () => {
+  const count = 25;
+  const root = makeRepoWith((r) => {
+    seedFiles(r);
+    for (let i = 1; i < count; i += 1) fs.writeFileSync(path.join(r, 'src', `cover${i}.test.js`), "require('./mod.js');\n");
+  });
+  const r = handlersFor(root).edit_file({ path: 'src/mod.js', find: 'value = 1', replace: 'value = 2' });
+  const commands = r.coveringTests.split('\n').filter((l) => l.startsWith('node --test '));
+  const reviewed = expectedNames(root, ['src/mod.js']);
+  assert.ok(reviewed.length > 2, `the fixture must select more than two files, got ${reviewed.length}`);
+  assert.deepStrictEqual(namesOf(r).sort(), reviewed);
+  assert.deepStrictEqual(commands.sort(), reviewed.map((f) => `node --test ${f}`).sort());
+});
+
+test('run listed tests: a Python test gets the reviewer command from pythonTestArgs', () => {
+  const root = makeRepoWith((r) => {
+    fs.mkdirSync(path.join(r, 'pkg'), { recursive: true });
+    fs.writeFileSync(path.join(r, 'pkg', 'thing.py'), 'VALUE = 1\n');
+    fs.writeFileSync(path.join(r, 'pkg', 'test_thing.py'), 'import unittest\nimport thing\n\n\nclass T(unittest.TestCase):\n    pass\n');
+  });
+  const r = handlersFor(root).edit_file({ path: 'pkg/thing.py', find: 'VALUE = 1', replace: 'VALUE = 2' });
+  const expected = `python3 ${pythonTestArgs(['pkg/test_thing.py']).join(' ')}`;
+  assert.ok(r.coveringTests.split('\n').includes(expected), r.coveringTests);
 });

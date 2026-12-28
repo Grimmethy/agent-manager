@@ -1667,3 +1667,9 @@ test('editedAfterLastRun: null entries in the log are skipped', () => {
   assert.equal(editedAfterLastRun([null, { tool: 'edit_file' }]), true);
   assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, null, { tool: 'run_bash' }]), false);
 });
+
+test('run listed tests: the write prompt orders a run of the tests an edit result lists', () => {
+  const { buildWriteAgenticPrompt } = require('./local-agentic-write-draft.js');
+  const prompt = buildWriteAgenticPrompt({ id: 't', title: 't', source: 'adhoc', promptContext: { rawText: 'x' } }, {});
+  assert.match(prompt, /run each listed test; if one fails, fix it, or say why it already fails without your change/);
+});
