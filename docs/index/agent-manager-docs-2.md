@@ -14,6 +14,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `docs/deep-dive-server.md` -- This document is a deep-dive template for the aden-hive/hive "server" community (id 32), but it reports no member files because none were resolved.
 - `docs/deep-dive-templates-clips-player.md` -- Not a real file-reading task here: the document is a deep-dive report that records a failed lookup of 'templates/clips/app/components/player' in the BuilderIO/agent-native repo, so it documents no actual player component code.
 
+## no
+
+- `docs/no-split-after-merge.md` -- This file is a pending procedure document, not yet run, for a live check that confirms the lane skips or refuses splitting tasks containing an unquoted "Do NOT split" line.
+- `docs/no-split-sweep.md` -- This document is a read-only search report of 'src/' for callers of 'redoUncoveredSplit' and other split apply points, listing their locations, dispositions, and coverage gaps in the draft pipeline.
+
 ## pipeline
 
 - `docs/pipeline-errors.md` -- Tagged error kinds in the pipeline, each with a fixed retry decision, classify local-model failures so outages are requeued rather than counted as content rejections.
@@ -36,9 +41,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `docs/hub0949-findings.md` -- Records a investigation of whether the codebase has documented rules rejecting System32, SysWOW64, or WindowsApps paths in shell discovery, finding none beyond a historical test note.
 - `docs/linux-migration-2026-08-14.md` -- This document is a Linux migration and fresh-install record for the agent-manager pipeline, combining a setup checklist with a log of the bugs found and fixed while porting the Windows PowerShell daemons to bash.
 - `docs/local-delegation.md` -- Documents how to delegate text-only reasoning tasks to the local Ornith model via Ollama, including invocation gotchas and pre-filter tiers.
-- `docs/no-split-sweep.md`
 - `docs/poll-baseline.json` -- This is a baseline file that records known polling and timer-loop findings (sleep loops and setInterval calls) across the agent-manager repo, each identified by a signature, so they can be tracked or suppressed.
 - `docs/project-search-pipeline.md` -- A design spec for a 'project_search' pipeline that surfaces external open-source projects and models as read-only leads logged to a central index, never as auto-generated implementation tasks.
+- `docs/record-key-sites.md` -- This document is a read-only inventory of where queue items, drafts, and review votes are assigned keys and where keyed lookups and deletes occur, built from grep over several 'src' modules.
 - `docs/running-the-shepherd.md` -- A script-only worker in the agent-manager-pipeline-ops repo that performs mechanical feature-manager jobs without model calls, documented for running, configuring, and toggling it from the dashboard.
 - `docs/scanning-tools-sweep.md` -- This document is a dated, unfixed record that lists read-only tool paths under 'src/' which fully parse queued-task JSON files where only header fields are needed.
 - `docs/tool-budget.md` -- A per-run guard that stops local-model workers from looping forever on tool calls, with per-role budgets in 'src/tool-budget-profiles.json'.

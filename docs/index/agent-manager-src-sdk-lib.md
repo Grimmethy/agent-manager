@@ -15,5 +15,5 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## other
 
-- `src/sdk/lib/file-grounding.js` -- This module helps the SDK locate the code a candidate's document cites in a source file by matching snippets, quoted symbols, and line references, then builds a bounded, confidence-labeled file window for grounding.
+- `src/sdk/lib/file-grounding.js` -- JavaScript module that grounds candidate code citations in a file by fuzzy-matching snippets, quoted symbols, and cited line numbers, then builds capped context windows around the matches.
 <!-- wiki-index:end -->

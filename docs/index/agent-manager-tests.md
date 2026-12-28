@@ -18,8 +18,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `tests/branch-projects-pending.test.js` -- Tests that the branch pending-list HTML renderer shows stuck-project errors, elapsed scan times, scan buttons, and an empty result when there is nothing to display.
 - `tests/candidate-path-grounding.test.js` -- Deterministic test suite verifying that checkCitedPaths rejects fabricated file paths and passes real ones before candidates reach needs-clarification.
 - `tests/failure-render.test.js` -- Test file for the failure-rendering module, checking that failing tests show their testId and assertion text, that an empty list yields empty output, and that ResourceWarning lines are pulled from stderr.
-- `tests/file-path-grounding.test.js`
-- `tests/infra-fault-detector.test.js`
+- `tests/file-path-grounding.test.js` -- This file is a Node.js test suite with 25 tests for file-path grounding, checking that draft-cited file paths match paths found by search.
+- `tests/grounding-scope.test.js` -- This test file sets up a temporary fixture of three files and checks that 'listRepoFiles' returns them sorted, with a matching count, empty filters, and a non-negative elapsed time.
+- `tests/infra-fault-detector.test.js` -- A Node.js test file containing assertions for a session classifier and a tool-loop tagging function, covering worker-infra-fault, normal, and tools-disabled cases plus TypeError checks.
 - `tests/install-searxng.test.js` -- Tests that verify the SearXNG installer script's dry-run output, settings and systemd service file, and pinned commit reference, without network access.
 - `tests/node-generated-lease.test.js` -- Tests that verify when a task is leased to a node, based on the node ID environment variable and whether the task's source has core scope.
 - `tests/path-grounding-test.js` -- Deterministic test verifying that validatePathsBeforeFiling archives candidates with fabricated Files: paths and passes those with real paths.
