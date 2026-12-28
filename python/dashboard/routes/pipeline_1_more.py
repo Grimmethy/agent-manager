@@ -193,6 +193,7 @@ def api_git_merge_held_hub_branch_early(branch):
         list_unmerged_branches,
         logger,
         partition_held_hub_branches,
+        _detect_main_branch,
     )
     import shutil
     import tempfile
