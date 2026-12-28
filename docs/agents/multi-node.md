@@ -89,6 +89,16 @@ Tokens are read from files, never from the environment, never printed and never 
 5. When the node has drafted it, run `node src/node-package-send.js` on the node (see "How a task travels"); on wok `node src/lease-ledger.js list` then shows `returned`.
 6. The record is now in wok's `queue/review/`: review and merge happen as for any task.
 
+## Node review (shadow)
+
+A node can review its own draft and send that review with the package. It is shadow only: a node's review decides nothing, and every draft still gets the primary's own review.
+
+- `reviewCapable` in the node's registry entry: absent or `'false'` ignores a node review; `'shadow'` and `'true'` only compare it with the primary's verdict.
+- The package field `nodeReview` is `{taskId, diffSha, claims, derivedFacts: {}}`. `diffSha` is the sha256 of the record's `rawDiff`. `claims` holds `verdict` (`approved` or `rejected`, required), and may also hold `votes`, `reasons`, `model`, `codeSha`, `baseSha` and `verification`. Without a valid `claims.verdict` the node review is not stored and the draft is still accepted.
+- Files live under `node-reviews/` in the pipeline folder: `<taskId>.<diffSha>.json` holds a node review, and `ledger.jsonl` gets one line per task and diff once the primary has reached its verdict (`needs-work` and `blocked` count as `rejected`).
+- Report the agreement: `node src/node-review-ledger.js <pipeline folder>/node-reviews/ledger.jsonl`.
+- Routing on a node's verdict is not built, and nothing sends `nodeReview` yet.
+
 ## What is not automatic
 
 Nothing copies a repo or the gateway to a node, confirms the gateway's use of the Claude login, or starts it (the scripts of section 2a of the runbook only read or write files). Nothing lends a task, starts a server, registers a node, runs the heartbeat timer, sends a node's outbox, relays a branch or deploys to grimm by itself. Merging stays the normal verified flow, and deploys stay manual.
