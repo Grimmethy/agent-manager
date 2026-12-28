@@ -22,7 +22,7 @@ function setup(overrides = {}, withEntry = true) {
     ? { alpha: { stampedOnly: false, dispatch: 'http://localhost:3000', pipelineDirs: [dir], tokenFile, nodeHost: 'alpha-host', nodeTokenPath: REMOTE_TOKEN_PATH, lanes: ['a'], heartbeatTimeoutSec: 60, heartbeatIntervalSec: 10, ...overrides } }
     : {};
   fs.writeFileSync(configPath, JSON.stringify({ nodes }));
-  const env = { AGENT_MANAGER_NODES_CONFIG: configPath, AGENT_MANAGER_NODES_DIR: path.join(dir, 'registry'), HOME: dir };
+  const env = { NODES_CONFIG_FILE: configPath, AGENT_MANAGER_NODES_DIR: path.join(dir, 'registry'), HOME: dir };
   return { dir, tokenFile, remoteFile, env };
 }
 
