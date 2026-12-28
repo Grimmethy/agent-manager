@@ -57,6 +57,26 @@ test('a ready task moves to pending/ with its history, and only the named one', 
   assert.ok(fs.existsSync(file(sb, 'adhoc', 'older-premium.json')), 'another task is not taken instead or as well');
 });
 
+// 2026-12-25: each waiting dependency read every merged redo record again; on a 230 MB done/ one seeding run took over 200 s and its lane stood still.
+test('one scan reads a merged redo record once, however many dependencies it asks about', () => {
+  const sb = sandbox();
+  add(sb, 'done', 'adhoc-redo-other', { mergedAt: '2026-01-01T00:00:00.000Z', replaces: ['b'] });
+  const counter = path.join(sb.root, 'count.js');
+  const log = path.join(sb.root, 'reads.log');
+  fs.writeFileSync(counter, `const fs = require('fs'); const read = fs.readFileSync; fs.readFileSync = function (p, ...a) { if (/done.adhoc-redo-other[.]json$/.test(String(p))) fs.appendFileSync(${JSON.stringify(log)}, 'x'); return read.call(fs, p, ...a); };`);
+  const reads = () => { const n = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').length : 0; fs.rmSync(log, { force: true }); return n; };
+  add(sb, 'adhoc', 'waits', { dependsOn: ['a', 'b', 'c', 'd'] });
+  stayed(sb, run(sb, ['--promote-adhoc', 'waits'], ['-r', counter]), 'waits');
+  const many = reads();
+  add(sb, 'adhoc', 'waits', { dependsOn: ['a'] });
+  stayed(sb, run(sb, ['--promote-adhoc', 'waits'], ['-r', counter]), 'waits');
+  const one = reads();
+  assert.ok(one >= 1, 'the counter works');
+  assert.equal(many, one, 'four dependencies cost the same reads as one');
+  add(sb, 'adhoc', 'waits', { dependsOn: ['b'] });
+  assert.equal(promote(sb, 'waits').status, 0, 'a replaced dependency still releases its task');
+});
+
 test('an unmet dependsOn or softDependsOn keeps the task in adhoc/', () => {
   for (const key of ['dependsOn', 'softDependsOn']) {
     const sb = sandbox();
