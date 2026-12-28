@@ -11,5 +11,5 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## other
 
-- `test/search/npm-adapter.test.js`
+- `test/search/npm-adapter.test.js` -- A JavaScript test file that stubs fetch and checks that the npm search adapter's parser fills in fields like downloads, lastCommit, and repository, normalizes repository URLs to https, and returns null for missing or invalid values.
 <!-- wiki-index:end -->
