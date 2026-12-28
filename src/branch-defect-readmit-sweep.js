@@ -152,9 +152,12 @@ const HELD_STAGE = 'defect-readmit-held';
 // { id, status } of the repair task named by a repaired-by link on the original, or null when there is no such link. status is null when the repair cannot be read;
 // the caller then holds the original (a link that cannot be followed must not release the branch).
 function linkedRepairOf(pipelineDir, task, fsImpl = fs) {
-  const link = (Array.isArray(task.links) ? task.links : []).find((l) => l && l.kind === 'repaired-by' && typeof l.taskId === 'string' && l.taskId);
-  if (!link) return null;
-  const id = link.taskId;
+  const links = (Array.isArray(task.links) ? task.links : []).filter((l) => l && l.kind === 'repaired-by' && typeof l.taskId === 'string' && l.taskId);
+  const repairs = links.map((l) => repairStatus(pipelineDir, l.taskId, fsImpl));
+  // A task can have been repaired several times: any repair that is open (or cannot be read) holds the original, not only the first one listed.
+  return repairs.find((r) => r.status === null || OPEN_REPAIR_STATUSES.has(r.status)) || repairs[0] || null;
+}
+function repairStatus(pipelineDir, id, fsImpl) {
   if (!/^[A-Za-z0-9._-]+$/.test(id)) return { id, status: null };
   const queueDir = path.join(pipelineDir, 'queue');
   const dirs = [];

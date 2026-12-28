@@ -2,7 +2,8 @@
 // The phrase counts only on a line outside backtick spans and outside
 // double quotation marks. Ambiguous input resolves to forbidden: false.
 
-const PHRASE_RE = /\bDo NOT split(?![\w-])/;
+// Two spellings: 'Do NOT split' and the all-capitals form the operator writes at the top of a one-piece task.
+const PHRASE_RE = /\b(?:Do NOT split|DO NOT SPLIT)(?![\w-])/;
 
 function detectNoSplitDirective(text) {
   if (typeof text !== 'string' || text.length === 0) {

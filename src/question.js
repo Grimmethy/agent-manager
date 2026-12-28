@@ -256,6 +256,8 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry, kind 
     record.question.stalledTask = { id, project, stage, reason, critical };
     // topFeature is kept only when true, rank only when it is a whole number; any other value is left out.
     if (stalledTask.topFeature === true) record.question.stalledTask.topFeature = true;
+    // A task parked on a design question that is not critical: the claim runs the small-question triage (src/design-question-settle.js).
+    if (stalledTask.designQuestion === true) record.question.stalledTask.designQuestion = true;
     if (Number.isInteger(stalledTask.rank)) record.question.stalledTask.rank = stalledTask.rank;
     // The task's folder and the time of its last history entry when the question was asked; the claim checks them (stalledTaskMovedOn).
     Object.assign(record.question.stalledTask, snapshotOf({ folder, lastHistoryAt }));

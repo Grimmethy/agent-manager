@@ -582,13 +582,36 @@ function emptyAdhocDraftReason(task) {
 
 // The review step's plan gate: the same checkP4 the plan check runs (src/plan-principles.js), applied only when the
 // loaded principles page has a P-4 entry, so the review rejects the plans the plan check sends back. Returns null or { ok:false, reason }.
+// Drafts made before the P-4 rule went live are not refused for it (task: Review does not refuse a draft for the P-4 rule when the draft was made before that rule existed).
+// P4_RULE_LIVE_AT: the P-4 rule merged 2026-12-26 18:50 local (4ac599bd4). Drafts made before this moment are not refused for it.
+// This constant and the skip branch in planP4Gate can be removed once no older draft waits in the review folders (399 at the time of measurement).
+const P4_RULE_LIVE_AT = Date.parse('2026-12-27T01:50:19Z');
+const DRAFT_MADE_STAGES = new Set(['plan-done', 'node-draft-received', 'draft-done']);
+// The time the draft was made: the newest plan-done, node-draft-received or draft-done history entry. null when there is none or its time does not parse.
+function draftMadeAt(task) {
+  const history = Array.isArray(task && task.history) ? task.history : [];
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const entry = history[i];
+    if (entry && DRAFT_MADE_STAGES.has(entry.stage)) {
+      const at = Date.parse(entry.at);
+      return Number.isNaN(at) ? null : at;
+    }
+  }
+  return null;
+}
 function planP4Gate(task, { repoRoot, env = process.env } = {}) {
   const plan = String((task && task.planResponse) || '');
   if (!plan) return null;
   const read = readPrinciples({ repoRoot, env });
   if (!read || !read.principles.some((p) => p.id === 'P-4')) return null;
   const r = checkP4(plan);
-  return r.ok ? null : r;
+  if (r.ok) return null;
+  const madeAt = draftMadeAt(task);
+  if (madeAt !== null && madeAt < P4_RULE_LIVE_AT) {
+    appendHistoryEvent(task, 'advisory', 'P-4 rule not applied: the draft is older than the rule (' + r.reason + ')');
+    return null;
+  }
+  return r;
 }
 
 async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsPath, instancesDir, deepDiveCoveragePath, localMajorityVote = null, recordModelOutcome = defaultRecordModelOutcome, verifyDiffFn = null, findInertFn = null, findSkipPathsFn = null, findUndefinedFn = null, findOverlapFn = null } = {}) {

@@ -533,6 +533,7 @@ function hubStatusGroundingBlock(task) {
 // "decompose / too large" escape hatch (which it then over-picks and dead-ends on) is
 // exactly wrong.
 const { isLeafTask } = require('./lib/task-leaf.js');
+const { detectNoSplitDirective } = require('./lib/no-split-directive.js');
 
 // A leaf is normally forbidden RESOLUTION: decompose (a prior split supposedly made it
 // atomic). But that assumption is disproven the moment the leaf blows a full 35-turn pass
@@ -541,7 +542,10 @@ const { isLeafTask } = require('./lib/task-leaf.js');
 // still bound runaway splitting.
 function leafDecomposeLocked(task) {
   // A one-file-fix (task-shape.js) is treated like a confirmed-atomic leaf: decompose is off the table until it has burned a full turn budget.
-  return (isLeafTask(task) || shapeBlocksDecompose(task))
+  // So is a task whose text says "do not split" (lib/no-split-directive.js): the size check already obeys that line, and the builder could still cut it
+  // (2026-12-28: a tested one-piece patch came back as five steps).
+  const saysOnePiece = detectNoSplitDirective(task && task.promptContext && task.promptContext.rawText).forbidden;
+  return (isLeafTask(task) || shapeBlocksDecompose(task) || saysOnePiece)
     && !(task && task.autoDecomposeCount)
     && !(task && task.turnBudgetExhaustedBefore)
     && !(task && Number(task.decomposeBlockCount) > 0);
@@ -605,6 +609,15 @@ function externalDepAdvisoryBlock(task) {
   return label ? `Note: the task text mentions ${label}. Confirm this is an ordinary code edit before treating it as an external operation; if it truly needs a resource the sandbox cannot reach, answer RESOLUTION: needs-human-decision and name it.` : '';
 }
 
+// Adhoc tasks read their grounding through resolveGrounding (src/grounding-resolver.js), the same source the fact-check gate checks against.
+// Non-adhoc tasks keep the inline fallback: resolveGrounding is adhoc-only by contract, so it cannot serve them.
+function groundingTextFor(task, ctx) {
+  if (task && (task.kind === 'adhoc' || task.domain === 'adhoc')) {
+    return require('./grounding-resolver.js').resolveGrounding(task).content;
+  }
+  return ctx.rawText || JSON.stringify(ctx).slice(0, 4000);
+}
+
 // The project's real test conventions (lib/test-framework.js) ride along on every write prompt for a task that concerns tests. Never throws.
 function buildWriteAgenticPrompt(task, opts = {}) {
   const prompt = buildWriteAgenticPromptBase(task, opts);
@@ -649,7 +662,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     leaf ? 'This task is a CONFIRMED-ATOMIC LEAF: a prior decompose pass already split the larger feature and this is one indivisible piece. It MUST be implemented in this pass with edit_file / write_file. Do NOT answer RESOLUTION: decompose.' : '',
     ctx.decomposedFrom ? `(decomposed from parent task ${ctx.decomposedFrom})` : '',
     '',
-    ctx.rawText || JSON.stringify(ctx).slice(0, 4000),
+    groundingTextFor(task, ctx),
     '',
     anchorFilesPromptBlock(task),
     hubStatusGroundingBlock(task),

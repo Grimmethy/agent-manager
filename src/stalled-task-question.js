@@ -23,6 +23,8 @@ const { detectDefaultBranch } = require('./git-runner.js');
 const { execFileSync, spawnSync } = require('child_process');
 const { rankForTask } = require('./feature-rank.js');
 const { onPieceFinished } = require('./manager-check.js');
+const { fileDesignQuestion } = require('./design-question-file.js');
+const { triageMode, isDesignPark } = require('./design-question-settle.js');
 
 const CONSUMER = 'stalled-task-question';
 // The general developer role (src/chain.js): holds a failure case when the stalled task has no entry developer.
@@ -473,6 +475,17 @@ function start(opts = {}) {
     }
     if (!top && !Object.values(rules).some(Boolean)) {
       openNoNextStepCase(pipelineDir, taskId, stage, reason, record);
+      if (triageMode() !== 'off' && stage === 'needs-clarification' && isDesignPark(record)) {
+        // One question per parked task: one that waits or that a lane holds is enough.
+        if (questions.listOpen({ pipelineDir: homeDir }).some((q) => q.stalledTask && q.stalledTask.id === taskId)) { dismiss(pipelineDir, ev, 'already-asked', reason); return true; }
+        const filed = fileDesignQuestion({
+          stalledTask: { id: taskId, project: pipelineDir, stage, reason, designQuestion: true, folder: found.folder, lastHistoryAt: lastHistoryAt(record) },
+          blockerType: 'design-question',
+          dirs: homeDir,
+        });
+        if (!filed.ok) log(`stalled-task-question: design question for ${taskId} in ${pipelineDir} not filed: ${filed.error}`);
+        return filed.ok;
+      }
       dismiss(pipelineDir, ev, 'not-critical', reason, parent.notRead ? { ...rules, parentNotRead: parent.notRead } : rules);
       return true;
     }
