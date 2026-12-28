@@ -362,3 +362,31 @@ test('rewrite without text or with an empty list is refused as input and calls n
     assert.equal(calls.length, 0);
   }
 });
+
+const FORM = require('./acceptance-form-rules.json');
+
+test('a rewrite that breaks several form rules gets one refusal naming each with its line, and no route call', async () => {
+  const long = 'x'.repeat(FORM.maxLineChars + 1);
+  const cases = [
+    ['', undefined, ['text is required', 'a non-empty acceptanceCriteria list is required']],
+    ['new text', [], ['a non-empty acceptanceCriteria list is required']],
+    ['new text', ['ok', long, ' '], [`acceptanceCriteria line 2 has ${FORM.maxLineChars + 1} characters, at most ${FORM.maxLineChars} are allowed`, 'acceptanceCriteria line 3 is not text']],
+    [' ', Array(FORM.maxLines + 1).fill('a'), ['text is required', `acceptanceCriteria has ${FORM.maxLines + 1} lines, at most ${FORM.maxLines} are allowed`]],
+  ];
+  for (const [text, acceptanceCriteria, broken] of cases) {
+    const { task, calls, routes } = rewriteTask('old text', []);
+    const out = await takeAction({ task, action: 'rewrite', reason: 'why', by: 'dev-manager', text, acceptanceCriteria }, routes);
+    assert.strictEqual(out.ok, false);
+    assert.strictEqual(out.refusedBy, 'input');
+    assert.strictEqual(out.reason, broken.join('; '));
+    assert.strictEqual(calls.length, 0);
+  }
+});
+
+test('a rewrite exactly at both limits reaches the route unchanged', async () => {
+  const { task, calls, routes } = rewriteTask('old text', []);
+  const list = Array(FORM.maxLines).fill('\u{1F600}'.repeat(FORM.maxLineChars)); // characters, not UTF-16 units, as the amend route counts
+  const out = await takeAction({ task, action: 'rewrite', reason: 'why', by: 'dev-manager', text: 'new text', acceptanceCriteria: list }, routes);
+  assert.strictEqual(out.ok, true);
+  assert.deepStrictEqual(calls[0].args.acceptanceCriteria, list);
+});

@@ -647,10 +647,17 @@ test('a rewrite refused for its form is retried once with the same model, and th
   const { res, task } = await retryRun([first, second], RETRY_PC, calls, sent);
   assert.strictEqual(calls.length, 2);
   assert.match(calls[1].prompt, /THE REFUSAL/);
-  assert.match(calls[1].prompt, /a non-empty acceptanceCriteria are required/);
+  assert.match(calls[1].prompt, /a non-empty acceptanceCriteria list is required/);
   assert.strictEqual(sent.length, 1);
   assert.strictEqual(res.outcome, 'acted');
   assert.strictEqual(task.question.state, 'answered');
+}));
+
+test('the prompt of a stalled read names both form limits of a rewrite, from the rules file', () => withModel(undefined, async () => {
+  const { maxLines, maxLineChars } = require('./acceptance-form-rules.json');
+  const calls = [];
+  await runStalled(stalledClaim(), fakeClaude(GOOD, calls));
+  assert.ok(calls[0].prompt.includes(`1 to ${maxLines} lines, each at most ${maxLineChars} characters`));
 }));
 
 test('two refusals of a rewrite for its form pass the question up with both reasons', () => withModel(undefined, async () => {
@@ -662,7 +669,7 @@ test('two refusals of a rewrite for its form pass the question up with both reas
   assert.strictEqual(sent.length, 0);
   assert.strictEqual(res.outcome, 'passed-up');
   assert.strictEqual(task.question.holder, 'ceo');
-  assert.match(task.question.passes[0].reason, /rewrite refused: text and a non-empty acceptanceCriteria are required \| then refused: text and a non-empty acceptanceCriteria are required/);
+  assert.match(task.question.passes[0].reason, /rewrite refused: a non-empty acceptanceCriteria list is required \| then refused: a non-empty acceptanceCriteria list is required/);
 }));
 
 test('an owner-line refusal of a rewrite makes no second call', () => withModel(undefined, async () => {
@@ -684,7 +691,7 @@ test('a second call that fails passes the question up with the first refusal onl
   const { res, task } = await retryRun([first, new Error('model down')], RETRY_PC, calls, sent);
   assert.strictEqual(calls.length, 2);
   assert.strictEqual(res.outcome, 'passed-up');
-  assert.strictEqual(task.question.passes[0].reason, 'rewrite refused: text and a non-empty acceptanceCriteria are required');
+  assert.strictEqual(task.question.passes[0].reason, 'rewrite refused: a non-empty acceptanceCriteria list is required');
 }));
 
 // FF-54: a rewrite goes through the real takeAction with the old text and list of the record; only the routes are fakes.
@@ -715,7 +722,7 @@ test('a rewrite sends the new text and list once, and never the dropped list', (
 }));
 
 test('a rewrite that loses a line of the old text or list is refused before the route and goes to the CEO', () => withModel(undefined, async () => {
-  for (const [change, why] of [[{ dropped: [] }, /rewrite refused: unlisted-drop/], [{ text: 'Do A well.' }, /rewrite refused: text-drop/], [{ acceptanceCriteria: undefined }, /rewrite refused: text and a non-empty/]]) {
+  for (const [change, why] of [[{ dropped: [] }, /rewrite refused: unlisted-drop/], [{ text: 'Do A well.' }, /rewrite refused: text-drop/], [{ acceptanceCriteria: undefined }, /rewrite refused: a non-empty/]]) {
     const { task, res, sent } = await runRewrite({ ...REWRITE, ...change });
     assert.strictEqual(res.outcome, 'passed-up');
     assert.strictEqual(task.question.holder, 'ceo');

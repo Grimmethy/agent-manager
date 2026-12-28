@@ -5,6 +5,7 @@
 // The closed list below is the only limit. Anything else is refused by name, and so is every ownerOnlyKinds entry in src/chain.json.
 
 const { readChain, isOwnerOnly } = require('./chain');
+const FORM = require('./acceptance-form-rules.json');
 
 const ACTIONS = ['answer', 'correction', 'pin', 'give-to-idle-lane', 'premium', 'file-fix', 'leave', 'rewrite'];
 const REFUSED_NAMES = ['merge', 'discard', 'archive', 'add-critical', 'clear-critical', 'switch-lane-on'];
@@ -16,6 +17,20 @@ const SHOWN_BY = /^[^\s:]+:\d+$/;
 function namesFile(line, file) {
   const esc = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?<![\\w./-])${esc}(?![\\w/-]|\\.\\w)`).test(line);
+}
+
+// Every form rule a rewrite breaks, in one go, so one corrected answer can fix them all. The limits are the ones the amend route refuses on
+// (python/dashboard/acceptance_override.py reads the same file and counts characters the same way).
+function rewriteFormErrors(text, list) {
+  const broken = [];
+  if (typeof text !== 'string' || !text.trim()) broken.push('text is required');
+  if (!Array.isArray(list) || list.length === 0) return [...broken, 'a non-empty acceptanceCriteria list is required'];
+  if (list.length > FORM.maxLines) broken.push(`acceptanceCriteria has ${list.length} lines, at most ${FORM.maxLines} are allowed`);
+  list.forEach((line, i) => {
+    if (typeof line !== 'string' || !line.trim()) broken.push(`acceptanceCriteria line ${i + 1} is not text`);
+    else if ([...line.trim()].length > FORM.maxLineChars) broken.push(`acceptanceCriteria line ${i + 1} has ${[...line.trim()].length} characters, at most ${FORM.maxLineChars} are allowed`);
+  });
+  return broken;
 }
 
 // Refusal counts keyed on task id plus action, so one refused case does not hide another task's case.
@@ -79,9 +94,8 @@ async function takeAction({ task, action, reason, by, text, acceptanceCriteria, 
 
   // rewrite: replaces the text and acceptance list. Every refusal happens before any history write or route call.
   if (action === 'rewrite') {
-    if (typeof text !== 'string' || !text.trim() || !Array.isArray(acceptanceCriteria) || acceptanceCriteria.length === 0) {
-      return refuse('input', 'text and a non-empty acceptanceCriteria are required');
-    }
+    const broken = rewriteFormErrors(text, acceptanceCriteria);
+    if (broken.length) return refuse('input', broken.join('; '));
     const pc = task.promptContext || {};
     const oldText = typeof pc.rawText === 'string' ? pc.rawText : '';
     const oldList = Array.isArray(pc.acceptanceCriteria) ? pc.acceptanceCriteria : [];
