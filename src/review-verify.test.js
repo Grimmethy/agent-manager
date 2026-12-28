@@ -315,7 +315,13 @@ describe('verifyDiff: a covering file that runs no test is inconclusive, never p
     const cannotStart = { ran: false, reason: 'no process isolation, so nothing was run: bwrap: x' };
     const diff = PY_DIFF + PY_DIFF.replaceAll('src/a.py', 'src/b.py');
     const accept = [{ criterion: 'compiles', check: '`python3 -m py_compile src/a.py`', pass: true }];
+    // review-task.js reads its settings when it is loaded: throwaway folders, never the live ones, put back at once.
+    const names = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR'];
+    const saved = names.map((n) => process.env[n]);
+    const settings = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-cannot-start-'));
+    for (const n of names) process.env[n] = settings;
     const { formatExecutedVerificationSection } = require('./review-task.js');
+    names.forEach((n, i) => { if (saved[i] === undefined) delete process.env[n]; else process.env[n] = saved[i]; });
     const { summariseExecutedVerification } = require('./review-executed-verification.js');
     for (const [files, stuck] of [[['src/test_a.py'], 'test_a'], [['src/test_a.py', 'src/test_b.py'], 'test_a'], [['src/test_a.py', 'src/test_b.py'], 'test_b']]) {
       const deps = { ...base, findTests: () => ({ js: [], py: files }), run: (o) => ((o.args || []).some((x) => String(x).includes(stuck)) ? cannotStart : base.run(o)) };
