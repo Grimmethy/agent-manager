@@ -61,6 +61,52 @@ test('requeueBlockedTask: an ordinary blocked task without feedback gets no prio
   assert.equal('requeueFeedback' in entry, false);
 });
 
+// --- sibling check on requeue via Chat (a failing check is retried once, then refused) ----------
+
+function withStubbedSiblingCheck(stub, run) {
+  const shared = require('./lib/shared-branch.js');
+  const original = shared.liveSiblingsOnBranch;
+  const chatPath = require.resolve('./chat-task-requeue.js');
+  shared.liveSiblingsOnBranch = stub;
+  delete require.cache[chatPath];
+  try {
+    return run(require('./chat-task-requeue.js'));
+  } finally {
+    shared.liveSiblingsOnBranch = original;
+    delete require.cache[chatPath];
+  }
+}
+
+test('requeueBlockedTask (Chat): a sibling check that fails twice answers ok:false, moves nothing and deletes no branch', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'c1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/c1-branch' }] });
+  const calls = [];
+  const result = await withStubbedSiblingCheck(
+    (args) => { calls.push(args); return { siblings: [], error: 'timed out after 20s' }; },
+    (chat) => chat.requeueBlockedTask(dir, dir, 'c1', { state: 'blocked' }),
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.error, /timed out after 20s/);
+  assert.equal(calls.length, 2, 'the check is retried exactly once');
+  assert.equal(exists(at(dir, 'blocked', 'c1.json')), true, 'the record stays in blocked/');
+  assert.equal(exists(at(dir, 'pending', 'c1.json')), false, 'nothing is moved to pending/');
+});
+
+test('requeueBlockedTask (Chat): a sibling check that fails once and then finds no siblings goes on as today', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'c2', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/c2-branch' }] });
+  const answers = [{ siblings: [], error: 'timed out after 20s' }, { siblings: [] }];
+  const result = await withStubbedSiblingCheck(
+    () => answers.shift(),
+    (chat) => chat.requeueBlockedTask(dir, dir, 'c2', { state: 'blocked' }),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(exists(at(dir, 'pending', 'c2.json')), true);
+  assert.equal(exists(at(dir, 'blocked', 'c2.json')), false);
+});
+
 // --- answerNeedsClarification -----------------------------------------------------------
 
 test('answerNeedsClarification: happy path -- appends answer, strips needsClarification, moves to adhoc/, logs history', async () => {
