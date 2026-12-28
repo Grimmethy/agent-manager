@@ -681,6 +681,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     '',
     'If it is NOT already resolved and is a concrete, scoped change you can make confidently: implement it with edit_file / write_file. Read whatever real files you need first -- do not guess at code you have not looked at. Run a targeted check (py_compile / one test module) for what you changed before finishing, and fix any failure your own change introduced.',
     pythonTestCommandNote(),
+    'An edit result may list the tests review will run for your changes. After your last edit, run each listed test; if one fails, fix it, or say why it already fails without your change.',
     '',
     tooLargeClause,
     '',
