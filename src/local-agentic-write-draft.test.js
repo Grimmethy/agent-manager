@@ -1703,3 +1703,152 @@ test('run listed tests: the write prompt orders a run of the tests an edit resul
   const prompt = buildWriteAgenticPrompt({ id: 't', title: 't', source: 'adhoc', promptContext: { rawText: 'x' } }, {});
   assert.match(prompt, /run each listed test; if one fails, fix it, or say why it already fails without your change/);
 });
+
+// --- carry-over block for the follow and resume passes: the earlier pass's edits are already on disk, so the next pass must not make them again ---
+function makeCarryRepo() {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'carry-block-'));
+  const git = (args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git(['init', '-q']);
+  git(['config', 'user.email', 'test@example.invalid']);
+  git(['config', 'user.name', 'test']);
+  fs.writeFileSync(path.join(dir, 'a.js'), 'const limit = 1;\n');
+  git(['add', 'a.js']);
+  git(['commit', '-q', '-m', 'base']);
+  return { dir, fs, path, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+test('carryOverBlock: a clean worktree gets no block', () => {
+  const { carryOverBlock } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    assert.equal(carryOverBlock(repo.dir), '');
+  } finally { repo.cleanup(); }
+});
+
+test('carryOverBlock: an edited tracked file gives the sentence, then the file, then the changed line', () => {
+  const { carryOverBlock, CARRY_SENTENCE } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    repo.fs.writeFileSync(repo.path.join(repo.dir, 'a.js'), 'const limit = 42;\n');
+    const block = carryOverBlock(repo.dir);
+    const s = block.indexOf(CARRY_SENTENCE);
+    const f = block.indexOf('- a.js');
+    const c = block.indexOf('+const limit = 42;');
+    assert.ok(s > -1 && f > s && c > f, block);
+  } finally { repo.cleanup(); }
+});
+
+test('carryOverBlock: a new untracked file is listed and its lines are in the diff', () => {
+  const { carryOverBlock } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    repo.fs.writeFileSync(repo.path.join(repo.dir, 'b.js'), 'export const made = 7;\n');
+    const block = carryOverBlock(repo.dir);
+    assert.match(block, /- b\.js/);
+    assert.match(block, /\+export const made = 7;/);
+  } finally { repo.cleanup(); }
+});
+
+test('carryOverBlock: a diff over the cap is cut and the block says it was shortened', () => {
+  const { carryOverBlock, CARRY_DIFF_CAP } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    const big = Array.from({ length: 2000 }, (_, i) => `const v${i} = ${i};`).join('\n') + '\n';
+    repo.fs.writeFileSync(repo.path.join(repo.dir, 'big.js'), big);
+    const block = carryOverBlock(repo.dir);
+    assert.match(block, /the diff was shortened/);
+    const body = block.split('```diff\n')[1].split('\n```')[0];
+    assert.ok(body.length <= CARRY_DIFF_CAP, 'diff part is ' + body.length + ' characters');
+  } finally { repo.cleanup(); }
+});
+
+test('carryOverBlock: a failed git read still gives the sentence and says the diff could not be read', () => {
+  const { carryOverBlock, CARRY_SENTENCE } = freshModule();
+  const os = require('os');
+  const path = require('path');
+  const block = carryOverBlock(path.join(os.tmpdir(), 'carry-block-missing-' + Date.now()));
+  assert.ok(block.includes(CARRY_SENTENCE), block);
+  assert.match(block, /the diff could not be read/);
+});
+
+test('resume pass: buildResumePrompt with the block carries the sentence and the changed line before the nudge', () => {
+  const { buildResumePrompt, carryOverBlock, CARRY_SENTENCE } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    repo.fs.writeFileSync(repo.path.join(repo.dir, 'a.js'), 'const limit = 42;\n');
+    const p = buildResumePrompt('TASK TEXT', 4, carryOverBlock(repo.dir));
+    const s = p.indexOf(CARRY_SENTENCE);
+    const c = p.indexOf('+const limit = 42;');
+    const n = p.indexOf('You have 4 turns left');
+    assert.ok(s > -1 && c > s && n > c, p);
+  } finally { repo.cleanup(); }
+});
+
+test('resume pass: with no block the prompt is the old form', () => {
+  const { buildResumePrompt } = freshModule();
+  assert.equal(buildResumePrompt('TASK TEXT', 4), 'TASK TEXT\n\nYou have 4 turns left; continue with your next steps and finish the task');
+});
+
+// Runs the drafter on a REAL temp worktree (the stub passes its path to runInWorktree), with a scripted runPlan.
+async function followWithRealWorktree(repo, runPlanFake) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree(repo.dir, {});
+    return { succeeded: true, blocked: false, response: r.response, turnsUsed: r.turnsUsed };
+  };
+  try {
+    return await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      if (followModel) process.env.LOCAL_MODEL = followModel;
+      const task = { id: 'follow-carry', source: 'manual', promptContext: { rawText: 'do it' }, acceptanceCriteria: ['the list shows held rows'] };
+      return draftAdhocViaLocalAgenticWrite(task, { runPlan: runPlanFake });
+    });
+  } finally { adc.runAgenticDraftInWorktree = realRun; }
+}
+
+test('follow pass: the second prompt says the earlier edits are on disk, then the changed line, then the follow note', async () => {
+  const { CARRY_SENTENCE } = freshModule();
+  const repo = makeCarryRepo();
+  const prompts = [];
+  let n = 0;
+  try {
+    await followWithRealWorktree(repo, async (opts) => {
+      prompts.push(opts.prompt);
+      n += 1;
+      if (n === 1) {
+        repo.fs.writeFileSync(repo.path.join(repo.dir, 'a.js'), 'const limit = 42;\n');
+        return { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] };
+      }
+      return { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] };
+    });
+  } finally { repo.cleanup(); }
+  assert.equal(prompts.length, 2);
+  const second = prompts[1];
+  const s = second.indexOf(CARRY_SENTENCE);
+  const c = second.indexOf('+const limit = 42;');
+  const f = second.indexOf('says could not check for 1 line');
+  assert.ok(s > -1 && c > s && f > c, second);
+});
+
+test('follow pass: a first pass that changed nothing gets no carry-over block', async () => {
+  const { CARRY_SENTENCE } = freshModule();
+  const repo = makeCarryRepo();
+  const prompts = [];
+  let n = 0;
+  try {
+    await followWithRealWorktree(repo, async (opts) => {
+      prompts.push(opts.prompt);
+      n += 1;
+      if (n === 1) return { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'run_bash' }] };
+      return { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] };
+    });
+  } finally { repo.cleanup(); }
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].includes(CARRY_SENTENCE), false);
+});

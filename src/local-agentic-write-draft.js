@@ -27,6 +27,7 @@ const { pythonTestCommandNote } = require('./review-verify.js');
 
 const path = require('path');
 const fs = require('fs');
+const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
 const { runPlanWithTools, ORIENT_TURN_LIMIT, REQUEST_TIMEOUT_MS } = require('./local-tool-client.js');
 const { isForgePause } = require('./gpu-guard.js');
@@ -761,7 +762,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
 function partialDiffFallbackPrompt(prompt, task, info) {
   const partial = info && info.partialDiff;
   if (!partial || partial.applied || typeof task.priorPartialDiff !== 'string' || !task.priorPartialDiff.trim()) return prompt;
-  return `${prompt}\n\nCORRECTION: any note above saying a prior pass's edits are already applied does NOT hold for this run -- they could not be applied automatically. Re-apply them yourself, from this diff, then finish the remaining work:\n\n${task.priorPartialDiff.slice(0, 6000)}\n`;
+  return `${prompt}\n\nCORRECTION: any note above saying a prior pass's edits are already applied does NOT hold for this run -- they could not be applied automatically. Re-apply them yourself, from this diff, then finish the remaining work:\n\n${capDiffForPrompt(task.priorPartialDiff).text}\n`;
 }
 
 // The block reason agentic-draft-common.js's resolveDecomposeZero gives a pass that said "decompose" and produced no
@@ -1049,7 +1050,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       resumedThisPass = true;
       const turnsUsed = Number(firstResult.turnsUsed) || 0;
       const turnsLeft = Math.max(1, LOCAL_AGENTIC_WRITE_MAX_TURNS - turnsUsed);
-      const resumePrompt = buildResumePrompt(runPrompt, turnsLeft);
+      const resumePrompt = buildResumePrompt(runPrompt, turnsLeft, carryOverBlock(worktreeDir));
       const resumeUsageSink = {};
       const resumed = await recordIfThrows(runPlan({
         prompt: resumePrompt,
@@ -1149,11 +1150,13 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     const followLimits = uncapped ? runLimits(task, carry, true) : { maxTurns: followLeft, leafMustEdit: leafDecomposeLocked(task) };
     if (followNote && followLeft > 0) {
       const followSink = {};
+      const followCarry = carryOverBlock(worktreeDir);
+      const followPrompt = followCarry ? `${runPrompt}\n\n${followCarry}\n\n${followNote}` : `${runPrompt}\n\n${followNote}`;
       task.followUp = { firstAnswer: { acceptance: firstAcceptance, response: firstAnswerText }, triggerLines: followNote, outcome: null };
       let followed = null;
       try {
         followed = await recordIfThrows(runPlan({
-          prompt: `${runPrompt}\n\n${followNote}`,
+          prompt: followPrompt,
           ...followLimits,
           source: task.source,
           taskId: task.id,
@@ -1314,9 +1317,64 @@ function checkFollowUpNote(task, result) {
 // stop appending the prior output block. The model already has that context in its
 // conversation history from the prior call, so re-sending it adds drift risk with no
 // informational gain.
-function buildResumePrompt(prompt, turnsLeft) {
+// Hard cap on a diff's text in a prompt. Shared by partialDiffFallbackPrompt and carryOverBlock so the number lives in one place.
+const CARRY_DIFF_CAP = 6000;
+const CARRY_SENTENCE = 'the edits of the previous pass are already in the working tree, do not make them again';
+
+// Cuts a diff to the prompt cap. shortened is true only when text was actually cut.
+function capDiffForPrompt(text) {
+  const s = String(text || '');
+  return s.length > CARRY_DIFF_CAP ? { text: s.slice(0, CARRY_DIFF_CAP), shortened: true } : { text: s, shortened: false };
+}
+
+// Runs a read-only git command in the worktree. Some git commands exit 1 to mean "there are differences", so okStatuses lists the codes to accept.
+function carryGitOut(worktreeDir, args, okStatuses = [0]) {
+  try {
+    return execFileSync('git', args, { cwd: worktreeDir, encoding: 'utf8', timeout: 20000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    if (e && okStatuses.includes(e.status)) return String(e.stdout || '');
+    throw e;
+  }
+}
+
+// Block telling a later pass (follow or resume) what the earlier pass already changed in this worktree. Returns '' when nothing changed.
+// Read-only: no index write, so no git add. Diff is against HEAD (the base the draft branch starts from), untracked files included.
+function carryOverBlock(worktreeDir) {
+  if (!worktreeDir) return '';
+  let files;
+  let diffText;
+  try {
+    const tracked = carryGitOut(worktreeDir, ['diff', '--name-only', 'HEAD']).split('\n').filter(Boolean);
+    const untracked = carryGitOut(worktreeDir, ['ls-files', '--others', '--exclude-standard']).split('\n').filter(Boolean);
+    files = [...new Set([...tracked, ...untracked])];
+    if (files.length === 0) return '';
+    const parts = [carryGitOut(worktreeDir, ['diff', 'HEAD'])];
+    for (const f of untracked) parts.push(carryGitOut(worktreeDir, ['diff', '--no-index', '--', '/dev/null', f], [0, 1]));
+    diffText = parts.join('');
+  } catch {
+    return [
+      'Note: ' + CARRY_SENTENCE + '. Do not apply or add a patch or an edit again.',
+      'the diff could not be read, so the changed files are not listed here; inspect the worktree before editing.',
+    ].join('\n');
+  }
+  const capped = capDiffForPrompt(diffText);
+  const note = capped.shortened ? ` (the diff was shortened to ${CARRY_DIFF_CAP} characters)` : '';
+  return [
+    'Note: ' + CARRY_SENTENCE + '. If the request carries a patch or names an edit, it is already applied: do not apply or add it again.',
+    'Changed files:',
+    ...files.map((f) => `- ${f}`),
+    `Current diff against the base${note}:`,
+    '```diff',
+    capped.text.replace(/\s+$/, ''),
+    '```',
+  ].join('\n');
+}
+
+// Build the prompt for a resume call: the prompt, an optional carry-over block (carryOverBlock), then the turns-left nudge.
+// Each resume is a new runPlan call with no shared history, so the block is what tells the model the earlier edits are on disk.
+function buildResumePrompt(prompt, turnsLeft, carry = '') {
   const nudge = `You have ${turnsLeft} turns left; continue with your next steps and finish the task`;
-  return `${prompt}\n\n${nudge}`;
+  return carry ? `${prompt}\n\n${carry}\n\n${nudge}` : `${prompt}\n\n${nudge}`;
 }
 
 module.exports = {
@@ -1326,5 +1384,5 @@ module.exports = {
   isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock, runGiveUpSplit, MAX_AUTO_DECOMPOSE,
   detectExternalDependency, classifyExternalDependency, externalDependencyAdvisory, scopeComplexityGate, EXTERNAL_DEP_MARKERS, partialDiffFallbackPrompt,
   isDocContentMention, taskDeclaresFilesToCreate, isResultHandlingMention,
-  isPrematureBudgetExhausted, buildResumePrompt, isCarryRun, isUncappedRun, runLimits, implementTurnsOf, CARRY_REPEAT_STOP,
+  isPrematureBudgetExhausted, buildResumePrompt, carryOverBlock, capDiffForPrompt, CARRY_SENTENCE, CARRY_DIFF_CAP, isCarryRun, isUncappedRun, runLimits, implementTurnsOf, CARRY_REPEAT_STOP,
 };
