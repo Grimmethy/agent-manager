@@ -117,7 +117,7 @@ test('fact without file and line refused', async () => {
   const ledger2 = tmpLedger();
   const ok = fakeAsk([
     { answer: 'yes', quote: 'fix the parser' },
-    { answer: 'yes', file: 'src/a.js', line: 2 },
+    { answer: 'yes', file: 'src/a.js', line: 2, fact: 'two' },
   ]);
   const answered = await runDesignQuestionTriage({
     task: { body: BODY, project: 'repo-a' },
@@ -125,7 +125,17 @@ test('fact without file and line refused', async () => {
     stalledCritical: null,
     ledger: ledger2,
   });
-  assert.equal(answered.action, 'answered');
+  assert.deepEqual(answered, { action: 'answered', reason: 'fact verified at file and line', file: 'src/a.js', line: 2, fact: 'two' });
+  assert.equal(ledger2.rows().at(-1).line, 2);
+});
+
+test('a quoted text that does not stand on the named line is refused', async () => {
+  for (const wrong of [{ line: 3, fact: 'two' }, { line: 2 }, { line: 2, fact: ' ' }, { line: 9, fact: 'two' }, { line: '2', fact: 'two' }, { line: 1, fact: 'x', file: '../a.js' }]) {
+    const ledger = tmpLedger();
+    const { ask } = fakeAsk([{ answer: 'yes', quote: 'fix the parser' }, { answer: 'yes', file: 'src/a.js', ...wrong }]);
+    const r = await runDesignQuestionTriage({ task: { body: BODY, project: 'repo-a' }, ask, registeredFor, isOwnerOnly, stalledCritical: null, ledger });
+    assert.equal(r.action, 'up', JSON.stringify(wrong));
+  }
 });
 
 test('model error goes up', async () => {
