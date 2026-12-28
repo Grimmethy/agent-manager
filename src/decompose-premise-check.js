@@ -282,6 +282,15 @@ function relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors }) {
   return false;
 }
 
+// The files the split's SHARED CONTRACT paragraph names. It is the same text in every step and lists what each step defines, also the steps that come
+// after this one, so a file named there may not exist yet and is no sign that the codebase moved on. The paragraph ends at a blank line or at the
+// step's own Files:/Run:/Expected: line, so a step's own file is never read as contract text.
+function sharedContractFiles(rawText) {
+  const m = /^SHARED CONTRACT\b[\s\S]*?(?=\n\s*\n|\n[ \t]*(?:Files|Run|Expected):|$(?![\s\S]))/m.exec(rawText);
+  if (!m || !/DEFINED BY SUBTASK \d/.test(m[0])) return [];
+  return [...m[0].matchAll(new RegExp(PATH_RE.source, 'g'))].map((x) => x[1]);
+}
+
 function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, textFn = readRealFileText, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
   if (!isEnabled()) return null;
   const pc = (task && task.promptContext) || {};
@@ -295,7 +304,7 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   // its siblings create. Used to suppress "missing-file" findings for paths that are
   // expected to be created (by this task or a sibling) rather than truly missing.
   const createdFiles = new Set(context.createdFiles || []);
-  const siblingCreatedFiles = new Set(context.siblingCreatedFiles || []);
+  const siblingCreatedFiles = new Set([...(context.siblingCreatedFiles || []), ...sharedContractFiles(rawText)]);
 
   const pathMap = new Map();
   let pm;
