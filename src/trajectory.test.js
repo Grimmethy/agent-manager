@@ -1,7 +1,7 @@
 'use strict';
 require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
-// Tests for trajectory.js (brain-dump 1892 part 1): build/cap, best-effort write and its off
+// Tests for trajectory.js (brain-dump 1892 part 1): build/capture, best-effort write and its off
 // switch, age-based prune with its hourly marker, and the list/read/CLI side.
 
 const test = require('node:test');
@@ -27,7 +27,7 @@ const sample = () => tj.buildTrajectory({
   meta: { taskId: 'task/one', stage: 'agentic-write', source: 'manual', lane: 'worker-3090', model: 'm', startedMs: Date.parse('2026-10-18T10:00:00Z'), endedMs: Date.parse('2026-10-18T10:01:30Z') },
   messages: [
     { role: 'system', content: 'you are an agent' },
-    { role: 'assistant', content: '', thinking: 'hmm', tool_calls: [{ function: { name: 'edit_file', arguments: { path: 'a.txt', find: 'x', replace: 'y' } } }] },
+    { role: 'assistant', content: '', thinking: 'hmm', tool_calls: [{ id: 'call_1', function: { name: 'edit_file', arguments: { path: 'a.txt', find: 'x', replace: 'y' } } }] },
     { role: 'tool', content: JSON.stringify({ path: 'a.txt', edited: true }) },
     { role: 'assistant', content: 'done' },
   ],
@@ -37,25 +37,76 @@ const sample = () => tj.buildTrajectory({
 
 test('buildTrajectory keeps meta, turns, tool-call arguments and the result summary', () => {
   const t = sample();
-  assert.equal(t.version, 1);
+  assert.equal(t.version, 2);
   assert.equal(t.taskId, 'task/one');
   assert.equal(t.durationMs, 90000);
   assert.equal(t.turns.length, 2);
   assert.equal(t.messages[1].tool_calls[0].name, 'edit_file');
   assert.deepEqual(JSON.parse(t.messages[1].tool_calls[0].arguments), { path: 'a.txt', find: 'x', replace: 'y' });
   assert.equal(t.messages[1].thinkingChars, 3);
+  assert.equal(t.messages[1].thinking, 'hmm', 'reasoning text is kept, not only its length');
+  assert.equal(t.messages[1].tool_calls[0].id, 'call_1', 'tool-call id is kept');
   assert.equal(t.messages.length, 4, 'the final reply is already the last message: not appended twice');
   assert.deepEqual(t.result, { responseChars: 4, turnsUsed: 2, forcedSummary: false, forcedSummaryReason: null, toolsDisabled: false, promptEvalCount: 120, evalCount: 9 });
 });
 
-test('over-long message content and tool-call arguments are cut with a marker', () => {
-  const big = 'z'.repeat(tj.MAX_MESSAGE_CHARS + 500);
-  const m = tj.capMessage({ role: 'tool', content: big });
-  assert.equal(m.content.length < big.length, true);
-  assert.match(m.content, /\[trajectory: truncated 500 more chars\]$/);
-  const c = tj.capMessage({ role: 'assistant', content: '', tool_calls: [{ function: { name: 'write_file', arguments: { content: big } } }] });
-  assert.match(c.tool_calls[0].arguments, /\[trajectory: truncated \d+ more chars\]$/);
-  assert.equal(tj.capMessage({ role: 'user', content: 'short' }).content, 'short');
+test('a 50,000-character message and tool-call arguments are stored and read back whole', () => {
+  const pd = tmpDir('traj-whole-');
+  const big = 'q'.repeat(50000);
+  const built = tj.buildTrajectory({
+    meta: { taskId: 'task-big', stage: 'agentic-write', startedMs: Date.parse('2026-12-28T10:00:00Z'), endedMs: Date.parse('2026-12-28T10:00:01Z') },
+    messages: [
+      { role: 'user', content: big },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'call_big', function: { name: 'write_file', arguments: { path: 'b.txt', content: big } } }] },
+    ],
+  });
+  const fp = withEnv('AGENT_MANAGER_TRAJECTORY', undefined, () => tj.writeTrajectory(pd, built));
+  assert.ok(fp);
+  const t = tj.readTrajectory(fp);
+  assert.equal(t.messages[0].content, big);
+  assert.equal(t.messages[0].content.length, 50000);
+  assert.equal(JSON.parse(t.messages[1].tool_calls[0].arguments).content, big);
+  assert.equal(t.messages[1].tool_calls[0].id, 'call_big');
+  assert.equal(tj.capMessage({ role: 'tool', content: big }).content, big);
+});
+
+test('a tool list given in meta.tools is stored with complete true; without one tools is null and complete false', () => {
+  const pd = tmpDir('traj-tools-');
+  const tools = [{ type: 'function', function: { name: 'edit_file' } }];
+  const withTools = tj.buildTrajectory({
+    meta: { taskId: 'task-tools', stage: 'with', tools },
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  const r1 = tj.readTrajectory(withEnv('AGENT_MANAGER_TRAJECTORY', undefined, () => tj.writeTrajectory(pd, withTools)));
+  assert.deepEqual(r1.tools, tools);
+  assert.equal(r1.complete, true);
+
+  const noTools = tj.buildTrajectory({
+    meta: { taskId: 'task-tools', stage: 'without' },
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  const r2 = tj.readTrajectory(withEnv('AGENT_MANAGER_TRAJECTORY', undefined, () => tj.writeTrajectory(pd, noTools)));
+  assert.equal(r2.tools, null);
+  assert.equal(r2.complete, false);
+});
+
+test('a version-1 recording (no tools, complete or thinking fields) still loads with its messages intact', () => {
+  const pd = tmpDir('traj-v1-');
+  const dir = path.join(pd, 'instances', 'trajectories', 'task-v1');
+  fs.mkdirSync(dir, { recursive: true });
+  const legacy = {
+    version: 1, taskId: 'task-v1', stage: 'agentic-write', startedAt: '2026-10-18T10:00:00.000Z',
+    turns: [], result: {},
+    messages: [{ role: 'assistant', content: 'old text', thinkingChars: 3, tool_calls: [{ name: 'edit_file', arguments: '{}' }] }],
+  };
+  const fp = path.join(dir, '20261018T100000Z-agentic-write-1.json.gz');
+  fs.writeFileSync(fp, zlib.gzipSync(Buffer.from(JSON.stringify(legacy))));
+  const t = tj.readTrajectory(fp);
+  assert.equal(t.version, 1);
+  assert.equal(t.messages[0].content, 'old text');
+  assert.equal(t.messages[0].tool_calls[0].name, 'edit_file');
+  assert.equal(t.messages[0].thinking, undefined);
+  assert.equal(t.complete, undefined);
 });
 
 test('writeTrajectory writes a gzip JSON under instances/trajectories/<taskId>/, readable back; list and CLI see it', () => {
