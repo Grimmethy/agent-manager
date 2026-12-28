@@ -21,6 +21,7 @@ const { extractDomainRoot } = require('./lib/fact-checker-url-utils.js');
 const { isArchivedDirName } = require('./lib/archived-dirs.js');
 const { underNegatedHeading, isUnsafeSplitPath, normalizeSplitPath, splitPieceList } = require('./lib/fact-checker-paths.js');
 const { isNamedServiceUrl } = require('./lib/fact-checker-urls.js');
+const { resolveGrounding } = require('./grounding-resolver.js');
 
 // (?!\s*:\s*\d) rejects a match where a ":NNN" line-number suffix follows, so
 // "foo.js:310" is not silently truncated to the bare path "foo.js".
@@ -1170,7 +1171,7 @@ function isEvidenceLabelOnly(name, draftText) {
   return seen;
 }
 
-function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared, recordedMarkers) {
+function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared, recordedMarkers, sourceLabel) {
   if (!sourceText) return [];
   const flags = [];
   const scannableText = stripUnchangedDiffLines(stripVendoredDiffSections(draftText));
@@ -1242,7 +1243,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
     if (isEvidenceLabelOnly(field, draftText)) continue;
     if (sourceText.toLowerCase().includes(field.toLowerCase())) continue;
     if (existsLiterallyInRepo(field, repoRoot, ref)) continue;
-    flags.push({ type: 'ungrounded-field', detail: field, citedValue: field, groundingSource: sourceText, groundingExcerpt: sourceText.slice(0, 200) });
+    flags.push({ type: 'ungrounded-field', detail: sourceLabel ? `${field} (checked against ${sourceLabel})` : field, citedValue: field, groundingSource: sourceText, groundingExcerpt: sourceText.slice(0, 200) });
   }
 
   return flags;
@@ -1479,6 +1480,23 @@ function isCreateTarget(f, createModeTargets, splitCreateTargets) {
   return createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)));
 }
 
+// Step 2 of 3: the grounding text for the gate comes from resolveGrounding (adhoc tasks: the
+// task's own rawText). Returns { content, source } to check against, or { blocked: true, source }
+// when an adhoc task's grounding is missing/empty/unresolvable -- the caller turns that into a
+// block naming the source. Non-adhoc tasks with no resolvable grounding keep the old sourceText
+// path unchanged in this step.
+function resolveGateGrounding(task, sourceText) {
+  const isAdhoc = !!task && typeof task === 'object' && (task.kind === 'adhoc' || task.domain === 'adhoc');
+  try {
+    const g = resolveGrounding(task);
+    if (typeof g.content === 'string' && g.content.trim() !== '') return { content: g.content, source: g.source };
+    return { blocked: true, source: g.source };
+  } catch (err) {
+    if (!isAdhoc) return { content: sourceText || '', source: 'sourceText' };
+    return { blocked: true, source: 'promptContext.rawText', reason: err.message };
+  }
+}
+
 // Returns a flat list of flags Claude's review pass should look at first. An empty
 // list means "nothing suspicious found by this cheap pass" -- it does NOT mean the
 // draft is correct. `sourceText` (optional) is the material the local model was actually given for
@@ -1488,7 +1506,10 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task)
   const relationshipChecks = checkRelationships(draftText, repoRoot, extraRoots);
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
   const newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
-  const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared, recordedPrintMarkersForGate(task));
+  const gate = resolveGateGrounding(task, sourceText);
+  const groundedFlags = gate.blocked
+    ? [{ type: 'ungrounded-field', detail: `ungrounded-field: grounding source is missing or empty (checked against ${gate.source})${gate.reason ? ` [${gate.reason}]` : ''}`, citedValue: null, groundingSource: null, groundingExcerpt: '' }]
+    : checkGroundedValues(draftText, gate.content, repoRoot, ref, newlyDeclared, recordedPrintMarkersForGate(task), gate.source === 'sourceText' ? undefined : gate.source);
   const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots, ref);
   let cleanedText = draftText;
   let strippedFileLineCitations = [];
