@@ -242,7 +242,49 @@ async function runDueProbes({ lanes, instancesDir, pipelineDir, env = process.en
   return out;
 }
 
-module.exports = { healthConfig, assess, laneDegraded, laneDegradedBetween, probeEndpoint, runDueProbes, readSamples, residentModels, PROBE_PROMPT, isProxyUrl, probeUpstreamThroughProxy };
+// --dry-run <file>: one row per lane entry of a JSON array, then a summary. Local lanes: GET /api/version, GET /api/tags for the model, the same resident-model
+// guard runDueProbes applies, then one probeEndpoint for tokens/s, reported beside the host lane's latest record. Cloud and script lanes are skipped with no call.
+// Writes no state and no history, never calls runDueProbes, and adds no timeout of its own.
+async function dryRunLanes(entries, { hostUrl = 'http://localhost:11434', hostLaneId = null, instancesDir = null, env = process.env, overrides = {}, fetchFn = fetch, probeFn = probeEndpoint, resident = residentModels } = {}) {
+  const cfg = healthConfig(env);
+  const hostSamples = hostLaneId && instancesDir ? readSamples(instancesDir, hostLaneId) : [];
+  const hostLatest = hostSamples.length ? hostSamples[hostSamples.length - 1] : null;
+  const hostTps = hostLatest && hostLatest.ok ? hostLatest.tps : null;
+  const rows = [];
+  for (const lane of entries || []) {
+    if (lane.cloud || lane.script) { rows.push({ lane: lane.id, status: 'skipped', reason: lane.cloud ? 'cloud' : 'script' }); continue; }
+    const url = (lane.env && lane.env.OLLAMA_URL) || hostUrl;
+    const base = String(url).replace(/\/$/, '');
+    const model = effectiveLaneModel(lane, overrides);
+    const fail = (error) => rows.push({ lane: lane.id, status: 'fail', url, model: model || null, error });
+    if (!model) { fail('no model for this lane'); continue; }
+    try {
+      const v = await fetchFn(`${base}/api/version`);
+      if (!v.ok) { fail(`/api/version answered HTTP ${v.status}`); continue; }
+    } catch (e) { fail(`/api/version: ${String((e && e.message) || e).slice(0, 120)}`); continue; }
+    let names;
+    try {
+      const t = await fetchFn(`${base}/api/tags`);
+      if (!t.ok) { fail(`/api/tags answered HTTP ${t.status}`); continue; }
+      const body = await t.json();
+      names = (Array.isArray(body && body.models) ? body.models : []).map((m) => String((m && (m.name || m.model)) || ''));
+    } catch (e) { fail(`/api/tags: ${String((e && e.message) || e).slice(0, 120)}`); continue; }
+    if (!names.includes(model)) { fail(`${model} is not listed in /api/tags`); continue; }
+    // Same guard the watchdog probe applies: a probe over a different resident model would evict it and reload it.
+    const before = await resident(url);
+    if (before && before.length && !before.includes(model)) { fail(`a different model is resident (${before.join(', ')}); probe not run`); continue; }
+    let r;
+    try {
+      r = await probeFn({ url, model, numCtx: lane.numCtx || DEFAULT_PINNED_NUM_CTX, numBatch: lane.numBatch || null, keepAlive: resolveKeepAlive(env.LOCAL_KEEP_ALIVE, env.ORNITH_KEEP_ALIVE), timeoutMs: cfg.timeoutMs }); // io-ok: the lane's own numCtx, numBatch and keep_alive, exactly as the watchdog probe passes them, so the resident model is not reloaded
+    } catch (e) { fail(`probe: ${String((e && e.message) || e).slice(0, 120)}`); continue; }
+    rows.push({ lane: lane.id, status: r.ok ? 'ok' : 'fail', url, model, tokens_per_s: r.ok ? Math.round(r.tps * 100) / 100 : 0, host_lane: hostLaneId, host_tokens_per_s: hostTps, error: r.ok ? null : r.error });
+  }
+  const summary = { skipped: 0, ok: 0, fail: 0 };
+  for (const row of rows) summary[row.status] += 1;
+  return { rows, summary };
+}
+
+module.exports = { healthConfig, assess, laneDegraded, laneDegradedBetween, probeEndpoint, runDueProbes, readSamples, residentModels, PROBE_PROMPT, isProxyUrl, probeUpstreamThroughProxy, dryRunLanes };
 
 // CLI: `node src/lane-health.js` runs due probes (what the watchdog calls) and prints one JSON line; `--status` prints each lane's latest verdict.
 if (require.main === module) {
@@ -252,6 +294,18 @@ if (require.main === module) {
     const pipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT || process.cwd();
     const instancesDir = sharedInstancesDir(pipelineDir);
     const lanes = getLanes();
+    const dryIdx = process.argv.indexOf('--dry-run');
+    if (dryIdx !== -1) {
+      const file = process.argv[dryIdx + 1];
+      if (!file) { console.error('usage: node src/lane-health.js --dry-run <lanes.json>'); process.exit(1); }
+      const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const host = lanes.find((l) => !l.cloud && !l.script && !(l.env && l.env.OLLAMA_URL));
+      const hostUrl = process.env.AGENT_MANAGER_HOST_OLLAMA_URL || process.env.OLLAMA_URL || 'http://localhost:11434';
+      const { rows, summary } = await dryRunLanes(entries, { hostUrl, hostLaneId: host ? host.id : null, instancesDir, overrides: readWorkerModelOverrides() });
+      for (const row of rows) console.log(JSON.stringify(row));
+      console.log(JSON.stringify({ summary }));
+      return;
+    }
     if (process.argv.includes('--status')) {
       for (const l of lanes) {
         const a = assess(readSamples(instancesDir, l.id));
