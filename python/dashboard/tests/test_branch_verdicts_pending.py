@@ -469,6 +469,65 @@ class TestDirectSaveForUnlistedBranch(unittest.TestCase):
                 self.assertNotIn("pending", result)
                 self.assertEqual(self._saved(), "hold")
 
+    def _batch(self, *items):
+        return self.client.post("/api/git/branches/verdicts", json={"verdicts": [{"branch": self.BRANCH, "reasons": ["r"], **i} for i in items]})
+
+    def test_an_automatic_batch_verdict_does_not_replace_a_persons_parked_one(self):
+        for verdict in ("hold", "discard"):
+            with self.subTest(verdict=verdict):
+                bvp.store_pending_verdict(str(self.q), self.BRANCH, S1, verdict, ["defect"], "chat")
+                result = self._batch({"verdict": "merge", "source": "worker", "sha": S1}).get_json()["results"][0]
+                self.assertFalse(result["succeeded"])
+                self.assertIn("verdict", result["reason"])
+                self.assertEqual((self._parked()["verdict"], self._parked()["source"]), (verdict, "chat"))
+
+    def test_a_listed_branch_batch_merge_does_not_replace_a_persons_parked_discard(self):
+        self.listing = [{"branch": self.BRANCH, "headSha": S1, "mainBranch": "master"}]
+        bvp.store_pending_verdict(str(self.q), self.BRANCH, S1, "discard", ["defect"], "chat")
+        result = self._batch({"verdict": "merge", "source": "worker", "sha": S1}).get_json()["results"][0]
+        self.assertFalse(result["succeeded"])
+        self.assertEqual((self._parked()["verdict"], self._parked()["source"]), ("discard", "chat"))
+
+    def test_an_automatic_verdict_over_a_saved_one_is_parked_not_saved(self):
+        self._save_worker_merge()
+        self.assertTrue(self._post({"verdict": "needs-work", "reasons": ["r"], "source": "worker"}).get_json()["pending"])
+        self.assertTrue(self._batch({"verdict": "needs-work", "source": "worker"}).get_json()["results"][0]["pending"])
+        self.assertEqual(self._saved(), "merge")
+
+    def test_a_persons_batch_merge_over_a_saved_verdict_is_parked_not_saved(self):
+        self._save_worker_merge()
+        self.assertTrue(self._batch({"verdict": "merge", "source": "chat"}).get_json()["results"][0]["pending"])
+
+    def test_a_batch_hold_drops_the_parked_copy_of_the_same_commit_only(self):
+        for parked_sha, stays in ((S1, False), (S2, True)):
+            with self.subTest(parked_sha=parked_sha):
+                (self.q / "branch-verdicts.json").unlink(missing_ok=True)
+                self._save_worker_merge()
+                bvp.store_pending_verdict(str(self.q), self.BRANCH, parked_sha, "needs-work", ["old"], "chat")
+                self.assertTrue(self._batch({"verdict": "hold", "source": "chat"}).get_json()["results"][0]["succeeded"])
+                self.assertEqual(self._parked() is not None, stays)
+
+    def test_a_batch_store_that_cannot_be_written_answers_for_that_item_only(self):
+        self._save_worker_merge()
+        import branch_verdicts as bv
+        real, calls = bv.record_verdict, []
+
+        def first_write_fails(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("disk full")
+            return real(*args, **kwargs)
+
+        with mock.patch("branch_verdicts.record_verdict", side_effect=first_write_fails):
+            resp = self._batch({"verdict": "hold", "source": "chat"}, {"verdict": "hold", "source": "chat"})
+        self.assertEqual(resp.status_code, 200)
+        failed, saved = resp.get_json()["results"]
+        self.assertFalse(failed["succeeded"])
+        self.assertEqual(failed["status"], 500)
+        self.assertIn("disk full", failed["reason"])
+        self.assertTrue(saved["succeeded"])
+        self.assertEqual(self._saved(), "hold")
+
     def test_no_sha_parks_as_before(self):
         resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat"})
         self.assertEqual(resp.status_code, 200)
