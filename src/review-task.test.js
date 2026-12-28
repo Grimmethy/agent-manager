@@ -1734,7 +1734,7 @@ test('empty deep_dive draft + ZERO harness hits -> deterministic block, no revie
   assert.equal(result.verdict, 'blocked');
   assert.equal(result.blockedStage, 'review');
   assert.equal(task.reviewProvider, 'deterministic-empty-fail');
-  assert.equal(result.blockedReason, 'empty-payload-no-grounding');
+  assert.match(result.blockedReason, /implementResponse is empty AND the harness search that fed this task found zero hits/);
   assert.equal(captured.length, 0, 'no reviewer vote spent on a mechanically-decidable empty+zero-hit outcome');
 });
 

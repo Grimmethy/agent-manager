@@ -45,3 +45,27 @@ test('an empty implementResponse yields no create-target block', () => {
   assert.ok(!prompt.includes(BLOCK_HEADER), 'no create-target block when there are no create targets');
   assert.ok(prompt.includes(FABRICATION_WORDING), 'fabrication wording still present');
 });
+
+test('two create edits yield both paths as bullets in a single create-target block', () => {
+  const task = taskWith(JSON.stringify([
+    { mode: 'create', file: 'src/a-helper.js', content: '1' },
+    { mode: 'create', file: 'src/b-helper.js', content: '2' },
+  ]));
+  const prompt = buildVerdictPrompt(task, { flags: [] }, '');
+  assert.strictEqual(prompt.split(BLOCK_HEADER).length - 1, 1, 'exactly one create-target block');
+  const block = prompt.slice(prompt.indexOf(BLOCK_HEADER));
+  assert.match(block, /- src\/a-helper\.js/);
+  assert.match(block, /- src\/b-helper\.js/);
+  assert.ok(block.includes(PRE_APPLY_WORDING), 'pre-apply wording present in the block');
+});
+
+test('a mixed create and edit response lists only the create path in the block', () => {
+  const task = taskWith(JSON.stringify([
+    { mode: 'create', file: 'src/new-file.js', content: 'x' },
+    { mode: 'edit', file: 'src/existing.js', find: 'a', replace: 'b' },
+  ]));
+  const prompt = buildVerdictPrompt(task, { flags: [] }, '');
+  const block = prompt.slice(prompt.indexOf(BLOCK_HEADER));
+  assert.match(block, /- src\/new-file\.js/);
+  assert.doesNotMatch(block, /- src\/existing\.js/);
+});
