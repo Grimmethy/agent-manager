@@ -145,3 +145,22 @@ test('a state file that cannot be written: ok false, and nothing announced', (t)
   assert.match(out.reason, /previous feature statuses were not written/);
   assert.deepStrictEqual(seen, []);
 });
+
+test('the page splits at 50 rows: 51 features make two section pages', (t) => {
+  const w = world(t, 51);
+  const out = writeFeatureStatus({ env: w.env, repos: [] });
+  assert.deepStrictEqual([out.features, out.pages], [51, 3]);
+  assert.ok(page(w, 'feature-status-1').includes('feat-050/request.md'));
+  assert.ok(page(w, 'feature-status-2').includes('feat-051/request.md'));
+});
+
+test('a section title is cut to the first 24 characters of its first and last feature slug', (t) => {
+  const dir = tempDir(t, 'featstatus-long');
+  const features = path.join(dir, 'features');
+  const slug = 'y'.repeat(30);
+  put(features, { [`${slug}/request.md`]: '# Long\n' });
+  const env = { WIKI_INDEX_STATE_DIR: path.join(dir, 'state'), FEATURE_FORGE_FEATURES_DIR: features, WIKILINK_BIN: fakeWikilink(dir) };
+  writeFeatureStatus({ env, repos: [] });
+  const text = fs.readFileSync(path.join(statusDir(env), 'feature-status-1.md'), 'utf8');
+  assert.ok(text.startsWith(`# Feature status: ${'y'.repeat(24)} to ${'y'.repeat(24)}\n`), text);
+});
