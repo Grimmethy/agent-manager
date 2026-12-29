@@ -810,6 +810,30 @@ test('a repair that a lane is building (its record in the lane folder, a work lo
   assert.match(readTask(w.pipelineDir, 't1').history.find((e) => e.stage === 'defect-readmit-held').detail, /R1 is drafting/);
 });
 
+test('a repair that is already done, in a drafting lane folder, releases the original: the lane folder is read', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+  fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'drafting', 'worker-1'), { recursive: true });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'drafting', 'worker-1', 'R1.json'), JSON.stringify({ id: 'R1', status: 'done' }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(s.held.length, 0);
+  assert.equal(calls.length, 1);
+});
+
+test('an open repair outside the drafting lane (status pending in queue/pending) still holds the original', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+  fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'pending', 'R1.json'), JSON.stringify({ id: 'R1', status: 'pending' }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(s.held.length, 1);
+  assert.equal(calls.length, 0);
+});
+
 test('a work log with no status and no record anywhere does not release the original: the original is held', async () => {
   const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
   fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'worklogs'), { recursive: true });
