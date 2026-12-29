@@ -268,14 +268,41 @@ cloud_take_review() {
       return 1
     fi
   fi
-  compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
-  local here
+  local here runner
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  node "${here}/../src/review-unclaimed.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" >/dev/null 2>&1 || return 1
-  local runner="${AGENT_MANAGER_CLOUD_REVIEW_RUNNER:-${here}/review-runner.sh}"
+  runner="${AGENT_MANAGER_CLOUD_REVIEW_RUNNER:-${here}/review-runner.sh}"
+  if compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null && node "${here}/../src/review-unclaimed.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" >/dev/null 2>&1; then
+    write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
+    local rc=0
+    bash "$runner" "reviewer-${id#worker-}" --once || rc=$?
+    [[ $rc -eq 10 ]]
+    return
+  fi
+  # No home review is unclaimed: a cloud lane with no pin record borrows the oldest unclaimed PREMIUM review of another project (cloud_take_premium_review).
+  [[ ! -f "$pin_file" ]] || return 1
+  cloud_take_premium_review "$id"
+}
+
+# cloud_take_premium_review <instance_id> -> exit 0 when this free cloud lane just reviewed the oldest unclaimed PREMIUM review (premiumPriority === true) waiting in ANOTHER
+# registered project (src/critical-review-pick.js --premium), run as review-runner.sh reviewer-<gpu> --once in that project's env, premium tasks only. 1 otherwise.
+# Kill switch AGENT_MANAGER_PREMIUM_REACH=false. No timer: the caller's tick is the trigger.
+cloud_take_premium_review() {
+  local id="${1:-}" here pick pipe name runner rc=0
+  [[ "${AGENT_MANAGER_PREMIUM_REACH:-true}" != "false" ]] || return 1
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  pick="$(node "${here}/../src/critical-review-pick.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" --premium 2>/dev/null)" || return 1
+  [[ "$pick" == *$'\t'* ]] || return 1
+  pipe="${pick%%$'\t'*}"; name="${pick#*$'\t'}"
+  [[ "$pipe" != "${PIPELINE_DIR:-}" ]] || return 1
+  local env_args=()
+  mapfile -t env_args < <(node "${here}/../src/pool-projects.js" --env-args "$pipe" "${INSTANCES_DIR:-${PIPELINE_DIR:-}/instances}" 2>/dev/null)
+  (( ${#env_args[@]} > 0 )) || return 1
+  # Make it the oldest item of that project so the runner picks it first.
+  touch -d '@1' "${pipe}/queue/review/${name}" 2>/dev/null || true
+  runner="${AGENT_MANAGER_CLOUD_REVIEW_RUNNER:-${here}/review-runner.sh}"
   write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
-  local rc=0
-  bash "$runner" "reviewer-${id#worker-}" --once || rc=$?
+  printf '[worker-%s] home has no review -- borrowing a PREMIUM review from %s\n' "${id}" "$pipe"
+  env "${env_args[@]}" AGENT_MANAGER_PREMIUM_ONLY_TICK=true AGENT_MANAGER_BORROWED_TICK=true bash "$runner" "reviewer-${id#worker-}" --once || rc=$?
   [[ $rc -eq 10 ]]
 }
 
