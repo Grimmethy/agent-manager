@@ -4213,6 +4213,110 @@ test('lane escalation: a degenerate attempt on a small-tier lane stamps avoidLan
   }
 });
 
+// --- Escalation gate (gateStoppedAttempt in local-draft.js): acceptance tests. Each drives draftTask with a model stub that throws the stop text. ---
+const GATE_CONFLICT = 'the acceptance criteria conflicts with the spec; a human decision is needed before this can be drafted';
+const GATE_MISSING = 'the data source is not in this checkout; someone needs to supply it before this can run';
+
+function gateLog(dir) {
+  const file = path.join(dir, 'instances', 'pipeline-history.log');
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === 'escalation-gate');
+}
+
+function gitFixture(dir) {
+  const { execFileSync } = require('child_process');
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  fs.writeFileSync(path.join(dir, 'README.md'), 'x\n');
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'init'], { cwd: dir });
+}
+
+function stoppingCall(text) {
+  return async () => { throw new Error(text); };
+}
+
+function gateTask(id, rawText) {
+  return { id, domain: 'adhoc', source: 'manual', title: 'gate', promptContext: { rawText } };
+}
+
+async function withOneLaneEscalation(fn) {
+  const lanesFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'esc-lanes-')), 'lanes.json');
+  fs.writeFileSync(lanesFile, JSON.stringify([{ gpu: 'rx580', ollamaUrl: 'http://g:11434', model: 'small:8b' }]));
+  const saved = {};
+  const set = { AGENT_MANAGER_LANES_PATH: lanesFile, AGENT_MANAGER_LOCAL_GPU: '3090', AGENT_MANAGER_HOST_LOCAL_MODEL: 'big:27b', AGENT_MANAGER_INSTANCE_ID: 'worker-rx580' };
+  for (const k of Object.keys(set)) { saved[k] = process.env[k]; process.env[k] = set[k]; }
+  try {
+    return await fn();
+  } finally {
+    for (const k of Object.keys(set)) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  }
+}
+
+test('escalation gate: a stopped attempt writes one escalation-gate entry with tier, fingerprint, outcome, category and message', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    gitFixture(dir);
+    const task = gateTask('gate-one', 'Make the widget match the spec.');
+    await draftTask(task, { localCall: stoppingCall(GATE_CONFLICT), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    const entries = gateLog(dir);
+    assert.ok(task.draftAttempts.length >= 1, 'the stop must produce a draft attempt');
+    assert.equal(entries.length, task.draftAttempts.length, 'one escalation-gate entry per stopped attempt');
+    const e = entries[0];
+    assert.equal(e.taskId, 'gate-one');
+    assert.equal(typeof e.tier, 'number');
+    assert.match(e.fingerprint, /^[0-9a-f]{64}$/);
+    assert.equal(e.outcome, 'progress');
+    assert.equal(e.category, 'unresolved-design');
+    assert.equal(typeof e.message, 'string');
+    assert.ok(e.message.length > 0);
+  }));
+});
+
+test('escalation gate: a repeat of the same spec conflict on the same spec and HEAD is repeat-blocker and adds no avoidLanes entry; the first one does', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    gitFixture(dir);
+    const task = gateTask('gate-repeat', 'Make the widget match the spec.');
+    const deps = () => ({ localCall: stoppingCall(GATE_CONFLICT), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    await draftTask(task, deps());
+    assert.deepEqual(task.avoidLanes, ['worker-rx580'], 'the first stopped attempt escalates off its lane');
+    const before = task.avoidLanes.slice();
+    await draftTask(task, deps());
+    const entries = gateLog(dir);
+    assert.equal(entries[entries.length - 1].outcome, 'repeat-blocker');
+    assert.deepEqual(task.avoidLanes, before, 'a repeat adds no avoidLanes entry');
+  }));
+});
+
+test('escalation gate: a missing-data-source stop adds no lane and is logged clarification-request then awaiting-clarification', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    gitFixture(dir);
+    const task = gateTask('gate-missing', 'Read the nightly export.');
+    const deps = () => ({ localCall: stoppingCall(GATE_MISSING), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    await draftTask(task, deps());
+    await draftTask(task, deps());
+    const entries = gateLog(dir);
+    assert.equal(entries[0].outcome, 'clarification-request');
+    assert.equal(entries[entries.length - 1].outcome, 'awaiting-clarification');
+    assert.equal(entries.filter((e) => e.outcome === 'clarification-request').length, 1, 'the request is logged once');
+    assert.ok(!task.avoidLanes || task.avoidLanes.length === 0, 'a missing data source adds no lane');
+  }));
+});
+
+test('escalation gate: an unreadable HEAD gives a fingerprint that differs from the prior one, so the retry still moves up a tier', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    // no git init: the repo HEAD cannot be read
+    const task = gateTask('gate-nohead', 'Make the widget match the spec.');
+    const deps = () => ({ localCall: stoppingCall(GATE_CONFLICT), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    await draftTask(task, deps());
+    await draftTask(task, deps());
+    const entries = gateLog(dir);
+    const first = entries[0];
+    const last = entries[entries.length - 1];
+    assert.notEqual(last.fingerprint, first.fingerprint, 'a null HEAD never matches the prior fingerprint');
+    assert.equal(last.outcome, 'progress', 'the retry is not held as a repeat');
+    assert.ok(task.avoidLanes && task.avoidLanes.includes('worker-rx580'), 'the lane is avoided so the retry moves up a tier');
+  }));
+});
+
 // --- Fix (2026-08-31, bra-1788142124203): plan-pass substance gate + prior-plan reuse ---
 
 test('runPlanPass (adhoc): a thin first plan is re-rolled once, and a substantive re-roll is kept', async () => {
