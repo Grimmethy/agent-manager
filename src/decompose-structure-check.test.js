@@ -52,6 +52,21 @@ test('an element missing rawText blocks', () => {
   assert.ok(v.reason.includes('rawText'));
 });
 
+test('an element with a missing or blank-string title blocks, and the reason names title', () => {
+  const missing = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"rawText":"first piece"}]');
+  assert.equal(missing.verdict, 'blocked');
+  assert.ok(missing.reason.includes('title'), missing.reason);
+  const blank = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"   ","rawText":"first piece"}]');
+  assert.equal(blank.verdict, 'blocked');
+  assert.ok(blank.reason.includes('title'), blank.reason);
+});
+
+test('an element with an empty-string rawText (non-empty title) blocks, distinct from a missing rawText', () => {
+  const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"a","rawText":""}]');
+  assert.equal(v.verdict, 'blocked');
+  assert.ok(v.reason.includes('rawText'), v.reason);
+});
+
 test('an empty array blocks', () => {
   const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[]');
   assert.equal(v.verdict, 'blocked');
@@ -100,6 +115,11 @@ test('the kill switches: the hub rule alone, and the whole structure check', () 
   delete process.env[HUB_KEY];
   process.env[KEY] = 'false';
   assert.equal(runDecomposeStructureCheck(piece, VALID), null);
+});
+
+test('the hub kill switch AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false lets a hub piece answering decompose with a valid array through (null)', () => {
+  process.env[HUB_KEY] = 'false';
+  assert.equal(runDecomposeStructureCheck({ id: 'p', parentHub: 'adhoc-hub-1796000000009' }, VALID), null);
 });
 
 // --- piece contract check wired in (HUB1091-03): report by default, refuse and off on request ---
