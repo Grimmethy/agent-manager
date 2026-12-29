@@ -15,7 +15,7 @@ const bad = (out, code = 1) => ({ ran: true, timedOut: false, exitCode: code, fu
 
 // Runs verifyDiff in a temp worktree holding tests/test_x.py. The stubbed run answers pytest/unittest by `pytest(reversed)`, where `reversed` is true
 // while the diff is un-applied (the base run), so a failure that exists only with the diff is attributable to the diff.
-function verify({ fileText, pytest }) {
+function verify({ fileText, pytest, sandboxDown = false, unapplyOk = true }) {
   const calls = [];
   let reversed = false;
   let wt = null;
@@ -29,12 +29,13 @@ function verify({ fileText, pytest }) {
     },
     relink: () => {},
     applyDiff: () => { reversed = false; return { applied: true }; },
-    unapplyDiff: () => { reversed = true; return { applied: true }; },
+    unapplyDiff: () => { reversed = true; return { applied: unapplyOk }; },
     findTests: () => ({ js: [], py: ['tests/test_x.py'] }),
     pyProbe: () => ({ ok: true }),
     precheck: { check: () => ({ ok: true }) },
     run: ({ bin, args }) => {
       calls.push({ bin, args });
+      if (sandboxDown) return { ran: false, reason: 'bwrap sandbox unavailable' };
       if (args[1] === 'py_compile') return ok();
       if (args[1] === 'pytest') return pytest(reversed);
       return ok();
@@ -104,4 +105,30 @@ test('a TestCase file that also imports pytest runs under unittest, so a python 
   const { result, calls } = verify({ fileText, pytest: () => bad('No module named pytest') });
   assert.ok(!calls.some((c) => c.args[1] === 'pytest'), 'pytest was not used');
   assert.equal(result.tests.passed, true);
+});
+
+test('pytest exiting 5 with a no-tests summary is reported as not run, never passed', () => {
+  const { result } = verify({ fileText: PYTEST_FILE, pytest: () => bad('collected 0 items\n\nno tests ran in 0.01s', 5) });
+  assert.notEqual(result.status, 'passed');
+  assert.notEqual(result.tests.passed, true);
+  assert.match(JSON.stringify(result.tests.couldNotRun || []), /no tests ran/);
+});
+
+test('exit 5 beside a listed failure is a failure, not a run with no tests', () => {
+  const out = 'FAILED tests/test_x.py::test_a - AssertionError\nno tests ran in 0.01s';
+  const { result } = verify({ fileText: PYTEST_FILE, pytest: (reversed) => (reversed ? ok('1 passed') : bad(out, 5)) });
+  assert.equal(result.status, 'failed');
+  assert.match(JSON.stringify(result), /test_a/);
+});
+
+test('an unavailable bwrap sandbox leaves nothing executed, reported as inconclusive', () => {
+  const { result } = verify({ fileText: PYTEST_FILE, pytest: () => ok('1 passed'), sandboxDown: true });
+  assert.equal(result.status, 'inconclusive');
+  assert.match(JSON.stringify(result), /the bwrap sandbox is unavailable, so nothing was executed/);
+});
+
+test('a failure that cannot be checked against the base is inconclusive, never blamed on the diff', () => {
+  const { result } = verify({ fileText: PYTEST_FILE, pytest: () => bad('FAILED tests/test_x.py::test_a - AssertionError\n1 failed'), unapplyOk: false });
+  assert.equal(result.status, 'inconclusive');
+  assert.match(JSON.stringify(result), /could not be reversed/);
 });
