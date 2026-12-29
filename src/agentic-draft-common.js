@@ -858,6 +858,9 @@ function detectPrematureStop(ctx, capturedDiff) {
   };
 }
 
+// A run with no turn limit is never told it ran out of turns (implement-stop-reason.js hasNoTurnCap).
+const runUncapped = (task) => require('./implement-stop-reason.js').hasNoTurnCap(task);
+
 /** Early-exit: no RESOLUTION line, but runPlanWithTools' forced final no-tools turn produced a forced summary. */
 function resolveNoResolutionForced(ctx) {
   const { task, result, summary, meta, bestEffortDiff } = ctx;
@@ -882,7 +885,9 @@ function resolveNoResolutionForced(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass exhausted its turn budget without making any edits -- likely needs grounding or a smaller scope',
+      blockedReason: runUncapped(task)
+        ? 'Agentic implement pass stopped without making any edits -- likely needs grounding or a smaller scope'
+        : 'Agentic implement pass exhausted its turn budget without making any edits -- likely needs grounding or a smaller scope',
       ...meta,
       capturedDiff: undefined,
     };
@@ -901,14 +906,14 @@ function resolveNoResolutionForced(ctx) {
     const continuations = Number(task.agenticContinuationCount) || 0;
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS && !byContext) {
       task.agenticContinuationCount = continuations + 1;
-      task.agenticContinuationNote = 'the pass ran out of turns and its forced final turn gave no resolution; finish from the partial diff';
+      task.agenticContinuationNote = `the pass ${runUncapped(task) ? 'stopped' : 'ran out of turns'} and its forced final turn gave no resolution; finish from the partial diff`;
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass ran out of turns with partial work and no resolution -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+        blockedReason: `Agentic implement pass ${runUncapped(task) ? 'stopped' : 'ran out of turns'} with partial work and no resolution -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
         ...meta,
         capturedDiff,
       };
@@ -921,7 +926,9 @@ function resolveNoResolutionForced(ctx) {
       blocked: true,
       blockedReason: byContext
         ? 'Agentic implement pass stopped because its context filled up (not because it ran out of turns) -- not a design question; requeued to be split into smaller pieces, not run again at the same size'
-        : 'Agentic implement pass ran out of turns and its forced final turn gave no resolution -- budget exhaustion, not a design question; requeued for a smaller scope',
+        : runUncapped(task)
+          ? 'Agentic implement pass stopped and its forced final turn gave no resolution -- not a design question; requeued for a smaller scope'
+          : 'Agentic implement pass ran out of turns and its forced final turn gave no resolution -- budget exhaustion, not a design question; requeued for a smaller scope',
       ...meta,
       capturedDiff: undefined,
     };
@@ -931,7 +938,7 @@ function resolveNoResolutionForced(ctx) {
   task.adhocResolution = 'needs-human-decision';
   task.rawDiff = '';
   task.implementResponse = summary
-    || '(the agentic implement pass ran out of turns before reaching a conclusion; see its recorded tool activity for what it had investigated)';
+    || `(the agentic implement pass ${runUncapped(task) ? 'stopped' : 'ran out of turns'} before reaching a conclusion; see its recorded tool activity for what it had investigated)`;
   // 2026-09-16, pipeline hardening: result.forcedSummaryNonCompliant means the model
   // ignored runPlanWithTools' own explicit, bounded, twice-repeated demand for a
   // RESOLUTION: line -- a mechanical gate/model-compliance failure, NOT the same kind
@@ -1361,7 +1368,7 @@ function resolveNeedsHuman(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass ended RESOLUTION: needs-human-decision with zero edits and a re-run request -- exhausted its turn budget on orientation, not a real design question',
+      blockedReason: `Agentic implement pass ended RESOLUTION: needs-human-decision with zero edits and a re-run request -- ${runUncapped(task) ? 'it stopped during orientation' : 'exhausted its turn budget on orientation'}, not a real design question`,
       ...meta,
       capturedDiff: undefined,
     };
@@ -1378,7 +1385,7 @@ function resolveNeedsHuman(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: `Agentic implement pass ran out of turns mid-implementation with partial work landed and no real design question -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+      blockedReason: `Agentic implement pass ${runUncapped(task) ? 'stopped' : 'ran out of turns'} mid-implementation with partial work landed and no real design question -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
       ...meta,
       capturedDiff,
     };
