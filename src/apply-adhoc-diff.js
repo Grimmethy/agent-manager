@@ -18,7 +18,7 @@
 // the model said. See adhoc-agentic-draft.js's own comment on this.
 
 const fs = require('fs');
-const { becomeLastStep, cutLoses, cutsIntoChain, keepWhole, linkPiece, markSeparate } = require('./split-chain.js');
+const { becomeLastStep, cutLoses, cutsIntoChain, keepWhole, linkPiece, noCallerYetLine, addBeforeFiles, markSeparate } = require('./split-chain.js');
 const { parentCriteria } = require('./split-covers.js');
 const { allocateHubSerial, formatHubLabel, memberId, memberTitle } = require('./hub-serial.js');
 const os = require('os');
@@ -587,6 +587,12 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     const pieceAnchors = extractAnchors(String(record.promptContext.rawText || ''));
     if (pieceAnchors.length) record.promptContext.anchor = pieceAnchors[0];
     if (chained && linkPiece(record, { nested, branch: chainBranch, seq: seqOf.get(i), total: chainTotal, step: survivingIndices.indexOf(i) + 1, steps: survivingIndices.length, prevId: prevOf.has(i) ? ids[prevOf.get(i)] : null })) markSeparate(parentTask);
+    // A step with no chain note whose new files a later step names says so (split-chain.js noCallerYetLine).
+    if (chained && !nested && !/of a chain/i.test(record.promptContext.rawText)) {
+      const at = survivingIndices.indexOf(i);
+      const line = noCallerYetLine({ step: at + 1, steps: survivingIndices.length, files: declared || ((/^Files:(.*)$/im.exec(record.promptContext.rawText) || [])[1] || '').split(',').map((f) => f.trim()).filter(Boolean), laterTexts: survivingIndices.slice(at + 1).map((j) => foldedText(subTasks[j].rawText, testsFoldedInto.get(j))) });
+      if (line) record.promptContext.rawText = addBeforeFiles(record.promptContext.rawText, line);
+    }
     if (independent) {
       // Every prerequisite, plus a tests-child's sibling; none when the piece is independent.
       const waits = [...new Set([...(depsOf.get(i) || []).map((j) => ids[j]), ...(testDep ? [testDep] : [])])];

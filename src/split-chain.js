@@ -8,6 +8,29 @@ function stepNote(step, total) {
   return `\n\nStep ${step} of ${total} of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last.`;
 }
 
+// A step that waits for nothing gets no chain note, so the no-caller check refused its correct build although a later step uses the new file.
+// Returns the line that says so, or null. It is written only when a LATER step of the same chain names EVERY code file this step declares.
+// A SHARED CONTRACT paragraph names every file in every step, so it does not count. A stem (job_messages) counts when it has a _ or a -.
+function noCallerYetLine({ step, steps, files, laterTexts }) {
+  const { isTestPath } = require('./review-inert');
+  const code = (files || []).filter((f) => !isTestPath(f) && !/\.md$/i.test(f));
+  if (!code.length) return null;
+  const own = (laterTexts || []).map((t) => String(t || '').replace(/SHARED CONTRACT[\s\S]*?(\n\s*\n|$)/g, ''));
+  const names = (text, file) => {
+    const base = file.split('/').pop();
+    const stem = base.replace(/\.[^.]+$/, '');
+    return [base, ...(/[_-]/.test(stem) ? [stem] : [])].some((w) => new RegExp(`(^|[^\\w-])${w.replace(/\./g, '\\.')}($|[^\\w-])`).test(text));
+  };
+  const users = code.map((f) => own.findIndex((t) => names(t, f)));
+  if (users.some((u) => u < 0)) return null;
+  return `\n\nStep ${step + 1 + Math.min(...users)} of ${steps} names ${code.join(', ')} and comes after this one, so this step has no caller yet.`;
+}
+
+// Puts `line` before a closing `Files:` line, which stays last.
+function addBeforeFiles(text, line) {
+  return text.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => line + (files || ''));
+}
+
 // Reads a `Step N of M` note from a piece's text: {n, m}, or null when the text carries none.
 function parseStepNote(text) {
   const m = /Step (\d+) of (\d+)/.exec(String(text || ''));
@@ -92,4 +115,4 @@ function keepWhole(task) {
   task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
 }
 
-module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote };
+module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote, noCallerYetLine, addBeforeFiles };
