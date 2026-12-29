@@ -185,6 +185,9 @@ function plannedNewNonRustModules(planText, repoRoot) {
   return found;
 }
 
+// Capital C at the start of a sentence or list line, so "Do not create x.py" never matches.
+const CREATE_SENTENCE_RE = /(?:^|[.!?:]\s+|^\s*[-*]\s+)Create\s+(?:(?:a|the)\s+)?(?:new\s+)?(?:(?:file|module|script)\s+)?`?((?:[\w.-]+\/)*[\w.-]+\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash))\b/gm;
+
 // The new non-test, non-Rust source files the task itself names: its Files: line and task.files when present.
 // Read the same way as plannedNewNonRustModules: a path must be in the repo and must not exist in the checkout.
 function taskNamedNewModules(task, repoRoot) {
@@ -193,12 +196,14 @@ function taskNamedNewModules(task, repoRoot) {
   if (Array.isArray(task.files)) named.push(...task.files.filter((f) => typeof f === 'string'));
   const m = String((task.promptContext && task.promptContext.rawText) || '').match(/^\s*Files:\s*(.+)$/im);
   if (m) named.push(...m[1].split(','));
+  // A sentence that starts "Create <file>" names a new file too, also one at the repo root. A bare name on a Files: line stays ambiguous.
+  const told = [...String((task.promptContext && task.promptContext.rawText) || '').matchAll(CREATE_SENTENCE_RE)].map((c) => c[1]);
   const root = path.resolve(repoRoot);
   const found = [];
-  for (const raw of named) {
+  for (const raw of [...named, ...told]) {
     const token = String(raw).replace(/[`*]/g, '').trim().split(/\s+/)[0] || '';
     const file = token.replace(/^\.\//, '');
-    if (!file || file.startsWith('/') || !file.includes('/') || !P2_SOURCE_RE.test(file)) continue;
+    if (!file || file.startsWith('/') || (!file.includes('/') && !told.includes(raw)) || !P2_SOURCE_RE.test(file)) continue;
     if (isTestFile(file) || found.includes(file)) continue;
     if (!fs.existsSync(path.join(root, file))) found.push(file);
   }
