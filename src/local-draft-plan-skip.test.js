@@ -360,3 +360,30 @@ test('a Files: line naming only files that exist, or only tests, keeps the skip'
     assert.equal(calls.n, 0);
   });
 });
+
+for (const [name, rawText, file] of [
+  ['a root-level file', 'Add no timer.  Create role_commands.py.  Facts follow.', 'role_commands.py'],
+  ['a file in a folder, in backticks', 'Repo: this repo. Create `src/draft-adoption.js` with a function.', 'src/draft-adoption.js'],
+  ['a list line', 'Steps:\n- Create a new module `adoption.py`\n- wire it', 'adoption.py'],
+]) {
+  test(`a task sentence that says to create ${name} refuses the skip`, async () => {
+    await withPrinciplesRepo(async (dir) => {
+      const task = makeTask({ promptContext: { acceptanceCriteria: CHECKLIST, rawText }, generatedForRepoRoot: dir });
+      const calls = { n: 0 };
+      try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* only the skip decision is under test */ }
+      const refused = task.history.find((e) => e.stage === 'plan-skip-refused');
+      assert.ok(refused, 'expected a plan-skip-refused history event');
+      assert.ok(JSON.stringify(refused).includes(file));
+    });
+  });
+}
+
+test('the skip stays for "Do not create", an existing file, a test file and a file only mentioned', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const rawText = 'Do not create job_threads.py. Create src/foo.js. Create test_new.py. Read helper.py first.';
+    const task = makeTask({ promptContext: { acceptanceCriteria: CHECKLIST, rawText }, generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    await runPlanPass(task, planOptions(calls));
+    assert.equal(calls.n, 0, JSON.stringify(task.history));
+  });
+});
