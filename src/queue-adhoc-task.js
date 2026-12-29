@@ -243,13 +243,21 @@ function enqueueOnFiling(record, pipelineDir) {
 // Flags whose empty or missing value must be refused, not skipped: a skipped one would file an ordinary task.
 const STRICT_FLAGS = ['--stacked-branch', '--stacked-seq', '--stacked-total', '--kind', '--blocks', '--severity'];
 
+// These two take a list. Given more than once they add up (2026-12-29: only the last was kept, so a task could be built before what it needs).
+// An empty value among them stays empty, so a flag that refuses an empty value still does.
+const LIST_FLAGS = ['--depends-on', '--blocks'];
+function setArg(args, flag, value) {
+  if (LIST_FLAGS.includes(flag) && flag in args) args[flag] = args[flag] === '' || value === '' ? '' : `${args[flag]},${value}`;
+  else args[flag] = value;
+}
+
 function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
     // The --stacked-* and friction flags are recorded even with an empty or missing value, so normalizeStacked/normalizeFriction refuse them (exit 1).
     // The generic rule below skips a flag whose next argument is falsy, which would silently turn `--stacked-branch ""` into an ORDINARY task off main.
     if (STRICT_FLAGS.includes(argv[i])) {
-      args[argv[i]] = i + 1 < argv.length ? argv[++i] : '';
+      setArg(args, argv[i], i + 1 < argv.length ? argv[++i] : '');
       continue;
     }
     if (argv[i] === '--premium') {
@@ -257,7 +265,7 @@ function parseArgs(argv) {
       continue;
     }
     if ((argv[i] === '--title' || argv[i] === '--prompt-context-file' || argv[i] === '--domain' || argv[i] === '--depends-on' || argv[i] === '--scratch' || argv[i] === '--repo-root' || argv[i] === '--feature-slug') && argv[i + 1]) {
-      args[argv[i]] = argv[++i];
+      setArg(args, argv[i], argv[++i]);
     }
   }
   return args;
