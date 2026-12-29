@@ -123,3 +123,44 @@ test('kill-orphan and restart act as before with a stand-in kill; empty or non-n
   assert.match(res.stderr, /restarted lane-d/);
   assert.equal(fs.readFileSync(r.args, 'utf8'), 'lane-d\0');
 });
+
+test('a restart or kill-orphan whose pid is not a positive whole number is skipped, and a live process the test started is left alone', () => {
+  const r = rig(`out({ action: 'kill-orphan', instanceId: 'orphan-z', pid: '12x', heartbeat: '', reason: 'orphan', script: '', pidfileName: '', args: [] }); out({ action: 'restart', instanceId: 'lane-z', pid: '+7', heartbeat: '', reason: 'gone', script: 'standin.sh', pidfileName: 'standin.pid', args: ['lane-z'] }); out({ action: 'restart-after-kill', instanceId: 'lane-y', pid: '0x1', heartbeat: '', reason: 'gone', script: 'standin.sh', pidfileName: 'standin.pid', args: ['lane-y'] });`);
+  const res = runPass(r, `kill() { if [ "$1" = -9 ]; then echo "$*" >> '${r.killLog}'; return 0; fi; builtin kill "$@"; }; sleep 20 >/dev/null 2>&1 & child=$!; dead_process_pass; sleep 1; if builtin kill -0 "$child" 2>/dev/null; then echo ALIVE >&2; else echo GONE >&2; fi; builtin kill -9 "$child"`);
+  assert.equal(res.status, 0, res.stderr);
+  assert.ok(res.stderr.includes('ALIVE'), 'the process the test started is still alive');
+  assert.ok(!fs.existsSync(r.killLog), 'no kill was sent for an invalid pid');
+  assert.ok(!fs.existsSync(r.args), 'no restart was run for an invalid pid');
+  assert.match(res.stderr, /skipped kill-orphan action for orphan-z/);
+  assert.match(res.stderr, /skipped restart action for lane-z/);
+  assert.match(res.stderr, /skipped restart-after-kill action for lane-y/);
+});
+
+test('a checker that exits non-zero makes the pass take no action', () => {
+  const r = rig(`out({ action: 'restart', instanceId: 'lane-f', pid: 4242, heartbeat: 'hb', reason: 'gone', script: 'standin.sh', pidfileName: 'standin.pid', args: ['lane-f'] }); process.exit(1);`);
+  const res = runPass(r, 'dead_process_pass; sleep 1; true');
+  assert.equal(res.status, 0, res.stderr);
+  assert.ok(!fs.existsSync(r.args), 'the restart was not run');
+  assert.match(res.stderr, /exited 1 -- no action this pass/);
+});
+
+test('a truncated record fails closed: the reader returns 2 instead of a record', () => {
+  const r = rig('');
+  const f = path.join(r.dir, 'records');
+  fs.writeFileSync(f, 'ok\0restart\0lane-t\0');
+  const res = spawnSync('bash', ['-c', `source '${loop}'; read_dead_process_record 3< '${f}'; echo rc=$?`], { timeout: 30000, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'rc=2');
+});
+
+test('a flag whose pid changes logs again even when its heartbeat is the same', () => {
+  const r = rig(`const pid = Number(require('fs').readFileSync(require('path').join(__dirname, '..', 'pid'), 'utf8').trim()); out({ action: 'flag', instanceId: 'lane-p', pid, heartbeat: 'hb', reason: 'stale heartbeat', script: '', pidfileName: '', args: [] });`);
+  const pidFile = path.join(r.dir, 'pid');
+  const res = runPass(r, `echo 4242 > '${pidFile}'; dead_process_pass; echo M1 >&2; dead_process_pass; echo M2 >&2; echo 4343 > '${pidFile}'; dead_process_pass; echo M3 >&2`);
+  assert.equal(res.status, 0, res.stderr);
+  const [first, same, changed] = res.stderr.split(/^M[123]\n/m);
+  const flags = (s) => (s.match(/flagging only/g) || []).length;
+  assert.equal(flags(first), 1, 'the first pass logs the flag');
+  assert.equal(flags(same), 0, 'the same pid and heartbeat logs nothing');
+  assert.equal(flags(changed), 1, 'a changed pid logs again');
+});
