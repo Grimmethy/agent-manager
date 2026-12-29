@@ -390,3 +390,44 @@ test('a rewrite exactly at both limits reaches the route unchanged', async () =>
   assert.strictEqual(out.ok, true);
   assert.deepStrictEqual(calls[0].args.acceptanceCriteria, list);
 });
+
+test('an action named in the refused list is refused by name and writes exactly one refused line', async () => {
+  const hist = fakeHistory();
+  let routeCalls = 0;
+  const routes = { appendHistory: hist.appendHistory, readChain: () => ({ ownerOnlyKinds: [] }), merge: async () => { routeCalls += 1; return { ok: true }; } };
+  const out = await takeAction({ task: { id: 'N1' }, action: 'merge', reason: 'why', by: 'dev-manager' }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'name');
+  assert.match(out.reason, /refused by name/);
+  assert.equal(routeCalls, 0);
+  assert.equal(hist.calls.length, 1);
+  assert.equal(hist.calls[0].event, 'manager-action-refused');
+});
+
+test('the refusal count rises by one per refusal for one task and action, and another task keeps its own count', async () => {
+  const hist = fakeHistory();
+  const routes = { appendHistory: hist.appendHistory, readChain: () => ({ ownerOnlyKinds: [] }) };
+  const refuseLeave = (id) => takeAction({ task: { id }, action: 'leave', by: 'dev-manager' }, routes);
+  await refuseLeave('C1');
+  await refuseLeave('C1');
+  await refuseLeave('C2');
+  // same task, different action: its own count starts at 1
+  await takeAction({ task: { id: 'C1' }, action: 'rewrite', by: 'dev-manager' }, routes);
+  const counts = hist.calls.map((c) => [c.taskId, c.fields.count]);
+  assert.deepEqual(counts, [['C1', 1], ['C1', 2], ['C2', 1], ['C1', 1]]);
+});
+
+test('a single acceptance line of exactly the form limit is accepted, and one character more is refused naming that line', async () => {
+  const atLimit = 'y'.repeat(FORM.maxLineChars);
+  const ok = rewriteTask('old text', []);
+  const accepted = await takeAction({ task: ok.task, action: 'rewrite', reason: 'why', by: 'dev-manager', text: 'new text', acceptanceCriteria: [atLimit] }, ok.routes);
+  assert.strictEqual(accepted.ok, true);
+  assert.strictEqual(ok.calls.length, 1);
+  assert.deepStrictEqual(ok.calls[0].args.acceptanceCriteria, [atLimit]);
+  const over = rewriteTask('old text', []);
+  const refused = await takeAction({ task: over.task, action: 'rewrite', reason: 'why', by: 'dev-manager', text: 'new text', acceptanceCriteria: [atLimit + 'y'] }, over.routes);
+  assert.strictEqual(refused.ok, false);
+  assert.strictEqual(refused.refusedBy, 'input');
+  assert.match(refused.reason, /acceptanceCriteria line 1 has/);
+  assert.strictEqual(over.calls.length, 0);
+});
