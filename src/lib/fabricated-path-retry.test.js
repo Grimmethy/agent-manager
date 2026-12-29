@@ -95,6 +95,42 @@ test('runDegenerateRetry returns false and keeps a clean revision on history', a
   assert.strictEqual(task.history[0].revision, '```js\nx\n```');
 });
 
+// HOME points at a fresh temp directory so nothing here reaches live state.
+process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'fpr-home-'));
+
+test('runUnverifiedPathRevision puts every unverified path name in the prompt', async () => {
+  const paths = ['src/health-ledger-backfill.js', 'docs/design-notes/models-and-config-map.md', 'src/apply-retry-check.js', 'facts.knownFixed', 'siblings.count'];
+  const seen = [];
+  const attempts = [];
+  const task = { history: [] };
+  const result = await mod.runUnverifiedPathRevision(task, 'draft text', paths, { localCall: (p) => { seen.push(p); return 'revised'; }, attempts });
+  assert.strictEqual(seen.length, 1);
+  for (const p of paths) assert.ok(seen[0].includes(p), `prompt missing ${p}`);
+  assert.deepStrictEqual(result, { failed: false, revision: 'revised' });
+  assert.strictEqual(attempts[0].outcome, 'revised');
+  assert.strictEqual(task.history.length, 1);
+});
+
+test('runUnverifiedPathRevision makes no localCall when the unverified list is empty', async () => {
+  let calls = 0;
+  const attempts = [];
+  const task = { history: [] };
+  const result = await mod.runUnverifiedPathRevision(task, 'draft', [], { localCall: () => { calls++; return 'x'; }, attempts });
+  assert.deepStrictEqual(result, { failed: false, revision: null });
+  assert.strictEqual(calls, 0);
+  assert.strictEqual(attempts.length, 0);
+});
+
+test('runUnverifiedPathRevision returns a failure and records it when localCall throws', async () => {
+  const attempts = [];
+  const task = { history: [] };
+  const result = await mod.runUnverifiedPathRevision(task, 'draft', ['src/ghost.js'], { localCall: () => { throw new Error('down'); }, attempts });
+  assert.strictEqual(result.failed, true);
+  assert.strictEqual(attempts.length, 1);
+  assert.strictEqual(attempts[0].outcome, 'call-failed');
+  assert.strictEqual(task.history.length, 1);
+});
+
 test('blockWithFabricatedPath sets the block fields and records the path', () => {
   const task = { history: [], priorRejectionFeedback: [] };
   mod.blockWithFabricatedPath(task, 'src/ghost.js', [{ stage: 'grounded-redraft', outcome: 'still-fabricated' }]);
