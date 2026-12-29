@@ -890,6 +890,90 @@ test('write tier: turn cap default is 35, env override still wins', async () => 
   });
 });
 
+// --- draft python (worktree-aware python note) -----------------------------------------------------------------------------------------------
+function draftPythonWorktree({ venv }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-python-wt-'));
+  if (venv) {
+    fs.mkdirSync(path.join(dir, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.venv', 'bin', 'python'), '#!/bin/sh\n', { mode: 0o755 });
+  }
+  return dir;
+}
+
+// Drives the real doRun path with the model call injected (runPlan) and returns the prompt it was sent.
+async function writePromptFor(worktree) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-python-cfg-'));
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const manifest = path.join(dir, 'plugins.json');
+  fs.writeFileSync(manifest, '[]');
+  const applyClone = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-python-apply-'));
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_PLUGINS_MANIFEST', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_PROJECTS_REGISTRY_PATH'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(dir, 'no-registry.json'), AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_PLUGINS_MANIFEST: manifest, AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
+  delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
+  for (const m of ['./plugins-manifest.js', './accessible-roots.js', './agentic-draft-common.js']) delete require.cache[require.resolve(m)];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (_t, { runInWorktree }) => { await runInWorktree(worktree, {}); return { succeeded: true, blocked: false, response: 'RESOLUTION: implemented' }; };
+  try {
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const calls = [];
+    const task = { id: 'draft-python', source: 'manual', title: 'verify', promptContext: { rawText: 'change the helper' } };
+    await draftAdhocViaLocalAgenticWrite(task, { runPlan: async (opts) => { calls.push(opts); return { response: 'RESOLUTION: implemented' }; } });
+    assert.equal(calls.length, 1);
+    return calls[0].prompt;
+  } finally {
+    adc.runAgenticDraftInWorktree = realRun;
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+    for (const m of ['./plugins-manifest.js', './accessible-roots.js']) delete require.cache[require.resolve(m)];
+    for (const d of [dir, applyClone]) fs.rmSync(d, { recursive: true, force: true });
+  }
+}
+
+test('draft python: draftPython names .venv/bin/python only when the root has a .venv, python3 otherwise', () => {
+  const { draftPython } = require('./review-verify.js');
+  const withVenv = draftPythonWorktree({ venv: true });
+  const without = draftPythonWorktree({ venv: false });
+  try {
+    assert.equal(draftPython(withVenv), '.venv/bin/python');
+    assert.equal(draftPython(without), 'python3');
+  } finally {
+    fs.rmSync(withVenv, { recursive: true, force: true });
+    fs.rmSync(without, { recursive: true, force: true });
+  }
+});
+
+test('draft python: the write prompt sent to the model names the worktree .venv python and not python3; a worktree without one still uses python3', async () => {
+  const withVenv = draftPythonWorktree({ venv: true });
+  const without = draftPythonWorktree({ venv: false });
+  try {
+    const venvPrompt = await writePromptFor(withVenv);
+    assert.match(venvPrompt, /\.venv\/bin\/python/);
+    assert.match(venvPrompt, /^\.venv\/bin\/python -m unittest <folder>\.<test_file>$/m);
+    assert.doesNotMatch(venvPrompt, /^python3 -m /m);
+    const plainPrompt = await writePromptFor(without);
+    assert.match(plainPrompt, /^python3 -m unittest <folder>\.<test_file>$/m);
+  } finally {
+    fs.rmSync(withVenv, { recursive: true, force: true });
+    fs.rmSync(without, { recursive: true, force: true });
+  }
+});
+
+test('draft python: the covering-tests python note for a root with a .venv uses the same draftPython result', () => {
+  const { draftPython, pythonTestCommandNote } = require('./review-verify.js');
+  const root = draftPythonWorktree({ venv: true });
+  try {
+    const py = draftPython(root);
+    assert.equal(py, '.venv/bin/python');
+    const note = pythonTestCommandNote(root);
+    const cmdLines = note.split('\n').filter((l) => l.startsWith(py + ' '));
+    assert.ok(cmdLines.length > 0, note);
+    assert.doesNotMatch(note, /^python3 /m);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // scopeComplexityGate's own generalized-anchor contract is covered in the dedicated
 // scope-complexity-gate.test.js, not duplicated here.
 

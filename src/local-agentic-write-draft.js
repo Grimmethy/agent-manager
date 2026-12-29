@@ -1004,7 +1004,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   const doRun = runInWorktree || (async (worktreeDir, info) => {
     // A continuation's prior edits are normally APPLIED to this worktree (agentic-draft-common.js applyPartialDiff) and the requeue note says
     // so. When that failed, the note is wrong for this run: hand the model the diff as text and say the edits are NOT on disk.
-    const runPrompt = partialDiffFallbackPrompt(prompt, task, info);
+    // The base prompt (buildWriteAgenticPrompt) is built before the worktree exists, so it carries the no-argument python note (python3). Here the
+    // worktree is known: swap that exact note text for the one that names the worktree's own .venv python when it has one.
+    const runPrompt = partialDiffFallbackPrompt(prompt, task, info).split(pythonTestCommandNote()).join(pythonTestCommandNote(worktreeDir));
     const usageSink = {};   // filled by the tool loop as it goes: see the catch below
     let resumedThisPass = false;
     // A loop that throws (timeout, connection error, a lane switched off) used to leave NO model_calls row, although the turns before the failure were
