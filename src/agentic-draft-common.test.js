@@ -2542,3 +2542,27 @@ test('resolveDraftBase: a task on its own branch starts from that branch althoug
     assert.strictEqual(resolveDraftBase('agent/x', dir), 'origin/agent/x');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// Negative case: a refusal with no repo-access wording must not reach the missing-target route; it keeps the infra retry path.
+test('infra-error tag with an ordinary refusal (no repo-access wording) keeps the infra retry path', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'refusal-ordinary-1' };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe write failed.', toolCallLog: [{ tool: 'edit_file', args: { path: 'src/a.js' }, result: { error: 'permission denied' } }] },
+      worktreeDir: wt,
+    });
+    assert.notEqual(out.needsClarification, true);
+    assert.equal(task.infraErrorRetry, true);
+    assert.ok(!(task.history || []).some((h) => /misdirected-target-detected/.test(JSON.stringify(h))));
+  });
+});
+
+// A failed call that also carries output: the error text is stored, and the output is not read as the error.
+test('buildInfraErrorDetail: a failed call carrying output keeps the error text and drops the output', () => {
+  const { buildInfraErrorDetail } = require('./agentic-draft-common.js');
+  const d = buildInfraErrorDetail({ toolCallLog: [{ tool: 'run_bash', args: { command: 'x' }, result: { error: 'boom', stdout: 'partial output' } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(d.toolFailed, true);
+  assert.equal(d.error, 'boom');
+  assert.equal(d.result, undefined);
+  assert.ok(!String(d.error).includes('partial output'));
+});
