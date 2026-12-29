@@ -1170,6 +1170,47 @@ test('write tier: a Forge pause thrown from the pass is rethrown, an ordinary er
   }
 });
 
+// --- Copy-failed venv note (HUB1798473603960 follow-up): the prompt names a failed .venv copy only when the repo has Python ---
+async function venvPromptRun({ venv, python }) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree('/fake/worktree', { venv });
+    return { succeeded: true, blocked: false, response: r.response };
+  };
+  try {
+    return await heldRepo(async () => {
+      const repo = process.env.AGENT_MANAGER_REPO_ROOT;
+      if (python) { fs.mkdirSync(path.join(repo, '.venv', 'bin'), { recursive: true }); fs.writeFileSync(path.join(repo, '.venv', 'bin', 'python'), ''); }
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      const prompts = [];
+      const runPlan = async (opts) => { prompts.push(opts.prompt); return { response: 'RESOLUTION: implemented\n\nDone', turnsUsed: 1 }; };
+      await draftAdhocViaLocalAgenticWrite({ id: 'venv-note', source: 'manual', promptContext: { rawText: 'do it' } }, { runPlan });
+      return prompts[0];
+    });
+  } finally {
+    adc.runAgenticDraftInWorktree = realRun;
+  }
+}
+
+test('venv note: a failed copy in a repo with Python puts the reason in the prompt', async () => {
+  const prompt = await venvPromptRun({ venv: { copied: false, reason: 'the .venv is 3689 MB, over the 800 MB copy cap' }, python: true });
+  assert.match(prompt, /This worktree has no copy of the repo's \.venv/);
+  assert.ok(prompt.includes('the .venv is 3689 MB, over the 800 MB copy cap'));
+  assert.match(prompt, /Report those tests as not run/);
+});
+
+test('venv note: a successful copy adds no paragraph', async () => {
+  const prompt = await venvPromptRun({ venv: { copied: true, reason: null }, python: true });
+  assert.doesNotMatch(prompt, /This worktree has no copy of the repo's \.venv/);
+});
+
+test('venv note: a repo without Python adds no paragraph', async () => {
+  const prompt = await venvPromptRun({ venv: { copied: false, reason: 'the .venv is 3689 MB, over the 800 MB copy cap' }, python: false });
+  assert.doesNotMatch(prompt, /This worktree has no copy of the repo's \.venv/);
+});
+
 // --- In-pass resume on premature budget-exhausted (HUB1146) --------------------------------------------------------------------------
 // The resume logic lives in the doRun closure inside draftAdhocViaLocalAgenticWrite. We test it
 // by stubbing runPlan (the model-call boundary) and verifying the resume happens exactly once
