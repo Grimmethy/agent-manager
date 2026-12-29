@@ -91,3 +91,25 @@ test('an unreadable record path is printed to stderr and counted; the run contin
   assert.match(res.stderr, /unreadable records: 1/);
   assert.match(res.stdout, /^adhoc-c-3 would wait for adhoc-b-2$/m);
 });
+
+test('--apply sets dependsOn and a history entry on the linked step; a step with no sibling is byte-for-byte unchanged', (t) => {
+  const root = seedPipeline([
+    step('adhoc-a-1', 1, 3, 'parent-1'),
+    step('adhoc-b-2', 2, 3, 'parent-1'),
+    step('adhoc-x-3', 3, 3, 'parent-2'),
+  ]);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pending = path.join(root, 'queue', 'pending');
+  const orphanFile = path.join(pending, 'adhoc-x-3.json');
+  const orphanBefore = fs.readFileSync(orphanFile);
+
+  const res = run([root, '--apply']);
+
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /^adhoc-b-2 now waits for adhoc-a-1$/m);
+  const linked = JSON.parse(fs.readFileSync(path.join(pending, 'adhoc-b-2.json'), 'utf8'));
+  assert.deepEqual(linked.dependsOn, ['adhoc-a-1']);
+  assert.equal(linked.history.length, 1);
+  assert.equal(linked.history[0].stage, 'chain-link');
+  assert.ok(fs.readFileSync(orphanFile).equals(orphanBefore), 'record with no sibling unchanged');
+});
