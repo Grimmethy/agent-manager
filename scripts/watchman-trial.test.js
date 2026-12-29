@@ -304,3 +304,36 @@ test('verify reports the bytes read on the Watchman pid when /proc is available'
   assert.ok(r.io && typeof r.io.queryReadBytes === 'number', r.lines.join('\n'));
   assert.ok(r.lines.some((l) => l.includes('bytes read_bytes on watchman pid')), r.lines.join('\n'));
 });
+
+test('verify with no saved listing says it is not checked, and does not fail', () => {
+  const projectDir = tempDir('wm-proj-');
+  fs.writeFileSync(path.join(projectDir, 'a.json'), '{}');
+  const clockFile = path.join(tempDir('wm-clock-'), 'clock.json');
+  fs.writeFileSync(clockFile, JSON.stringify({ clock: 'c1' }));
+  const client = fakeClient({
+    query: (since) => {
+      assert.equal(since, 'c1');
+      return { clock: 'c2', is_fresh_instance: false, files: [] };
+    },
+  });
+  const r = run({ projectDir, clockFile, client, verify: true });
+  assert.equal(r.status, 0, r.lines.join('\n'));
+  assert.ok(r.lines.includes('missed changes: not checked, no listing saved by the previous run'), r.lines.join('\n'));
+});
+
+test('verify with an unparsable saved listing says it is not checked, and does not fail', () => {
+  const projectDir = tempDir('wm-proj-');
+  fs.writeFileSync(path.join(projectDir, 'a.json'), '{}');
+  const clockFile = path.join(tempDir('wm-clock-'), 'clock.json');
+  fs.writeFileSync(clockFile, JSON.stringify({ clock: 'c1' }));
+  fs.writeFileSync(`${clockFile}.listing.json`, 'not json');
+  const client = fakeClient({
+    query: (since) => {
+      assert.equal(since, 'c1');
+      return { clock: 'c2', is_fresh_instance: false, files: [] };
+    },
+  });
+  const r = run({ projectDir, clockFile, client, verify: true });
+  assert.equal(r.status, 0, r.lines.join('\n'));
+  assert.ok(r.lines.includes('missed changes: not checked, no listing saved by the previous run'), r.lines.join('\n'));
+});
