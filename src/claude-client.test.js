@@ -1269,3 +1269,19 @@ test('callOnce reads the JSON envelope of a call that ran out of turns as the tu
     }
   });
 });
+
+// A run can end with exit code 0 and still say it failed; its error text was returned as the answer.
+test('callOnce throws the error text of a run that says is_error, also with exit code 0', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    await withMockedClient(
+      () => '{"is_error":true,"result":"You have hit your limit, resets 3pm"}',
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), /reported an error: You have hit your limit/);
+      },
+    );
+    await withMockedClient(
+      () => '{"is_error":false,"result":"fine"}',
+      async ({ callOnce }) => assert.equal((await callOnce({ prompt: 'hi' })).response, 'fine'),
+    );
+  });
+});
