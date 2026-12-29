@@ -54,6 +54,8 @@ function doneFacts(doneDir, { indexDir = null, runId = null, log = (l) => consol
 
 const STATE_FILE = 'fix-signature-state.json';
 const COORDINATION_FIELDS = ['stacked', 'dependsOn', 'prerequisiteHubs', 'softDependsOn', 'atomic', 'noDecompose', 'parentHub', 'premiumPriority', 'hubPriority', 'humanQueued'];
+// Friction and feature/premium provenance a requeue must keep. Used only by freshShape; COORDINATION_FIELDS is unchanged.
+const CARRY_FIELDS = ['kind', 'blocks', 'severity', 'featureSlug', 'premiumSetBy', 'premiumSetAt'];
 const VERDICTS_STORE = 'branch-verdicts.json';
 const VERDICT_SOURCE = 'deterministic';
 
@@ -90,6 +92,7 @@ function freshShape(task, entry, from, nowIso) {
     history: Array.isArray(task.history) ? [...task.history] : [],
   };
   for (const k of COORDINATION_FIELDS) if (k in task) fresh[k] = task[k];
+  for (const k of CARRY_FIELDS) if (k in task) fresh[k] = task[k];
   appendHistoryEvent(fresh, 'requeued', `auto-requeued from ${from}/: the fix for "${entry.id}" landed (${entry.fixedIn}) after this task failed on it`);
   return fresh;
 }
