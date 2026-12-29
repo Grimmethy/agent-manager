@@ -59,6 +59,12 @@ class PureTest(unittest.TestCase):
         self.assertEqual(route.clear(None, run=fake_run('{"ok": true, "cleared": null}')), ({"ok": True, "cleared": None}, 200))
         self.assertEqual(route.clear(None, run=fake_run("not json"))[1], 500)
 
+    def test_status_with_a_non_zero_exit_and_valid_json_is_a_500(self):
+        seen = []
+        payload, code = route.status(run=fake_run('{"ok": true, "critical": null}', 1, "", seen=seen))
+        self.assertEqual(code, 500)
+        self.assertEqual(seen, [("status",)])
+
 
 class EndToEndTest(unittest.TestCase):
     """The real node command, a temporary instances folder."""
