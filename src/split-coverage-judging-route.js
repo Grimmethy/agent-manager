@@ -46,12 +46,28 @@ function requestFromFields(pc) {
   if (pc.itemRationale) out.push(`Why it was asked for: ${pc.itemRationale}`);
   if (pc.itemTitle && pc.itemFiles) out.push(`Files of the source project it comes from (not files of this repo): ${[].concat(pc.itemFiles).join(', ')}`);
   if (Array.isArray(pc.items)) pc.items.forEach((item, i) => out.push(`${i + 1}. ${typeof item === 'string' ? item : JSON.stringify(item)}`));
+  // A discovery task has no request text at all: what it asks is what its prompt template asks (src/prompts.js).
+  if (!out.length && pc.communityName && Array.isArray(pc.files)) {
+    out.push(pc.projectName
+      ? `Read one community of files (${pc.communityName}) of the external project ${pc.projectName} and record what in them is worth using, adapting or ignoring in this project.`
+      : `Find real architectural friction in one community of files (${pc.communityName}) of this project.`);
+    out.push(`Files of that community: ${pc.files.map((f) => (f && f.path) || f).join(', ')}`);
+  }
   return out.join('\n');
+}
+
+// A requeue note or a clarification answer written into an empty rawText is not the request: the item fields come first.
+const NOTES_ONLY = /^\s*(NOTE \(|HUMAN DESIGN DECISION \()/;
+function requestText(pc) {
+  const own = pc.rawText || pc.body;
+  if (own && !NOTES_ONLY.test(String(own))) return own;
+  const fields = requestFromFields(pc);
+  return fields && own ? `${fields}\n\n${own}` : fields || own || '';
 }
 
 function originalAskLines(task, isSplitProposal) {
   const pc = task.promptContext;
-  const originalAsk = pc && (pc.rawText || pc.body || requestFromFields(pc));
+  const originalAsk = pc && requestText(pc);
   if (!(isSplitProposal && originalAsk)) return [];
   const text = String(originalAsk);
   // The answer route appends 'HUMAN DESIGN DECISION (...)' blocks to the END of the text (src/chat-task-requeue.js). A long request cut at 8000 characters would lose
