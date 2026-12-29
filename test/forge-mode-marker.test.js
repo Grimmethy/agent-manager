@@ -26,6 +26,8 @@ function makeIo({ availKB = 20000000, acquireStatus = 200, marker = null } = {})
     sleep: async () => {},
     log: (l) => lines.push(l),
     exec: () => ({ status: 0, stdout: '', stderr: '' }),
+    processAlive: () => false,
+    watchDir: () => () => {},
     modelsMB: async () => 0,
     pf: async (method, p) => {
       calls.push(`${method} ${p}`);
