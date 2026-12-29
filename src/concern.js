@@ -91,7 +91,8 @@ function isConcern(record) {
 
 function dirFor(concern) {
   if (CLOSED.has(concern.state)) return 'done';
-  return concern.state === 'waiting' && concern.role === 'ceo' ? 'pending' : 'concerns';
+  // The CEO's own queue, and the Dev Manager's: a stalled task handed to the dev manager is work its worker takes next.
+  return concern.state === 'waiting' && (concern.role === 'ceo' || concern.role === 'dev-manager') ? 'pending' : 'concerns';
 }
 
 function newRecord({ id, title, body, premium, parent, now }) {
