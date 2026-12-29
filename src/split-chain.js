@@ -8,6 +8,52 @@ function stepNote(step, total) {
   return `\n\nStep ${step} of ${total} of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last.`;
 }
 
+// A step that waits for nothing gets no chain note, so the no-caller check refused its correct build although a later step uses the new file.
+// Returns the line that says so, or null. It exempts the step from that check, so it is written only when every code file the step declares is new
+// (exists() says no) and is named by a LATER step that changes other code. later: [{ text, files }], the text without the tests folded into it.
+const GENERIC = new Set(['index', 'main', 'mod', 'lib', 'init', '__init__', '__main__']);
+// Sentences that name a file without using it.
+const NOT_A_USE = /\b(?:do not|don['’]t|never|without)\b|\bunchanged\b|\bsame \w+ as\b|\bin the style of\b/i;
+
+// Does the text name the file, by path, by name, or by a stem with a _ or a -? A name written with another folder in front is another file.
+function namesFile(text, file) {
+  const base = file.split('/').pop();
+  const stem = base.replace(/\.[^.]+$/, '');
+  for (const sentence of text.split(/\n|[.;!?]\s/)) {
+    if (NOT_A_USE.test(sentence)) continue;
+    for (const raw of sentence.match(/[\w+./-]+/g) || []) {
+      const word = raw.replace(/^\.\//, '').replace(/[./-]+$/, '');
+      if (word === file || (word.includes('/') && word.endsWith(`/${base}`) && file.endsWith(`/${word}`))) return true;
+      if (!GENERIC.has(stem) && (word === base || (/[_-]/.test(stem) && word === stem))) return true;
+    }
+  }
+  return false;
+}
+
+function noCallerYetLine({ step, steps, files, later, exists = () => false }) {
+  const { isTestPath } = require('./review-inert');
+  const isCode = (f) => !isTestPath(f) && !/\.md$/i.test(f);
+  const code = (files || []).filter(isCode);
+  if (!code.length || code.some((f) => exists(f))) return null;
+  // A shared contract names every file in every step, so it does not count.
+  const own = (later || []).map((s) => ({ text: String(s.text || '').replace(/shared contract[\s\S]*?(\n\s*\n|$)/gi, ''), files: (s.files || []).filter(isCode) }));
+  const users = code.map((f) => own.findIndex((s) => s.files.some((x) => !code.includes(x)) && namesFile(s.text, f)));
+  if (users.some((u) => u < 0)) return null;
+  return `\n\nStep ${step + 1 + Math.min(...users)} of ${steps} names ${code.join(', ')} and comes after this one, so this step has no caller yet.`;
+}
+
+// The files of a piece: its declared list, else its `Files:` line without the remarks in brackets.
+function filesOfPiece(declared, text) {
+  if (declared && declared.length) return declared;
+  const m = /^Files:(.*)$/im.exec(String(text || ''));
+  return m ? m[1].replace(/\([^)]*\)/g, '').split(',').map((f) => f.trim()).filter(Boolean) : [];
+}
+
+// Puts `line` before a closing `Files:` line, which stays last.
+function addBeforeFiles(text, line) {
+  return text.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => line + (files || ''));
+}
+
 // Reads a `Step N of M` note from a piece's text: {n, m}, or null when the text carries none.
 function parseStepNote(text) {
   const m = /Step (\d+) of (\d+)/.exec(String(text || ''));
@@ -92,4 +138,4 @@ function keepWhole(task) {
   task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
 }
 
-module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote };
+module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote, noCallerYetLine, filesOfPiece, addBeforeFiles };
