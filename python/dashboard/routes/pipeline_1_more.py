@@ -1176,6 +1176,33 @@ def _log_merge_timings(logger, branch, totalS, validateS, mergeS, liveSyncS, sta
         pass
 
 
+# Files a reviewer process loads when it starts (its bash daemon sources them). A merge that changes any of these needs the reviewer restarted
+# before the change takes effect, so the merge answer names 'reviewer' in restartNeeded. The scripts/lib/*.sh files are not listed: none of the four is sourced from there.
+REVIEWER_LOADED_PATHS = {
+    "scripts/review-runner.sh",
+    "scripts/agent-manager-common.sh",
+    "scripts/orc-common.sh",
+    "scripts/wake-common.sh",
+}
+
+
+def _branch_changed_paths(repo_root, branch, main_branch):
+    """Paths the branch changes against main, as the merge will see them (both origin refs). Raises RuntimeError when git fails."""
+    from app import _run_git
+    out = _run_git(["diff", "--name-only", f"origin/{main_branch}...origin/{branch}"], repo_root)
+    return [p for p in out.splitlines() if p.strip()]
+
+
+def _reviewer_touched_by_merge(repo_root, branch, main_branch, logger):
+    """True when the merge changes a file in REVIEWER_LOADED_PATHS. A failure to read the changed paths is logged and reads as not touched: the merge answer is still returned."""
+    try:
+        changed = _branch_changed_paths(repo_root, branch, main_branch)
+    except Exception:
+        logger.warning("Non-fatal: could not read the changed paths of %r, so the reviewer restart check is skipped", branch, exc_info=True)
+        return False
+    return any(p in REVIEWER_LOADED_PATHS for p in changed)
+
+
 def _plugins_behind_after_merge(logger):
     """(restart_needed names, seconds taken, plugins checked) -- best-effort, mirrors routes/plugins.py's behind_checkout loop."""
     restart_needed, seconds, checked = [], 0.0, 0
@@ -1242,6 +1269,9 @@ def api_git_merge_branch(branch):
     if _apply_lock_busy():
         return _queue_merge_behind_apply(context, branch, repo_root, scope["qdir"] if scope else None)
 
+    # Read before the merge runs: the branch's changed paths decide whether the reviewer must restart (see REVIEWER_LOADED_PATHS).
+    reviewer_touched = _reviewer_touched_by_merge(repo_root, branch, context["main_branch"], logger)
+
     try:
         _t_merge = time.monotonic()
         _execute_git_merge(context)
@@ -1278,6 +1308,9 @@ def api_git_merge_branch(branch):
     restart_needed, pluginsBehindS, pluginsChecked = _plugins_behind_after_merge(logger)
 
     restart_available = list(restart_needed)  # the UI offers the same Restart button for these
+    if reviewer_touched:
+        # The reviewer is not a plugin and has no Restart button here: it is named in restartNeeded only.
+        restart_needed.append("reviewer")
     totalS = round(time.monotonic() - _t_start, 1)
 
     _log_merge_timings(logger, branch, totalS, validateS, mergeS, liveSyncS, stampS, taskLogS, pluginsBehindS, pluginsChecked)
