@@ -446,3 +446,25 @@ test('endedInReviewedDraft: guard entries, earlier claims, empty history and non
   assert.equal(endedInReviewedDraft({}, stamp), false);
   assert.equal(endedInReviewedDraft({ history: [{ stage: 'draft-done', at: '2026-12-05T08:11:00Z' }] }, stamp), false);
 });
+
+test('a release or result record resets the count: the claim after it is the first', (t) => {
+  for (const stage of ['released', 'result']) {
+    const id = `T-RESET-${stage}`;
+    const pipelineDir = withRecord(t, id, { implementResponse: '', history: [{ stage, at: atMs(T0 + MIN + 500) }] });
+    noteClaim(id, { pipelineDir, env: {}, now: T0 });
+    noteClaim(id, { pipelineDir, env: {}, now: T0 + MIN });
+    const r = noteClaim(id, { pipelineDir, env: {}, now: T0 + 2 * MIN });
+    assert.deepEqual([r.trip, r.count], [false, 1], stage);
+  }
+});
+
+test('a changed task text after two claims starts a new count: the claim on the new text is the first', (t) => {
+  const r = claimRun(t, 'T-51', [['draft-started', 'blocked', { stage: 'amended', reason: 'the new text' }], []]);
+  assert.deepEqual([r.trip, r.count], [false, 1]);
+});
+
+test('the guard own blocked entry, even after a review-started and an approval, does not finish a claim: three claims trip', (t) => {
+  const guardApproved = { stage: 'approved', detail: 'claim-repeat-guard: claim fixture-claim had no result (3 claims in 15 min)' };
+  const r = claimRun(t, 'T-52', [['review-started', guardApproved], [], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
