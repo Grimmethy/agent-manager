@@ -237,3 +237,51 @@ test('a split without Covers lines files its steps with no stated acceptance, as
   for (const s of queued(pipelineDir)) assert.equal(s.promptContext.acceptanceCriteria, undefined);
   assert.deepEqual(task.promptContext.acceptanceCriteria, [], 'the last step gets an empty list, never the parent list');
 });
+
+const CONTRACT = 'SHARED CONTRACT\nrun(task, opts)\n\n';
+const lossy = (t, extra) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request(extra);
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  return { task, result, left: queued(pipelineDir) };
+};
+
+test('a cut whose main step was refused is withdrawn: the request is built whole and no step stays filed', (t) => {
+  const { task, result, left } = lossy(t, {
+    promptContext: { rawText: 'Repeat the files.\nFiles: src/main.js, src/forward.js, src/main.test.js' },
+    acceptanceCriteria: ['only the failed files run'],
+    subTaskProposals: [
+      { title: 'The main change', rawText: `${CONTRACT}Use the onlyFiles option in src/main.js.` },
+      { title: 'Forward the list', rawText: 'Forward it in src/forward.js, src/main.js reads it.' },
+    ],
+  });
+  assert.equal(result.requeue, true);
+  assert.match(result.reason, /^Cut refused, the task is built whole: 1 step\(s\) could not be filed/);
+  assert.deepEqual(left, []);
+  assert.match(task.promptContext.rawText, /^Repeat the files\.\nFiles: src\/main\.js/);
+  assert.deepEqual(task.acceptanceCriteria, ['only the failed files run']);
+  assert.deepEqual(task.dependsOn, ['adhoc-something-earlier']);
+  assert.equal(task.planResponse, undefined);
+  assert.equal(task.subTaskProposals, undefined);
+  assert.equal(isLeafTask(task), true, 'not cut again');
+});
+
+test('a chain of one step is never made', (t) => {
+  const { result, left } = lossy(t, {
+    subTaskProposals: [
+      { title: 'Add the new thing', rawText: 'Add it in src/a.js.\nFiles: src/a.js' },
+      { title: 'Verify the new thing works', rawText: 'Check it by hand.' },
+    ],
+  });
+  assert.match(result.reason, /built whole: only one step is left$/);
+  assert.deepEqual(left, []);
+});
+
+test('cutLoses names each file no step carries; tests and prose do not count', () => {
+  const { cutLoses } = require('./split-chain.js');
+  const text = 'See src/other.js.\nFiles: src/a.js, src/b.py, src/a.test.js, tests/test_b.py';
+  assert.equal(cutLoses(text, ['change src/a.js', 'change src/b.py']), null);
+  assert.equal(cutLoses(text, ['change src/a.js', 'x']), 'no step names src/b.py');
+  assert.equal(cutLoses('no list here', ['x', 'y']), null);
+  assert.equal(cutLoses(undefined, ['x', 'y'], undefined), null);
+});
