@@ -70,26 +70,56 @@ function namedTest(reason, covering) {
   return null;
 }
 
+// The test names a reason quotes as `not ok <N> - <name>` lines, up to a ';', the next 'not ok', or the end of the reason.
+function quotedNames(reason) {
+  const names = [];
+  for (const m of String(reason).matchAll(/\bnot ok\s+\d+\s+-\s+(.+?)\s*(?:;|\bnot ok\b|$)/g)) {
+    const name = m[1].replace(/\.+$/, '').trim();
+    if (name) names.push(name);
+  }
+  return names;
+}
+
+// True when name appears in text as a whole word, not inside a longer word.
+function wholeIn(name, text) {
+  if (!name || typeof text !== 'string') return false;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|\\W)${escaped}(?=\\W|$)`).test(text);
+}
+
+// The advisory recorded when a REJECT quotes a not-ok test name that no source contains, so its refusal is dropped.
+const QUOTED_ADVISORY = 'quoted test not found';
+
 // Drops the REJECT votes in the claim-contradicts-output category that name a covering test, when the finished-diff run passed.
 // Returns { votes, dropped: [{ by, reason }], needNewVote }. The votes come back unchanged when the run did not pass or names no test.
-function applyClaimVerification({ votes, executedVerification, testTexts } = {}) {
+function applyClaimVerification({ votes, executedVerification, testTexts, draftOutput } = {}) {
   const list = Array.isArray(votes) ? votes : [];
   const ev = executedVerification;
   const passed = !!ev && ev.ran === true && ev.result === 'passed' && !!ev.tests && ev.tests.passed === true;
-  if (!passed) return { votes: list, dropped: [], needNewVote: false };
+  if (!passed) return { votes: list, dropped: [], needNewVote: false, advisories: [] };
   const texts = testTexts && typeof testTexts === 'object' ? testTexts : {};
   const files = Array.isArray(ev.tests.ran) ? ev.tests.ran : [];
   const covering = files.filter((f) => typeof texts[f] === 'string').map((file) => ({ file, titles: titlesOf(texts[file]) }));
   const kept = [];
   const dropped = [];
+  const advisories = [];
+  const sources = [ev.output, draftOutput, ...Object.values(texts)].filter((s) => typeof s === 'string');
+  const unquoted = [];
   for (const v of list) {
+    const names = !!v && v.verdict === 'REJECT' ? quotedNames(reasonOf(v.response)) : [];
+    if (names.length && !names.some((n) => sources.some((s) => wholeIn(n, s)))) {
+      dropped.push({ by: names[0], reason: reasonOf(v.response) });
+      advisories.push(QUOTED_ADVISORY);
+    } else unquoted.push(v);
+  }
+  for (const v of unquoted) {
     const isClaim = !!v && v.verdict === 'REJECT' && categoryOfResponse(v.response).category === CLAIM_CATEGORY;
     const by = isClaim && covering.length ? namedTest(reasonOf(v.response), covering) : null;
     if (by) dropped.push({ by, reason: reasonOf(v.response) });
     else kept.push(v);
   }
   const anyReject = kept.some((v) => !!v && v.verdict === 'REJECT');
-  return { votes: kept, dropped, needNewVote: dropped.length > 0 && !anyReject };
+  return { votes: kept, dropped, needNewVote: dropped.length > 0 && !anyReject, advisories };
 }
 
 // The lines a unified diff adds (a leading '+', not '+++'), grouped by the file they belong to.
