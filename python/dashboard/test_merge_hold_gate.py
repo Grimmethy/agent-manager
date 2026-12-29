@@ -110,6 +110,17 @@ class MergeHoldGateTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self._call({_A: {_OLD: _record('chat', _OLD, 'merge'), _CURRENT: _record('chat', _CURRENT)}})
 
+    # A hold recorded by something other than a person (not chat or manual) does not refuse, even on the current head.
+    def test_a_hold_from_another_source_does_not_refuse(self):
+        ctx = self._call({_A: {_CURRENT: _record('pipeline', _CURRENT)}})
+        self.assertEqual(ctx['match']['branch'], _A)
+
+    # A chat hold on the current head refuses even when forced, the same as a manual hold.
+    def test_chat_hold_on_current_head_refuses_even_when_forced(self):
+        with self.assertRaises(PermissionError) as cm:
+            self._call({_A: {_CURRENT: _record('chat', _CURRENT)}}, force=True)
+        self.assertIn('chat', str(cm.exception))
+
     # 3. A hold recorded only on an older sha does not refuse.
     def test_hold_only_on_older_sha_does_not_refuse(self):
         ctx = self._call({_A: {_OLD: _record('chat', _OLD)}})
