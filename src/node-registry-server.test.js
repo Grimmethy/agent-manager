@@ -365,6 +365,17 @@ test('the held list is capped at 5000 ids, and non-strings, empty strings and id
   assert.deepEqual((await heldSeen('nope')).held, []);
 });
 
+test('the in-flight ids of a claim reach the claim, cleaned; without a list it is empty', async () => {
+  const seen = [];
+  const s = await start({ server: { claimNext: (args) => { seen.push(args.inflight); return null; } } });
+  try {
+    for (const inflight of [['t1', 2, '', 'x'.repeat(301)], undefined, 'nope']) {
+      assert.equal((await s.post({ id: 'grimm', inflight }, s.auth, '/claim')).status, 200);
+    }
+    assert.deepEqual(seen, [['t1'], [], []]);
+  } finally { await s.close(); }
+});
+
 test('a heartbeat body over 128 KB is refused as too large, and a claim body over the claim cap is refused too', async () => {
   const s = await start();
   try {
