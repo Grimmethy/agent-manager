@@ -137,3 +137,31 @@ test('malformed builtElsewhere.commit fails closed: still silent and still block
     assert.equal(dependencyReleased(releasePipeline(rec), 'dep', { repoRoot: null }), false, `commit=${JSON.stringify(commit)}`);
   }
 });
+
+test('isSilentNoop: a non-noop terminalDisposition is never silent, even with an implemented adhoc resolution', () => {
+  assert.equal(isSilentNoop({ ...EMPTY, terminalDisposition: 'merged', domain: 'adhoc', adhocResolution: 'implemented' }), false);
+});
+
+test('isSilentNoop: a derived_task noop with no branch, merge or diff is silent', () => {
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'derived_task', adhocResolution: 'implemented' }), true);
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'derived_task', history: UNCLASSIFIED }), true);
+});
+
+test('isSilentNoop: a non-empty builtElsewhere.commit makes an adhoc noop resolved; a whitespace-only one does not', () => {
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', adhocResolution: 'implemented', builtElsewhere: { commit: 'abc1234' } }), false);
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', adhocResolution: 'implemented', builtElsewhere: { commit: '   ' } }), true);
+});
+
+test('isSilentNoop: a whitespace-only rawDiff does not count as a diff', () => {
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', adhocResolution: 'implemented', rawDiff: '   \n' }), true);
+});
+
+test('isSilentNoop: each draft "no diff" phrase alone marks an adhoc noop as silent', () => {
+  for (const detail of ['adhoc agentic draft produced no diff', 'outcome=unclassified', 'nothing landed on the branch']) {
+    assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', adhocResolution: null, history: [{ stage: 'noop', detail }] }), true, detail);
+  }
+});
+
+test('newestReviewVerdict: a null history entry is skipped, not a crash', () => {
+  assert.equal(newestReviewVerdict({ history: [{ stage: 'blocked' }, null] }).verdict, 'blocked');
+});
