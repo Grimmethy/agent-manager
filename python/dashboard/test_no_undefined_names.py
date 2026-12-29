@@ -86,6 +86,40 @@ class NoUndefinedNamesTest(unittest.TestCase):
         findings = _scan_source(broken, 'routes/pipeline_1_more.py')
         self.assertIn(('routes/pipeline_1_more.py', 'api_git_merge_held_hub_branch_early', '_detect_main_branch'), findings)
 
+    def _mutant_findings(self, token, replacement):
+        text = (DASHBOARD_DIR / 'routes' / 'pipeline_1_more.py').read_text(encoding='utf-8')
+        self.assertEqual(text.count(token), 1)
+        return _scan_source(text.replace(token, replacement), 'routes/pipeline_1_more.py')
+
+    def test_removing_logger_import_is_reported(self):
+        findings = self._mutant_findings(
+            '        logger,\n        partition_held_hub_branches,\n',
+            '        partition_held_hub_branches,\n')
+        self.assertIn(('routes/pipeline_1_more.py', 'api_git_merge_held_hub_branch_early', 'logger'), findings)
+
+    def test_removing_partition_import_is_reported(self):
+        findings = self._mutant_findings(
+            '        partition_held_hub_branches,\n        _detect_main_branch,\n',
+            '        _detect_main_branch,\n')
+        self.assertIn(('routes/pipeline_1_more.py', 'api_git_merge_held_hub_branch_early', 'partition_held_hub_branches'), findings)
+
+    def test_removing_run_git_import_is_reported(self):
+        findings = self._mutant_findings(
+            '        _run_git,\n        get_active_repo_root,\n',
+            '        get_active_repo_root,\n')
+        self.assertIn(('routes/pipeline_1_more.py', 'api_git_merge_held_hub_branch_early', '_run_git'), findings)
+
+    def test_removing_shutil_import_is_reported(self):
+        findings = self._mutant_findings(
+            '        _detect_main_branch,\n    )\n    import shutil\n    import tempfile\n',
+            '        _detect_main_branch,\n    )\n    import tempfile\n')
+        self.assertIn(('routes/pipeline_1_more.py', 'api_git_merge_held_hub_branch_early', 'shutil'), findings)
+
+    def test_unmodified_merge_early_view_has_no_finding(self):
+        text = (DASHBOARD_DIR / 'routes' / 'pipeline_1_more.py').read_text(encoding='utf-8')
+        findings = _scan_source(text, 'routes/pipeline_1_more.py')
+        self.assertEqual([f for f in findings if f[1] == 'api_git_merge_held_hub_branch_early'], [])
+
 
 if __name__ == '__main__':
     unittest.main()
