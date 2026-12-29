@@ -289,3 +289,78 @@ test('a list that was never readable throws, and a list that is not an array is 
   const { env } = rolesFileEnv({ id: 'alpha' });
   assert.throws(() => concerns.professions(env), /not an array/);
 });
+
+// ---- daily check flag ----
+
+test('daily on and off sets checkDaily, keeps the role, state and place, and logs each change', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts);
+  let v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.checkDaily, true);
+  assert.strictEqual(v.role, 'ceo');
+  assert.strictEqual(v.state, 'waiting');
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+  assert.deepStrictEqual(box.queued, [r.id]);
+  assert.strictEqual(v.log.length, 1);
+  assert.strictEqual(v.log[0].action, 'daily');
+  concerns.act(box.dir, r.id, { action: 'daily', on: false }, 'owner', box.opts);
+  v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.checkDaily, false);
+  assert.strictEqual(v.log.length, 2);
+});
+
+test('daily on a closed concern is refused and changes nothing', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'drop', reason: 'not needed' }, 'owner', box.opts);
+  assert.throws(() => concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts), /not open to change/);
+  assert.deepStrictEqual(box.where(r.id), ['done']);
+  const v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.checkDaily, false);
+  assert.strictEqual(v.log.length, 1);
+});
+
+test('daily needs a literal true or false, and a bad value changes nothing', () => {
+  const box = sandbox();
+  const r = make(box);
+  for (const on of ['true', 1, undefined, null]) {
+    assert.throws(() => concerns.act(box.dir, r.id, { action: 'daily', on }, 'owner', box.opts), /daily must be true or false/);
+  }
+  const v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.checkDaily, false);
+  assert.strictEqual(v.log.length, 0);
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+});
+
+test('daily keeps a handed-off concern with its role, state and place', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'hand', role: 'developer', reason: 'code work' }, 'owner', box.opts);
+  concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts);
+  const v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.role, 'developer');
+  assert.strictEqual(v.state, 'waiting');
+  assert.deepStrictEqual(box.where(r.id), ['concerns']);
+  assert.strictEqual(v.checkDaily, true);
+});
+
+test('a daily action between two refiles is not a change, so the second refile flags it', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, refile, 'ceo', box.opts);
+  concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts);
+  concerns.act(box.dir, r.id, refile, 'ceo', box.opts);
+  assert.strictEqual(concerns.list(box.dir)[0].state, 'flagged');
+  assert.deepStrictEqual(box.where(r.id), ['concerns']);
+});
+
+test('list gives the time of the newest note, or null when there is none', () => {
+  const box = sandbox();
+  const r = make(box);
+  assert.strictEqual(concerns.list(box.dir)[0].lastNoteAt, null);
+  concerns.act(box.dir, r.id, { action: 'note', note: 'first' }, 'owner', box.opts);
+  concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts);
+  const v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.lastNoteAt, v.log[0].at);
+});
