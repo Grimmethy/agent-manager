@@ -29,6 +29,8 @@ const { listProjects } = require('./chat-projects.js');
 const { assertOwnsPlan } = require('./adhoc-root-check.js');
 const { priorFeedbackBlock } = require('./lib/prior-feedback-block.js');
 const { hasDecomposeContext } = require('./lib/decompose-context.js');
+const { foldDraftSplit, isVerificationOnlyPiece } = require('./lib/tests-only-fold.js');
+const { logPipelineEvent } = require('./pipeline-history.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -1050,8 +1052,36 @@ function resolveDecomposeMany(ctx) {
     };
   }
 
+  // Tests-only fold (step 3 of the chain): fold the split before storing it. If exactly one
+  // code piece survives and something was dropped, the task is a normal implement build with
+  // that piece. A throw keeps the unfolded split, and the failure is logged to pipeline history.
+  let storedSplit = subTasks;
+  let foldNote = '';
+  try {
+    const { pieces, dropped } = foldDraftSplit(subTasks, isVerificationOnlyPiece);
+    if (pieces.length === 1 && dropped > 0) {
+      const { pipelineDir } = getConfig();
+      task.rawText = pieces[0].rawText;
+      task.files = pieces[0].files;
+      delete task.subTaskProposals;
+      logPipelineEvent(pipelineDir, 'split-dropped', { taskId: task.id, reason: 'split dropped: one code piece after folding its tests' });
+      // Route: requeue as a normal implement build with the surviving piece (same retry mechanism as the re-scope path).
+      task.retryableDraftBlock = true;
+      return { succeeded: true, blocked: true, blockedReason: 'Split folded to one code piece after dropping its tests; requeued as a normal implement build', ...meta };
+    }
+    storedSplit = pieces;
+  } catch (e) {
+    // Route: the unfolded split is kept, and the reason is written onto implementResponse below so the review pass sees it.
+    foldNote = `fold failed, kept unfolded split: ${e.message}`;
+    try {
+      const { pipelineDir } = getConfig();
+      logPipelineEvent(pipelineDir, 'split-fold-failed', { taskId: task.id, reason: foldNote });
+    } catch (logErr) {
+      console.warn('agentic-draft-common: could not log split-fold-failed', logErr.message);
+    }
+  }
   task.adhocResolution = resolution;
-  task.subTaskProposals = subTasks;
+  task.subTaskProposals = storedSplit;
   task.rawDiff = '';
   // The pieces were written by a pass whose worktree ALREADY HAD the partial edits, so they describe what REMAINS. Dropping the diff left
   // pieces that assume imports/calls no branch contains (PropertyForager HUB0003, 2026-09-20). The diff rides on the task as
@@ -1060,6 +1090,7 @@ function resolveDecomposeMany(ctx) {
   task.implementResponse = decomposeDiff
     ? `${summary}\n\n(NOTE: an earlier pass made partial edits before this split; they are CARRIED into the first sub-task's worktree, so the sub-tasks describe what REMAINS to be done on top of them, not the whole change.)`
     : summary;
+  if (foldNote) task.implementResponse += `\n\n(NOTE: ${foldNote})`;
   return { succeeded: true, blocked: false, ...meta };
 }
 
