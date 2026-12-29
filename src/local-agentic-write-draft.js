@@ -632,6 +632,10 @@ function buildWriteAgenticPrompt(task, opts = {}) {
   try { return require('./lib/implement-critique.js').withTestConventions(task, prompt); } catch { return prompt; }
 }
 
+// Review refuses a draft whose report holds an upper-case name with an underscore that is in neither the request nor the repo (src/fact-checker.js,
+// checkGroundedValues). Builders coined such names as labels for exit codes and test runs. No example name here: a small model repeats it.
+const NO_COINED_NAMES_RULE = 'In your report, do not make up upper-case names with underscores as labels for exit codes, test runs or results: review refuses a report with such a name when it is in neither the request nor the code. Write the result in plain words, for example: exit code 0, 12 tests passed.';
+
 function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT, carry = false, uncapped = carry } = {}) {
   const ctx = task.promptContext || {};
   const leaf = leafDecomposeLocked(task);
@@ -701,6 +705,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     'RESOLUTION: needs-human-decision',
     '',
     'If RESOLUTION: implemented -- follow with a short (2-4 sentence) plain-English summary of what you did.',
+    NO_COINED_NAMES_RULE,
     ...(Array.isArray(task.acceptanceCriteria) && task.acceptanceCriteria.length ? [
       'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result, and the check is run AFTER your last edit (a check run before a later edit proves nothing about the final change). You have a shell: run the tests and commands yourself. `-- could not check --` is ONLY for what this sandbox cannot do (no network, no root, a service or machine that is not here); say which limit on that line. A test or command you could have run is not a could-not-check. ' + failsBeforeInstruction(),
     ] : []),
