@@ -17,6 +17,7 @@
     "test": "node scripts/with-test-tmp.js node --test src/*.test.js src/**/*.test.js scripts/*.test.js test/*.test.js test/search/*.test.js test/search/adapters/*.test.js test/scoring/*.test.js *.test.js",
     "drift-scan": "node src/drift-scan.js",
     "task-log-reconcile": "node src/task-log-reconcile.js",
+    "sweep:chain-links": "node scripts/sweep-chain-links.js",
     "watchman-trial": "node scripts/watchman-trial.js"
   },
   "verifierChecks": [
