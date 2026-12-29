@@ -75,6 +75,38 @@ test('settle saves the ledger line for an answer that change did not save', () =
   assert.strictEqual(JSON.parse(lines[0]).answer, 'Use 7420.');
 });
 
+test('settling a question still waiting saves no ledger line', () => {
+  const box = sandbox();
+  const r = ask(box);
+  const rec = box.read('pending', r.id);
+  const done = path.join(box.dir, 'queue', 'done', `${r.id}.json`);
+  fs.mkdirSync(path.dirname(done), { recursive: true });
+  fs.writeFileSync(done, JSON.stringify(rec));
+  fs.rmSync(path.join(box.dir, 'queue', 'pending', `${r.id}.json`));
+  questions.settle(done, box.opts);
+  assert.strictEqual(ledgerLines(box).length, 0);
+});
+
+test('settling a closed question saves no ledger line', () => {
+  const box = sandbox();
+  const r = ask(box);
+  questions.closeQuestion(r.id, { by: 'owner', reason: 'duplicate' }, box.opts);
+  questions.settle(path.join(box.dir, 'queue', 'done', `${r.id}.json`), box.opts);
+  assert.strictEqual(ledgerLines(box).length, 0);
+});
+
+test('two answers are two ledger lines, in the order they were given', () => {
+  const box = sandbox();
+  const first = ask(box, { title: 'Port one' });
+  const second = ask(box, { title: 'Port two' });
+  questions.answerQuestion(first.id, { by: 'owner', answer: '7420' }, box.opts);
+  questions.answerQuestion(second.id, { by: 'owner', answer: '8080' }, box.opts);
+  const lines = ledgerLines(box).map((l) => JSON.parse(l));
+  assert.strictEqual(lines.length, 2);
+  assert.strictEqual(lines[0].answer, '7420');
+  assert.strictEqual(lines[1].answer, '8080');
+});
+
 test('passing a question up leaves no ledger line', () => {
   const box = sandbox();
   const r = ask(box);
