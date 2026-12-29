@@ -145,6 +145,25 @@ class ReviewerRestartAfterMergeTest(unittest.TestCase):
         self.assertTrue(body["succeeded"])
         self.assertNotIn("reviewer", body["restartNeeded"])
 
+    def test_an_empty_changed_list_does_not_name_the_reviewer(self):
+        body = self._merge(changed=[])
+        self.assertTrue(body["succeeded"])
+        self.assertNotIn("reviewer", body["restartNeeded"])
+        self.assertNotIn("reviewer", body["restartAvailable"])
+
+    def test_each_reviewer_loaded_file_on_its_own_names_the_reviewer(self):
+        for path in sorted(self.p1.REVIEWER_LOADED_PATHS):
+            with self.subTest(path=path):
+                body = self._merge(changed=[path])
+                self.assertIn("reviewer", body["restartNeeded"])
+                self.assertNotIn("reviewer", body["restartAvailable"])
+
+    def test_a_path_that_only_looks_like_a_reviewer_file_does_not_name_the_reviewer(self):
+        for path in ("scripts/agent-manager-common.sh.orig", "scripts/review-runner.sh.bak", "old/scripts/orc-common.sh", "scripts/lib/agent-manager-common.sh"):
+            with self.subTest(path=path):
+                body = self._merge(changed=[path])
+                self.assertNotIn("reviewer", body["restartNeeded"])
+
     def test_a_failed_read_of_the_changed_paths_still_returns_the_merge(self):
         body = self._merge(read_error=RuntimeError("git diff failed"))
         self.assertTrue(body["succeeded"])
