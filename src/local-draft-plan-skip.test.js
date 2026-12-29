@@ -337,3 +337,26 @@ test('the plan pass a refused skip runs is told to answer the P-n the review nam
     assert.match(sent.join('\n'), /The review refused the plan for not citing P-4/);
   });
 });
+
+for (const [name, file] of [['a Python file', 'src/bar.py'], ['a JavaScript file', 'src/bar.js']]) {
+  test(`a new module named only on the task's Files: line, ${name}, refuses the skip`, async () => {
+    await withPrinciplesRepo(async (dir) => {
+      const task = makeTask({ promptContext: { acceptanceCriteria: CHECKLIST, rawText: `Add the commands.\nFiles: ${file}, test_role_commands.py` }, generatedForRepoRoot: dir });
+      const calls = { n: 0 };
+      try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* only the skip decision is under test */ }
+      const refused = task.history.find((e) => e.stage === 'plan-skip-refused');
+      assert.ok(refused, 'expected a plan-skip-refused history event');
+      assert.ok(JSON.stringify(refused).includes(file));
+      assert.ok(calls.n >= 1, 'the plan pass must run');
+    });
+  });
+}
+
+test('a Files: line naming only files that exist, or only tests, keeps the skip', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ promptContext: { acceptanceCriteria: CHECKLIST, rawText: 'Change foo.\nFiles: src/foo.js, test_new.py, notes.md' }, generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    await runPlanPass(task, planOptions(calls));
+    assert.equal(calls.n, 0);
+  });
+});

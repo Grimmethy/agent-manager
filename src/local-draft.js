@@ -40,7 +40,7 @@ const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
-const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate, readPrinciples, parsePrinciplesSection, plannedNewNonRustModules } = require('./plan-principles.js');
+const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate, readPrinciples, parsePrinciplesSection, plannedNewNonRustModules, taskNamedNewModules } = require('./plan-principles.js');
 const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 const { recordPlanCall } = require('./plan-call-record.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
@@ -1117,7 +1117,8 @@ function refuseSkipForNewModule(task, text) {
   const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
   const read = readPrinciples({ repoRoot });
   if (!read || !read.principles.some((p) => p.id === 'P-2')) return false;
-  const newFiles = plannedNewNonRustModules(text, repoRoot);
+  // A skip's text is only the checklist, which often names no new file: the task's own Files: line is read too.
+  const newFiles = [...new Set([...plannedNewNonRustModules(text, repoRoot), ...taskNamedNewModules(task, repoRoot)])];
   if (!newFiles.length) return false;
   if (answersForSkippedPlan(task).some((p) => p.id === 'P-2')) return false;
   appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the plan adds a new module (${newFiles.join(', ')}) and neither the task text nor an earlier plan answers P-2; the plan pass runs`);
