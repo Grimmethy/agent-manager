@@ -127,3 +127,41 @@ test('the review gate rejects the same plans the plan check sends back', async (
     assert.equal(planP4Gate({ planResponse: PLAN_OK }, { repoRoot: dir, env }), null);
   });
 });
+
+test('planP4Gate does not gate a task with no plan text', async () => {
+  await withDir(async (dir) => {
+    const file = path.join(dir, 'SKILL.md');
+    fs.writeFileSync(file, FIXTURE);
+    const env = { AGENT_MANAGER_PRINCIPLES_PATH: file };
+    assert.equal(planP4Gate({}, { repoRoot: dir, env }), null);
+  });
+});
+
+test('planP4Gate does not gate when the principles page has no P-4 entry', async () => {
+  await withDir(async (dir) => {
+    const file = path.join(dir, 'SKILL.md');
+    fs.writeFileSync(file, '## P-5 Task card\nPlan question: shows in task card.\n');
+    const env = { AGENT_MANAGER_PRINCIPLES_PATH: file };
+    assert.equal(planP4Gate({ planResponse: PLAN_NO_EVENT }, { repoRoot: dir, env }), null);
+  });
+});
+
+test('planP4Gate refuses a plan line with no catching event when the draft is newer than the rule', async () => {
+  await withDir(async (dir) => {
+    const file = path.join(dir, 'SKILL.md');
+    fs.writeFileSync(file, FIXTURE);
+    const env = { AGENT_MANAGER_PRINCIPLES_PATH: file };
+    const task = { planResponse: PLAN_NO_EVENT, history: [{ stage: 'plan-done', at: '2026-12-29T00:00:00Z' }] };
+    assert.deepEqual(planP4Gate(task, { repoRoot: dir, env }), { ok: false, reason: P4_REASON });
+  });
+});
+
+test('planP4Gate does not refuse a plan line with no catching event when the draft predates the rule', async () => {
+  await withDir(async (dir) => {
+    const file = path.join(dir, 'SKILL.md');
+    fs.writeFileSync(file, FIXTURE);
+    const env = { AGENT_MANAGER_PRINCIPLES_PATH: file };
+    const task = { planResponse: PLAN_NO_EVENT, history: [{ stage: 'plan-done', at: '2026-12-01T00:00:00Z' }] };
+    assert.equal(planP4Gate(task, { repoRoot: dir, env }), null);
+  });
+});
