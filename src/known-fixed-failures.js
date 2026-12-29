@@ -537,6 +537,17 @@ const KNOWN_FIXED = [
     applies: (task) => !!task && typeof task.blockedReason === 'string'
       && /^draft call failed on an apparent infra outage that did not clear even after/.test(task.blockedReason),
   },
+  {
+    // 2026-12-29: a run with no turn limit tagged itself budget-exhausted, was measured against 35 turns, and was parked on the second claim. The fix is
+    // hasNoTurnCap (implement-stop-reason.js); this entry lets each task parked that way back in once. A capped run parked by the same rule stays parked.
+    id: 'uncapped-run-parked-as-early-stop',
+    fixedIn: 'agent-manager (a run with no turn limit is not counted as an early stop, 2026-12-29)',
+    description: 'a run with no turn limit claimed it ran out of turns twice and was parked by the early-stop limit',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => !!task && typeof task.blockedReason === 'string'
+      && /^Agentic implement pass stopped early a second time \(premature-budget-stop:/.test(task.blockedReason)
+      && require('./implement-stop-reason.js').hasNoTurnCap(task),
+  },
 ];
 
 // Pure helper: does this entry apply to the given scope? Defaults to 'parked' when the entry has no appliesScope.
