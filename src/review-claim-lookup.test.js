@@ -80,6 +80,18 @@ test('returns null for a reason with none of the phrases', () => {
   assert.equal(parseAbsenceClaim(null), null);
 });
 
+test('a phrase with nothing before it yields a null name', () => {
+  assert.deepEqual(parseAbsenceClaim('does not exist in src/x.js'), { name: null, file: 'src/x.js' });
+});
+
+test('a stop word before the phrase is never read as the name (it)', () => {
+  assert.deepEqual(parseAbsenceClaim('it does not exist in src/x.js'), { name: null, file: 'src/x.js' });
+});
+
+test('a stop word before the phrase is never read as the name (function)', () => {
+  assert.deepEqual(parseAbsenceClaim('function does not exist in src/x.js'), { name: null, file: 'src/x.js' });
+});
+
 test('finds a JavaScript function, class method, object method and const', () => {
   const root = fixture({ 'src/mod.js': JS_SOURCE });
   try {
