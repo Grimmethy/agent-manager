@@ -90,6 +90,27 @@ test('a tool list given in meta.tools is stored with complete true; without one 
   assert.equal(r2.complete, false);
 });
 
+test('a tool call with no id, or a null id, is built with no id key; a real id is kept; a null tool-call entry does not throw', () => {
+  const t = tj.buildTrajectory({
+    meta: { taskId: 'task-noid', stage: 'agentic-write' },
+    messages: [
+      { role: 'assistant', content: '', tool_calls: [
+        { function: { name: 'edit_file', arguments: { path: 'a.txt' } } },
+        { id: null, function: { name: 'read_file', arguments: { path: 'b.txt' } } },
+        { id: 'call_real', function: { name: 'list_directory', arguments: {} } },
+      ] },
+      { role: 'assistant', content: '', tool_calls: [null] },
+    ],
+  });
+  const [noId, nullId, real] = t.messages[0].tool_calls;
+  assert.deepStrictEqual(noId, { name: 'edit_file', arguments: '{"path":"a.txt"}' });
+  assert.equal('id' in noId, false, 'missing id: no id key at all');
+  assert.deepStrictEqual(nullId, { name: 'read_file', arguments: '{"path":"b.txt"}' });
+  assert.equal('id' in nullId, false, 'null id: no id key at all');
+  assert.deepStrictEqual(real, { id: 'call_real', name: 'list_directory', arguments: '{}' });
+  assert.deepStrictEqual(t.messages[1].tool_calls[0], { name: 'unknown', arguments: '{}' });
+});
+
 test('a version-1 recording (no tools, complete or thinking fields) still loads with its messages intact', () => {
   const pd = tmpDir('traj-v1-');
   const dir = path.join(pd, 'instances', 'trajectories', 'task-v1');
