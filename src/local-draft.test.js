@@ -5036,3 +5036,156 @@ test('draftTask: kill switch AGENT_MANAGER_CONTEXT_PROVENANCE=false removes the 
     }
   });
 });
+
+// Pre-implement path-existence gate for pipeline_debrief (2026-12-26, Grimmethy:
+// "move-the-existing-deterministic-file" -- the merge added a check that runs
+// missingBacktickPaths on the planResponse BEFORE the implement stage, so a
+// fabricated path never gets spent on. Three tests here kill three distinct
+// mutants: (M1) invert the truthiness check on debriefMissing.length so a
+// fabricated path is no longer blocked; (M2) drop the blockedStage field from
+// the blocked result; (M3) remove the resolveSourceName guard so the check
+// runs for every task, not just pipeline_debrief.
+test('pre-implement: pipeline_debrief with a fabricated backtick path is blocked at pre-implement', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = {
+      id: 'pre-implement-debrief-fabricated',
+      source: 'pipeline_debrief',
+      domain: 'pipeline_debrief',
+      title: 'debrief test',
+      promptContext: { rawText: 'run a debrief' },
+    };
+    // A plan that names a file that does not exist in the fixture repo.
+    task.planResponse = '1. Read `src/nonexistent-fabricated-file.js`.\n2. Update it.';
+
+    let callCount = 0;
+    const localCall = async () => {
+      callCount++;
+      // First call: plan pass. Return the plan text so planResponse is set.
+      if (callCount === 1) return { response: task.planResponse, degenerate: null, attempts: 1 };
+      // Subsequent calls should not be reached because the pre-implement check blocks first.
+      throw new Error('localCall should not be reached after pre-implement block');
+    };
+
+    const result = await draftTask(task, { localCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(result.blocked, 'the draft must be blocked');
+    assert.equal(result.succeeded, true, 'succeeded must be true for a blocked result');
+    assert.equal(result.blockedStage, 'pre-implement', 'blockedStage must be pre-implement (M2 kills)');
+    assert.match(result.blockedReason, /Pre-implement path check/, 'reason must mention the pre-implement check');
+    assert.match(result.blockedReason, /src\/nonexistent-fabricated-file\.js/, 'reason must list the fabricated path');
+    assert.equal(callCount, 1, 'no implement call should run after the block');
+  });
+});
+
+test('pre-implement: adhoc source is NOT blocked by the pipeline_debrief gate (M3 kills)', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = {
+      id: 'pre-implement-adhoc-no-block',
+      source: 'manual',
+      domain: 'adhoc',
+      title: 'adhoc test',
+      promptContext: { rawText: 'do the thing' },
+    };
+    // Same fabricated path, but source is adhoc-shaped so the gate must skip it.
+    task.planResponse = '1. Read `src/nonexistent-fabricated-file.js`.\n2. Update it.';
+
+    let implementRan = false;
+    const localCall = async () => {
+      // First call: plan pass.
+      if (callCount === 1) return { response: task.planResponse, degenerate: null, attempts: 1 };
+      // Second call: implement pass must run (the gate did not block).
+      implementRan = true;
+      return { response: 'RESOLUTION: implemented\n\nchanged the file', degenerate: null, attempts: 1 };
+    };
+    let callCount = 0;
+    const wrappedLocalCall = async () => {
+      callCount++;
+      return localCall();
+    };
+
+    const result = await draftTask(task, { localCall: wrappedLocalCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(!result.blocked, 'adhoc must not be blocked by the pipeline_debrief gate');
+    assert.ok(implementRan, 'the implement stage must run (the gate did not block)');
+  });
+});
+
+test('pre-implement: pipeline_debrief with all real paths passes the gate', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    // Create a real file in the fixture repo so the path check sees it as valid.
+    const realFile = 'src/real-file-that-exists.js';
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, realFile), "'use strict';\nmodule.exports = {};\n");
+
+    const task = {
+      id: 'pre-implement-debrief-real-paths',
+      source: 'pipeline_debrief',
+      domain: 'pipeline_debrief',
+      title: 'debrief test with real paths',
+      promptContext: { rawText: 'run a debrief' },
+    };
+    task.planResponse = `1. Read \`${realFile}\`.\n2. Update it.`;
+
+    let callCount = 0;
+    const localCall = async () => {
+      callCount++;
+      if (callCount === 1) return { response: task.planResponse, degenerate: null, attempts: 1 };
+      return { response: 'RESOLUTION: implemented\n\nchanged the file', degenerate: null, attempts: 1 };
+    };
+
+    const result = await draftTask(task, { localCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(!result.blocked, 'must not block when all paths exist');
+    assert.equal(callCount, 2, 'both plan and implement must run');
+  });
+});
+
+test('pre-implement: pipeline_debrief with no planResponse skips the gate', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = {
+      id: 'pre-implement-debrief-no-plan',
+      source: 'pipeline_debrief',
+      domain: 'pipeline_debrief',
+      title: 'debrief test no plan',
+      promptContext: { rawText: 'run a debrief' },
+      // No planResponse set.
+    };
+
+    let callCount = 0;
+    const localCall = async () => {
+      callCount++;
+      if (callCount === 1) return { response: '1. Do the thing.\n2. Done.', degenerate: null, attempts: 1 };
+      return { response: 'RESOLUTION: implemented\n\nchanged the file', degenerate: null, attempts: 1 };
+    };
+
+    const result = await draftTask(task, { localCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(!result.blocked, 'must not block when there is no planResponse');
+    assert.equal(callCount, 2, 'both plan and implement must run');
+  });
+});
+
+test('pre-implement: pipeline_debrief with empty planResponse skips the gate', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = {
+      id: 'pre-implement-debrief-empty-plan',
+      source: 'pipeline_debrief',
+      domain: 'pipeline_debrief',
+      title: 'debrief test empty plan',
+      promptContext: { rawText: 'run a debrief' },
+      planResponse: '',
+    };
+
+    let callCount = 0;
+    const localCall = async () => {
+      callCount++;
+      if (callCount === 1) return { response: '1. Do the thing.\n2. Done.', degenerate: null, attempts: 1 };
+      return { response: 'RESOLUTION: implemented\n\nchanged the file', degenerate: null, attempts: 1 };
+    };
+
+    const result = await draftTask(task, { localCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(!result.blocked, 'must not block when planResponse is empty');
+    assert.equal(callCount, 2, 'both plan and implement must run');
+  });
+});
