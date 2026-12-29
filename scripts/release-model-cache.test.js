@@ -71,3 +71,11 @@ test('launch.sh calls the release helper exactly once, after the pre-warm succes
   assert.ok(elseIdx > okIdx, 'no else after the pre-warm success printf');
   assert.ok(helperIdxs[0] > okIdx && helperIdxs[0] < elseIdx, 'release helper call must sit between the success printf and the next else');
 });
+
+test('launch.sh fallback: the release helper line uses || so a failed release still lets the start go on', () => {
+  const fs = require('node:fs');
+  const lines = fs.readFileSync(path.join(__dirname, 'launch.sh'), 'utf8').split('\n');
+  const helper = lines.filter((l) => l.includes('release-model-cache.py'));
+  assert.equal(helper.length, 1, 'expected one release helper line, got ' + helper.length);
+  assert.match(helper[0], /release-model-cache\.py"\s*\|\|\s*printf\s+'\[launch\] model file cache release did not finish/, 'release helper must fall back with || to the did-not-finish printf: ' + helper[0]);
+});
