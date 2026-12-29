@@ -165,3 +165,53 @@ test('isSilentNoop: each draft "no diff" phrase alone marks an adhoc noop as sil
 test('newestReviewVerdict: a null history entry is skipped, not a crash', () => {
   assert.equal(newestReviewVerdict({ history: [{ stage: 'blocked' }, null] }).verdict, 'blocked');
 });
+
+function reportPipeline(records) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'silent-noop-report-more-'));
+  for (const s of ['done', 'adhoc', 'pending', 'needs-clarification', 'blocked']) fs.mkdirSync(path.join(dir, 'queue', s), { recursive: true });
+  for (const [state, rec] of records) fs.writeFileSync(path.join(dir, 'queue', state, rec.id + '.json'), JSON.stringify(rec));
+  return dir;
+}
+
+test('noop-done-report: a silent noop lists its open dependent with the state, and resolved or merged records stay out', () => {
+  const { silentNoopReport } = require('../scripts/noop-done-report.js');
+  const dir = reportPipeline([
+    ['done', { id: 'a', title: 'Fix a', ...EMPTY, domain: 'adhoc', adhocResolution: 'needs-human-decision' }],
+    ['done', { id: 'm', ...EMPTY, domain: 'adhoc', mergedAt: '2026-12-06T00:00:00Z' }],
+    ['done', { id: 'r', ...STAMPED }],
+    ['pending', { id: 'c', dependsOn: ['a', 'm', 'r'] }],
+  ]);
+  const rows = silentNoopReport(dir);
+  assert.deepEqual(rows.map((r) => r.id), ['a']);
+  assert.equal(rows[0].title, 'Fix a');
+  assert.deepEqual(rows[0].waitingDependents, [{ id: 'c', state: 'pending' }]);
+});
+
+test('noop-done-report: dependents in adhoc, blocked and needs-clarification are listed by state; a dependent in done is not', () => {
+  const { silentNoopReport } = require('../scripts/noop-done-report.js');
+  const dir = reportPipeline([
+    ['done', { id: 'a', ...EMPTY, domain: 'adhoc', adhocResolution: 'needs-human-decision' }],
+    ['adhoc', { id: 'x1', dependsOn: ['a'] }],
+    ['blocked', { id: 'x2', dependsOn: ['a'] }],
+    ['needs-clarification', { id: 'x3', dependsOn: ['a'] }],
+    ['done', { id: 'x4', dependsOn: ['a'] }],
+  ]);
+  const rows = silentNoopReport(dir);
+  assert.deepEqual(rows[0].waitingDependents.map((d) => d.id + ':' + d.state).sort(), ['x1:adhoc', 'x2:blocked', 'x3:needs-clarification']);
+});
+
+test('noop-done-report: defaults fill a silent noop with no title or resolution; a non-array dependsOn and a corrupt file are skipped without throwing', () => {
+  const { silentNoopReport } = require('../scripts/noop-done-report.js');
+  const dir = reportPipeline([
+    ['done', { id: 'n', ...EMPTY, domain: 'adhoc', history: UNCLASSIFIED }],
+    ['pending', { id: 'p', dependsOn: 'n' }],
+  ]);
+  fs.writeFileSync(path.join(dir, 'queue', 'pending', 'bad.json'), '{not json');
+  assert.deepEqual(silentNoopReport(dir), [{ id: 'n', title: '', adhocResolution: null, waitingDependents: [] }]);
+});
+
+test('noop-done-report: a pipeline with no queue/done folder returns an empty list', () => {
+  const { silentNoopReport } = require('../scripts/noop-done-report.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'silent-noop-report-empty-'));
+  assert.deepEqual(silentNoopReport(dir), []);
+});
