@@ -207,3 +207,35 @@ test('the same title followed by a space and a fails-word is dropped', () => {
   assert.equal(r.votes.length, 0);
   assert.equal(r.needNewVote, true);
 });
+
+test('a REJECT quoting a not ok name that no source contains is dropped with the quoted test not found advisory', () => {
+  const file = 'a.test.js';
+  const testTexts = { [file]: `test('parses', () => {});` };
+  const claim = CLAIM('not ok 52 - checks the empty queue');
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', claim], ['APPROVE', 'ok']]), executedVerification: PASS([file]), testTexts });
+  assert.equal(r.dropped.length, 1);
+  assert.equal(r.dropped[0].by, 'checks the empty queue');
+  assert.deepEqual(r.advisories, ['quoted test not found']);
+  assert.deepEqual(r.votes.map((v) => v.verdict), ['APPROVE']);
+  assert.equal(r.needNewVote, true);
+});
+
+test('the same not ok quote stays a refusal when the name is in the executed output', () => {
+  const file = 'a.test.js';
+  const testTexts = { [file]: `test('parses', () => {});` };
+  const ev = { ...PASS([file]), output: 'not ok 52 - checks the empty queue' };
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('not ok 52 - checks the empty queue')]]), executedVerification: ev, testTexts });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+  assert.deepEqual(r.advisories, []);
+});
+
+test('a REJECT that quotes no test name is handled as before, with no advisory', () => {
+  const file = 'a.test.js';
+  const testTexts = { [file]: `test('parses', () => {});` };
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('the draft also edits docs/readme.md')]]), executedVerification: PASS([file]), testTexts });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+  assert.equal(r.needNewVote, false);
+  assert.deepEqual(r.advisories, []);
+});
