@@ -1339,6 +1339,9 @@ async function runPlanPass(task, {
     if (grounding) {
       task._planGrounding = grounding.text;
       task.planWasGrounded = true;
+      // Persisted on the draft record (not transient): the exact grounding text the plan pass saw, and the source it came from.
+      task.generationGroundingText = grounding.text;
+      task.generationGroundingSource = (Array.isArray(grounding.anchorPaths) && grounding.anchorPaths.length) ? grounding.anchorPaths.join(', ') : 'plan-grounding';
     }
   }
 
