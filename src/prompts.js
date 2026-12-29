@@ -214,11 +214,30 @@ function archDiscoveryPlanPrompt(task) {
 // task.draftAttempts[].plan.text / task.lastGoodPlan), hand it to the plan pass as a
 // starting point instead of cold-rolling from scratch every retry -- a reject-retry or
 // cross-repo requeue otherwise regenerates each time and can trade a good plan for a stub.
-// Returns [] (no lines) when there is no seed. Kept as trailing lines so it never displaces
-// the stable instruction text.
-function seedPlanBlock(task) {
+// Verbatim lines that start with a principle id (P-n:) from the given strings, in order.
+// Returns [] when texts is not an array.
+function exactPrincipleLines(texts) {
+  if (!Array.isArray(texts)) return [];
+  const out = [];
+  for (const text of texts) {
+    for (const line of String(text == null ? '' : text).split('\n')) {
+      if (/^P-\d+:/.test(line)) out.push(line);
+    }
+  }
+  return out;
+}
+
+// Returns [] (no lines) when there is no seed and no exactLines. Kept as trailing lines so it never displaces
+// the stable instruction text. exactLines (optional array of verbatim lines) renders under a heading after the seed block.
+function seedPlanBlock(task, exactLines) {
   const seed = task && typeof task._seedPlan === 'string' ? task._seedPlan.trim() : '';
-  if (!seed) return [];
+  const exact = Array.isArray(exactLines) ? exactLines : [];
+  const exactBlock = exact.length ? ['', 'PRINCIPLE LINES (keep these verbatim in your plan):', '', ...exact] : [];
+  if (!seed) return exactBlock;
+  return [...seedBlockLines(seed), ...exactBlock];
+}
+
+function seedBlockLines(seed) {
   return [
     '',
     'A PRIOR attempt on this exact task already produced this plan:',
@@ -1869,7 +1888,7 @@ module.exports = {
   adhocPlanSizeBlock,
   consumerLabel, deepDivePlanPrompt,
   buildPlanPrompt, buildImplementPrompt, truncate, buildCritiquePrompt, buildRevisionPrompt, groupBJsonInstructions, candidateSplitInstructions, formatFileContents, priorRejectionBlock, priorVerdictBlock,
-  adhocHarnessSearchPlanPrompt, adhocHarnessSearchImplementPrompt, skipPathDirective, seedPlanBlock, planGroundingBlock, hubStatusGroundingBlock, planCritiqueFeedbackBlock,
+  adhocHarnessSearchPlanPrompt, adhocHarnessSearchImplementPrompt, skipPathDirective, seedPlanBlock, exactPrincipleLines, planGroundingBlock, hubStatusGroundingBlock, planCritiqueFeedbackBlock,
   pipelineForensicsPlanPrompt, pipelineForensicsImplementPrompt,
   secondBrainOpportunitiesPlanPrompt, secondBrainOpportunitiesImplementPrompt,
   pipelineDebriefPlanPrompt, pipelineDebriefImplementPrompt,
