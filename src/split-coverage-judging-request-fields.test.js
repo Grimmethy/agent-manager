@@ -26,3 +26,50 @@ test('nothing to show stays nothing, and a review that is not a split is unchang
   assert.equal(shown({}), '');
   assert.equal(shown({ itemTitle: 'x' }, false), '');
 });
+
+test('a requeue note or an answer in an empty rawText comes after the item, not instead of it', () => {
+  for (const note of ['\n\nNOTE (automatic requeue, 2026-12-09): the cause was fixed', 'HUMAN DESIGN DECISION (answered; wins): use B']) {
+    const text = shown({ rawText: note, itemTitle: 'Port the helper', itemRationale: 'callers repeat it' });
+    assert.ok(text.indexOf('Item: Port the helper') > 0 && text.indexOf('Item: Port the helper') < text.indexOf(note.trim()), note);
+    assert.ok(text.includes('callers repeat it'));
+  }
+});
+
+test('a request that only ENDS with a note is shown as before', () => {
+  const text = shown({ rawText: 'the request\n\nNOTE (automatic requeue, x): y', itemTitle: 'other' });
+  assert.ok(text.includes('the request') && !text.includes('Item: other'));
+});
+
+test('a note alone with no item fields is still shown', () => {
+  assert.ok(shown({ rawText: 'NOTE (automatic requeue, x): y' }).includes('NOTE (automatic requeue'));
+});
+
+test('a discovery split shows what was asked and which files', () => {
+  const files = [{ path: 'a/b.py', content: 'SECRET-CONTENT' }];
+  const dive = shown({ projectName: 'o/r', communityName: 'scripts', files });
+  for (const part of ['external project o/r', 'scripts', 'a/b.py', 'adapting or ignoring']) assert.ok(dive.includes(part), part);
+  assert.ok(!dive.includes('SECRET-CONTENT'));
+  assert.match(shown({ communityName: 'src/x', files }), /architectural friction .*src\/x/);
+});
+
+test('a request kept in body is shown before a note, once', () => {
+  for (const note of ['NOTE (automatic requeue, x): y', 'HUMAN DESIGN DECISION (x): y', '--- REQUEUE FEEDBACK (x) ---', '[Discussed x] y']) {
+    const text = shown({ rawText: note, body: 'split this long function' });
+    assert.ok(text.indexOf('split this long function') > 0 && text.indexOf('split this long function') < text.indexOf(note), note);
+  }
+  assert.equal(shown({ body: 'NOTE (x): only a body' }).split('only a body').length, 2);
+});
+
+test('item fields win over the discovery wording, and odd files do not throw', () => {
+  const both = shown({ itemTitle: 'Port it', communityName: 'scripts', files: [{ path: 'a.py' }] });
+  assert.ok(both.includes('Item: Port it') && !both.includes('architectural friction'));
+  assert.equal(shown({ communityName: 'scripts', files: 'a.py' }), '');
+  assert.match(shown({ communityName: 'scripts', files: ['a.py', null] }), /a\.py/);
+});
+
+test('a long request is cut, never the note behind it', () => {
+  for (const note of ['NOTE (automatic requeue, x): y THE-END', 'NOTE (x): z\n\nHUMAN DESIGN DECISION (x): y THE-END']) {
+    const text = shown({ rawText: note, body: 'START '.padEnd(9000, 'b') });
+    for (const part of ['START', '...[truncated]', note]) assert.ok(text.includes(part), part);
+  }
+});
