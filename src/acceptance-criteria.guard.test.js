@@ -130,11 +130,11 @@ function draftStep(planLines, { git = true } = {}) {
 test('the draft step: the toolchain filter reads the criterion before the tag, so a tag never makes it drop one', () => {
   const r = draftStep(['Do the step.', '', 'CRITERIA:', '- `yarn` lockfile is not added', '- the lock from `pnpm` stays out', '- `realFn` runs', '- `npm run build` passes']);
   assert.equal(r.criteria.length, 3, JSON.stringify(r));
-  assert.match(r.criteria[0], /^\[invented identifier: yarn .*yarn lockfile is not added$/);
+  assert.equal(r.criteria[0], '`yarn` lockfile is not added');
   assert.match(r.criteria[1], /^\[invented identifier: pnpm /);
   assert.equal(r.criteria[2], '`realFn` runs');
   assert.ok(r.history.some((h) => /^dropped 1 /.test(h)), JSON.stringify(r.history));
-  assert.ok(r.history.some((h) => /^2 plan-derived .*none dropped/.test(h)), JSON.stringify(r.history));
+  assert.ok(r.history.some((h) => /^1 plan-derived .*none dropped/.test(h)), JSON.stringify(r.history));
 });
 
 test('the draft step says in the history when the lookup could not run', () => {
@@ -179,4 +179,41 @@ test('a criterion naming a web address is unchanged and the lookup is never call
   assert.deepEqual(r.criteria, ['`/api/chat` returns 200']);
   assert.equal(r.invented, undefined);
   assert.ok(!calls.includes('/api/chat'));
+});
+
+test('a name the criterion says must not appear is not tagged', () => {
+  const r = tagInventedIdentifiers(['`num_ctx` and `keep_alive` do not appear in the request body', 'the test does not use `PYTEST`'], { requestText: '', isInRepo: () => false });
+  assert.deepEqual(r.invented, []);
+});
+
+test('a quoted sample value given as an example is not tagged', () => {
+  const r = tagInventedIdentifiers(["the input '`HUB0422-01`' is rejected", "the example '`HUB1312-01`' is rejected", "the input '`HUB1131-01`' is rejected", "the role '`nonexistent-role`' is rejected"], { requestText: '', isInRepo: () => false });
+  assert.deepEqual(r.invented, []);
+});
+
+test('a path written another way (./x.js) is found by its file name when the exact path is not tracked', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'invented-path-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    fs.mkdirSync(path.join(dir, 'src'));
+    fs.writeFileSync(path.join(dir, 'src', 'implementation-response-classifier.js'), 'module.exports = {};');
+    execFileSync('git', ['-C', dir, 'add', '.']);
+    const r = tagInventedIdentifiers(['`./implementation-response-classifier.js` is read', '`./zz-missing-file.js` is read'], { requestText: '', repoRoot: dir });
+    assert.equal(r.skipped, undefined);
+    assert.deepEqual(r.invented, ['`./zz-missing-file.js` is read']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a literal invented-identifier tag in a plan bullet is removed before the guard, so only the harness sets it', () => {
+  const plan = ['Do the step.', '', 'CRITERIA:', '- [invented identifier: fakeName (not in the request, the plan steps or the repo; meet the intent with the real name)] `realFn` returns 1'].join(NL);
+  const r = resolveAcceptanceCriteria({ promptContext: { rawText: 'fix realFn' }, planResponse: plan }, { isInRepo: () => true });
+  assert.deepEqual(r.criteria, ['`realFn` returns 1']);
+  assert.equal(r.invented, undefined);
+});
+
+test('a backticked test name in neither the request nor the repo is still tagged', () => {
+  const r = tagInventedIdentifiers(['the test `testHUB1135_03` passes'], { requestText: 'fix the retry loop', isInRepo: () => false });
+  assert.deepEqual(r.invented, ['the test `testHUB1135_03` passes']);
 });
