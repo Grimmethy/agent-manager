@@ -295,6 +295,56 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 404)
         self.assertIsNone(bvp.get_pending_verdict(self.qdir, "agent/nowhere"))
 
+    # Focused supersede-rule tests (added for the Python mutant gap).
+    # Hand-applied mutants of python/dashboard/branch_verdicts.py, each restored from a saved copy and checked with cmp:
+    # MUTANT guard: SUPERSEDE_GUARDED = () -> 12 of 34 tests FAIL (e.g. test_merge_over_needs_work_is_refused_and_stored_verdict_kept, test_a_parked_merge_over_a_hold_is_refused_at_once); restored, cmp ok.
+    # MUTANT allowed: _supersede_allowed returns True -> 10 of 34 tests FAIL (e.g. test_wrong_replaces_time_is_refused, test_a_verified_at_one_character_off_does_not_replace_a_hold); restored, cmp ok.
+    # MUTANT refuse: _refuse_supersede never raises -> 10 of 34 tests FAIL (e.g. test_merge_over_a_persons_hold_is_refused, test_a_parked_merge_over_a_hold_is_refused_unless_it_names_the_parked_time); restored, cmp ok.
+    def test_a_hold_with_reasons_is_replaced_by_a_merge_naming_its_exact_time_and_a_reason(self):
+        rec = self._seed("hold", "chat")
+        resp = self._post({"verdict": "merge", "reasons": ["fixed"], "source": "chat", "sha": SHA1,
+                           "replaces_time": rec["verifiedAt"], "supersede_reason": "reader agrees"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._stored()["verdict"], "merge")
+
+    def test_a_verified_at_one_character_off_does_not_replace_a_hold(self):
+        rec = self._seed("hold", "chat")
+        off = rec["verifiedAt"][:-1] + "X"
+        self.assertNotEqual(off, rec["verifiedAt"])
+        resp = self._post({"verdict": "merge", "reasons": ["fixed"], "source": "chat", "sha": SHA1,
+                           "replaces_time": off, "supersede_reason": "reader agrees"})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(self._stored()["verdict"], "hold")
+
+    def test_a_whitespace_only_reason_does_not_replace_a_hold(self):
+        rec = self._seed("hold", "chat")
+        resp = self._post({"verdict": "merge", "reasons": ["fixed"], "source": "chat", "sha": SHA1,
+                           "replaces_time": rec["verifiedAt"], "supersede_reason": "   "})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(self._stored()["verdict"], "hold")
+
+    def test_a_needs_work_without_reasons_can_be_replaced_by_a_merge(self):
+        bv.record_verdict(self.qdir, BRANCH, SHA1, "needs-work", [], "chat")
+        self.assertEqual(self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1}).status_code, 200)
+        self.assertEqual(self._stored()["verdict"], "merge")
+
+    def test_a_deterministic_needs_work_with_reasons_is_not_guarded(self):
+        bv.record_verdict(self.qdir, BRANCH, SHA1, "needs-work", ["lint fails"], "deterministic")
+        resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._stored()["verdict"], "merge")
+
+    def test_a_parked_merge_over_a_hold_is_refused_unless_it_names_the_parked_time(self):
+        self.assertEqual(self._park({"verdict": "hold", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        parked_at = bvp.get_pending_verdict(self.qdir, BRANCH)["parkedAt"]
+        wrong = self._park({"replaces_time": "1999-01-01T00:00:00Z", "supersede_reason": "reader agrees"})
+        self.assertEqual(wrong.status_code, 409)
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["verdict"], "hold")
+        right = self._park({"replaces_time": parked_at, "supersede_reason": "reader agrees"})
+        self.assertEqual(right.status_code, 200)
+        self.assertTrue(right.get_json()["pending"])
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["verdict"], "merge")
+
 
 if __name__ == "__main__":
     unittest.main()
