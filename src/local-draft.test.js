@@ -288,6 +288,43 @@ const PLAN_STUB = [
   '3. Run a targeted check on what changed and hand back the resulting diff for review.',
 ].join('\n');
 
+// Generation grounding persisted on the draft record (generationGroundingText/Source).
+// buildPlanGrounding is stubbed on its module export before draftTask loads local-draft.js,
+// so the real runPlanPass path runs and the fields are asserted on the task after draftTask.
+function withStubbedPlanGrounding(result, fn) {
+  const planGrounding = require('./plan-grounding.js');
+  const orig = planGrounding.buildPlanGrounding;
+  planGrounding.buildPlanGrounding = () => result;
+  process.env.AGENT_MANAGER_ADHOC_ORIENT = 'false';
+  return Promise.resolve().then(fn).finally(() => {
+    planGrounding.buildPlanGrounding = orig;
+    delete process.env.AGENT_MANAGER_ADHOC_ORIENT;
+  });
+}
+
+const GROUNDING_TASK_TEXT = 'Change renderWidgetStore in src/a.js so it handles the empty case, then run the targeted check on that file.';
+
+test('generation grounding: a grounded plan pass persists the grounding text and source on the task', async () => {
+  await withStubbedPlanGrounding({ text: 'GROUNDED-TEXT', anchorPaths: ['src/a.js'], grepHits: [], mapPaths: [], mapStats: {} }, () =>
+    withFixtureRepo(async (draftTask) => {
+      const task = { id: 'adhoc-gg-1', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: GROUNDING_TASK_TEXT } };
+      await draftTask(task, { localCall: fakeLocalCall(PLAN_STUB), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+      assert.equal(task.generationGroundingText, 'GROUNDED-TEXT');
+      assert.equal(task.generationGroundingSource, 'src/a.js');
+    }));
+});
+
+test('generation grounding: when buildPlanGrounding returns null, neither field is set and the plan pass still completes', async () => {
+  await withStubbedPlanGrounding(null, () =>
+    withFixtureRepo(async (draftTask) => {
+      const task = { id: 'adhoc-gg-2', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: GROUNDING_TASK_TEXT } };
+      const result = await draftTask(task, { localCall: fakeLocalCall(PLAN_STUB), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+      assert.equal(task.generationGroundingText, undefined);
+      assert.equal(task.generationGroundingSource, undefined);
+      assert.ok(result && typeof result === 'object', 'draftTask returned a result');
+    }));
+});
+
 function spyLock() {
   const calls = [];
   const withLockFn = async (dir, fn) => {

@@ -559,7 +559,11 @@ async function draftAdhocBranch(task, {
     // it (cheap, no LLM) so this pass starts from verified file content instead of a blind re-grep.
     try {
       const g = buildPlanGrounding(task);
-      if (g) task._priorInvestigation = `Deterministic grep grounding (no agentic exploration was run -- verify anything not shown):\n\n${g.text}`;
+      if (g) {
+        task._priorInvestigation = `Deterministic grep grounding (no agentic exploration was run -- verify anything not shown):\n\n${g.text}`;
+        task.generationGroundingText = g.text;
+        task.generationGroundingSource = (Array.isArray(g.anchorPaths) && g.anchorPaths.length) ? g.anchorPaths.join(', ') : 'plan-grounding';
+      }
     } catch { /* non-fatal */ }
   }
   // PRE-FILTER FACT-CHECK: run the same deterministic fact-checker review-task.js uses
