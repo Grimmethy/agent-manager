@@ -82,6 +82,24 @@ test('429 outcomes are logged to pipeline history (type ollama-429) once per out
   }
 });
 
+test('rate-limit path logs one ollama-429 entry per retry and one exhausted entry at the cap; the body is never logged', async () => {
+  const dir = fs429.mkdtempSync(path429.join(os429.tmpdir(), 'ollama-429-rl-'));
+  const saved = process.env.AGENT_MANAGER_PIPELINE_DIR;
+  process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
+  try {
+    await withServer(serve429('{"error":"slow down please"}'), async (base) => {
+      await assert.rejects(postJson(`${base}/api/generate`, { a: 1 }, 5000), (e) => e.rateLimitClass === 'rate-limit');
+    });
+    const outcomes = readPipelineHistory(dir, { type: 'ollama-429' }).map((e) => e.outcome);
+    assert.deepEqual(outcomes, ['rate-limit-retry', 'rate-limit-retry', 'rate-limit-retry', 'rate-limit-exhausted']);
+    const raw = fs429.readFileSync(path429.join(dir, 'instances', 'pipeline-history.log'), 'utf8');
+    assert.ok(!raw.includes('slow down please'), 'the 429 body is never written to the log');
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_MANAGER_PIPELINE_DIR; else process.env.AGENT_MANAGER_PIPELINE_DIR = saved;
+    fs429.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('postJson sends extraHeaders alongside the standard ones', async () => {
   let receivedHeaders = null;
   await withServer(
