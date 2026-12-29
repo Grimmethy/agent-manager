@@ -159,3 +159,57 @@ test('degrades instead of throwing: unreachable /api/ps, no instancesDir, failed
   assert.equal(r3.resident, false);
   assert.match(r3.error, /boom/);
 });
+
+// Mutation map (reasoning, not tooling): each new test fails if the named line of src/model-resident.js is removed or inverted.
+//  - no context_length test: the `!m.context_length` clause in isResident.
+//  - cache expiry test: the `cache.get(key) || 0) > now()` comparison and the RESIDENT_CACHE_MS expiry set.
+//  - ModelUnavailableError test: the name/code/reason assignments in the class constructor.
+//  - AGENT_MANAGER_MODEL_LOAD_MB test: the `Number.isFinite(n) && n > 0` guard in configuredLoadMb.
+
+test('a loaded model with no context_length counts as resident at any wanted numCtx', async () => {
+  const h = harness({ psSequence: [[{ name: MODEL }]] });
+  const r = await R.ensureResident(h.args);
+  assert.equal(r.resident, true);
+  assert.equal(h.calls.warm.length, 0);
+});
+
+test('the resident cache expires after RESIDENT_CACHE_MS on the injected clock, so /api/ps is read again', async () => {
+  let t = 0;
+  const h = harness({ psSequence: [loaded()] });
+  const args = { ...h.args, now: () => t };
+  await R.ensureResident(args);
+  t += 29 * 1000;
+  await R.ensureResident(args);
+  assert.equal(h.calls.ps, 1);
+  t += 2 * 1000;
+  await R.ensureResident(args);
+  assert.equal(h.calls.ps, 2);
+});
+
+test('ModelUnavailableError exposes name, code and reason', () => {
+  const e = new R.ModelUnavailableError('no room');
+  assert.ok(e instanceof Error);
+  assert.equal(e.name, 'ModelUnavailableError');
+  assert.equal(e.code, 'model-unavailable');
+  assert.equal(e.reason, 'no room');
+  assert.equal(e.message, 'model unavailable: no room');
+});
+
+test('AGENT_MANAGER_MODEL_LOAD_MB that is zero, negative or non-numeric adds no load size to the gate', async () => {
+  const prev = process.env.AGENT_MANAGER_MODEL_LOAD_MB;
+  try {
+    for (const v of ['0', '-5', 'abc']) {
+      process.env.AGENT_MANAGER_MODEL_LOAD_MB = v;
+      R.clearCache(); // the previous iteration's positive answer is cached under the same key
+      const h = harness({ psSequence: [[], []] });
+      const seen = [];
+      const arbiter = { checkLoadFits: (a) => { seen.push(a.requiredMb); return { ok: true, availableMb: 1024 }; }, recordLoadSuccess: () => {} };
+      const r = await R.ensureResident({ ...h.args, instancesDir: tmpInst(), readMem: memOf(1024), arbiter });
+      assert.equal(r.resident, true, `value ${v}`);
+      assert.equal(h.calls.warm.length, 1, `value ${v}`);
+      assert.deepEqual(seen, [0], `value ${v}: the gate must be given requiredMb 0`);
+    }
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_MODEL_LOAD_MB; else process.env.AGENT_MANAGER_MODEL_LOAD_MB = prev;
+  }
+});
