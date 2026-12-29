@@ -48,6 +48,7 @@ const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { stampTaskShape, shapeBlocksDecompose, preliminaryDecomposeDecision } = require('./task-shape.js');
 const { findAcceptanceFailures, MISSING_ACCEPTANCE_MARKER } = require('./draft-stub-check.js');
+const { requeuePriorWorkNote } = require('./requeue-prior-work-note.js');
 
 // Extract file paths declared in a piece's "Files:" scope lines. Used by the stale-premise
 // gate to determine which files a sub-task (or its siblings) are meant to create, so the
@@ -991,7 +992,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   task.allowWholeSuite = require('./scoped-test-runner.js').taskAsksWholeSuite(task);
   const orientTurnLimit = priorAttemptAnalysisBlock(task) ? RETRY_ORIENT_TURN_LIMIT : ORIENT_TURN_LIMIT;
   const uncapped = carry || isUncappedRun();
-  const prompt = withStalePremise(buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped }), stalePremiseText);
+  // A done/ requeue's captured prior work gets one sentence saying so (requeue-prior-work-note.js). Only for records that carry a requeueReason.
+  const requeueNote = task.requeueReason ? requeuePriorWorkNote(task) : '';
+  const prompt = withStalePremise(buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped }), stalePremiseText) + (requeueNote ? `\n\n${requeueNote}` : '');
   const started = Date.now();
 
   const doRun = runInWorktree || (async (worktreeDir, info) => {
