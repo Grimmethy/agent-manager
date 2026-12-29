@@ -67,6 +67,7 @@ test('tagWorkerInfraFault: worker-infra-fault tags the record and keeps it off t
   assert.equal(r.blockerTag, 'BLOCKER-TYPE=worker-infra-fault');
   assert.equal(r.countsAgainstRetryBudget, false);
   assert.equal(r.workerHealthAlert.kind, 'worker-infra-fault');
+  assert.equal(r.workerHealthAlert.toolFailureReason, 'no-tool-results');
 });
 
 test('tagWorkerInfraFault: normal and tools-disabled records are left untagged', () => {
@@ -74,9 +75,15 @@ test('tagWorkerInfraFault: normal and tools-disabled records are left untagged',
   const normal = rec();
   assert.equal(tagWorkerInfraFault(normal, classifySession), 'normal');
   assert.equal(normal.blockerType, undefined);
+  assert.equal(normal.blockerTag, undefined);
+  assert.equal(normal.countsAgainstRetryBudget, undefined);
+  assert.equal(normal.workerHealthAlert, undefined);
   const off = rec({ toolsEnabled: false, toolClientInitialized: false, toolCallCount: 0, toolResultCount: 0 });
   assert.equal(tagWorkerInfraFault(off, classifySession), 'tools-disabled-intentional');
   assert.equal(off.blockerType, undefined);
+  assert.equal(off.blockerTag, undefined);
+  assert.equal(off.countsAgainstRetryBudget, undefined);
+  assert.equal(off.workerHealthAlert, undefined);
 });
 
 test('continuation/retry: a pass that expected tools and got no results does not spend the retry budget', () => {
