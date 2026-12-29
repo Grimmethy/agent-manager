@@ -47,6 +47,7 @@ const { anchorFilesPromptBlock } = require('./task-anchor-files.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { stampTaskShape, shapeBlocksDecompose, preliminaryDecomposeDecision } = require('./task-shape.js');
+const { groundingRule } = require('./grounding-rule.js');
 const { findAcceptanceFailures, MISSING_ACCEPTANCE_MARKER } = require('./draft-stub-check.js');
 const { requeuePriorWorkNote } = require('./requeue-prior-work-note.js');
 
@@ -666,6 +667,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     ctx.decomposedFrom ? `(decomposed from parent task ${ctx.decomposedFrom})` : '',
     '',
     groundingTextFor(task, ctx),
+    ...(task && (task.kind === 'adhoc' || task.domain === 'adhoc') ? [groundingRule(task.grounding)] : []),
     '',
     anchorFilesPromptBlock(task),
     hubStatusGroundingBlock(task),
