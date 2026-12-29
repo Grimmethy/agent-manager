@@ -194,6 +194,35 @@ test('validateLanesFile: a rejected entry is accept:false with the reason laneFr
   assert.equal(res.entries[1].replaces, undefined);
 });
 
+test('--validate: a top level that is neither an array nor {"lanes": [...]} is a file-level error and exits 1', () => {
+  const r = runValidate(FIXTURE('lanes-not-a-list.json'));
+  assert.equal(r.status, 1);
+  const out = JSON.parse(r.stdout);
+  assert.ok(out.error.startsWith('not a JSON array of lanes'));
+  assert.deepEqual(out.entries, []);
+});
+
+test('--validate: a disabled entry sharing a URL is accepted with the disabled reason; the enabled entry on that URL is still accepted', () => {
+  const r = runValidate(FIXTURE('lanes-disabled-shares-url.json'));
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.entries[0].accept, true);
+  assert.equal(out.entries[0].reason, 'disabled, launches nothing');
+  assert.equal(out.entries[1].accept, true);
+  assert.equal(out.entries[1].replaces, undefined);
+});
+
+test('validateLanesFile: a replaced lane frees its old URL; a repeat of the same id and URL is accepted; a replacement onto a new URL frees the old one', () => {
+  const { validateLanesFile } = require('./lanes.js');
+  const res = validateLanesFile(FIXTURE('lanes-replace-frees-url.json'));
+  assert.equal(res.error, undefined);
+  assert.deepEqual(res.entries.map((e) => e.accept), [true, true, true, true]);
+  assert.equal(res.entries[0].replaces, undefined);
+  assert.equal(res.entries[1].replaces, true, 'same id, same URL is a replacement, not a collision');
+  assert.equal(res.entries[2].replaces, true);
+  assert.equal(res.entries[3].replaces, undefined, 'worker-y claims the URL the replaced lane freed');
+});
+
 test('slow: a registry lane may be marked slow (true/false only); the P40 always is; the host never is', () => {
   const env = withRegistry([{ ...RX580, slow: true }, { gpu: 'a770', ollamaUrl: 'http://b:11434', model: 'm', slow: 'yes' }]);
   const lanes = getLanes(env);
