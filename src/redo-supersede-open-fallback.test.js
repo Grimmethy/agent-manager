@@ -50,3 +50,18 @@ test('any other open error is rethrown unchanged', () => {
   });
   assert.strictEqual(thrown, err);
 });
+
+test('readRecord returns the parsed record, or null for a corrupt or missing file', () => {
+  const f = fixture();
+  let captured = null;
+  const handle = { readFactsByProject: () => [], close() {} };
+  withOpen((opts) => { captured = opts; return handle; }, () => {
+    doneFacts(f.doneDir, { indexDir: f.indexDir, runId: 'RUN-RR', log: () => {} });
+  });
+  assert.ok(captured && typeof captured.readRecord === 'function');
+  assert.strictEqual(captured.readRecord(path.join(f.doneDir, 't1.json')).id, 't1');
+  const corrupt = path.join(f.doneDir, 'bad.json');
+  fs.writeFileSync(corrupt, '{not json');
+  assert.strictEqual(captured.readRecord(corrupt), null);
+  assert.strictEqual(captured.readRecord(path.join(f.doneDir, 'missing.json')), null);
+});
