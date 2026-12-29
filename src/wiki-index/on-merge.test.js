@@ -61,12 +61,13 @@ test('dry run generates and counts, publishes nothing and files nothing', async 
   assert.deepStrictEqual(filed(w), []);
 });
 
-test('on publishes the pages; a missing description files one premium task, not repeated while open', async (t) => {
+test('a missing description stops the run before publish and files one premium task, not repeated while open', async (t) => {
   const w = world(t);
   const env = { ...w.env, WIKI_INDEX: 'on' };
   const failing = { ...w.options, env, call: async () => ({ response: '' }) };
   const first = (await onBranchMerged(w.repo, failing)).rows[0];
-  assert.strictEqual(first.published.action, 'published');
+  assert.strictEqual(first.published, undefined, 'a page with no description stops the run before publish');
+  assert.match(first.problems[0], /a step failed: \d+ description\(s\) missing for page\(s\) /);
   assert.strictEqual(filed(w).length, 1);
   const task = JSON.parse(fs.readFileSync(path.join(w.own, 'queue', 'adhoc', filed(w)[0]), 'utf8'));
   assert.deepStrictEqual([task.premiumPriority, task.kind], [true, 'friction']);

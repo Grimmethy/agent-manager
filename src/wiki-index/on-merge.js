@@ -165,7 +165,11 @@ async function indexAndPublish(repoRoot, options, { env, mode, repoName, row, pr
     for (const f of built.failed) problems.push(`page not generated: ${f.path || 'all'}: ${f.reason}`);
     // The files whose model call failed (describe.js marks them status 'failed'), for the roll-out's per-repo count.
     row.failedFiles = (built.missing || []).filter((m) => m && m.status === 'failed').length;
-    if (built.missing.length) problems.push(`${built.missing.length} description(s) missing, first ${built.missing[0].path}: ${built.missing[0].reason}`);
+    if (built.missing.length) {
+      // A page with no description stops the run before publish: the outer try logs it and fileFriction files one task.
+      const names = built.missing.map((m) => (m && m.path) || '(unnamed page)').join(', ');
+      throw new Error(`${built.missing.length} description(s) missing for page(s) ${names}; first reason: ${built.missing[0].reason}`);
+    }
     let pages = built.changed;
     try {
       const map = await (options.writeMap || writeMapIfMissing)(repoRoot, { env, built, publish: false });
