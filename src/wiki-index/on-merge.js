@@ -112,6 +112,9 @@ async function handleCompletion(env, options, featureId) {
       fs.appendFileSync(path.join(dir, 'post-op.jsonl'), `${JSON.stringify(row)}\n`);
     };
     const escalate = ({ error }) => { throw error; };
+    // FF-55: the same completion event puts one goal check in the CEO's work list; a failure is logged and the feature shows as not checked.
+    const gc = require('../goal-check.js').onFeatureCompletedGoalCheck(featureId, { pipelineDir: queue.pipelineDir });
+    if (gc.error) writeLog({ at: new Date().toISOString(), goalCheck: { featureId, error: gc.error } });
     await onFeatureCompleted(featureId, {
       sources: postOpSources({ pipelineDir: queue.pipelineDir, featureSlug: featureId }),
       append,
