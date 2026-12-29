@@ -217,7 +217,9 @@ function buildCliArgs({ prompt, model, effort, maxTurns, allowedTools, permissio
   if (allowedTools) {
     args.push('--allowedTools', allowedTools);
   } else {
-    args.push('--tools', '');
+    // --restricted: without it the CLI attaches a file of this machine wherever the prompt says @/path, also with no tools, and a
+    // prompt can hold a stranger's words (tried with a marker file 2026-12-29).
+    args.push('--tools', '', '--restricted');
   }
   if (MAX_BUDGET_USD) args.push('--max-budget-usd', MAX_BUDGET_USD);
   // 2026-08-24 (Chat panel, Brain Dump #153: "very similar to the claude terminal I have
