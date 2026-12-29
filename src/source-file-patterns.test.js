@@ -17,3 +17,15 @@ test('SOURCE_RE is the same pattern both review modules used', () => {
   assert.equal(SOURCE_RE.source, '\\.(?:[cm]?js|py)$');
   assert.equal(SOURCE_RE.flags, '');
 });
+
+test('rejects dot-less names that only end in an extension (dot escape removed)', () => {
+  for (const f of ['ajs', 'apy']) assert.equal(isSourceFile(f), false, f);
+});
+
+test('rejects repeated JavaScript prefixes (c/m prefix widened)', () => {
+  for (const f of ['a.ccjs', 'a.mmjs']) assert.equal(isSourceFile(f), false, f);
+});
+
+test('rejects Python look-alike suffixes and non-string input', () => {
+  for (const f of ['a.pyc', 'a.pyw', null]) assert.equal(isSourceFile(f), false, String(f));
+});
