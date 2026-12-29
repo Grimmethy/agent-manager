@@ -97,6 +97,108 @@ test('periodic revalidation catches an in-place edit', async () => {
   }
 });
 
+// A fake fs.watch: captures the change callback and the error handler so a test can drive events itself.
+function fakeWatch(hooks) {
+  return (dir, cb) => {
+    hooks.cb = cb;
+    const w = {
+      on(ev, fn) { if (ev === 'error') hooks.onError = fn; },
+      close() { hooks.closed = true; },
+    };
+    return w;
+  };
+}
+
+test('a burst of changes in the debounce window rings and refreshes once; a later change does it again', async () => {
+  const s = setup();
+  const hooks = {};
+  let refreshes = 0;
+  let rings = 0;
+  const h = startQueueWatch(s.root, {
+    watch: fakeWatch(hooks),
+    debounceMs: 80,
+    revalidateMs: 60000,
+    onRefresh: () => { refreshes += 1; },
+    onDoorbell: () => { rings += 1; },
+  });
+  try {
+    for (let i = 0; i < 6; i++) hooks.cb('change', `t${i}.json`);
+    assert.ok(await waitFor(() => rings >= 1), 'no ring after burst');
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(rings, 1, 'burst rang more than once');
+    assert.equal(refreshes, 1, 'burst refreshed more than once');
+
+    hooks.cb('change', 'later.json');
+    assert.ok(await waitFor(() => rings >= 2), 'no ring for a change after the window');
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(refreshes, 2, 'later change did not produce a second refresh');
+    assert.equal(rings, 2);
+  } finally {
+    h.stop();
+  }
+});
+
+test('periodic revalidation runs every revalidateMs until stop(), then never again', async () => {
+  const s = setup();
+  const hooks = {};
+  let refreshes = 0;
+  const h = startQueueWatch(s.root, {
+    watch: fakeWatch(hooks),
+    debounceMs: 50,
+    revalidateMs: 40,
+    onRefresh: () => { refreshes += 1; },
+  });
+  assert.ok(await waitFor(() => refreshes >= 2), 'revalidation did not run periodically');
+  h.stop();
+  const atStop = refreshes;
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(refreshes, atStop, 'revalidation ran after stop()');
+});
+
+test('a watcher error calls onFatal, closes the watcher, and later changes do nothing', async () => {
+  const s = setup();
+  const hooks = {};
+  let refreshes = 0;
+  let fatalErr = null;
+  const h = startQueueWatch(s.root, {
+    watch: fakeWatch(hooks),
+    debounceMs: 50,
+    revalidateMs: 60000,
+    onRefresh: () => { refreshes += 1; },
+    onFatal: (e) => { fatalErr = e; },
+  });
+  const boom = new Error('watch died');
+  const origErr = console.error;
+  console.error = () => {};
+  try { hooks.onError(boom); } finally { console.error = origErr; }
+  assert.equal(fatalErr, boom, 'onFatal not called with the watcher error');
+  assert.ok(hooks.closed, 'watcher not closed after a fatal error');
+  hooks.cb('change', 'after-fatal.json');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(refreshes, 0, 'a change after fatal still refreshed');
+  h.stop();
+});
+
+test('after stop() a change event neither refreshes nor rings', async () => {
+  const s = setup();
+  const hooks = {};
+  let refreshes = 0;
+  let rings = 0;
+  const h = startQueueWatch(s.root, {
+    watch: fakeWatch(hooks),
+    debounceMs: 50,
+    revalidateMs: 60000,
+    onRefresh: () => { refreshes += 1; },
+    onDoorbell: () => { rings += 1; },
+  });
+  h.stop();
+  hooks.cb('change', 'after-stop.json');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(refreshes, 0, 'refresh fired after stop()');
+  assert.equal(rings, 0, 'doorbell rang after stop()');
+  assert.ok(!fs.existsSync(s.doorbell), 'doorbell file written after stop()');
+});
+
 test('SIGTERM exits cleanly with code 0', async () => {
   const s = setup();
   const child = spawn(process.execPath, [path.join(__dirname, 'queue-watch.js'), s.root], {
