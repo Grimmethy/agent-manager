@@ -588,7 +588,7 @@ test('queueSubTasks: a split files separate tasks chained by dependsOn, with no 
   assert.equal(first.stacked, undefined);
   assert.equal(second.stacked, undefined);
   assert.deepEqual(second.dependsOn, [queued.find((q) => q.title === first.title).id]);
-  assert.equal(first.promptContext.rawText, 'add X', 'the first step has no earlier step to link to, so its text is left untouched');
+  assert.match(first.promptContext.rawText, /^add X\n\nThis is the first step in a chain of 2\./, 'the first step gets its own note');
   assert.match(second.promptContext.rawText, /Step 2 of 2 of a chain/);
   assert.equal(parent.decomposeHub, true);
 });
