@@ -10,6 +10,7 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { resolveSourceName } = require('./task-source-registry.js');
 const { REVIEW_VOTE_FORMAT, categoryOfVotes, tagReason } = require('./review-reject-category.js');
 const { applyClaimVerification, testTextsFor } = require('./review-claim-verdict.js');
+const { parseAbsenceClaim, lookupName, formatHistoryLine } = require('./review-claim-lookup.js');
 
 // The reason one REJECT vote gave. Votes answer in JSON ({"verdict":"REJECT","reasoning":"..."}, VOTE_FORMAT in local-client.js); older and hand-written
 // votes use the plain form "REJECT: reason". Returns '' when the vote gave no reason. Trimmed to a readable length per vote.
@@ -37,7 +38,9 @@ async function runVoteAndDecide(ctx) {
 
   const verdictPrompt = buildVerdictPrompt(task, factCheck, groundingText);
   // REJECT votes that withdraw their objection or falsely call a declared name undefined are not counted (src/review-vote-discount.js).
-  const voteOpts = { diffText: typeof task.rawDiff === 'string' && task.rawDiff ? task.rawDiff : String(task.implementResponse || ''), discounted: [],
+  // absence-claim lookups of this review run (src/review-claim-lookup.js): one history line each; a repeat of a found claim is read from these
+  const absenceHistory = [];
+  const voteOpts = { diffText: typeof task.rawDiff === 'string' && task.rawDiff ? task.rawDiff : String(task.implementResponse || ''), discounted: [], repoRoot: ctx.repoRootForCheck, history: absenceHistory,
     // a "file does not exist" claim is checked against the repo under review (absolute paths as they are, relative ones under the repo root)
     fileExists: (p) => {
       if (!p) return false;
@@ -119,6 +122,57 @@ async function runVoteAndDecide(ctx) {
         }
       }
     }
+  }
+
+  // absence-claim (src/review-claim-lookup.js, read by src/review-vote-discount.js): a REJECT that says a named function, class, method or constant has no such
+  // thing in a file is looked up in that file (on disk, plus the lines the diff adds). A declaration found there drops the REJECT and takes exactly one new vote,
+  // whose prompt names the file, line and declaration before the question. A repeat of an already found claim ends the review as review-inconclusive (the task
+  // stays in review). A claim that stands is counted as it is, with no new vote. Every lookup writes one history line.
+  const absenceRecord = (votes, discounted, from) => {
+    const found = [];
+    const repeats = [];
+    for (const why of discounted.slice(from)) {
+      const d = /^declaration-found: (\S+) (\S+):(\d+) \((\w+)\)/.exec(why);
+      const r = /^repeat-claim: (\S+) in (\S+) was already found \((\w+) at line (\d+)\)/.exec(why);
+      if (!d && !r) continue;
+      const hit = d ? { name: d[1], file: d[2], line: Number(d[3]), kind: d[4] } : { name: r[1], file: r[2], line: Number(r[4]), kind: r[3] };
+      (d ? found : repeats).push(hit);
+      const line = formatHistoryLine({ name: hit.name, file: hit.file, status: 'found', line: hit.line, kind: hit.kind });
+      absenceHistory.push(line);
+      appendHistoryEvent(task, 'advisory', line.slice(0, 600));
+    }
+    for (const v of votes) {
+      if (!v || v.verdict !== 'REJECT' || typeof v.response !== 'string') continue;
+      const claim = parseAbsenceClaim(v.response);
+      if (!claim || !claim.name || !claim.file) continue;
+      const looked = lookupName({ name: claim.name, file: claim.file, repoRoot: ctx.repoRootForCheck, diff: voteOpts.diffText });
+      const line = formatHistoryLine({ name: claim.name, file: claim.file, status: looked.status, line: looked.line, kind: looked.kind });
+      absenceHistory.push(line);
+      appendHistoryEvent(task, 'advisory', line.slice(0, 600));
+    }
+    return { found, repeats };
+  };
+  const firstLookups = absenceRecord(voteResult.votes, voteOpts.discounted, 0);
+  if (firstLookups.repeats.length) {
+    throw new Error(`review-inconclusive: a REJECT repeated a claim already found (${firstLookups.repeats.map((h) => `${h.name} in ${h.file}`).join('; ')}) (${voteSummary}) -- reviewer fault, retry`);
+  }
+  if (firstLookups.found.length) {
+    const declared = firstLookups.found[0];
+    const before = voteOpts.discounted.length;
+    const absenceNote = `Note before the question: the REJECT that says ${declared.name} has no such thing in ${declared.file} was set aside: ${declared.file} line ${declared.line} declares ${declared.name} (${declared.kind}).\n\n`;
+    const extra = await resolvedMajorityVote({ prompt: absenceNote + verdictPrompt, classify: classifyVote(['APPROVE', 'REJECT'], 20, voteOpts), n: 1, minAgreeing: 1,
+      format: REVIEW_VOTE_FORMAT, temperature: 0.2, source: task.source, taskId: task.id, stage: 'review-vote' });
+    const secondLookups = absenceRecord(extra.votes || [], voteOpts.discounted, before);
+    if (secondLookups.repeats.length || secondLookups.found.length) {
+      throw new Error(`review-inconclusive: the new vote after an absence claim again named an absence claim (${voteSummary}) -- reviewer fault, retry`);
+    }
+    voteResult.votes = [...voteResult.votes, ...(extra.votes || [])];
+    const approveN = voteResult.votes.filter((v) => !!v && v.verdict === 'APPROVE').length;
+    const rejectN = voteResult.votes.filter((v) => !!v && v.verdict === 'REJECT').length;
+    voteResult.realVoteCount = approveN + rejectN;
+    voteResult.verdict = approveN >= 2 && approveN > rejectN ? 'APPROVE' : rejectN >= 2 && rejectN > approveN ? 'REJECT' : null;
+    voteResult.confident = voteResult.verdict !== null;
+    appendHistoryEvent(task, 'advisory', `absence-claim: one new vote taken after the declaration was found (${extra.realVoteCount || 0} counted)`);
   }
 
   // 2026-12-07: zero counted votes means no reviewer read the change. That is a reviewer fault, never an approval and never a
