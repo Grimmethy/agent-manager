@@ -94,6 +94,46 @@ test('acceptance claims outside the new-side hunk are returned with ranges and s
   assert.deepEqual(result.skipped, [{ text: 'line 3 names no file', reason: 'no file path' }]);
 });
 
+test('catch whose only call is console.error with return text has hasResponse false', () => {
+  const diff = [
+    'diff --git a/src/x.js b/src/x.js',
+    '--- a/src/x.js',
+    '+++ b/src/x.js',
+    '@@ -1,2 +1,5 @@',
+    ' function f() {',
+    '+  try { go(); } catch (e) {',
+    "+    console.error('could not return value');",
+    '+  }',
+    ' }',
+  ].join('\n');
+  const records = findErrorPaths(diff);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].line, 2);
+  assert.equal(records[0].hasResponse, false);
+});
+
+test('an added if (err) and if (error) branch are error-path openers', () => {
+  const diff = [
+    'diff --git a/src/y.js b/src/y.js',
+    '--- a/src/y.js',
+    '+++ b/src/y.js',
+    '@@ -1,1 +1,6 @@',
+    ' const x = 1;',
+    '+if (err) {',
+    '+  logger.warn(err);',
+    '+  res.status(500).send();',
+    '+}',
+    '+if (error) {',
+    '+  logger.warn(error);',
+    '+}',
+  ].join('\n');
+  const records = findErrorPaths(diff);
+  assert.deepEqual(records, [
+    { file: 'src/y.js', line: 2, hasResponse: true, hasRoute: false },
+    { file: 'src/y.js', line: 6, hasResponse: false, hasRoute: false },
+  ]);
+});
+
 test('module source contains no require calls', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'principle-error-path.js'), 'utf8');
   assert.doesNotMatch(src, /require\(/);
