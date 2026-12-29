@@ -196,6 +196,35 @@ test('clearIfTaskFinished: returns false when the checked item is open, even if 
   assert.deepEqual(listedIds(dir), ['adhoc-h-1']);
 }));
 
+test('replacedById returns null when links is an object, not an array', () => {
+  assert.equal(replacedById({ links: { kind: 'replaced-by', taskId: 'X' } }), null);
+});
+
+test('the cap refuses a third critical item when the max is 2, and the second is accepted', () => withInstances((dir) => {
+  const prev = process.env.AGENT_MANAGER_CRITICAL_MAX;
+  process.env.AGENT_MANAGER_CRITICAL_MAX = '2';
+  try {
+    assert.equal(cs.setCritical(owner('cap-1'), dir, NOW).ok, true);
+    assert.equal(cs.setCritical(owner('cap-2'), dir, NOW).ok, true);
+    const third = cs.setCritical(owner('cap-3'), dir, NOW);
+    assert.equal(third.ok, false);
+    assert.equal(third.refused, true);
+    assert.match(third.error, /cap-1/);
+    assert.match(third.error, /cap-2/);
+    assert.deepEqual(listedIds(dir), ['cap-1', 'cap-2']);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_CRITICAL_MAX; else process.env.AGENT_MANAGER_CRITICAL_MAX = prev;
+  }
+}));
+
+test('a set request from a caller other than the owner is recorded as a suggestion and not added', () => withInstances((dir) => {
+  const res = cs.setCritical({ type: 'task', id: 'gate-1', setBy: 'some-agent' }, dir, NOW);
+  assert.equal(res.ok, false);
+  assert.equal(res.suggested, true);
+  assert.deepEqual(listedIds(dir), []);
+  assert.ok(cs.readSuggestions(dir).some((s) => s.id === 'gate-1'));
+}));
+
 test('setCritical audit line names the project label, not the repo root', () => withInstances((dir) => {
   const alphaPipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-chain-alpha-'));
   fs.mkdirSync(path.join(alphaPipe, 'queue', 'pending'), { recursive: true });
