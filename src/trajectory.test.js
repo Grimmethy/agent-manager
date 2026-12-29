@@ -236,3 +236,87 @@ test('pruning makes no fs.statSync call for a dated file, and judges an undated 
   assert.equal(fs.existsSync(undated), false);
   assert.equal(fs.existsSync(dated), true);
 });
+
+test('listTrajectories falls back to the _no-task folder for an empty, null or undefined task id', () => {
+  const pd = tmpDir('traj-fallback-seg-');
+  const dir = path.join(pd, 'instances', 'trajectories', '_no-task');
+  fs.mkdirSync(dir, { recursive: true });
+  const fp = path.join(dir, `${stampAt(Date.parse('2026-12-28T00:00:00Z'))}-agentic-write-1.json.gz`);
+  fs.writeFileSync(fp, 'x');
+  for (const id of ['', null, undefined]) {
+    const rows = tj.listTrajectories(pd, id);
+    assert.equal(rows.length, 1, String(id));
+    assert.equal(rows[0].file, fp, String(id));
+  }
+});
+
+// retentionDays() is not exported, so these check the window through pruneTrajectories' observable effect.
+test('a positive AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS sets the exact window: 30 keeps 29 days and removes 31; 1 removes 2 days', () => {
+  const now = Date.parse('2026-12-28T00:00:00Z');
+  const pd = tmpDir('traj-window-');
+  const dir = path.join(pd, 'instances', 'trajectories', 'task-w');
+  fs.mkdirSync(dir, { recursive: true });
+  const at = (d) => path.join(dir, `${stampAt(now - d * 86400000)}-agentic-write-${d}.json.gz`);
+  const f29 = at(29);
+  const f31 = at(31);
+  fs.writeFileSync(f29, 'x');
+  fs.writeFileSync(f31, 'x');
+  withEnv('AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS', '30', () => tj.pruneTrajectories(pd, { now }));
+  assert.equal(fs.existsSync(f29), true, '29 days old kept under a 30-day window');
+  assert.equal(fs.existsSync(f31), false, '31 days old removed under a 30-day window');
+
+  const pd2 = tmpDir('traj-window1-');
+  const dir2 = path.join(pd2, 'instances', 'trajectories', 'task-w1');
+  fs.mkdirSync(dir2, { recursive: true });
+  const two = path.join(dir2, `${stampAt(now - 2 * 86400000)}-agentic-write-2.json.gz`);
+  fs.writeFileSync(two, 'x');
+  withEnv('AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS', '1', () => tj.pruneTrajectories(pd2, { now }));
+  assert.equal(fs.existsSync(two), false, '2 days old removed under a 1-day window');
+});
+
+test('an unset, zero, negative or non-numeric retention value falls back to 365 days', () => {
+  const now = Date.parse('2026-12-28T00:00:00Z');
+  for (const v of [undefined, '0', '-5', 'abc']) {
+    const pd = tmpDir('traj-fallback-');
+    const dir = path.join(pd, 'instances', 'trajectories', 'task-f');
+    fs.mkdirSync(dir, { recursive: true });
+    const keep = path.join(dir, `${stampAt(now - 364 * 86400000)}-agentic-write-1.json.gz`);
+    const drop = path.join(dir, `${stampAt(now - 366 * 86400000)}-agentic-write-2.json.gz`);
+    fs.writeFileSync(keep, 'x');
+    fs.writeFileSync(drop, 'x');
+    withEnv('AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS', v, () => tj.pruneTrajectories(pd, { now }));
+    assert.equal(fs.existsSync(keep), true, `364 days kept with ${v}`);
+    assert.equal(fs.existsSync(drop), false, `366 days removed with ${v}`);
+  }
+});
+
+test('isTrajectoryEnabled: unset, on, yes and 1 enable; off, OFF, 0, false, FALSE and padded 0 disable', () => {
+  for (const v of [undefined, 'on', 'yes', '1']) {
+    assert.equal(withEnv('AGENT_MANAGER_TRAJECTORY', v, () => tj.isTrajectoryEnabled()), true, String(v));
+  }
+  for (const v of ['off', 'OFF', '0', 'false', 'FALSE', ' 0 ']) {
+    assert.equal(withEnv('AGENT_MANAGER_TRAJECTORY', v, () => tj.isTrajectoryEnabled()), false, JSON.stringify(v));
+  }
+});
+
+test('safeSegment (seen via the task directory name): unsafe characters become underscores and a 200-character id is cut to 160', () => {
+  const pd = tmpDir('traj-seg-');
+  const fpA = withEnv('AGENT_MANAGER_TRAJECTORY', undefined, () => tj.writeTrajectory(pd, { ...sample(), taskId: 'a b:c' }));
+  assert.equal(path.basename(path.dirname(fpA)), 'a_b_c');
+  const fpB = withEnv('AGENT_MANAGER_TRAJECTORY', undefined, () => tj.writeTrajectory(pd, { ...sample(), taskId: 'x'.repeat(200) }));
+  assert.equal(path.basename(path.dirname(fpB)).length, 160);
+});
+
+test('capMessage defaults: no thinking, thinkingChars, tool_calls or final keys unless given; a nameless tool call is named unknown', () => {
+  const plain = tj.capMessage({ role: 'assistant', content: 'x' });
+  assert.equal('thinking' in plain, false);
+  assert.equal('thinkingChars' in plain, false);
+  assert.equal('tool_calls' in plain, false);
+  assert.equal('final' in plain, false);
+  const emptyCalls = tj.capMessage({ role: 'assistant', content: 'x', tool_calls: [] });
+  assert.equal('tool_calls' in emptyCalls, false);
+  const falseFinal = tj.capMessage({ role: 'assistant', content: 'x', final: false });
+  assert.equal('final' in falseFinal, false);
+  const nameless = tj.capMessage({ role: 'assistant', content: '', tool_calls: [{ id: 'c', function: {} }] });
+  assert.equal(nameless.tool_calls[0].name, 'unknown');
+});
