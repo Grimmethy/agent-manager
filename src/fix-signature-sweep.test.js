@@ -119,6 +119,32 @@ test('dry run and the kill switch move nothing', async () => {
   assert.equal(has(dir, 'blocked', 't'), true);
 });
 
+test('a sweep requeue of a blocked record keeps kind, blocks, severity, featureSlug and premium provenance', async () => {
+  const dir = pipeline();
+  put(dir, 'blocked', stuck('carry-1', {
+    domain: 'adhoc', source: 'manual', history: [at('2026-09-20T05:00:00Z')],
+    kind: 'friction', blocks: ['t9'], severity: 'red', featureSlug: 'my-feature',
+    premiumPriority: true, premiumSetBy: 'chat-queue', premiumSetAt: '2026-09-20T04:00:00Z',
+  }));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, now: NOW });
+  assert.equal(s.requeued.length, 1);
+  const fresh = read(dir, 'adhoc', 'carry-1');
+  assert.equal(fresh.kind, 'friction');
+  assert.deepEqual(fresh.blocks, ['t9']);
+  assert.equal(fresh.severity, 'red');
+  assert.equal(fresh.featureSlug, 'my-feature');
+  assert.equal(fresh.premiumSetBy, 'chat-queue');
+  assert.equal(fresh.premiumSetAt, '2026-09-20T04:00:00Z');
+});
+
+test('a sweep requeue of a record without kind, blocks, severity or provenance adds none of those keys', async () => {
+  const dir = pipeline();
+  put(dir, 'blocked', stuck('carry-2', { history: [at('2026-09-20T05:00:00Z')] }));
+  await sweepKnownFixedFailures({ pipelineDir: dir, now: NOW });
+  const fresh = read(dir, 'pending', 'carry-2');
+  for (const key of ['kind', 'blocks', 'severity', 'featureSlug', 'premiumSetBy', 'premiumSetAt']) assert.equal(key in fresh, false, key);
+});
+
 test('stuckSince uses the newest blocked/needs-clarification/exhausted event, else the file mtime', () => {
   const dir = pipeline();
   assert.equal(stuckSince({ history: [at('2026-09-20T05:00:00Z'), { stage: 'exhausted', at: '2026-09-20T06:00:00Z' }, { stage: 'draft-started', at: '2026-09-20T09:00:00Z' }] }, '/nope'), Date.parse('2026-09-20T06:00:00Z'));
