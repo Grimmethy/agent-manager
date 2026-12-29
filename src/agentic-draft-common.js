@@ -843,13 +843,14 @@ function detectPrematureStop(ctx, capturedDiff) {
   if (typeof turnsUsed !== 'number' || turnsUsed >= PREMATURE_STOP_RATIO * maxTurns) return null;
   if (!NO_TOOLS_CLAIM_RE.test(String(summary || ''))) return null;
   task.prematureStop = { turnsUsed, maxTurns };
-  task.prematureStopNote = `The previous pass stopped after ${turnsUsed} of ${maxTurns} turns without editing and then said it had no tools. It was wrong: you have file tools (read_file, run_bash, edit_file, write_file) for the whole pass. Make the edits with them before summarising; only the final summary turn runs without tools.`;
+  const ofTurns = require('./implement-stop-reason.js').hasNoTurnCap(task) ? `${turnsUsed} turns (no turn limit)` : `${turnsUsed} of ${maxTurns} turns`;
+  task.prematureStopNote = `The previous pass stopped after ${ofTurns} without editing and then said it had no tools. It was wrong: you have file tools (read_file, run_bash, edit_file, write_file) for the whole pass. Make the edits with them before summarising; only the final summary turn runs without tools.`;
   task.retryableDraftBlock = true;
-  appendHistoryEvent(task, 'premature-stop', `${turnsUsed} of ${maxTurns} turns, no edits, forced summary claimed no tools`);
+  appendHistoryEvent(task, 'premature-stop', `${ofTurns}, no edits, forced summary claimed no tools`);
   return {
     succeeded: true,
     blocked: true,
-    blockedReason: `Agentic implement pass stopped early (premature-stop): ${turnsUsed} of ${maxTurns} turns, no edits, and its forced final summary claimed it had no tools -- the pass had tools; requeued with a note, not an infra-error`,
+    blockedReason: `Agentic implement pass stopped early (premature-stop): ${ofTurns}, no edits, and its forced final summary claimed it had no tools -- the pass had tools; requeued with a note, not an infra-error`,
     ...meta,
     capturedDiff: undefined,
   };
@@ -1125,12 +1126,15 @@ function resolveNeedsHuman(ctx) {
     const { classifyImplementStop } = require('./implement-stop-reason.js');
     const { nextRequeueRecord } = require('./implement-requeue.js');
     // The model said it stopped (endClass 'stop'); the real turn count decides whether that is budget exhaustion.
-    const stopReason = classifyImplementStop({ turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum, endClass: 'stop' });
-    const premature = stopReason !== 'budget-exhausted';
+    const { hasNoTurnCap, stripBudgetClaim } = require('./implement-stop-reason.js');
+    const noCap = hasNoTurnCap(ctx.task);
+    const stopReason = noCap ? 'uncapped-budget-claim' : classifyImplementStop({ turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum, endClass: 'stop' });
+    const premature = !noCap && stopReason !== 'budget-exhausted';
+    if (noCap) appendHistoryEvent(task, 'budget-claim-uncapped', `tagged budget-exhausted after ${turnsUsedNum} turns on a run with no turn limit -- not counted as an early stop`);
     if (premature) task.earlyStop = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum, reason: stopReason };
     if (premature) {
       task.prematureStopCount = (Number(task.prematureStopCount) || 0) + 1;
-      appendHistoryEvent(task, 'premature-budget-stop', { taskId: task.id, count: task.prematureStopCount, round: continuations });
+      appendHistoryEvent(task, 'premature-budget-stop', `early stop ${task.prematureStopCount}: ${turnsUsedNum} of ${maxTurnsNum} turns, continuation round ${continuations}`);
       if (task.prematureStopCount >= 2) {
         const prematureLimitReason = `Agentic implement pass stopped early a second time (premature-budget-stop: ${turnsUsedNum} of ${maxTurnsNum} turns) -- early stops are capped at 2 and are not requeued again; needs a human`;
         task.blockedStage = 'needs-clarification';
@@ -1146,11 +1150,11 @@ function resolveNeedsHuman(ctx) {
         };
       }
     }
-    const prematureNote = premature ? ` (stopped early: ${stopReason}, ${turnsUsedNum} of ${maxTurnsNum} turns)` : '';
+    const prematureNote = premature ? ` (stopped early: ${stopReason}, ${turnsUsedNum} of ${maxTurnsNum} turns)` : (noCap ? ` (the run had no turn limit; it stopped after ${turnsUsedNum} turns)` : '');
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       const requeue = nextRequeueRecord({ task: { continuation: continuations }, tag: stopReason, turnsUsed: turnsUsedNum, keepWork: true });
       task.agenticContinuationCount = requeue.count;
-      task.agenticContinuationNote = summary;
+      task.agenticContinuationNote = noCap ? stripBudgetClaim(summary) : summary;
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
@@ -1176,6 +1180,19 @@ function resolveNeedsHuman(ctx) {
         succeeded: true,
         blocked: true,
         blockedReason: `Agentic implement pass stopped early (${stopReason}, ${turnsUsedNum} of ${maxTurnsNum} turns) -- requeued as continuation ${requeue.label}`,
+        ...meta,
+        capturedDiff: undefined,
+      };
+    }
+    if (noCap) {
+      // Ordinary retry: no turn-budget flags, and no continuation flag, so the reject-retry cap still ends a task that keeps doing this.
+      delete task.isAgenticContinuation;
+      delete task.agenticContinuationNote;
+      task.retryableDraftBlock = true;
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedReason: `Agentic implement pass gave up after ${turnsUsedNum} turns on a run with no turn limit -- requeued for a retry`,
         ...meta,
         capturedDiff: undefined,
       };
