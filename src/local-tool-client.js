@@ -27,7 +27,7 @@ const { logToolLoopEvent, buildTurnEndEntry, buildEmptyAttemptEntry, buildToolOu
 const { buildTrajectory, writeTrajectory } = require('./trajectory.js');
 const { withLock } = require('./single-flight-lock.js');
 const gpuArbiter = require('./gpu-arbiter.js');
-const { selectCoveringTests, pythonTestArgs } = require('./review-verify.js');
+const { selectCoveringTests, pythonTestArgs, draftPython } = require('./review-verify.js');
 const { partitionJsTests, vitestArgs } = require('./lib/js-test-runner.js');
 const { localOllamaLockKey } = require('./lib/ollama-lock-key.js');
 const { PINNED_NUM_CTX, laneNumBatch } = require('./gpu-capacity.js');
@@ -780,7 +780,7 @@ function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = [], o
     return [
       ...plan.nodeTest.map((f) => `node --test ${f}`),
       ...[...plan.vitest].flatMap(([pkgRel, files]) => files.map((f) => `${pkgRel ? `(cd ${pkgRel} && ` : ''}node ${vitestArgs(pkgRel, [f]).join(' ')}${pkgRel ? ')' : ''}`)),
-      ...py.map((f) => `python3 ${pythonTestArgs([f], read).join(' ')}`),
+      ...py.map((f) => `${draftPython(repoRoot)} ${pythonTestArgs([f], read).join(' ')}`),
     ];
   };
   const coveringTestsNote = () => {
