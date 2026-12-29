@@ -49,6 +49,7 @@ const { storeNodeReview } = require('./node-review-ledger.js');
 const { duplicateGate } = require('./local-tool-task-tools.js');
 const { queueAdhocTask } = require('./queue-adhoc-task.js');
 const { mergeNodeWorkLog } = require('./work-log.js');
+const { adoptUndeliverable, validateNotice } = require('./draft-adoption.js');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -324,6 +325,17 @@ function fileFiling(res, pkg, pipelineDir, env) {
   }
 }
 
+// The filing path for an adopted draft: a new reviewable task in the pipeline the original sits in (queueAdhocTask, as fileFiling does).
+function undeliverableFileTask(originalPipeline, env) {
+  return ({ title, description }) => {
+    const { record } = queueAdhocTask(
+      { title, promptContext: { rawText: description, raisedFrom: 'undeliverable-draft' } },
+      { pipelineDir: originalPipeline, domainsPath: String(env.AGENT_MANAGER_DOMAINS_PATH || '').trim() || path.join(originalPipeline, 'task-domains.json') },
+    );
+    return { taskId: record.id };
+  };
+}
+
 function createServer({ env = process.env, now = () => Date.now(), send: sendNotice = notify } = {}) {
   const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
   if (!pipelineDir) throw new Error('AGENT_MANAGER_PIPELINE_DIR must be set');
@@ -349,6 +361,35 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
         const listed = (published || []).some((entry) => entry && typeof entry === 'object' && entry.bundle === bundleName);
         if (!listed) return send(res, 404, { ok: false, error: 'not found' });
         return streamBundle(res, path.join(publishDir(env, pipelineDir), bundleName));
+      }
+      // POST /undeliverable: a node could not deliver a finished draft (its original moved on). Adopted by src/draft-adoption.js; a repeat files nothing new.
+      if (url === '/undeliverable') {
+        if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'POST only' });
+        let notice;
+        try {
+          notice = JSON.parse(await readBody(req));
+        } catch (e) {
+          if (e.status) res.once('finish', () => req.destroy());
+          return send(res, 400, { ok: false, error: e.status ? e.message : 'body must be JSON' }, e.status ? { Connection: 'close' } : {});
+        }
+        const why = validateNotice(notice);
+        if (why) return send(res, 400, { ok: false, error: why });
+        if (!verifyToken(notice.nodeId, bearer(req.headers.authorization), env)) return send(res, 401, { ok: false, error: 'bad or missing token' });
+        const registeredNode = loadNodes(env)[notice.nodeId];
+        if (registeredNode && registeredNode.address && normalizeIp(req.socket.remoteAddress) !== registeredNode.address) {
+          return send(res, 403, { ok: false, error: 'request does not come from the registered address' });
+        }
+        const originalFile = findOriginal(pipelineDir, notice.taskId, nodePipelineDirs(env));
+        const originalStatus = originalFile ? JSON.parse(fs.readFileSync(originalFile, 'utf8')).status : null;
+        const originalPipeline = originalFile ? pipelineOfOriginal(originalFile, pipelineDir) : pipelineDir;
+        const result = adoptUndeliverable(notice, {
+          pipelineDir,
+          originalStatus: typeof originalStatus === 'string' ? originalStatus : (originalFile ? '' : null),
+          originalFile,
+          fileTask: undeliverableFileTask(originalPipeline, env),
+          now: now(),
+        });
+        return send(res, 200, { ok: true, ...result });
       }
       if (url !== '/package') return send(res, 404, { ok: false, error: 'not found' });
       if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'POST only' });
