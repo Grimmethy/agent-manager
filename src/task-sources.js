@@ -459,13 +459,18 @@ function nextDerivedTask() {
 // Seeding takes one task per run and only for a project a lane happens to tick, so a ready task could wait there for days while lanes turned it away.
 // Same gates and record as seeding (seeding's node lease applies to core-scope sources only, which adhoc is not). Returns the pending file, or
 // null when the record stays where it is (no id, not in adhoc/, not ready, or already queued by another process).
-function promoteAdhocTask(taskId) {
+async function promoteAdhocTask(taskId) {
   if (!taskId) return null;   // without an id the pick below would take whichever task ranks first
-  const task = nextAdhocLikeTask({ dir: 'adhoc', sourceOverride: 'manual', onlyId: taskId });
-  if (!task || taskIdExistsInQueue(task.id)) return null;
-  const file = writeTask(task);
-  fs.rmSync(path.join(getConfig().pipelineDir, 'queue', 'adhoc', `${task.id}.json`), { force: true });   // force: seeding may have removed it
-  return file;
+  const { withLock } = require('./single-flight-lock.js');
+  // Read, pending write and adhoc removal all run under the queue lock, and the adhoc record
+  // is re-read inside the lock, so an amendment written after an unlocked read is not lost.
+  return withLock(sharedInstancesDir(getConfig().pipelineDir), async () => {
+    const task = nextAdhocLikeTask({ dir: 'adhoc', sourceOverride: 'manual', onlyId: taskId });
+    if (!task || taskIdExistsInQueue(task.id)) return null;
+    const file = writeTask(task);
+    fs.rmSync(path.join(getConfig().pipelineDir, 'queue', 'adhoc', `${task.id}.json`), { force: true });   // force: seeding may have removed it
+    return file;
+  }, 'queue');
 }
 
 // --- Source: research_task (Brain Dump #1 follow-up, 2026-08-17) -- notes brain_dump_sort
@@ -3002,10 +3007,10 @@ if (require.main === module) {
 
   // `node task-sources.js --promote-adhoc <taskId>`: exit 0 when that one task moved from adhoc/ to pending/ (promoteAdhocTask), 1 when it stays.
   if (process.argv[2] === '--promote-adhoc') {
-    const file = promoteAdhocTask(process.argv[3]);
-    if (file) console.log(`queued: ${file}`);
-    process.exitCode = file ? 0 : 1;
-    return;
+    return promoteAdhocTask(process.argv[3]).then((file) => {
+      if (file) console.log(`queued: ${file}`);
+      process.exitCode = file ? 0 : 1;
+    });
   }
 
   // `node task-sources.js --pending-readiness` prints {taskId: boolean} for every task
