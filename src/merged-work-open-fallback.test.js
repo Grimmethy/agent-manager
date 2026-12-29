@@ -49,3 +49,30 @@ test('any other open error is rethrown unchanged', () => {
   });
   assert.strictEqual(thrown, err);
 });
+
+test('FINISHED_RECORDS_OPEN: the fallback returns every JSON record in the done folder, not just one', () => {
+  const f = fixture();
+  fs.writeFileSync(path.join(f.doneDir, 't2.json'), JSON.stringify({ id: 't2', terminalDisposition: 'merged', history: [] }));
+  const err = new Error('index locked');
+  err.code = 'FINISHED_RECORDS_OPEN';
+  const facts = withOpen(() => { throw err; }, () => doneFacts(f.doneDir, { indexDir: f.indexDir, runId: 'RUN-ALL', log: () => {} }));
+  assert.deepStrictEqual(facts.map((x) => x.id).sort(), ['t1', 't2']);
+});
+
+test('success path: the index facts are returned and no log line names the run id', () => {
+  const f = fixture();
+  const logs = [];
+  const fact = { file: 't1.json', id: 't1', terminalDisposition: 'merged' };
+  const handle = { readFactsByProject: () => [fact], close() {} };
+  const facts = withOpen(() => handle, () => doneFacts(f.doneDir, { indexDir: f.indexDir, runId: 'RUN-OK-7', log: (l) => logs.push(l) }));
+  assert.deepStrictEqual(facts, [fact]);
+  assert.strictEqual(logs.filter((l) => l.includes('RUN-OK-7')).length, 0);
+});
+
+test('success path: the index handle is closed exactly once', () => {
+  const f = fixture();
+  let closed = 0;
+  const handle = { readFactsByProject: () => [], close() { closed += 1; } };
+  withOpen(() => handle, () => doneFacts(f.doneDir, { indexDir: f.indexDir, runId: 'RUN-CLOSE', log: () => {} }));
+  assert.strictEqual(closed, 1);
+});
