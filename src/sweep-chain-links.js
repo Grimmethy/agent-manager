@@ -16,7 +16,8 @@ function stepOf(record) {
 
 function chainOf(record) {
   const p = record && record.promptContext;
-  return p && typeof p.decomposedFrom === 'string' && p.decomposedFrom ? p.decomposedFrom : null;
+  if (p && typeof p.decomposedFrom === 'string' && p.decomposedFrom) return p.decomposedFrom;
+  return record && record.id ? record.id : null;
 }
 
 // Exactly one waiting record of the same chain at step N-1 with the same total; zero or several matches count as not found.
