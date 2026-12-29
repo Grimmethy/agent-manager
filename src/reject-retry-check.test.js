@@ -44,6 +44,33 @@ test('rejectRetryCheck requeues a review-rejected task under the retry cap', () 
   assert.equal(requeued.localRejectCount, 1);
 });
 
+test('rejectRetryCheck with pipelineDir omitted derives the ghost root from needsClarificationDir and still requeues', () => {
+  const { root, blockedDir, pendingDir } = setupDirs();
+  const needsClarificationDir = path.join(root, 'queue', 'needs-clarification');
+  fs.mkdirSync(needsClarificationDir, { recursive: true });
+  writeBlockedTask(blockedDir, 'task-fallback', { localRejectCount: 0 });
+
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
+
+  assert.equal(summary.requeued, 1);
+  assert.equal(summary.exhausted, 0);
+  assert.ok(fs.existsSync(path.join(pendingDir, 'task-fallback.json')));
+});
+
+test('a noAutoRetry source counts as checked (summary.checked++ runs before the opt-out) but requeues nothing', () => {
+  clearRegistry();
+  registerTaskSource('fixture_wiki_transcript_extract', { priority: 90, next: () => null, noAutoRetry: true });
+  const { blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'wiki-task-3', { source: 'fixture_wiki_transcript_extract', localRejectCount: 0 });
+
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
+
+  assert.equal(summary.checked, 1);
+  assert.equal(summary.requeued, 0);
+  assert.ok(fs.existsSync(path.join(blockedDir, 'wiki-task-3.json')));
+  clearRegistry();
+});
+
 test('rejectRetryCheck clears stale planResponse/implementResponse on a genuine review-rejection requeue (AC-131)', () => {
   const { blockedDir, pendingDir } = setupDirs();
   writeBlockedTask(blockedDir, 'task-1', {

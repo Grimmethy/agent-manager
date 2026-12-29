@@ -550,8 +550,9 @@ function buildFeedbackString(ctx) {
   }
 }
 
-function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome }) {
-  const summary = { checked: 0, requeued: 0, exhausted: 0, recovered: 0, errors: 0 };
+// Derives the sweep's directory and config context. Extracted from rejectRetryCheck so the
+// sweep body stays focused on per-entry handling. Behaviour is unchanged from the inline setup.
+function buildSweepContext({ blockedDir, pipelineDir, needsClarificationDir, approvedDir, repoRootOverride }) {
   // blockedDir is always <pipelineDir>/queue/blocked in every real caller -- this fallback
   // only matters for tests that don't bother passing pipelineDir explicitly (it was never
   // load-bearing before the move-lock existed); a real caller always passes it directly.
@@ -571,6 +572,14 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
   try { recoveryConfig = getConfig(); } catch { /* no live config (e.g. a unit test) -- recovery check just no-ops */ }
   // repoRoot: an explicit caller/test override wins over the live config (the stale-premise re-admission below checks files against it).
   const sweepRepoRoot = repoRootOverride || recoveryConfig.repoRoot;
+  return { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig };
+}
+
+function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome }) {
+  const summary = { checked: 0, requeued: 0, exhausted: 0, recovered: 0, errors: 0 };
+  const { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig } = buildSweepContext({
+    blockedDir, pipelineDir, needsClarificationDir, approvedDir, repoRootOverride,
+  });
   const entries = discoverBlockedEntries({ blockedDir, adhocDir, derivedDir });
 
   if (entries.length === 0) return summary;
