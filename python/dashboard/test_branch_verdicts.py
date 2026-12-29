@@ -1014,3 +1014,9 @@ class SupersedeGuard(unittest.TestCase):
                 with self.assertRaises(bv.VerdictSupersedeRefused):
                     bv.check_supersede(self.q, "agent/n", "sha8", "merge", source, replaces_time=parked["parkedAt"], supersede_reason="fixed")
 
+    def test_check_supersede_ignores_a_parked_verdict_for_a_different_head(self):
+        # Mutant check (M5): dropping the headSha == sha condition would refuse this merge, so the parked needs-work for sha7 must not block sha6.
+        import branch_verdicts_pending as bvp
+        bvp.store_pending_verdict(self.q, "agent/m", "sha7", "needs-work", ["parked defect"], "manual")
+        bv.check_supersede(self.q, "agent/m", "sha6", "merge", "manual")
+
