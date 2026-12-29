@@ -61,7 +61,7 @@ test('linkPiece in nested mode records the stack, keeps the text and returns fal
 });
 
 test('stepNote states the step number, the total and the merge rule exactly', () => {
-  assert.equal(stepNote(2, 3), '\n\nStep 2 of 3 of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last.');
+  assert.equal(stepNote(2, 3), '\n\nStep 2 of 3 of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last. An existing function keeps its arguments and behaviour until the step that changes its callers.');
   assert.ok(stepNote(1, 2).startsWith('\n\nStep 1 of 2 of a chain. '));
 });
 

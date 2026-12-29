@@ -4,8 +4,17 @@
 // Each step has its own branch and depends on the step before it, so it is claimed only after that step is merged into main. A shared
 // branch is kept only when the task being split is itself a piece of a hub that already has one: open hubs finish as they were built.
 
+// Every step is told this, the first one too: the step that changes shared code is often step 1.
+const KEEP_CALLERS = 'An existing function keeps its arguments and behaviour until the step that changes its callers.';
+
 function stepNote(step, total) {
-  return `\n\nStep ${step} of ${total} of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last.`;
+  return `\n\nStep ${step} of ${total} of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last. ${KEEP_CALLERS}`;
+}
+
+// Step 1 waits for nothing and so had no note (2026-12-29: a first step changed how a shared function behaved while its caller moved only in step 2).
+// Worded so that it is NOT a `Step N of M of a chain` note: that one exempts a step from the review's no-caller rule (review-advisory-checks.js).
+function firstStepNote(total) {
+  return `\n\nThis is the first step in a chain of ${total}. It is merged into main on its own before the later ones start, so main must work with this step alone. ${KEEP_CALLERS}`;
 }
 
 // A step that waits for nothing gets no chain note, so the no-caller check refused its correct build although a later step uses the new file.
@@ -70,7 +79,11 @@ function linkPiece(record, { nested, branch, seq, total, step, steps, prevId }) 
   // Before a closing `Files:` line, which stays the last line of the step's text.
   const note = parseStepNote(record.promptContext.rawText);
   if (note && note.n > 1 && !prevId) throw new Error(`linkPiece: step ${note.n} of ${note.m} has no previous step to link to (prevId is ${prevId})`);
-  if (!prevId) return true; // no earlier step: no chain note, and the text is left untouched
+  if (!prevId) {
+    // No earlier step: the first step gets its own note, another step that waits on nothing is left untouched.
+    if (step === 1 && steps > 1) record.promptContext.rawText = record.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => firstStepNote(steps) + (files || ''));
+    return true;
+  }
   record.promptContext.rawText = record.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => stepNote(step, steps) + (files || ''));
   return true;
 }
