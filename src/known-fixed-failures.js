@@ -421,7 +421,7 @@ const KNOWN_FIXED = [
     applies: (task) => {
       const nc = (task && task.needsClarification) || {};
       const q = String(nc.openQuestions || '').trim();
-      return /^\(the agentic implement pass ran out of turns before reaching a conclusion; see its recorded tool activity/.test(q);
+      return /^\(the agentic implement pass (ran out of turns|stopped) before reaching a conclusion; see its recorded tool activity/.test(q);
     },
   },
   {
