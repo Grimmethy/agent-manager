@@ -43,6 +43,21 @@ test('a watch that cannot be set up or fails later is one log line and the liste
   assert.match(t.lines[0], /gone/);
 });
 
+test('a watch call that returns no watcher is not an error and logs nothing', () => {
+  const lines = [];
+  const result = exitOnNewCode({ name: 'x', dir: '/src', fs: { watch: () => undefined }, loaded: () => new Set(), leave: () => {}, log: (m) => lines.push(m) });
+  assert.ok(!result);
+  assert.deepEqual(lines, []);
+});
+
+test('a watch error with no error value is still one log line and the listener stays', () => {
+  const t = fake();
+  t.handlers.error(undefined);
+  assert.equal(t.left, 0);
+  assert.equal(t.lines.length, 1);
+  assert.match(t.lines[0], /its own code is not watched/);
+});
+
 test('loadedIn names only files directly in the folder', () => {
   assert.deepEqual([...loadedIn('/s', { '/s/a.js': 1, '/s/lib/b.js': 1, '/other/c.js': 1 })], ['a.js']);
 });
