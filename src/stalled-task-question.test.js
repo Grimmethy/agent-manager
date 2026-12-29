@@ -643,6 +643,50 @@ test('a critical task that stops to ask files one question and stays in needs-cl
   }
 }));
 
+test('a system hold on a critical task files one question naming the source', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'hold', source: 'worker', reason: 'wait for sibling' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.ok(open[0].body.includes('Verdict: hold (worker)'));
+}));
+
+test('a refused needs-work verdict files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  fs.mkdirSync(path.join(dir, 'queue-events'), { recursive: true });
+  const line = { at: new Date().toISOString(), type: 'verdict_recorded', branch: 'agent/V1', taskId: null, sha: 'abc123', verdict: 'needs-work', source: 'deterministic', project: dir, reason: 'tests fail', refused: true };
+  fs.appendFileSync(path.join(dir, 'queue-events', 'journal.jsonl'), `${JSON.stringify(line)}\n`);
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('a needs-work verdict on a task that a critical task waits on files one question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putTask(dir, 'pending', { id: 'C2', title: 'Waiting critical', dependsOn: ['V1'] });
+  putCritical(stateDir, ['C2']);
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Verdict on critical task: Verdict task');
+}));
+
+test('the task_stalled journal round trip: append then drain for stalled-task-question returns the event', () => sandbox((dir) => {
+  stall(dir, 'RT1', 'blocked', 'round trip');
+  const drained = queueEvents.drain(dir, 'stalled-task-question', { fs });
+  const ev = drained.events.find((e) => e.type === 'task_stalled' && e.taskId === 'RT1');
+  assert.ok(ev, 'the drained events include the appended task_stalled');
+  assert.equal(ev.reason, 'round trip');
+  assert.equal(ev.stage, 'blocked');
+  drained.commit();
+}));
+
 // Top-feature rule: one stall of a task in blocked, with an injected setting, rank and critical verdict. Returns what was filed, logged and dismissed.
 function runTopFeature(dir, { setting, rank, critical = false }) {
   const filed = [];
