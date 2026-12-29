@@ -180,3 +180,53 @@ test('wakeForLoops: a question store that throws is logged and does not throw ou
   assert.match(results[0].error, /store unreadable/);
   assert.ok(logged.some((l) => /merger/.test(l)));
 });
+
+test('wakeForLoops: the question body carries the loop name, last result, usual gap and waiting count', () => {
+  const home = tmpPipeline('loops-body');
+  const last = Date.now() - 3600000;
+  const loops = [{ name: 'review', lastResultAt: last, waiting: 4, oldestWaitingAt: null, usualGapMs: 600000, stopped: true, unknown: false }];
+  roleWake.wakeForLoops({ loops, homeDir: home, log: () => {} });
+  const open = openWithKey(home, roleWake.LOOP_KEY('review'));
+  assert.equal(open.length, 1);
+  const lines = open[0].body.split('\n');
+  assert.equal(lines[0], 'The review loop has stopped while work waits.');
+  assert.ok(lines[1].startsWith(`Last result: ${new Date(last).toISOString()} (`), lines[1]);
+  assert.ok(/^Last result: .* \(60 min ago\)\.$/.test(lines[1]), lines[1]);
+  assert.equal(lines[2], 'Usual gap between results: 10 min.');
+  assert.equal(lines[3], 'Number waiting: 4.');
+});
+
+test('wakeForLoops: a loop with no last result, gap or waiting count is written as not known', () => {
+  const home = tmpPipeline('loops-unknown');
+  const loops = [{ name: 'merger', lastResultAt: null, waiting: null, oldestWaitingAt: null, usualGapMs: null, stopped: true, unknown: true }];
+  roleWake.wakeForLoops({ loops, homeDir: home, log: () => {} });
+  const lines = openWithKey(home, roleWake.LOOP_KEY('merger'))[0].body.split('\n');
+  assert.equal(lines[1], 'Last result: not known (not known).');
+  assert.equal(lines[2], 'Usual gap between results: not known.');
+  assert.equal(lines[3], 'Number waiting: not known.');
+});
+
+test('readNumber with a non-number limit (string or Infinity) is treated as no limit and wakes nobody', () => {
+  const home = tmpPipeline('nonnumber');
+  const str = roleWake.readNumber({ name: 'usage', value: 999, settings: { limits: { usage: '100' } }, homeDir: home });
+  assert.equal(str.text, 'no limit set');
+  assert.equal(str.woke, false);
+  const inf = roleWake.readNumber({ name: 'usage', value: 999, settings: { limits: { usage: Infinity } }, homeDir: home });
+  assert.equal(inf.text, 'no limit set');
+  assert.equal(inf.woke, false);
+  assert.equal(question.listOpen({ pipelineDir: home }).length, 0);
+});
+
+test('duplicate is false the first time a key is seen and true on a repeat', () => {
+  const home = tmpPipeline('dup-first');
+  const first = roleWake.wakeForStall({ taskId: 'task-one', title: 'One', state: 'blocked', homeDir: home, log: () => {} });
+  assert.equal(first.duplicate, false);
+  assert.equal(first.woke, true);
+  const second = roleWake.wakeForStall({ taskId: 'task-two', title: 'Two', state: 'blocked', homeDir: home, log: () => {} });
+  assert.equal(second.duplicate, true);
+  assert.equal(second.woke, false);
+  const n1 = roleWake.readNumber({ name: 'usage', value: 150, settings: { limits: { usage: 100 } }, homeDir: home });
+  assert.equal(n1.duplicate, false);
+  const n2 = roleWake.readNumber({ name: 'usage', value: 150, settings: { limits: { usage: 100 } }, homeDir: home });
+  assert.equal(n2.duplicate, true);
+});
