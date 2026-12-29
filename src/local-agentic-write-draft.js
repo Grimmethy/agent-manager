@@ -2,6 +2,7 @@
 
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 const { pythonTestCommandNote } = require('./review-verify.js');
+const { repoHasPython } = require('./lib/draft-sandbox.js');
 
 // Adhoc draft tier 3, LOCAL (2026-09-01, Grimmethy: "Those reasoning workers are supposed
 // to go through qwen. Claude needs to be removed as a dependency from that system."). The
@@ -741,6 +742,14 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
   ].join('\n');
 }
 
+// Copy-failed venv note (HUB1798473603960 follow-up): when this worktree's .venv was not copied and the repo has Python, tell the drafting model the copy
+// failed and why, so the tests that need the repo's packages are reported as not run instead of claimed.
+function copyFailedVenvNote(info, repoRoot) {
+  const venv = info && info.venv;
+  if (!venv || venv.copied !== false || !repoHasPython(repoRoot)) return '';
+  return `\n\nThis worktree has no copy of the repo's .venv (${venv.reason}), so tests that import the repo's packages cannot run here. Report those tests as not run, with that reason, and do not build another environment.`;
+}
+
 // Backstop: instead of requeueing for ANOTHER doomed 35-turn pass, run a single-call
 // decompose pass. Two triggers, both meaning "this model cannot land this in one pass":
 //   - turnBudgetExhausted: a pass burned its whole budget without a single edit.
@@ -1006,7 +1015,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     // so. When that failed, the note is wrong for this run: hand the model the diff as text and say the edits are NOT on disk.
     // The base prompt (buildWriteAgenticPrompt) is built before the worktree exists, so it carries the no-argument python note (python3). Here the
     // worktree is known: swap that exact note text for the one that names the worktree's own .venv python when it has one.
-    const runPrompt = partialDiffFallbackPrompt(prompt, task, info).split(pythonTestCommandNote()).join(pythonTestCommandNote(worktreeDir));
+    const runPrompt = partialDiffFallbackPrompt(prompt, task, info).split(pythonTestCommandNote()).join(pythonTestCommandNote(worktreeDir)) + copyFailedVenvNote(info, getConfig().repoRoot);
     const usageSink = {};   // filled by the tool loop as it goes: see the catch below
     let resumedThisPass = false;
     // A loop that throws (timeout, connection error, a lane switched off) used to leave NO model_calls row, although the turns before the failure were
