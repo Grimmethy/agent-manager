@@ -73,5 +73,23 @@ class ContextLogBlockGuardTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
+    def test_exactly_cap_string_returned_unchanged(self):
+        # Boundary: the guard drops only text strictly longer than the cap.
+        text = 'x' * clr.CONTEXT_LOG_CHAR_CAP
+        self._patch(lambda *a, **k: (text, []))
+        self.assertEqual(chat_sessions._context_log_block(_session_with_ref()), text)
+
+    def test_retriever_receives_session_task_ref(self):
+        self._patch(lambda *a, **k: ('', []))
+        chat_sessions._context_log_block(_session_with_ref('T-9'))
+        self.assertEqual(len(self.calls), 1)
+        args, kwargs = self.calls[0]
+        self.assertEqual(kwargs.get('task_ref'), 'T-9')
+
+    def test_none_text_yields_empty(self):
+        self._patch(lambda *a, **k: (None, []))
+        self.assertEqual(chat_sessions._context_log_block(_session_with_ref()), '')
+
+
 if __name__ == '__main__':
     unittest.main()
