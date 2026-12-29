@@ -5,7 +5,7 @@
 //   node src/node-review-run.js <pipeline dir>             a cloud lane: review the oldest waiting record this process can claim
 //   node src/node-review-run.js <pipeline dir> --hand-on   any other lane: while no cloud lane that reviews is alive, move the waiting records on unreviewed
 //
-// Runs only when AGENT_MANAGER_NODE_REVIEWS is 'shadow' or 'on'; unset, empty or 'off' returns at once and reads nothing.
+// Reviews only when AGENT_MANAGER_NODE_REVIEWS is 'shadow' or 'on'. With any other value (unset, empty, 'off') it moves the waiting records to queue/node-outbox/ unreviewed and calls no review.
 // One try per record. It is claimed first (src/record-claim.js, instances/node-review-claims/; the claim of a dead process is taken over), then a COPY is reviewed
 // with src/review-task.js, and the record moves to queue/node-outbox/: with nodeReview = {taskId, diffSha, claims, derivedFacts: {}} when the review succeeded,
 // otherwise without one (one log line), so the primary reviews it as it does today. A record in node-outbox is never overwritten.
@@ -152,17 +152,18 @@ async function reviewRecord(record, { pipelineDir, env, review, agentRepo }) {
 }
 
 // Moves one claimed record to node-outbox, reviewed when reviewFn is given. -> { name, moved, verdict?, why? }
-async function settle(name, { reviewDir, outboxDir, log, reviewFn }) {
+async function settle(name, { reviewDir, outboxDir, log, reviewFn, idleWhy = 'no cloud lane that reviews is running' }) {
   const file = path.join(reviewDir, name);
-  const stays = (why) => { log(`node review: ${name} stays in node-review: ${why}\n`); return { name, moved: false, why }; };
+  const stays = (why) => { log(`node review: ${file} stays in node-review: ${why}\n`); return { name, moved: false, why }; };
   let bytes;
   try { bytes = fs.readFileSync(file); } catch (e) { return { name, moved: false, why: 'gone' }; }   // another lane finished it before this claim
   if (fs.existsSync(path.join(outboxDir, name))) return stays('node-outbox already holds a record of that name');
   let record = null;
   try { record = JSON.parse(bytes.toString('utf8')); } catch (e) { /* moved on as it is; the sender reports it */ }
   const isRecord = Boolean(record) && typeof record === 'object' && typeof record.id === 'string' && record.id !== '';
+  const taskLabel = isRecord ? record.id : '(no task id)';
   let nodeReview;
-  let why = 'no cloud lane that reviews is running';
+  let why = idleWhy;
   if (reviewFn) {
     try { if (!isRecord) throw new Error('not a record with a string id'); nodeReview = await reviewFn(record); } catch (e) { why = e.message; }
   }
@@ -178,7 +179,7 @@ async function settle(name, { reviewDir, outboxDir, log, reviewFn }) {
   } catch (e) {
     return stays(e.message);
   }
-  if (!nodeReview) { log(`node review: ${name} moved to node-outbox without a node review: ${why}\n`); return { name, moved: true, why }; }
+  if (!nodeReview) { log(`node review: ${name} (task ${taskLabel}) moved to node-outbox without a node review: ${why}\n`); return { name, moved: true, why }; }
   log(`node review: ${name} moved to node-outbox: ${nodeReview.claims.verdict}\n`);
   return { name, moved: true, verdict: nodeReview.claims.verdict };
 }
@@ -197,21 +198,22 @@ function cloudReviewerAlive(pipelineDir, env) {
 
 // Takes the waiting records oldest first, skipping those another live process holds, until one review has run (handOn: all of them, unreviewed).
 async function runNodeReview({ pipelineDir, env = process.env, review = defaultReview, log = (m) => process.stderr.write(m), agentRepo = AGENT_REPO, handOn = false, reviewerAlive = cloudReviewerAlive } = {}) {
-  if (!nodeReviewsOn(env)) return { ran: false, reason: 'switch off' };
+  const on = nodeReviewsOn(env);
   if (!pipelineDir) throw new Error('runNodeReview needs pipelineDir');
   const reviewDir = path.join(pipelineDir, 'queue', 'node-review');
   const outboxDir = path.join(pipelineDir, 'queue', 'node-outbox');
   const names = waitingNames(reviewDir);
   if (!names.length) return { ran: false, reason: 'nothing waiting' };
-  if (handOn && reviewerAlive(pipelineDir, env)) return { ran: false, reason: 'a cloud lane reviews' };
+  if (on && handOn && reviewerAlive(pipelineDir, env)) return { ran: false, reason: 'a cloud lane reviews' };
   const claim = { claimsDir: path.join(sharedInstancesDir(pipelineDir), 'node-review-claims'), instanceId: env.AGENT_MANAGER_INSTANCE_ID || 'node' };
   let reviewRan = false;
   const once = (...args) => { reviewRan = true; return review(...args); };
-  const reviewFn = handOn ? null : (record) => reviewRecord(record, { pipelineDir, env, review: once, agentRepo });
+  const reviewFn = on && !handOn ? (record) => reviewRecord(record, { pipelineDir, env, review: once, agentRepo }) : null;
+  const idleWhy = on ? undefined : 'the node review switch is off';
   const settled = [];
   for (const name of names) {
     if (claimRecord(name, claim).status !== 'claimed') continue;
-    try { settled.push(await settle(name, { reviewDir, outboxDir, log, reviewFn })); } finally { releaseRecord(name, claim); }
+    try { settled.push(await settle(name, { reviewDir, outboxDir, log, reviewFn, idleWhy })); } finally { releaseRecord(name, claim); }
     if (reviewRan) break;
   }
   return { ran: true, settled };
