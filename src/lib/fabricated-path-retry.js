@@ -194,6 +194,17 @@ async function runUnverifiedPathRevision(task, draft, unverifiedPaths, { localCa
   return { failed: false, revision: revised };
 }
 
+// Bounded recovery for a draft that cites paths absent from the repository. runGroundedRedraft is
+// called exactly once (no loop). Resolves { fabricated: [] } when the draft is clean afterwards, or
+// { fabricated, attempts } naming the paths the draft still cites. This helper never blocks the task;
+// the caller decides what to do with the returned paths.
+async function recoverFabricatedPaths(task, { localCall, repoRoot, attempts }) {
+  const stillFabricated = await runGroundedRedraft(task, { localCall, repoRoot, attempts });
+  if (!stillFabricated) return { fabricated: [] };
+  const fabricated = checkDraftGrounding(task.implementResponse || '', listRealPaths(repoRoot));
+  return { fabricated, attempts };
+}
+
 // Blocks the task for human review with the fabricated path and the attempts made.
 function blockWithFabricatedPath(task, fabricatedPath, attempts = []) {
   const summary = attempts.length
@@ -221,4 +232,5 @@ module.exports = {
   runDegenerateRetry,
   blockWithFabricatedPath,
   runUnverifiedPathRevision,
+  recoverFabricatedPaths,
 };

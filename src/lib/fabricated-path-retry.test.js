@@ -131,6 +131,27 @@ test('runUnverifiedPathRevision returns a failure and records it when localCall 
   assert.strictEqual(task.history.length, 1);
 });
 
+test('recoverFabricatedPaths makes exactly one redraft call and names the path still cited', async () => {
+  const root = makeRepo(['src/real.js']);
+  const task = { implementResponse: 'Edit `src/QuestForge.js`.', history: [] };
+  const attempts = [];
+  let calls = 0;
+  const result = await mod.recoverFabricatedPaths(task, { localCall: () => { calls++; return 'Edit `src/QuestForge.js` again.'; }, repoRoot: root, attempts });
+  assert.strictEqual(calls, 1);
+  assert.ok(result.fabricated.some((p) => p.includes('QuestForge.js')), JSON.stringify(result));
+  assert.strictEqual(result.attempts, attempts);
+  assert.strictEqual(attempts.length, 1);
+});
+
+test('recoverFabricatedPaths returns an empty list when the redraft is clean', async () => {
+  const root = makeRepo(['src/real.js']);
+  const task = { implementResponse: 'Edit `src/QuestForge.js`.', history: [] };
+  const attempts = [];
+  const result = await mod.recoverFabricatedPaths(task, { localCall: () => 'Edit `src/real.js` only.', repoRoot: root, attempts });
+  assert.deepStrictEqual(result, { fabricated: [] });
+  assert.strictEqual(task.implementResponse, 'Edit `src/real.js` only.');
+});
+
 test('blockWithFabricatedPath sets the block fields and records the path', () => {
   const task = { history: [], priorRejectionFeedback: [] };
   mod.blockWithFabricatedPath(task, 'src/ghost.js', [{ stage: 'grounded-redraft', outcome: 'still-fabricated' }]);
