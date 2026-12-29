@@ -132,3 +132,30 @@ test('planTransitions follows the transition rules', () => {
     assert.deepEqual(out.announce, c.announce, c.name);
   }
 });
+
+test('planTransitions with no current statuses stores nothing and announces nothing', () => {
+  for (const current of [undefined, null]) {
+    const out = planTransitions({ alpha: 'open' }, current, true);
+    assert.deepEqual(out, { stored: {}, announce: [] });
+  }
+});
+
+test('planTransitions treats a non-object previous as a first run', () => {
+  for (const previous of [null, ['alpha'], 'alpha']) {
+    const out = planTransitions(previous, { alpha: 'complete' }, true);
+    assert.deepEqual(out.stored, { alpha: 'complete' });
+    assert.deepEqual(out.announce, []);
+  }
+});
+
+test('an unknown current status with no stored status stores no key for it', () => {
+  const out = planTransitions({}, { alpha: null }, true);
+  assert.deepEqual(out.stored, {});
+  assert.deepEqual(out.announce, []);
+});
+
+test('a new slug does not stop the loop over the slugs after it', () => {
+  const out = planTransitions({ beta: 'open' }, { alpha: 'open', beta: 'complete', gamma: null }, true);
+  assert.deepEqual(out.stored, { alpha: 'open', beta: 'complete' });
+  assert.deepEqual(out.announce, ['beta']);
+});
