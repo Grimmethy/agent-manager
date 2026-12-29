@@ -275,3 +275,38 @@ test('a missing or unreadable refresh store gives no skipped copies and does not
   fs.mkdirSync(path.join(store, 'node-refresh-skipped.json'), { recursive: true });
   assert.deepStrictEqual(card(w.cfg).skipped, []);
 });
+
+test('with no skipped copies the card has none, and its other fields are the same as before', (t) => {
+  const w = world(t, { card: { ok: true, folders: [], callers: [], batch: null } });
+  const out = card(w.cfg);
+  assert.deepStrictEqual(out.skipped, []);
+  const { skipped, ...rest } = out;
+  assert.deepStrictEqual([rest.ok, rest.folders, rest.callers, rest.batch], [true, [], [], null]);
+  assert.ok(Array.isArray(rest.repos));
+  assert.strictEqual(typeof rest.maps, 'object');
+});
+
+test('every skipped copy of several nodes reaches the card, in store order, none dropped', (t) => {
+  const w = world(t, { card: { ok: true, folders: [], callers: [], batch: null } });
+  const store = path.join(w.dir, 'wiki-index-state');
+  fs.mkdirSync(store, { recursive: true });
+  fs.writeFileSync(path.join(store, 'node-refresh-skipped.json'), JSON.stringify({
+    n1: { a: { status: 'skipped', reason: 'r1' } },
+    n2: { b: { status: 'skipped', reason: 'r2' } },
+    n3: { c: { status: 'skipped', reason: 'r3' }, d: { status: 'skipped', reason: 'r4' } },
+  }));
+  assert.deepStrictEqual(card(w.cfg).skipped, [
+    { nodeId: 'n1', repo: 'a', reason: 'r1' },
+    { nodeId: 'n2', repo: 'b', reason: 'r2' },
+    { nodeId: 'n3', repo: 'c', reason: 'r3' },
+    { nodeId: 'n3', repo: 'd', reason: 'r4' },
+  ]);
+});
+
+test('a skipped copy in the refresh store reaches the card with its node, repo and reason', (t) => {
+  const w = world(t, { card: { ok: true, folders: [], callers: [], batch: null } });
+  const store = path.join(w.dir, 'wiki-index-state');
+  fs.mkdirSync(store, { recursive: true });
+  fs.writeFileSync(path.join(store, 'node-refresh-skipped.json'), JSON.stringify({ n1: { a: { status: 'skipped', reason: 'clone is dirty' } } }));
+  assert.deepStrictEqual(card(w.cfg).skipped, [{ nodeId: 'n1', repo: 'a', reason: 'clone is dirty' }]);
+});
