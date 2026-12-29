@@ -124,6 +124,58 @@ class SameRemoteTests(_Base):
         self.assertIn("A2", str(cm.exception))
 
 
+class PartnerGuardTests(_Base):
+    def test_own_pipeline_dir_is_not_replaced_by_a_partner(self):
+        pa = self._pipeline("queues-a")
+        pb = self._pipeline("queues-b")
+        a = self._repo("a", URL)
+        b = self._repo("b", SAME_ELSEWHERE)
+        self._entry("A", a, pa)
+        self._entry("B", b, pb)
+        scope_b = self._scope(b)
+        self.assertEqual(scope_b["pipelineDir"], pb)
+        self.assertEqual(scope_b["qdir"], Path(pb) / "queue")
+
+    def test_partner_without_git_folder_is_ignored(self):
+        pa = self._pipeline("queues-a")
+        a = os.path.join(self.root, "a-nogit")
+        os.makedirs(a)
+        self.remotes[a] = URL
+        b = self._repo("b", SAME_ELSEWHERE)
+        self._entry("A", a, pa)
+        self._entry("B", b)
+        self.assertEqual(self._scope(b)["qdir"], Path(b) / "queue")
+
+    def test_partner_without_pipeline_dir_is_ignored(self):
+        a = self._repo("a", URL)
+        b = self._repo("b", SAME_ELSEWHERE)
+        self._entry("A", a)
+        self._entry("B", b)
+        self.assertEqual(self._scope(b)["qdir"], Path(b) / "queue")
+
+    def test_partner_without_origin_is_not_a_partner(self):
+        pa1 = self._pipeline("queues-1")
+        pa2 = self._pipeline("queues-2")
+        a1 = self._repo("a1", None)
+        a2 = self._repo("a2", URL)
+        b = self._repo("b", URL)
+        self._entry("A1", a1, pa1)
+        self._entry("A2", a2, pa2)
+        self._entry("B", b)
+        self.assertEqual(self._scope(b)["pipelineDir"], pa2)
+
+    def test_only_matching_remote_partner_is_used(self):
+        pa1 = self._pipeline("queues-1")
+        pa2 = self._pipeline("queues-2")
+        a1 = self._repo("a1", "https://example.com/Other/Tool.git")
+        a2 = self._repo("a2", URL)
+        b = self._repo("b", SAME_ELSEWHERE)
+        self._entry("A1", a1, pa1)
+        self._entry("A2", a2, pa2)
+        self._entry("B", b)
+        self.assertEqual(self._scope(b)["pipelineDir"], pa2)
+
+
 class MoveMergeRuleTests(unittest.TestCase):
     def test_person_record_beats_later_automatic_one(self):
         live = {"feat": {"abc": {"verdict": "hold", "source": "chat", "verifiedAt": "2026-01-01T00:00:00Z"}}}
