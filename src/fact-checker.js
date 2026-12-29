@@ -1493,19 +1493,19 @@ function isCreateTarget(f, createModeTargets, splitCreateTargets) {
   return createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)));
 }
 
-// Step 2 of 3: the grounding text for the gate comes from resolveGrounding (adhoc tasks: the
-// task's own rawText). Returns { content, source } to check against, or { blocked: true, source }
-// when an adhoc task's grounding is missing/empty/unresolvable -- the caller turns that into a
-// block naming the source. Non-adhoc tasks with no resolvable grounding keep the old sourceText
-// path unchanged in this step.
+// The grounding text for the gate: an adhoc task's own rawText (resolveGrounding) together with the material the reviewer gathered for the
+// drafter (sourceText). A generated adhoc-domain task (project search, audit, arch import) has no rawText and is checked against sourceText
+// alone; before 2026-12-29 each of those was refused here before any vote. Returns { content, source }, or { blocked: true, source } when an
+// adhoc task has neither text -- the caller turns that into a block naming the source.
 function resolveGateGrounding(task, sourceText) {
   const isAdhoc = !!task && typeof task === 'object' && (task.kind === 'adhoc' || task.domain === 'adhoc');
+  const given = typeof sourceText === 'string' && sourceText.trim() !== '' ? sourceText : '';
   try {
     const g = resolveGrounding(task);
-    if (typeof g.content === 'string' && g.content.trim() !== '') return { content: g.content, source: g.source };
-    return { blocked: true, source: g.source };
+    if (g.content.trim() !== '') return { content: given ? `${g.content}\n${given}` : g.content, source: g.source };
+    return given ? { content: given, source: 'sourceText' } : { blocked: true, source: g.source };
   } catch (err) {
-    if (!isAdhoc) return { content: sourceText || '', source: 'sourceText' };
+    if (given || !isAdhoc) return { content: given, source: 'sourceText' };
     return { blocked: true, source: 'promptContext.rawText', reason: err.message };
   }
 }

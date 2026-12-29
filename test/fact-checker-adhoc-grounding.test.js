@@ -63,3 +63,22 @@ test('a missing adhoc source (no promptContext) blocks the draft and names the s
   assert.equal(blocks.length, 1, 'expected exactly one block flag for the missing source');
   assert.ok(String(blocks[0].detail).includes('promptContext.rawText'), 'block message must name the source');
 });
+
+const GENERATED = { kind: 'adhoc', domain: 'adhoc', id: 'project-search-x-1', promptContext: { projectTag: 'x' } };
+
+test('a generated adhoc-domain task without rawText is checked against the gathered source, not refused', () => {
+  const check = (draft) => ungroundedFlags(checkDraft(draft, repoRoot, 'The glossary names RETRY_BUDGET.', [], undefined, GENERATED).groundedFlags);
+  assert.deepEqual(check('The worker uses RETRY_BUDGET, which is 3.'), []);
+  assert.ok(check('The worker uses PHANTOM_WIDGET_LIMIT, which is 9.').some((f) => f.citedValue === 'PHANTOM_WIDGET_LIMIT'));
+});
+
+test('an adhoc task with rawText may also cite what the gathered source names, and nothing else', () => {
+  const check = (draft) => ungroundedFlags(checkDraft(draft, repoRoot, 'The file sets RETRY_BUDGET.', [], undefined, adhocTask('Raise LANE_LIMIT.')).groundedFlags);
+  assert.deepEqual(check('LANE_LIMIT is 9 and RETRY_BUDGET is 3.'), []);
+  assert.ok(check('It uses PHANTOM_WIDGET_LIMIT, which is 9.').some((f) => f.citedValue === 'PHANTOM_WIDGET_LIMIT'));
+});
+
+test('a blank gathered source does not stand in for a missing request', () => {
+  const flags = ungroundedFlags(checkDraft('Uses RETRY_BUDGET.', repoRoot, ' \n', [], undefined, GENERATED).groundedFlags);
+  assert.equal(flags.filter((f) => String(f.detail).includes('missing or empty')).length, 1);
+});
