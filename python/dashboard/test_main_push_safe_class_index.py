@@ -28,5 +28,20 @@ class TestIndexPages(unittest.TestCase):
         self.assertNotEqual(safe.classify_changes(INDEX_BRANCH + [("A", "docs/design.md")]), "docs-only")
 
 
+class TestDocsIndexExemption(unittest.TestCase):
+    def test_index_pages_are_exempt_from_design_match(self):
+        self.assertFalse(safe._design_match("docs/index/agent-manager-docs-design.md"))
+        self.assertFalse(safe._design_match("docs/index/agent-manager-docs-adr.md"))
+
+    def test_paths_that_only_look_like_index_pages_still_match(self):
+        self.assertTrue(safe._design_match("docs/design.md"))
+        self.assertTrue(safe._design_match("docs/index-design.md"))
+        self.assertTrue(safe._design_match("docs/indexes/agent-design.md"))
+        self.assertTrue(safe._design_match("src/docs/index/design.md"))
+
+    def test_index_lookalike_is_not_docs_only(self):
+        self.assertNotEqual(safe.classify_changes([("A", "docs/indexes/agent-design.md")]), "docs-only")
+
+
 if __name__ == "__main__":
     unittest.main()
