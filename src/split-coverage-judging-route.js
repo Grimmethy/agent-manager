@@ -38,8 +38,20 @@ function originalAskInjectionLines(task, isSplitProposal) {
   return [...ask, ...coverageReportLines(task, decisionRecorded(task))];
 }
 
+// Some sources keep the request in other fields (an imported item: itemTitle, itemRationale; a digest: items). Without this the
+// reviewer is asked whether the split covers a request it was never shown, and guesses one from the plan (2026-12-29).
+function requestFromFields(pc) {
+  const out = [];
+  if (pc.itemTitle) out.push(`Item: ${pc.itemTitle}`);
+  if (pc.itemRationale) out.push(`Why it was asked for: ${pc.itemRationale}`);
+  if (pc.itemTitle && pc.itemFiles) out.push(`Files of the source project it comes from (not files of this repo): ${[].concat(pc.itemFiles).join(', ')}`);
+  if (Array.isArray(pc.items)) pc.items.forEach((item, i) => out.push(`${i + 1}. ${typeof item === 'string' ? item : JSON.stringify(item)}`));
+  return out.join('\n');
+}
+
 function originalAskLines(task, isSplitProposal) {
-  const originalAsk = task.promptContext && (task.promptContext.rawText || task.promptContext.body);
+  const pc = task.promptContext;
+  const originalAsk = pc && (pc.rawText || pc.body || requestFromFields(pc));
   if (!(isSplitProposal && originalAsk)) return [];
   const text = String(originalAsk);
   // The answer route appends 'HUMAN DESIGN DECISION (...)' blocks to the END of the text (src/chat-task-requeue.js). A long request cut at 8000 characters would lose
