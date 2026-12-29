@@ -419,6 +419,11 @@ function parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable }) {
     throw tokenLimitErr;
   }
 
+  // The CLI says the run failed: its result is then an error text (a usage limit, a server error), never an answer.
+  if (parsed.is_error === true) {
+    throw new Error(`claude -p reported an error: ${String(parsed.result || parsed.subtype || 'no text').slice(0, 500)}`);
+  }
+
   return {
     response: parsed.result || '',
     thinking: '',
