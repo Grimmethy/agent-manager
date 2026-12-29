@@ -115,6 +115,17 @@ test('applyAdhocDiff does NOT set emptyDiff for adhocResolution === no-changes-n
   assert.equal(result.emptyDiff, false, 'no-changes-needed is a legitimate noop, emptyDiff is false');
 });
 
+test('applyAdhocDiff applies a non-empty diff even when the model claimed no-changes-needed', () => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v2\n'));
+  const task = { id: 'apply-test-nochange-with-diff', rawDiff, implementResponse: 'Claims nothing to change.', adhocResolution: 'no-changes-needed' };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+
+  assert.deepEqual(result.files, ['tracked.txt']);
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v2\n');
+});
+
 test('applyAdhocDiff does NOT set emptyDiff for a decompose parent', () => {
   const repoDir = makeRepo();
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
@@ -577,7 +588,7 @@ test('queueSubTasks: a split files separate tasks chained by dependsOn, with no 
   assert.equal(first.stacked, undefined);
   assert.equal(second.stacked, undefined);
   assert.deepEqual(second.dependsOn, [queued.find((q) => q.title === first.title).id]);
-  assert.match(first.promptContext.rawText, /Step 1 of 2 of a chain/);
+  assert.equal(first.promptContext.rawText, 'add X', 'the first step has no earlier step to link to, so its text is left untouched');
   assert.match(second.promptContext.rawText, /Step 2 of 2 of a chain/);
   assert.equal(parent.decomposeHub, true);
 });
@@ -1132,6 +1143,21 @@ test('applyAdhocDiff: empty diff + task mentions file in Files: line → classif
   assert.equal(result.skipped, true);
   assert.match(result.reason, /empty draft: no diff for a task that names files to change/);
   assert.equal(result.emptyDiff, true);
+});
+
+test('applyAdhocDiff: empty diff + task names a code file but claims no-changes-needed → still flagged as an empty draft', () => {
+  const repoDir = makeRepo();
+  const task = {
+    id: 'apply-test-empty-files-line-noop-claim',
+    rawDiff: '',
+    rawText: 'Fix the bug\nFiles: src/apply-task.js',
+    implementResponse: 'Already fixed, nothing to do.',
+    adhocResolution: 'no-changes-needed',
+  };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  assert.equal(result.skipped, true);
+  assert.match(result.reason, /empty draft: no diff for a task that names files to change/);
+  assert.equal(result.emptyDiff, true, 'a code-naming task with an empty diff is a failed draft even if the model claimed no-changes-needed');
 });
 
 test('applyAdhocDiff: empty diff + task says "write a doc" without naming files → legacy emptyDiff path (ambiguous intent)', () => {
