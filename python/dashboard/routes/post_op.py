@@ -1,7 +1,10 @@
-'''Finished features page (FF-37): reads instances/post-op.jsonl on each open. Writes nothing.
+'''Finished features page (FF-37, goal checks FF-56): reads instances/post-op.jsonl and
+instances/ceo-goal-checks.json on each open. Writes nothing.
 
 A row is one finished feature's post-op record, appended by src/wiki-index/on-merge.js.
 A line that is not a JSON object is skipped and logged; a missing file shows the empty message.
+A goal-check result is never edited by this page: the page shows the newest result per feature.
+An unreadable goal-check store is flagged on the page; the features are still listed.
 '''
 import json
 import logging
@@ -12,6 +15,10 @@ from flask import Blueprint, render_template
 
 post_op_bp = Blueprint('post-op-bp', __name__)
 logger = logging.getLogger(__name__)
+
+GOAL_LABELS = ['works', 'partly works', 'not connected', 'switched off', 'could not check']
+NOT_CHECKED = 'not checked yet'
+UNREADABLE = 'cannot be read'
 
 
 def _dict(value):
@@ -26,8 +33,12 @@ def _text(value):
     return '' if value is None else str(value)
 
 
+def _pipeline_dir():
+    return (os.environ.get('AGENT_MANAGER_PIPELINE_DIR') or '').strip()
+
+
 def _read_rows():
-    base = (os.environ.get('AGENT_MANAGER_PIPELINE_DIR') or '').strip()
+    base = _pipeline_dir()
     if not base:
         return []
     path = Path(base) / 'instances' / 'post-op.jsonl'
@@ -52,6 +63,75 @@ def _read_rows():
         else:
             logger.warning('post-op page: %s line %d is not a JSON object, skipped', path, number)
     return rows
+
+
+def _read_goal_checks():
+    '''-> (newest result per feature, repair records per feature, error flag).
+
+    A missing store is empty, not an error. An unreadable or malformed store sets the error flag.
+    Malformed individual rows are skipped.
+    '''
+    base = _pipeline_dir()
+    if not base:
+        return {}, {}, False
+    path = Path(base) / 'instances' / 'ceo-goal-checks.json'
+    try:
+        store = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}, {}, False
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        logger.warning('post-op page: %s could not be read: %s', path, exc)
+        return {}, {}, True
+    if not isinstance(store, dict):
+        logger.warning('post-op page: %s is not a JSON object', path)
+        return {}, {}, True
+    items = store.get('items') if isinstance(store.get('items'), list) else []
+    results = store.get('results') if isinstance(store.get('results'), list) else []
+    repairs = store.get('repairs') if isinstance(store.get('repairs'), list) else []
+    item_feature = {}
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get('id'), str):
+            item_feature[item['id']] = _text(item.get('featureId'))
+    newest = {}
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        feature = _text(result.get('featureId')) or item_feature.get(_text(result.get('itemId')), '')
+        if not feature:
+            continue
+        at = _text(result.get('at'))
+        if feature not in newest or at >= newest[feature][0]:
+            newest[feature] = (at, result)
+    by_feature = {}
+    for repair in repairs:
+        if not isinstance(repair, dict):
+            continue
+        feature = _text(repair.get('featureId')) or item_feature.get(_text(repair.get('itemId')), '')
+        if feature:
+            by_feature.setdefault(feature, []).append(repair)
+    return {f: r for f, (_, r) in newest.items()}, by_feature, False
+
+
+def _verdict_label(value):
+    verdict = _text(value)
+    return verdict if verdict in GOAL_LABELS else 'could not check'
+
+
+def _check_view(result, repairs, error):
+    if error:
+        return {'label': UNREADABLE, 'checked': False, 'unmet': '', 'proof': '',
+                'repairs': []}
+    if result is None:
+        return {'label': NOT_CHECKED, 'checked': False, 'unmet': '', 'proof': '',
+                'repairs': []}
+    return {
+        'label': _verdict_label(result.get('verdict')),
+        'checked': True,
+        'unmet': _text(result.get('unmetSentence')),
+        'proof': _text(_dict(result.get('proof')).get('text')),
+        'repairs': [{'label': _verdict_label(r.get('verdict')), 'unmet': _text(r.get('unmetSentence')),
+                     'proof': _text(_dict(r.get('proof')).get('text'))} for r in repairs],
+    }
 
 
 def _minutes(stall):
@@ -85,7 +165,24 @@ def _card(row):
     }
 
 
+def _summary(cards, error):
+    counts = {label: 0 for label in GOAL_LABELS}
+    checked = 0
+    for card in cards:
+        if card['check']['checked']:
+            checked += 1
+            counts[card['check']['label']] += 1
+    return {'total': len(cards), 'checked': checked, 'error': error,
+            'counts': [(label, counts[label]) for label in GOAL_LABELS]}
+
+
 @post_op_bp.route('/post-op')
 def post_op_page():
     rows = sorted(_read_rows(), key=lambda r: _text(r.get('at')), reverse=True)
-    return render_template('post_op.html', cards=[_card(r) for r in rows])
+    results, repairs, error = _read_goal_checks()
+    cards = []
+    for row in rows:
+        card = _card(row)
+        card['check'] = _check_view(results.get(card['feature']), repairs.get(card['feature'], []), error)
+        cards.append(card)
+    return render_template('post_op.html', cards=cards, summary=_summary(cards, error))
