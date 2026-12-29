@@ -1433,6 +1433,22 @@ test('a product-choice reply on a stall with another stop reason is still passed
   assert.match(task.question.passes[0].reason, /only the owner decides this kind: product-choice/);
 })));
 
+test('when a reply holds two filled P-5 lines, the first one goes to the stalled task', () => withModel(undefined, async () => withTrust({}, async () => {
+  const task = stalledClaim({ reason: 'missing P-5 visibility answer' });
+  const reply = doReply({ kind: 'product-choice', answer: 'Checked the plan.', do: { action: 'answer', text: 'P-5: first filled line\nP-5: second filled line', reason: 'why' } });
+  const res = await runActing(task, reply, async () => ({ ok: true }));
+  assert.strictEqual(res.outcome, 'acted');
+  assert.strictEqual(JSON.parse(task.question.answer.text).text, 'P-5: first filled line');
+})));
+
+test('a non-matching line before a filled P-5 line is skipped and the filled line goes to the stalled task', () => withModel(undefined, async () => withTrust({}, async () => {
+  const task = stalledClaim({ reason: 'missing P-5 visibility answer' });
+  const reply = doReply({ kind: 'product-choice', answer: 'Checked the plan.', do: { action: 'answer', text: 'Here is my check.\nP-5: filled line', reason: 'why' } });
+  const res = await runActing(task, reply, async () => ({ ok: true }));
+  assert.strictEqual(res.outcome, 'acted');
+  assert.strictEqual(JSON.parse(task.question.answer.text).text, 'P-5: filled line');
+})));
+
 test('a stalled task merged while the CEO read its question closes the question as overtaken, never to the owner', () => withModel(undefined, async () => withTrust({}, async () => {
   const task = snapClaim();
   task.question.holder = 'ceo';
