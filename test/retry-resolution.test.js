@@ -203,3 +203,17 @@ test('presenceCheck: throws TypeError for a non-function search or empty targets
     TypeError
   );
 });
+
+test('presenceCheck: rejects non-array symbols when paths is an array', () => {
+  assert.throws(
+    () => presenceCheck({ paths: ['src/a.js'], symbols: 'alpha' }, { search: () => 0 }),
+    /targets\.paths and targets\.symbols must be arrays/
+  );
+});
+
+test('presenceCheck: rejects non-array paths when symbols is an array', () => {
+  assert.throws(
+    () => presenceCheck({ paths: 'src/a.js', symbols: [] }, { search: () => 0 }),
+    /targets\.paths and targets\.symbols must be arrays/
+  );
+});
