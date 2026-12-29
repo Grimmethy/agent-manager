@@ -60,9 +60,28 @@ const statePath = (pipelineDir) => {
 // The registered project root whose queue holds <id>.json (pending, review or adhoc), or null. Run once per slot: at set time, or at read for an old slot
 // with no `project` key. Lazy require: pool-projects.js loads its own helpers, so a top-level require here is a cycle risk.
 // Hub pieces: a task whose `hubPieceOf` field names the critical id also counts (the critical task was split, the pieces live in the same project).
+// Folders where a critical task's file can sit under its own name, checked first with a plain existence test (no record is read).
+const FILE_NAME_FOLDERS = ['pending', 'review', 'adhoc', 'approved', 'needs-clarification', 'blocked', 'coordinating', 'awaiting-confirm', 'done'];
+// The lane folders under queue/drafting (one per worker lane), or [] when the folder cannot be read.
+function draftingLaneFolders(pipelineDir) {
+  try {
+    return fs.readdirSync(path.join(pipelineDir, 'queue', 'drafting'), { withFileTypes: true })
+      .filter((e) => e.isDirectory()).map((e) => path.join('drafting', e.name));
+  } catch { return []; }
+}
+
 function lookupProject(id) {
   let projects = [];
   try { projects = require('./pool-projects.js').registeredProjects(); } catch { return null; }
+  // First pass: a task whose file is named <id>.json, in any queue folder of any project. No record file is read here.
+  for (const p of projects) {
+    for (const sub of [...FILE_NAME_FOLDERS, ...draftingLaneFolders(p.pipelineDir)]) {
+      try {
+        if (fs.existsSync(path.join(p.pipelineDir, 'queue', sub, `${id}.json`))) return p.repoRoot;
+      } catch { /* skip this dir */ }
+    }
+  }
+  // Second pass (hub pieces): the records of pending, review and adhoc, by id or hubPieceOf, as before.
   for (const p of projects) {
     for (const sub of ['pending', 'review', 'adhoc']) {
       const queueDir = path.join(p.pipelineDir, 'queue', sub);
