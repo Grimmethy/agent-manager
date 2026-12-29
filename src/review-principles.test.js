@@ -334,6 +334,27 @@ test('P-4: a malformed hunk header is quoted in the reason and never passes', ()
   assert.match(f.reason, /unparseable hunk header/);
 });
 
+test('runPrincipleCheck: P-4 names only the missing route when the response is present', () => {
+  const d = 'diff --git a/src/handler.js b/src/handler.js\n--- a/src/handler.js\n+++ b/src/handler.js\n@@ -0,0 +1,1 @@\n+try { run(); } catch (e) { return null; }';
+  const r = runPrincipleCheck({ id: 'P-4', reviewCheck: 'handle errors' }, d, []);
+  assert.equal(r.passed, false);
+  assert.equal(r.reason, 'P-4 handle errors: no route at src/handler.js:1');
+});
+
+test('runPrincipleCheck: P-4 names only the missing response when the route is present', () => {
+  const d = 'diff --git a/src/handler.js b/src/handler.js\n--- a/src/handler.js\n+++ b/src/handler.js\n@@ -0,0 +1,2 @@\n+app.get("/x", handler);\n+try { run(); } catch (e) { console.log(e); }';
+  const r = runPrincipleCheck({ id: 'P-4', reviewCheck: 'handle errors' }, d, []);
+  assert.equal(r.passed, false);
+  assert.equal(r.reason, 'P-4 handle errors: no response at src/handler.js:2');
+});
+
+test('runPrincipleCheck: P-4 names both when neither a response nor a route is present', () => {
+  const d = 'diff --git a/src/handler.js b/src/handler.js\n--- a/src/handler.js\n+++ b/src/handler.js\n@@ -0,0 +1,1 @@\n+try { run(); } catch (e) { console.log(e); }';
+  const r = runPrincipleCheck({ id: 'P-4', reviewCheck: 'handle errors' }, d, []);
+  assert.equal(r.passed, false);
+  assert.equal(r.reason, 'P-4 handle errors: no response and no route at src/handler.js:1');
+});
+
 test('runPrincipleCheck: P-9 fails on a new numeric limit constant', () => {
   const check = runPrincipleCheck({ id: 'P-9', reviewCheck: 'no new limits' }, 'const MAX_RETRIES = 3;', []);
   assert.equal(check.passed, false);
