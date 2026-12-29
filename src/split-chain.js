@@ -74,4 +74,22 @@ function becomeLastStep(task, piece, siblingIds = [], waitIds = siblingIds) {
   task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
 }
 
-module.exports = { becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote };
+// Why a cut must not become a chain, or null when it is whole: `refused` = the pieces that were not filed, `texts` = the text of each filed step.
+// A file on the request's Files line that is not a test must be named by a step; a chain has at least two steps.
+function cutLoses(requestText, texts, refused = []) {
+  if (refused.length) return `${refused.length} step(s) could not be filed: ${refused.map((r) => r.title || r.reason || 'refused').join('; ')}`;
+  const files = [...String(requestText || '').matchAll(/^Files:([^\n]*)/gim)].flatMap((m) => m[1].match(/[\w./-]+\/[\w.-]+\.\w+|[\w-]+\.(?:js|py|sh|html|css|json|md)\b/g) || []);
+  const isTest = (f) => /(^|\/)tests?\/|\.test\.|(^|\/)test_[^/]*$/.test(f);
+  const missing = [...new Set(files)].filter((f) => !isTest(f) && !texts.some((x) => String(x || '').includes(f)));
+  if (missing.length) return `no step names ${missing.join(', ')}`;
+  return texts.length < 2 ? 'only one step is left' : null;
+}
+
+// Puts a request whose cut was withdrawn back as one task: its own words, lines and waits stay, what the draft and the review wrote goes.
+function keepWhole(task) {
+  const keep = [...KEPT, 'acceptanceCriteria', 'dependsOn', 'prerequisiteHubs', 'kind', 'blocks', 'severity'];
+  for (const key of Object.keys(task)) if (!keep.includes(key)) delete task[key];
+  task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
+}
+
+module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote };

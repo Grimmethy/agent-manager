@@ -18,7 +18,7 @@
 // the model said. See adhoc-agentic-draft.js's own comment on this.
 
 const fs = require('fs');
-const { becomeLastStep, cutsIntoChain, linkPiece, markSeparate } = require('./split-chain.js');
+const { becomeLastStep, cutLoses, cutsIntoChain, keepWhole, linkPiece, markSeparate } = require('./split-chain.js');
 const { parentCriteria } = require('./split-covers.js');
 const { allocateHubSerial, formatHubLabel, memberId, memberTitle } = require('./hub-serial.js');
 const os = require('os');
@@ -719,8 +719,15 @@ function cutRequestIntoChain(task, subTasks, pipelineDir) {
   task.history = [...(Array.isArray(task.history) ? task.history : []), ...checked.history];
   const checkedSubTasks = subTasks.map((s, i) => ({ ...s, rawText: checked.pieces[i].text }));
   const queued = queueSubTasks(checkedSubTasks, pipelineDir, task.id, task, { plain: true });
-  // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
   const fileOf = (id) => path.join(pipelineDir, 'queue', 'adhoc', `${id}.json`);
+  // A cut that lost a part of the request is withdrawn and the request is built whole (2026-12-29: the main change of a request was dropped here).
+  const loses = cutLoses(requestText, queued.map((t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).promptContext.rawText), queued.blocked);
+  if (loses) {
+    for (const t of queued) fs.rmSync(fileOf(t.id));
+    keepWhole(task);
+    return { requeue: true, reason: `Cut refused, the task is built whole: ${loses}` };
+  }
+  // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
   const isCode = (t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc';
   const code = queued.filter(isCode).map((t) => t.id); // only code work ends in a merge, so only that is waited for
   const last = [...queued].reverse().find((t) => t.id === code[code.length - 1]);
