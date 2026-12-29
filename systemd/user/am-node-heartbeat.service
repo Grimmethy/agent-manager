@@ -1,0 +1,9 @@
+[Unit]
+Description=Agent Manager node heartbeat
+
+[Service]
+Type=oneshot
+Environment=AGENT_MANAGER_NODE_ID={{NODE_NAME}}
+Environment=AGENT_MANAGER_NODE_URL={{CODE_URL}}
+Environment=AGENT_MANAGER_NODE_TOKEN_FILE={{ENV_FILE}}
+ExecStart=/usr/bin/node /{{REPO_DIR}}/src/node-heartbeat.js
