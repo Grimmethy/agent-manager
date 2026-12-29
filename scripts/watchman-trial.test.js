@@ -6,7 +6,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { run } = require('./watchman-trial.js');
+const { run, defaultClient } = require('./watchman-trial.js');
 
 function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -67,6 +67,16 @@ function withStandIn(fn) {
   process.env.PATH = binDir + path.delimiter + oldPath;
   try {
     return fn(log);
+  } finally {
+    process.env.PATH = oldPath;
+  }
+}
+
+function withPathOnly(dir, fn) {
+  const oldPath = process.env.PATH;
+  process.env.PATH = dir;
+  try {
+    return fn();
   } finally {
     process.env.PATH = oldPath;
   }
@@ -226,4 +236,71 @@ test('a change made between two runs and left out of the answer is reported as m
   });
   assert.equal(second.status, 0, second.lines.join('\n'));
   assert.ok(second.lines.includes('missed: b.json'), second.lines.join('\n'));
+});
+
+test('default client: no watchman binary on PATH reads as not installed', () => {
+  const empty = tempDir('wm-empty-');
+  withPathOnly(empty, () => {
+    assert.throws(() => defaultClient().version(), (err) => {
+      assert.equal(err.message, 'Watchman is not installed');
+      assert.equal(err.reason, 'not-installed');
+      return true;
+    });
+  });
+});
+
+test('default client: a watchman that exits with an error reads as not running', () => {
+  const binDir = tempDir('wm-fail-');
+  const script = path.join(binDir, 'watchman');
+  fs.writeFileSync(script, '#!/bin/sh\ncat > /dev/null\necho boom >&2\nexit 3\n');
+  fs.chmodSync(script, 0o755);
+  withPathOnly(`${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`, () => {
+    assert.throws(() => defaultClient().version(), (err) => {
+      assert.equal(err.message, 'Watchman is not running');
+      assert.equal(err.reason, 'not-running');
+      return true;
+    });
+  });
+});
+
+test('a missing clock file is a lost clock: full listing taken, no since sent', () => {
+  const projectDir = tempDir('wm-proj-');
+  fs.writeFileSync(path.join(projectDir, 'a.json'), '{}');
+  const clockFile = path.join(tempDir('wm-clock-'), 'clock.json');
+  const client = fakeClient({
+    query: (since) => {
+      assert.equal(since, undefined);
+      return { clock: 'c1', is_fresh_instance: false, files: [] };
+    },
+  });
+  const r = run({ projectDir, clockFile, client });
+  assert.equal(r.status, 0, r.lines.join('\n'));
+  assert.ok(r.lines.includes('clock lost: full listing taken (1 records)'), r.lines.join('\n'));
+  assert.equal(r.fsCounts.readdir, 1);
+});
+
+test('an unparsable or clock-less clock file is treated as lost', () => {
+  for (const content of ['not json', JSON.stringify({ clock: 5 })]) {
+    const projectDir = tempDir('wm-proj-');
+    fs.writeFileSync(path.join(projectDir, 'a.json'), '{}');
+    const clockFile = path.join(tempDir('wm-clock-'), 'clock.json');
+    fs.writeFileSync(clockFile, content);
+    const client = fakeClient({ query: () => ({ clock: 'c1', is_fresh_instance: false, files: [] }) });
+    const r = run({ projectDir, clockFile, client });
+    assert.equal(r.status, 0, r.lines.join('\n'));
+    assert.ok(r.lines.some((l) => l.startsWith('clock lost')), `${content}: ${r.lines.join('\n')}`);
+    assert.equal(r.fsCounts.readdir, 1);
+  }
+});
+
+test('verify reports the bytes read on the Watchman pid when /proc is available', { skip: !fs.existsSync('/proc/self/io') }, () => {
+  const projectDir = tempDir('wm-proj-');
+  const clockFile = path.join(tempDir('wm-clock-'), 'clock.json');
+  fs.writeFileSync(clockFile, JSON.stringify({ clock: 'c1' }));
+  const base = fakeClient({ query: () => ({ clock: 'c2', is_fresh_instance: false, files: [] }) });
+  const client = { ...base, status() { return { pid: process.pid, memory: '1 kB', start: 'x', watches: 1 }; } };
+  const r = run({ projectDir, clockFile, client, verify: true });
+  assert.equal(r.status, 0, r.lines.join('\n'));
+  assert.ok(r.io && typeof r.io.queryReadBytes === 'number', r.lines.join('\n'));
+  assert.ok(r.lines.some((l) => l.includes('bytes read_bytes on watchman pid')), r.lines.join('\n'));
 });
