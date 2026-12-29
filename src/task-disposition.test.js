@@ -573,6 +573,29 @@ test('isNoopApplyDetail: an agent/ branch name is never a no-op, whatever words 
   assert.equal(isNoopApplyDetail('False positive. The catch block is not silent.'), true);
 });
 
+test('resolveDisposition: a no-op title with a pushed branch 1 commit ahead ends pending-merge, not noop', () => {
+  const branch = 'agent/adhoc-candidate-dedupe-is-a-no-op-unless-x-1792334530880';
+  const rec = { id: 'adhoc-candidate-dedupe-is-a-no-op-unless-x-1792334530880', ...applied(branch) };
+  const out = resolveDisposition(rec, { ctx: ctx({ branches: { 'adhoc-candidate-dedupe-is-a-no-op-unless-x-1792334530880': 1 } }) });
+  assert.equal(out.stage, 'pending-merge');
+});
+
+test('isNoopApplyDetail: a branch token not at the start of the detail does not make a no-op word count', () => {
+  assert.equal(isNoopApplyDetail('pushed agent/adhoc-x-no-op-y-1792334530880'), false);
+  assert.equal(isNoopApplyDetail('pushed agent/adhoc-x-skipped-y-1792334530880 and nothing to do'), true);
+});
+
+test('resolveDisposition: a genuine no-op (no branch token, nothing ahead) is noop with a no-op verdict history line', () => {
+  const out = resolveDisposition({ id: 'adhoc-genuine-x', ...applied('nothing to do') }, { ctx: ctx() });
+  assert.equal(out.stage, 'noop');
+  assert.match(out.detail, /^no-op verdict: nothing to do/);
+});
+
+test('resolveDisposition: a bare agent/ detail with no local ref is not noop', () => {
+  const out = resolveDisposition({ id: 'adhoc-bare-x', ...applied('agent/adhoc-bare-no-op-x-1792334530880') }, { ctx: ctx() });
+  assert.notEqual(out && out.stage, 'noop');
+});
+
 test('resolveDisposition: a branch apply whose name contains a no-op word is classified by its branch, never noop', () => {
   const id = 'adhoc-premium-head-of-line-starvation-a-task-degenerated-on-1792061032268';
   const rec = { id, ...applied(NOOP_WORD_BRANCH) };

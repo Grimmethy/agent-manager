@@ -196,7 +196,9 @@ function isNoopApplyDetail(detail) {
   // embedded error string happens to contain a NOOP_RE word (e.g. "skipped"). Without this,
   // apply-task.js stamped a second `noop` event right after the `applied` one.
   if (DEBRIEF_ARCHIVED_RE.test(text.trim())) return false;
-  return NOOP_RE.test(text);
+  // A branch name embedded anywhere in the detail (e.g. `pushed agent/...-no-op-...`) is built from the task TITLE, so its words must not
+  // count as no-op markers. Strip branch tokens before matching; words outside them still count.
+  return NOOP_RE.test(text.replace(/\bagent\/[A-Za-z0-9._\/-]+/g, ' '));
 }
 const DIRECT_RE = /committed to (?:master|main)|triage batch/i;
 
