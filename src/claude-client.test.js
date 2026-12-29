@@ -518,6 +518,7 @@ test('callOnce passes --tools \'\' when no allowedTools given, so the model can 
     const idx = capturedArgs.indexOf('--tools');
     assert.ok(idx !== -1, '--tools should be passed when allowedTools is omitted');
     assert.equal(capturedArgs[idx + 1], '');
+    assert.equal(capturedArgs[idx + 2], '--restricted', 'a path in the prompt must not be attached');
   });
 });
 
@@ -556,6 +557,7 @@ test('callOnce passes --allowedTools instead of --tools when a caller explicitly
     );
     assert.ok(capturedArgs.includes('--allowedTools'));
     assert.ok(!capturedArgs.includes('--tools'));
+    assert.ok(!capturedArgs.includes('--restricted'), 'a call with tools keeps its own access');
   });
 });
 
@@ -580,7 +582,7 @@ function expectedArgs({ prompt, model, maxTurns = 1, permissionMode = 'dontAsk',
   if (allowedTools) {
     args.push('--allowedTools', allowedTools);
   } else {
-    args.push('--tools', '');
+    args.push('--tools', '', '--restricted');
   }
   if (process.env.CLAUDE_MAX_BUDGET_USD) args.push('--max-budget-usd', process.env.CLAUDE_MAX_BUDGET_USD);
   if (resume) args.push('--resume', resume);
