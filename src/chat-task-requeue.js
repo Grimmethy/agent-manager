@@ -468,7 +468,7 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   // Coordination fields -- never part of the drafting/review/apply history this reset
   // clears, always carried over verbatim when present (see task.py's own docstring on
   // two real incidents this allowlist protects against).
-  for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose', 'featureSlug']) {
+  for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose', 'featureSlug', 'kind', 'blocks', 'severity']) {
     if (key in data) fresh[key] = data[key];
   }
   // Branch pin fields (written only for done/ records by pinDoneBranchBeforeDelete); absent on every other record, so they add no keys there.

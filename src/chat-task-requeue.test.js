@@ -27,6 +27,46 @@ const write = (dir, state, task) => fs.writeFileSync(
 const at = (dir, ...seg) => path.join(dir, 'queue', ...seg);
 const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const exists = (p) => fs.existsSync(p);
+const { pickCriticalReview } = require('./critical-review-pick.js');
+
+// --- kind, blocks and severity survive a requeue (friction fields, step 2 of 3) ---------------
+
+test('requeueBlockedTask: a requeued blocked record keeps kind, blocks and severity', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'k1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [],
+    kind: 'friction', blocks: ['HUB0001', 'HUB0002'], severity: 'red' });
+  const result = await requeueBlockedTask(dir, dir, 'k1', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'k1.json'));
+  assert.equal(moved.kind, 'friction');
+  assert.deepEqual(moved.blocks, ['HUB0001', 'HUB0002']);
+  assert.equal(moved.severity, 'red');
+});
+
+test('requeueBlockedTask: a blocked record without kind, blocks or severity gains none of those keys', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'k2', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 'k2', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'k2.json'));
+  for (const key of ['kind', 'blocks', 'severity']) assert.equal(key in moved, false, `${key} must not be added`);
+});
+
+test('pickCriticalReview: a review whose blocks names a critical item is selected', () => {
+  const home = makePipeline();
+  const proj = makePipeline();
+  fs.mkdirSync(at(proj, 'review'), { recursive: true });
+  write(proj, 'review', { id: 'repair-1', title: 'repair', blocks: ['HUB0042'], history: [] });
+  const instances = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-task-requeue-inst-'));
+  const pick = pickCriticalReview(home, instances, {
+    list: [{ id: 'HUB0042' }], projects: [{ pipelineDir: proj }], now: Date.now(), alive: () => false,
+  });
+  assert.ok(pick, 'the repair is picked');
+  assert.equal(pick.name, 'repair-1.json');
+  assert.equal(pick.pipelineDir, proj);
+});
+
+// --- sibling check helper follows ---------------------------------------------------------
 
 // --- requeueBlockedTask typed feedback (ordinary blocked task) ---------------------------
 
