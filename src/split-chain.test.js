@@ -169,3 +169,48 @@ test('becomeLastStep names every sibling but waits only for the ones the caller 
 test('markSeparate does nothing and does not throw without a parent', () => {
   assert.doesNotThrow(() => markSeparate(null));
 });
+
+test('markSeparate marks the parent and leaves its other fields alone', () => {
+  const parent = { id: 'P', title: 'keep me' };
+  markSeparate(parent);
+  assert.strictEqual(parent.decomposeHub, true);
+  assert.strictEqual(parent.title, 'keep me');
+});
+
+test('markSeparate is safe on undefined and stays true when called twice', () => {
+  assert.doesNotThrow(() => markSeparate(undefined));
+  const parent = { id: 'P' };
+  markSeparate(parent);
+  markSeparate(parent);
+  assert.strictEqual(parent.decomposeHub, true);
+});
+
+test('cutsIntoChain is false for undefined', () => {
+  assert.strictEqual(cutsIntoChain(undefined), false);
+});
+
+test('cutsIntoChain is false for a stacked piece on its own', () => {
+  assert.strictEqual(cutsIntoChain({ id: 'X', stacked: { branch: 'b', seq: 1, total: 2 } }), false);
+});
+
+test('cutsIntoChain is false for a hub record on its own', () => {
+  assert.strictEqual(cutsIntoChain({ id: 'X', decomposeHub: true }), false);
+});
+
+test('cutsIntoChain is false for a file-decompose parent on its own', () => {
+  assert.strictEqual(cutsIntoChain({ id: 'X', mode: 'file' }), false);
+});
+
+test('becomeLastStep drops a draft field that is not kept', () => {
+  const task = request();
+  task.draft = { text: 'an earlier draft' };
+  becomeLastStep(task, piece('Do the second part.' + stepNote(2, 2) + '\nFiles: src/b.js'), ['STEP-1']);
+  assert.strictEqual(task.draft, undefined);
+});
+
+test('becomeLastStep keeps the history of the request', () => {
+  const task = request();
+  task.history = [{ kind: 'advisory', text: 'earlier' }];
+  becomeLastStep(task, piece('Do the second part.' + stepNote(2, 2) + '\nFiles: src/b.js'), ['STEP-1']);
+  assert.deepStrictEqual(task.history, [{ kind: 'advisory', text: 'earlier' }]);
+});
