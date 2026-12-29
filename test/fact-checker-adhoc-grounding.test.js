@@ -63,3 +63,26 @@ test('a missing adhoc source (no promptContext) blocks the draft and names the s
   assert.equal(blocks.length, 1, 'expected exactly one block flag for the missing source');
   assert.ok(String(blocks[0].detail).includes('promptContext.rawText'), 'block message must name the source');
 });
+
+test('a whitespace-only adhoc source blocks the draft and the block message names the source', () => {
+  const task = adhocTask('   ');
+  const flags = gateFlags(task, 'The adhoc worker uses RETRY_BUDGET, which is 3.');
+  const blocks = ungroundedFlags(flags).filter((f) => String(f.detail).includes('missing or empty'));
+  assert.equal(blocks.length, 1, 'expected exactly one block flag for the whitespace-only source');
+  assert.ok(String(blocks[0].detail).includes('promptContext.rawText'), 'block message must name the source');
+});
+
+test('a draft citing only a value present in the source leaves that value unflagged', () => {
+  const task = adhocTask('Set the RETRY_BUDGET to 3 for the adhoc worker.');
+  const flags = gateFlags(task, 'The adhoc worker uses RETRY_BUDGET, which is 3.');
+  const details = ungroundedFlags(flags).map((f) => String(f.detail));
+  assert.ok(!details.some((d) => d.includes('RETRY_BUDGET')), 'RETRY_BUDGET is in the source and must not be flagged');
+});
+
+test('with one grounded and one absent value, only the absent value is flagged', () => {
+  const task = adhocTask('Set the RETRY_BUDGET to 3 for the adhoc worker.');
+  const flags = gateFlags(task, 'The adhoc worker uses RETRY_BUDGET and PHANTOM_WIDGET_LIMIT, which is 9.');
+  const details = ungroundedFlags(flags).map((f) => String(f.detail));
+  assert.ok(details.some((d) => d.includes('PHANTOM_WIDGET_LIMIT')), 'expected PHANTOM_WIDGET_LIMIT to be flagged');
+  assert.ok(!details.some((d) => d.includes('RETRY_BUDGET')), 'RETRY_BUDGET is in the source and must not be flagged');
+});
