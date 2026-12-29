@@ -217,3 +217,13 @@ test('a backticked test name in neither the request nor the repo is still tagged
   const r = tagInventedIdentifiers(['the test `testHUB1135_03` passes'], { requestText: 'fix the retry loop', isInRepo: () => false });
   assert.deepEqual(r.invented, ['the test `testHUB1135_03` passes']);
 });
+
+test('a name in a clause after a negated clause is judged by its own clause: an unknown name is tagged, a name in a negated clause is not', () => {
+  const c = 'the output does not include `oldName`; `newFn` returns 1';
+  const r = tagInventedIdentifiers([c], { requestText: '', isInRepo: () => false });
+  assert.equal(r.criteria.length, 1);
+  assert.ok(r.criteria[0].includes('invented identifier'));
+  assert.deepEqual(r.invented, [c]);
+  const kept = tagInventedIdentifiers(['`knownFn` returns 1; the output does not include `oldName`'], { requestText: '', isInRepo: (t) => t === 'knownFn' });
+  assert.deepEqual(kept.invented, []);
+});
