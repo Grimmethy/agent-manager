@@ -1493,21 +1493,22 @@ function isCreateTarget(f, createModeTargets, splitCreateTargets) {
   return createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)));
 }
 
-// Step 2 of 3: the grounding text for the gate comes from resolveGrounding (adhoc tasks: the
-// task's own rawText). Returns { content, source } to check against, or { blocked: true, source }
-// when an adhoc task's grounding is missing/empty/unresolvable -- the caller turns that into a
-// block naming the source. Non-adhoc tasks with no resolvable grounding keep the old sourceText
-// path unchanged in this step.
+// The grounding text for the gate: an adhoc task's own rawText (resolveGrounding) and nothing else. A generated adhoc-domain task (project search,
+// audit, arch import) has no rawText: it is checked against sourceText, the material gathered for the drafter; from 2026-12-28 to the repair each of
+// those was refused here before any vote. Returns { content, source }, or { blocked: true, source } when an adhoc task has neither text -- the caller
+// turns that into a block naming the source.
 function resolveGateGrounding(task, sourceText) {
   const isAdhoc = !!task && typeof task === 'object' && (task.kind === 'adhoc' || task.domain === 'adhoc');
+  const missing = { blocked: true, source: 'promptContext.rawText' };
   try {
     const g = resolveGrounding(task);
     if (typeof g.content === 'string' && g.content.trim() !== '') return { content: g.content, source: g.source };
-    return { blocked: true, source: g.source };
+    missing.source = g.source;
   } catch (err) {
     if (!isAdhoc) return { content: sourceText || '', source: 'sourceText' };
-    return { blocked: true, source: 'promptContext.rawText', reason: err.message };
+    missing.reason = err.message;
   }
+  return typeof sourceText === 'string' && sourceText.trim() !== '' ? { content: sourceText, source: 'sourceText' } : missing;
 }
 
 // Returns a flat list of flags Claude's review pass should look at first. An empty
