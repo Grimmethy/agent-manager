@@ -65,3 +65,62 @@ test('any other open error is rethrown unchanged', async () => {
   }).then(() => null, (e) => e));
   assert.strictEqual(result, err);
 });
+
+test('only .json names are read: a valid record under another file name is not counted', async () => {
+  const f = fixture();
+  const done = path.join(f.pipelineDir, 'queue', 'done');
+  fs.writeFileSync(path.join(done, 't2.txt'), JSON.stringify({
+    id: 't2', source: 'derived_task', supersededBy: { state: 'merged' },
+    history: [{ stage: 'applied', detail: 'agent/x-2 def' }],
+  }));
+  const err = new Error('index locked');
+  err.code = 'FINISHED_RECORDS_OPEN';
+  const { result } = await withStub(() => { throw err; }, () => sweepKnownFixedFailures({
+    pipelineDir: f.pipelineDir, entries: [entry], dryRun: true, indexDir: f.indexDir, runId: 'RUN-TXT',
+  }));
+  assert.strictEqual(result.mergedDiscards.checked, 1, 'only t1.json is read');
+});
+
+test('unreadable and non-object json records are skipped, and the sweep resolves', async () => {
+  const f = fixture();
+  const done = path.join(f.pipelineDir, 'queue', 'done');
+  fs.writeFileSync(path.join(done, 'broken.json'), '{not json');
+  fs.writeFileSync(path.join(done, 'seven.json'), '7');
+  const err = new Error('index locked');
+  err.code = 'FINISHED_RECORDS_OPEN';
+  const { result } = await withStub(() => { throw err; }, () => sweepKnownFixedFailures({
+    pipelineDir: f.pipelineDir, entries: [entry], dryRun: true, indexDir: f.indexDir, runId: 'RUN-BROKEN',
+  }));
+  assert.strictEqual(result.mergedDiscards.checked, 1, 'broken and non-object records are skipped');
+});
+
+test('the index handle is closed once after a read and once after a failed read', async () => {
+  const f = fixture();
+  let closes = 0;
+  const good = { readFactsByProject: () => [], close: () => { closes += 1; } };
+  await withStub(() => good, () => sweepKnownFixedFailures({
+    pipelineDir: f.pipelineDir, entries: [entry], dryRun: true, indexDir: f.indexDir, runId: 'RUN-CLOSE-OK',
+  }));
+  assert.strictEqual(closes, 1, 'closed after a successful read');
+
+  closes = 0;
+  const boom = new Error('disk gone');
+  const bad = { readFactsByProject: () => { throw boom; }, close: () => { closes += 1; } };
+  const { result } = await withStub(() => bad, () => sweepKnownFixedFailures({
+    pipelineDir: f.pipelineDir, entries: [entry], dryRun: true, indexDir: f.indexDir, runId: 'RUN-CLOSE-BAD',
+  }).then(() => null, (e) => e));
+  assert.strictEqual(result, boom, 'the non-open error reaches the caller unchanged');
+  assert.strictEqual(closes, 1, 'closed after a failed read');
+});
+
+test('with no queue/done folder the merged-replacement pass checks nothing and resolves', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fs-fallback-nodone-'));
+  const pipelineDir = path.join(root, 'pipe');
+  fs.mkdirSync(pipelineDir, { recursive: true });
+  const err = new Error('index locked');
+  err.code = 'FINISHED_RECORDS_OPEN';
+  const { result } = await withStub(() => { throw err; }, () => sweepKnownFixedFailures({
+    pipelineDir, entries: [entry], dryRun: true, indexDir: path.join(root, 'idx'), runId: 'RUN-NODONE',
+  }));
+  assert.strictEqual(result.mergedDiscards.checked, 0);
+});
