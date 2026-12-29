@@ -560,6 +560,8 @@ function leafDecomposeLocked(task) {
 // draft-attempt-record.js keeps that text on task.draftAttempts[].tiers[].response across
 // reject-retry requeues. Feed the most recent one back so the next attempt starts from its
 // own verified findings instead of re-orienting from scratch. Returns '' when there is none.
+const { hasNoTurnCap, stripBudgetClaim } = require('./implement-stop-reason.js');
+
 function priorAttemptAnalysisBlock(task) {
   const attempts = Array.isArray(task && task.draftAttempts) ? task.draftAttempts : [];
   let response = '';
@@ -573,6 +575,7 @@ function priorAttemptAnalysisBlock(task) {
       }
     }
   }
+  if (hasNoTurnCap(task)) response = stripBudgetClaim(response);
   if (!response) return '';
   const CAP = 2500;
   return [
@@ -580,6 +583,7 @@ function priorAttemptAnalysisBlock(task) {
     '',
     response.length > CAP ? `${response.slice(0, CAP)}\n...[truncated]` : response,
     '',
+    ...(hasNoTurnCap(task) ? ['That attempt had no turn limit: it did not run out of turns, and running out of turns is not a reason to stop now.', ''] : []),
   ].join('\n');
 }
 

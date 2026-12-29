@@ -484,7 +484,7 @@ function buildFeedbackString(ctx) {
   switch (branch) {
     case 'continuation':
     return [
-      'This is a CONTINUATION, not a fresh start. A prior pass got partway through and ran out of turns. It reported this remaining work:',
+      `This is a CONTINUATION, not a fresh start. A prior pass got partway through and ${require('./implement-stop-reason.js').hasNoTurnCap(task) ? 'stopped' : 'ran out of turns'}. It reported this remaining work:`,
       '',
       String(task.agenticContinuationNote || '').slice(0, 4000),
       task.priorPartialDiff
