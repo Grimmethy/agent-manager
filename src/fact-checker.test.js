@@ -2217,3 +2217,48 @@ test('gate: a two-line command that echoes COMPILE_OK excuses COMPILE_OK', () =>
   const task = gateTask(summariseToolCalls(log).calls);
   assert.ok(!gateFlagged(GATE_DRAFT, task).some((d) => d.includes('COMPILE_OK')));
 });
+
+// --- diff header prefix handling (a/ and b/) and create targets for new files ---
+const NEW_CREATE_DIFF = [
+  'diff --git a/src/new-module.js b/src/new-module.js',
+  'new file mode 100644',
+  '--- /dev/null',
+  '+++ b/src/new-module.js',
+  '@@ -0,0 +1 @@',
+  '+module.exports = 1;',
+].join('\n');
+
+test('extractFilePaths on a diff creating a new file returns the bare path once, with no a/ or b/ forms', () => {
+  assert.deepEqual(extractFilePaths(NEW_CREATE_DIFF), ['src/new-module.js']);
+});
+
+test('extractFilePaths leaves ordinary prose a/real.js unchanged', () => {
+  assert.deepEqual(extractFilePaths('See a/real.js for details.'), ['a/real.js']);
+});
+
+test('extractFilePaths lists a modified file once, with no a/ or b/ prefix', () => {
+  const diff = ['diff --git a/src/mod.js b/src/mod.js', '--- a/src/mod.js', '+++ b/src/mod.js', '@@ -1 +1 @@', '-x', '+y'].join('\n');
+  assert.deepEqual(extractFilePaths(diff), ['src/mod.js']);
+});
+
+test('extractDiffCreateTargets finds a path created by a diff --git header with new file mode', () => {
+  assert.ok(extractDiffCreateTargets(NEW_CREATE_DIFF).has('src/new-module.js'));
+});
+
+test('extractDiffCreateTargets finds a path created by a --- /dev/null and +++ b/ pair with no diff --git header', () => {
+  const diff = ['--- /dev/null', '+++ b/src/bare-new.js', '@@ -0,0 +1 @@', '+x'].join('\n');
+  assert.deepEqual([...extractDiffCreateTargets(diff)], ['src/bare-new.js']);
+});
+
+test('extractDiffCreateTargets ignores modified and deleted files', () => {
+  const diff = [
+    'diff --git a/src/mod.js b/src/mod.js', '--- a/src/mod.js', '+++ b/src/mod.js', '@@ -1 +1 @@', '-x', '+y',
+    'diff --git a/src/gone.js b/src/gone.js', 'deleted file mode 100644', '--- a/src/gone.js', '+++ /dev/null', '@@ -1 +0,0 @@', '-z',
+  ].join('\n');
+  assert.equal(extractDiffCreateTargets(diff).size, 0);
+});
+
+test('checkFilePaths on a diff that creates a file reports the bare path once, with no a/ or b/ form', () => {
+  const checks = checkFilePaths(NEW_CREATE_DIFF, makeRepo(), ['src']);
+  assert.deepEqual(checks.map((c) => c.claimedPath), ['src/new-module.js']);
+});
