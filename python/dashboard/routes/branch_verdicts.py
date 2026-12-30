@@ -133,7 +133,7 @@ def api_git_record_branch_verdict(branch):
     if written:
         task_ids, hub_id = bv.resolve_owner(repo_root, match.get("mainBranch") or "master", branch, _run_git, qdir,
                                             get_hub_data_provider().hub_for_branch, match.get("taskId"))
-        bv.write_task_log(qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, verdict, bv.history_reasons(reasons, verdict, prior, body.get("supersede_reason")), source, head_sha)
+        bv.write_task_log(qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, record["verdict"], bv.history_reasons(record["reasons"], record["verdict"], prior, body.get("supersede_reason")), source, head_sha)
     # Drop the parked copy only when this save answered it: parked_now is set only on the unlisted path, and the copy on disk must still be the one read.
     if parked_now and parked_now.get("headSha") == head_sha:
         import branch_verdicts_pending as bvp
@@ -142,7 +142,7 @@ def api_git_record_branch_verdict(branch):
     # Every project's verdict patches its cached row in place (the home project's list is app's own cache, another project's is branch_projects'). A refused patch
     # is logged and the verdict stays recorded; only an exception drops the cards so the next list recomputes them.
     try:
-        err = branch_projects.patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record)
+        err = branch_projects.patch_verdict_cache(scope, branch, record["verdict"], record["reasons"], head_sha, record)
         if err:
             import logging
             logging.getLogger("branch-verdicts").warning(f"Failed to patch verdict cache for {branch}: {err}")
@@ -319,7 +319,7 @@ def api_git_record_branch_verdicts_batch():
         if written:
             task_ids, hub_id = bv.resolve_owner(item_repo_root, match.get("mainBranch") or "master", branch, _run_git, item_qdir,
                                                 get_hub_data_provider().hub_for_branch, match.get("taskId"))
-            bv.write_task_log(item_qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, verdict, bv.history_reasons(reasons, verdict, prior, item.get("supersede_reason")), source, head_sha)
+            bv.write_task_log(item_qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, record["verdict"], bv.history_reasons(record["reasons"], record["verdict"], prior, item.get("supersede_reason")), source, head_sha)
 
         if parked_now and parked_now.get("headSha") == head_sha:
             if bvp.get_pending_verdict(item_qdir, branch) == parked_now:
@@ -327,7 +327,7 @@ def api_git_record_branch_verdicts_batch():
 
         # Patch the cache for non-active projects
         if scope:
-            cache_err = branch_projects.patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record)
+            cache_err = branch_projects.patch_verdict_cache(scope, branch, record["verdict"], record["reasons"], head_sha, record)
             if cache_err:
                 import logging
                 logging.getLogger("branch-verdicts").warning(f"Failed to patch verdict cache for {branch}: {cache_err}")

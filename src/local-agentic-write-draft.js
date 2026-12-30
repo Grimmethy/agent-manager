@@ -542,6 +542,7 @@ function hubStatusGroundingBlock(task) {
 // exactly wrong.
 const { isLeafTask } = require('./lib/task-leaf.js');
 const { detectNoSplitDirective } = require('./lib/no-split-directive.js');
+const { exactPatchOf } = require('./lib/exact-patch.js');
 
 // A leaf is normally forbidden RESOLUTION: decompose (a prior split supposedly made it
 // atomic). But that assumption is disproven the moment the leaf blows a full 35-turn pass
@@ -549,6 +550,8 @@ const { detectNoSplitDirective } = require('./lib/no-split-directive.js');
 // auto-decomposed once -- in those cases let it split again. MAX_AUTO_DECOMPOSE + review
 // still bound runaway splitting.
 function leafDecomposeLocked(task) {
+  // An exact patch is never cut, whatever happened on earlier passes (lib/exact-patch.js).
+  if (exactPatchOf(task)) return true;
   // A one-file-fix (task-shape.js) is treated like a confirmed-atomic leaf: decompose is off the table until it has burned a full turn budget.
   // So is a task whose text says "do not split" (lib/no-split-directive.js): the size check already obeys that line, and the builder could still cut it
   // (2026-12-28: a tested one-piece patch came back as five steps).

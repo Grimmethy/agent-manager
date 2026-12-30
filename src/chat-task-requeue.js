@@ -33,6 +33,9 @@ const { isReviewRejection } = require('./lib/reject-retry-check.js');
 const { isLeafTask } = require('./lib/task-leaf.js');
 const { stampTaskShape, shapeBlocksDecompose } = require('./task-shape.js');
 const { captureBranchState, writeKeepRef } = require('./requeue-keep.js');
+const { attemptFingerprint } = require('./attempt-blocker.js');
+const { blockerMessage } = require('./failure-signature.js');
+const { logPipelineEvent } = require('./pipeline-history.js');
 
 function readJsonSafe(fullPath) {
   try {
@@ -544,7 +547,29 @@ function withdrawTask(pipelineDir, taskId, reason) {
   return { ok: true, id: taskId, from };
 }
 
+// Records a missing-data-source stop on the in-memory task as ONE open clarification request. It moves and writes no file: the draft
+// ends with needsClarification so the usual move to needs-clarification/ happens. A second stop with the same fingerprint while a request
+// is open is refused and logged. Any other category changes nothing.
+function recordMissingDataBlocker(task, stop = {}, { pipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR } = {}) {
+  if (!task || typeof task !== 'object') return { ok: false, error: 'task is required' };
+  const { category, conflictingCriterion = null, specText, repoHead = null } = stop || {};
+  if (category !== 'missing-data-source') return { ok: false, recorded: false, reason: 'not-missing-data-source' };
+  if (typeof specText !== 'string') return { ok: false, error: 'specText is required' };
+  const fingerprint = attemptFingerprint(specText, repoHead);
+  if (task.needsClarification && task.fingerprint === fingerprint) {
+    logPipelineEvent(pipelineDir, 'needs-clarification-refused', { taskId: task.id, fingerprint, category });
+    return { ok: false, recorded: false, refused: true, fingerprint };
+  }
+  task.blockerCategory = category;
+  task.conflictingCriterion = conflictingCriterion;
+  task.fingerprint = fingerprint;
+  task.requestedAt = nowIso();
+  task.needsClarification = { reason: 'design-decision', openQuestions: blockerMessage(category, conflictingCriterion) };
+  return { ok: true, recorded: true, fingerprint };
+}
+
 module.exports = {
   answerNeedsClarification, resolveNeedsClarification, markNeedsClarificationDone, requeueBlockedTask, withdrawTask, replaceFilesLine,
   repeatedBlockerMatch, // exported for direct unit testing
+  recordMissingDataBlocker,
 };

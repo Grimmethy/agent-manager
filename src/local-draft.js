@@ -40,11 +40,12 @@ const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
-const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate, readPrinciples, parsePrinciplesSection, plannedNewNonRustModules, taskNamedNewModules } = require('./plan-principles.js');
+const { requestLines, citedLineProblem, preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate, readPrinciples, parsePrinciplesSection, plannedNewNonRustModules, taskNamedNewModules } = require('./plan-principles.js');
 const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 const { recordPlanCall } = require('./plan-call-record.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
+const { exactPatchOf } = require('./lib/exact-patch.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
 const { runOrientPass } = require('./orient-pass.js');
 const { decideOrientReuse } = require('./orient-reuse.js'); // a retry reuses orient notes that still hold
@@ -1080,15 +1081,9 @@ function applyPlanAcceptanceCriteria(task) {
   }
 }
 
-// The P- answers a person wrote in the task text: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
-// Empty when the text has none or the principles file is unreadable (P-4): the skip then goes on as today.
-const NO_ANSWER_RE = /^P-\d+\s*:\s*(<[^>]*>|n\/?a|not applicable|todo|tbd)?[\s.]*$/i;
+// The P- answers of the request's own lines (plan-principles.js requestLines). Empty when there are none or the principles file is unreadable.
 function citedInTaskText(task) {
-  let fenced = false;
-  const rawLines = String((task.promptContext && task.promptContext.rawText) || '').split('\n').filter((l) => {
-    if (/^\s*```/.test(l)) fenced = !fenced;
-    return !fenced && /^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l);
-  });
+  const rawLines = requestLines(task.promptContext && task.promptContext.rawText);
   if (!rawLines.length) return [];
   const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
   if (!read || !read.principles.length) return [];
@@ -1281,13 +1276,40 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   return true;
 }
 
+// A request that carries an exact patch is not planned (lib/exact-patch.js): the patch is the plan. Only a review that refused a
+// plan for not citing a principle, which no text answers, still sends it to the plan pass.
+function skipPlanForExactPatch(task, attempt) {
+  if (resolveSourceName(task) !== 'adhoc' || !exactPatchOf(task) || refusedPrinciples(task).length) return false;
+  const { criteria } = resolveAcceptanceCriteria(task);
+  const principles = answersForSkippedPlan(task);
+  const planText = withCitedPrinciples(principles, `Apply the exact patch in the request.\n\nCRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`);
+  task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
+  task.lastGoodPlan = planText;
+  task.plan = { ...(task.plan || {}), principles };
+  applyPlanAcceptanceCriteria(task);
+  recordPlan(attempt, { text: planText, seededFromPrior: false });
+  appendHistoryEvent(task, 'plan-done', 'skipped plan pass: exact patch');
+  return true;
+}
+
+// A skipped plan passed no gate, so the P- lines it carries go through it here: a bad one parks before the build, not at review after it.
+function parkBadCitedLine(task) {
+  const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
+  if (!read || !read.principles.length) return null;
+  const problem = citedLineProblem(task.planResponse, read.principles.map((p) => p.id));
+  if (!problem) return null;
+  task.needsClarification = { reason: problem.reason, openQuestions: `${problem.reason}: ${problem.detail} Write the corrected line in your answer; it replaces the old one.` };
+  appendHistoryEvent(task, 'needs-clarification', problem.reason);
+  return { blocked: false, needsClarification: true };
+}
+
 async function runPlanPass(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt,
   runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn, orientReuseFn = decideOrientReuse,
 }) {
-  if (reusePriorPlanForContinuation(task, attempt)) return { blocked: false };
-  if (skipPlanForDeterministicChecklist(task, attempt)) return { blocked: false };
-  if (applyNamedChangePlanSkip(task, attempt, fileExistsFn)) return { blocked: false };
+  const skipped = skipPlanForExactPatch(task, attempt) || reusePriorPlanForContinuation(task, attempt)
+    || skipPlanForDeterministicChecklist(task, attempt) || applyNamedChangePlanSkip(task, attempt, fileExistsFn);
+  if (skipped) return parkBadCitedLine(task) || { blocked: false };
   // Plan-cap context derived once per pass and threaded to every plan write site below.
   const { ruleId, expectedDisposition } = derivePlanCapContext(task);
   // 2026-08-25, root-caused live via a real blocked research_task (Toregem BioPharma
@@ -2329,8 +2351,14 @@ async function draftTask(task, deps = {}) {
   // network_unavailable: the offline gate aborted the draft before it ran at all --
   // the task never got a real attempt, so requeue WITHOUT stamping task.draftAttempts
   // (a blocked network_unavailable task must not consume a draft-attempt slot).
+  let missingDataRequest = false;
   if (!(result && result.blocked && result.blockedReason === 'network_unavailable')) {
     const gate = gateStoppedAttempt(task, attempt, result, existingRepoRoot);
+    // Missing data source: ONE clarification request on the claimed task. The draft ends below with needsClarification, so no further tier attempt starts.
+    if (gate && gate.signal === 'clarification-request' && gate.stop) {
+      require('./chat-task-requeue.js').recordMissingDataBlocker(task, gate.stop);
+      missingDataRequest = true;
+    }
     finalizeDraftAttempt(task, attempt, result, { emitHistory: appendHistoryEvent });
     // Escalation: a timeout / degenerate / error on a lane with a bigger tier above it sends the retry up a tier (avoidLanes).
     try {
@@ -2348,6 +2376,7 @@ async function draftTask(task, deps = {}) {
       recordLedgerAttempt(process.env.AGENT_MANAGER_PIPELINE_DIR || repoRoot, attempt, { source: sourceName, taskId: task && task.id, throughput: require('./local-throughput.js').takeAttemptThroughput() });
     }
   }
+  if (missingDataRequest) return { succeeded: true, blocked: false, needsClarification: true };
   return result;
 }
 
@@ -2378,6 +2407,7 @@ function gateStoppedAttempt(task, attempt, result, repoRoot) {
       taskId: task.id, attemptNo: attempt.attemptNo, ...decision.record,
       message: require('./failure-signature').blockerMessage(category, conflictingCriterion),
     });
+    decision.stop = { category, conflictingCriterion, specText: String((task.promptContext && task.promptContext.rawText) || task.title || ''), repoHead: head };
     return decision;
   } catch (_) { return null; /* best-effort: without a decision the retry escalates as before */ }
 }
@@ -3047,7 +3077,7 @@ function tryGroundingRefreshFallback(task) {
   }
 }
 
-module.exports = { skipPlanForNamedChange, applyNamedChangePlanSkip, reusePriorPlanForContinuation, isDeterministicChecklist, runPlanPass, runPlanPathStage, draftTask, tryPreDispatchGate, selectDraftStrategy, resolveCallOpts, findUnverifiedEdit, extractCandidateSnippet, parseCandidateSplit, concludeDraft, draftDoneDetail, computeImplementBudget, computePlanNumPredict, planIsThin, bestPriorPlan, refreshCandidateFetchedFiles, isCandidateFulfillmentSource, RETRY_TEMPERATURE, SPLIT_TRUNCATION_MAX_RETRIES, localOllamaLockKey, callImplementModel, installStdoutEpipeGuard, tryGroundingRefreshFallback, attemptSeedReroll, applyPlanAcceptanceCriteria };
+module.exports = { skipPlanForExactPatch, skipPlanForNamedChange, applyNamedChangePlanSkip, reusePriorPlanForContinuation, isDeterministicChecklist, runPlanPass, runPlanPathStage, draftTask, tryPreDispatchGate, selectDraftStrategy, resolveCallOpts, findUnverifiedEdit, extractCandidateSnippet, parseCandidateSplit, concludeDraft, draftDoneDetail, computeImplementBudget, computePlanNumPredict, planIsThin, bestPriorPlan, refreshCandidateFetchedFiles, isCandidateFulfillmentSource, RETRY_TEMPERATURE, SPLIT_TRUNCATION_MAX_RETRIES, localOllamaLockKey, callImplementModel, installStdoutEpipeGuard, tryGroundingRefreshFallback, attemptSeedReroll, applyPlanAcceptanceCriteria };
 
 // 2026-09-17, pipeline hardening: process.stdout is an EventEmitter -- a write that hits a
 // broken pipe (the parent shell/Python reader already exited, e.g. because IT crashed on

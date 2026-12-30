@@ -736,3 +736,17 @@ test('tiersOfCurrentAttempt: a draft handed in by a node drops the older attempt
   assert.deepEqual(tiersOfCurrentAttempt(tiers, [received, { stage: 'draft-started', at: '2026-12-26T17:00:00Z' }]).map((t) => t.n), ['new']);
   assert.deepEqual(tiersOfCurrentAttempt(tiers.slice(0, 2), [{ stage: 'draft-started', at: '2026-12-26T07:00:00Z' }, received]), []);
 });
+
+test('an empty (null) field anywhere in promptContext does not lose the grounding source (run through main)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-null-'));
+  const taskPath = path.join(dir, 'task.json');
+  fs.writeFileSync(taskPath, JSON.stringify({
+    id: 'null-field-task-1', domain: 'adhoc', source: 'derived_task',
+    promptContext: { rawText: 'the request in the words of the asker', derivedFrom: { conceptId: null }, parent: null, list: [null, 'a listed value'] },
+  }));
+  const stdout = execFileSync('node', [path.join(__dirname, 'get-grounding-source.js'), taskPath], {
+    encoding: 'utf8', env: { ...process.env, AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir },
+  });
+  assert.ok(stdout.includes('the request in the words of the asker'));
+  assert.ok(stdout.includes('a listed value'));
+});

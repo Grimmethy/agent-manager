@@ -444,7 +444,41 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
   return { needsClarification: false, replacement };
 }
 
+// The P- answers a person wrote in a request: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
+// Lines written after a HUMAN DESIGN DECISION heading come first, so a corrected line in an answer wins over the old one.
+const NO_ANSWER_RE = /^P-\d+\s*:\s*(<[^>]*>|n\/?a|not applicable|todo|tbd)?[\s.]*$/i;
+function requestLines(rawText) {
+  const older = [];
+  const decided = [];
+  let fenced = false;
+  let answered = false;
+  for (const l of String(rawText || '').split('\n')) {
+    if (/^\s*```/.test(l)) fenced = !fenced;
+    if (fenced) continue;
+    if (/^HUMAN DESIGN DECISION\b/.test(l)) answered = true;
+    if (/^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l)) (answered ? decided : older).push(l);
+  }
+  return [...decided.reverse(), ...older];
+}
+
+// The problem with the P-4 and P-5 lines a text already holds, as the plan check words it; a line it lacks is no problem. null when none.
+function citedLineProblem(planText, ids) {
+  const parsed = parsePrinciplesSection(planText, ids);
+  const cited = new Set(parsed.principles.map((p) => p.id));
+  const lineOf = { [P4_REASON]: 'P-4', [P5_REASON]: 'P-5' };
+  return combineProblems(planProblems(planText, ids, parsed).filter((p) => cited.has(lineOf[p.reason])));
+}
+
+// The same for a request on its way into the queue, over its own lines.
+function requestLineProblem(rawText, { repoRoot } = {}) {
+  const lines = requestLines(rawText);
+  if (!lines.length) return null;
+  const read = readPrinciples({ repoRoot });
+  if (!read || !read.principles.length) return null;
+  return citedLineProblem(['## Principles', ...lines].join('\n'), read.principles.map((p) => p.id));
+}
+
 module.exports = {
-  MISSING_REASON, P4_REASON, P5_REASON, P4_EXAMPLE, checkP4, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
+  requestLines, citedLineProblem, requestLineProblem, MISSING_REASON, P4_REASON, P5_REASON, P4_EXAMPLE, checkP4, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
   parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate, isTestFile, taskNamedNewModules,
 };

@@ -61,6 +61,13 @@ function appliedThenAbandonedWithoutDiscard(record) {
   return !discarded;
 }
 
+// A step of a shared-branch chain that was archived and never applied put nothing on that branch, so it releases nothing
+// (2026-12-30: HUB0008-01 was archived unbuilt and its tests step was built against a module that did not exist).
+function archivedUnbuilt(record) {
+  const stages = Array.isArray(record.history) ? record.history.map((h) => h && h.stage) : [];
+  return stages.includes('archived') && !stages.includes('applied');
+}
+
 function defaultReleaseSignals(record) {
   // 'applied-direct' commits straight to main (directToMain sources) -- the code is
   // already there just as surely as a 'merged' mergedAt stamp says it is.
@@ -73,7 +80,7 @@ function defaultReleaseSignals(record) {
   // per-step merge to main is NEVER the release signal for the next step. Reaching
   // queue/done/ means this move's diff is committed on the shared branch -- that IS "the
   // previous step is done", which is all the next step waits on.
-  if (record && record.stacked && record.stacked.branch) return true;
+  if (record && record.stacked && record.stacked.branch && !archivedUnbuilt(record)) return true;
   return false;
 }
 

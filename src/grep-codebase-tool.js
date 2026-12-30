@@ -120,6 +120,13 @@ function grepCodebase({ query, dir, root, contextLines }) {
     searchRoots = resolved.roots;
   }
 
+  // Every search root must really lie inside the repo: `dir` is the model's own text.
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  const realBase = real(base);
+  if (searchRoots.some((sr) => { const r = real(sr); return r !== realBase && !r.startsWith(realBase + path.sep); })) {
+    return { error: `dir '${dir}' resolves outside the repo.` };
+  }
+
   const ctx = Math.max(0, Math.min(MAX_CONTEXT_LINES, Number(contextLines) || 0));
   const maxMatches = ctx > 0 ? MAX_MATCHES_WITH_CONTEXT : MAX_MATCHES;
   const hits = [];

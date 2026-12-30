@@ -4217,6 +4217,18 @@ test('lane escalation: a degenerate attempt on a small-tier lane stamps avoidLan
 const GATE_CONFLICT = 'the acceptance criteria conflicts with the spec; a human decision is needed before this can be drafted';
 const GATE_MISSING = 'the data source is not in this checkout; someone needs to supply it before this can run';
 
+test('escalation gate: a draft stopped for a missing data source ends needsClarification with no further tier attempt', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    gitFixture(dir);
+    const task = gateTask('gate-clarify', 'Read the nightly export.');
+    const r = await draftTask(task, { localCall: stoppingCall(GATE_MISSING), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    assert.equal(r.needsClarification, true);
+    assert.equal(task.blockerCategory, 'missing-data-source');
+    assert.ok(task.needsClarification, 'one open clarification request is on the task');
+    assert.equal(task.draftAttempts.length, 1, 'no further tier attempt starts');
+  }));
+});
+
 function gateLog(dir) {
   const file = path.join(dir, 'instances', 'pipeline-history.log');
   if (!fs.existsSync(file)) return [];

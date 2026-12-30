@@ -24,6 +24,7 @@ const { applyGroupB, batchContainsDeleteMode } = require('./apply-group-b.js');
 const { createRealGitRunner } = require('./git-runner.js');
 const { ungatedMainPushAllowed } = require('./lib/main-push-policy.js');
 const { appendHistoryEvent } = require('./task-history.js');
+const { liveRecordFor } = require('./task-live-record.js');
 const { recordFirstBuildHead } = require('./first-build.js');
 const { isNoopApplyDetail } = require('./task-disposition.js');
 const { newestReviewVerdict, CODE_DOMAINS } = require('./silent-noop.js');
@@ -149,7 +150,18 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // (a review-blocked premium fix was applied as 'no diff' and moved to done/ ten seconds after the block). It goes
     // back to blocked/ with the review's own reason.
     if (task && CODE_DOMAINS.has(task.domain)) {
-      const verdict = newestReviewVerdict(task);
+      // Resolve the live record for this task id. If the approved record exists, its verdicts are the source.
+      // If liveRecordFor throws, log it and keep today's behaviour (the given record path).
+      let verdictSource = task;
+      try {
+        const live = liveRecordFor(task.id, { queueRoot: path.join(pipelineDir, 'queue') });
+        if (live && live.status === 'approved') {
+          verdictSource = JSON.parse(fs.readFileSync(live.path, 'utf8'));
+        }
+      } catch (liveErr) {
+        console.warn(`[apply-task] ${task.id}: live record lookup failed, using the given record: ${liveErr?.message ?? String(liveErr)}`);
+      }
+      const verdict = newestReviewVerdict(verdictSource);
       if (verdict && verdict.verdict === 'blocked') {
         return { succeeded: false, status: 'blocked', reason: `review blocked this draft, so it is not applied: ${verdict.detail}`.slice(0, 600) };
       }
