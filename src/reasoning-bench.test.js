@@ -165,3 +165,23 @@ test('measureLoad degrades to a null load time when the warm-up request fails', 
     assert.ok(r.error.length > 0);
   });
 });
+
+test('measureLoad warm-up never sends keep_alive:0, which would unload the model, and sends exactly one request', async () => {
+  const bodies = [];
+  await withServer((req, res) => {
+    let data = '';
+    req.on('data', (c) => { data += c; });
+    req.on('end', () => {
+      bodies.push(JSON.parse(data));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ load_duration: 1_000_000, done: true }));
+    });
+  }, async () => {
+    const r = await measureLoad('m1');
+    assert.equal(r.error, null);
+  });
+  assert.equal(bodies.length, 1, 'exactly one warm-up request reaches the capture server');
+  assert.notEqual(bodies[0].keep_alive, 0, 'warm-up must not send keep_alive:0');
+  assert.notEqual(bodies[0].keep_alive, '0', 'warm-up must not send keep_alive as the string 0');
+});
+
