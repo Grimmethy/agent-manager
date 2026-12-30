@@ -361,6 +361,12 @@ test('a .git file git did not register for this folder mounts nothing and is log
     assert.deepEqual(linkedWorktreeBinds(workDir), { readOnlyBinds: [], writableBinds: [] });
     const args = buildArgs({ workDir });
     assert.equal(args.includes(elsewhere) || args.includes(path.dirname(path.dirname(elsewhere))), false);
+    // a registration the draft built inside its own folder, back-pointer and all
+    const forged = path.join(workDir, 'a', 'worktrees', 'y');
+    fs.mkdirSync(forged, { recursive: true });
+    fs.writeFileSync(path.join(forged, 'gitdir'), `${path.join(workDir, '.git')}\n`);
+    fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${forged}\n`);
+    assert.deepEqual(linkedWorktreeBinds(workDir), { readOnlyBinds: [], writableBinds: [] });
   } finally { process.stderr.write = write; }
   assert.match(said.join(''), /no git folder is mounted/);
 });
