@@ -37,7 +37,7 @@ function writeTaskJson(taskPath, task) {
   fs.renameSync(tmp, taskPath);
 }
 
-function researchClaudeStatus(task, isClaudePausedFn) {
+function researchClaudeStatus(task) {
   const src = resolveSourceName(task) || task.source || 'research_task';
   const optedIn = (process.env.AGENT_MANAGER_CLAUDE_SOURCES || '')
     .split(',').map((s) => s.trim()).filter(Boolean);
@@ -46,9 +46,6 @@ function researchClaudeStatus(task, isClaudePausedFn) {
   }
   if (!process.env.CLAUDE_CODE_OAUTH_TOKEN) {
     return { ok: false, reason: 'research_task drafting needs Claude (WebSearch/WebFetch) but CLAUDE_CODE_OAUTH_TOKEN is not set.' };
-  }
-  if (isClaudePausedFn()) {
-    return { ok: false, reason: 'research_task drafting needs Claude (WebSearch/WebFetch) but Claude is manually paused from the Workers tab.' };
   }
   return { ok: true };
 }

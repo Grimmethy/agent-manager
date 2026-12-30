@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for local-tool-client.js's read-only file-exploration tools (read_file,
 // list_directory, added 2026-08-22 alongside the pre-existing grep_codebase). No real
@@ -6,7 +7,10 @@
 // runPlanWithTools()'s own multi-turn loop already has its network call mocked out
 // wherever it's exercised elsewhere in this package's callers.
 
-const test = require('node:test');
+const { after, test } = require('node:test');
+
+// Scratch dirs created by the fixture helpers below; removed once when this file finishes.
+const scratchDirs = new Set();
 const assert = require('node:assert/strict');
 const os = require('os');
 const path = require('path');
@@ -24,8 +28,25 @@ function execSyncGitInit(dir) {
   execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
 }
 
+after(() => {
+  for (const dir of scratchDirs) fs.rmSync(dir, { recursive: true, force: true });
+  scratchDirs.clear();
+});
+
+// Every runBashTool call takes the apply lock (these fixtures are plain temp folders, not lane worktrees). Point it at a temporary
+// folder so this file never holds the machine's real merge lock; restored and removed when the file finishes.
+const prevLockDir = process.env.AGENT_MANAGER_LOCK_DIR;
+const testLockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-lock-'));
+process.env.AGENT_MANAGER_LOCK_DIR = testLockDir;
+after(() => {
+  if (prevLockDir === undefined) delete process.env.AGENT_MANAGER_LOCK_DIR;
+  else process.env.AGENT_MANAGER_LOCK_DIR = prevLockDir;
+  fs.rmSync(testLockDir, { recursive: true, force: true });
+});
+
 function withFixtureRepo(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-test-'));
+  scratchDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   delete require.cache[require.resolve('./local-tool-client.js')];
@@ -250,10 +271,10 @@ test('listDirectoryTool returns a clear error string (not a throw) for a nonexis
   });
 });
 
-test('TOOLS declares exactly the read-only tools (grep_codebase, read_file, list_directory, list_roots, read_task, search_tasks) -- no write/edit/bash tool', () => {
+test('TOOLS declares exactly the read-only tools (grep_codebase, read_file, list_directory, list_roots, read_task, search_tasks, web_fetch) -- no write/edit/bash tool', () => {
   withFixtureRepo((mod) => {
     const names = mod.TOOLS.map((t) => t.function.name).sort();
-    assert.deepEqual(names, ['grep_codebase', 'list_directory', 'list_roots', 'read_file', 'read_task', 'search_tasks']);
+    assert.deepEqual(names, ['grep_codebase', 'list_directory', 'list_roots', 'read_file', 'read_task', 'search_tasks', 'web_fetch']);
   });
 });
 
@@ -525,6 +546,20 @@ test('runBashTool still runs read-only git investigation commands normally', () 
   });
 });
 
+test('grep_codebase without root finds worktree-only symbols', () => {
+  withFixtureRepo((mod, repoDir) => {
+    // The worktree is the primary root; repoDir (the fixture from withFixtureRepo) is a different configured repoRoot.
+    const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hub1147-worktree-')));
+    scratchDirs.add(worktree);
+    fs.mkdirSync(path.join(worktree, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(worktree, 'src', 'worktree-only.js'), 'const HUB1147_WORKTREE_ONLY_SYMBOL = 1;\n');
+    const handlers = mod.buildToolHandlers([worktree], repoDir);
+    const hits = handlers.grep_codebase({ query: 'HUB1147_WORKTREE_ONLY_SYMBOL', dir: '.' });
+    assert.ok(Array.isArray(hits), `expected hits array, got ${JSON.stringify(hits)}`);
+    assert.ok(hits.some((h) => h.file === 'src/worktree-only.js'), `expected a worktree hit, got ${JSON.stringify(hits)}`);
+  });
+});
+
 // --- queue_reviewed_task tool (2026-09-06) --------------------------------------------
 
 test('buildWriteToolHandlers.queue_reviewed_task writes a real adhoc task and returns its id', () => {
@@ -624,14 +659,14 @@ test('WRITE_TOOLS declares exactly write_file, edit_file, run_bash, and queue_re
 // all for Chat, queue_reviewed_task is the only way to make a real change), not a
 // prompt-level "please prefer queuing" ask.
 
-test('CHAT_TOOLS declares exactly the nineteen chat-safe tools (thirteen plus the six read-only GitHub tools) -- no write_file/edit_file', () => {
+test('CHAT_TOOLS declares exactly the twenty chat-safe tools (fourteen plus the six read-only GitHub tools) -- no write_file/edit_file', () => {
   withFixtureRepo((mod) => {
     const names = mod.CHAT_TOOLS.map((t) => t.function.name).sort();
     assert.deepEqual(names, [
       'answer_task_clarification', 'chat_status', 'check_branch',
       'github_list_contents', 'github_read_file', 'github_recent_commits', 'github_repo_overview', 'github_search_code', 'github_search_repos',
       'list_projects', 'list_unverified_branches', 'mark_task_clarification_done', 'propose_command', 'queue_reviewed_task',
-      'record_branch_verdict', 'requeue_blocked_task', 'resolve_task_clarification', 'run_bash', 'withdraw_task',
+      'record_branch_verdict', 'requeue_blocked_task', 'resolve_task_clarification', 'run_bash', 'web_search', 'withdraw_task',
     ]);
   });
 });
@@ -708,7 +743,7 @@ test('chat_status is NOT in shared TOOLS (only in CHAT_TOOLS)', () => {
   withFixtureRepo((mod) => {
     const toolNames = mod.TOOLS.map((t) => t.function.name);
     assert.ok(!toolNames.includes('chat_status'), 'chat_status must not be in shared TOOLS (it is a chat-only tool)');
-    assert.equal(mod.TOOLS.length, 6, 'shared TOOLS must have exactly 6 entries (not 7 with chat_status)');
+    assert.equal(mod.TOOLS.length, 7, 'shared TOOLS must have exactly 7 entries (6 original + web_fetch)');
     const chatToolNames = mod.CHAT_TOOLS.map((t) => t.function.name);
     assert.ok(chatToolNames.includes('chat_status'), 'chat_status must be in CHAT_TOOLS');
   });
@@ -734,8 +769,8 @@ test('chat_status handler reports the union of TOOLS + CHAT_TOOLS (not just TOOL
     // Must include chat_status itself
     assert.ok(toolNames.includes('chat_status'), 'must include chat_status');
     assert.ok(toolNames.includes('github_search_repos'), 'must include the GitHub tools registered in CHAT_TOOLS');
-    // Total: 6 (TOOLS) + 19 (CHAT_TOOLS: 13 + 6 read-only GitHub tools) = 25
-    assert.equal(result.tools.length, 25, 'must report all 25 tools (6 shared + 19 chat)');
+    // Total: 7 (TOOLS: 6 + web_fetch) + 20 (CHAT_TOOLS: 14 + 6 read-only GitHub tools) = 27
+    assert.equal(result.tools.length, 27, 'must report all 27 tools (7 shared + 20 chat)');
   });
 });
 
@@ -885,10 +920,11 @@ test('runBashTool with readOnly:true still runs real read-only investigation com
 // legitimately wait minutes on the GPU lock alone), so a second, completely unrelated
 // Chat message got "the pipeline is mid-apply right now" while nothing was actually
 // applying. Moved the real protection down to withApplyLock, held only around the single
-// git-mutating command execution in runBashTool -- these tests prove withApplyLock itself
-// really uses the SAME fixed lockfile apply-task.sh/api_git_merge_branch already flock
-// (same file, same real interop already proven all session), not an isolated one, since
-// that's the entire point -- it has to coordinate with the real apply-task-loop.
+// git-mutating command execution in runBashTool. The first test pins the production default
+// path (the SAME fixed lockfile apply-task.sh/api_git_merge_branch flock) without taking the
+// lock; the second proves the flock really excludes a concurrent holder, on this file's
+// temporary lock folder (AGENT_MANAGER_LOCK_DIR, set at the top) so a test run never holds
+// the machine's real merge lock.
 test('withApplyLock uses the same fixed lockfile apply-task.sh itself flocks', () => {
   withFixtureRepo((mod) => {
     assert.equal(mod.APPLY_LOCK_PATH, path.join(os.homedir(), '.local', 'state', 'agent-manager', 'locks', 'apply-task.lock'));
@@ -896,17 +932,15 @@ test('withApplyLock uses the same fixed lockfile apply-task.sh itself flocks', (
 });
 
 test('withApplyLock genuinely blocks a concurrent real bash flock attempt on the same file while held', () => {
-  // Deliberately checks ONLY the "blocked while held" half, not "free immediately after" --
-  // this test touches the SAME real, shared, fixed lockfile the actual apply-task-loop
-  // daemon on this machine may legitimately hold at any moment (that's the entire point
-  // of this lock, see withApplyLock's own header), so asserting the file is free the
-  // instant this test releases it would be genuinely flaky if that daemon happens to grab
-  // it in the same window -- not a bug in this code, just real, expected contention this
-  // test has no business asserting away.
+  // Runs on the temporary lock file from AGENT_MANAGER_LOCK_DIR (set at the top of this
+  // file): applyLockPath() is the file withApplyLock actually holds by default.
+  const { applyLockPath } = require('./local-tool-fs-tools.js');
   withFixtureRepo((mod) => {
     let sawHeld = null;
+    const lockFile = applyLockPath();
+    assert.equal(path.dirname(lockFile), testLockDir, 'the test must lock the temporary file, not the real one');
     mod.withApplyLock(() => {
-      const result = require('child_process').spawnSync('bash', ['-c', `exec 200>"${mod.APPLY_LOCK_PATH}"; flock -n 200 && echo GOT_IT || echo BLOCKED`]);
+      const result = require('child_process').spawnSync('bash', ['-c', `exec 200>"${lockFile}"; flock -n 200 && echo GOT_IT || echo BLOCKED`]);
       sawHeld = result.stdout.toString();
     });
     assert.match(sawHeld, /BLOCKED/, 'a concurrent flock attempt must fail while withApplyLock holds it');
@@ -920,6 +954,7 @@ test('withApplyLock genuinely blocks a concurrent real bash flock attempt on the
 // stubbed at the ollama-http.js boundary; the single-flight lock is a no-op here.
 function withMockedChat(scriptedTurns, fn, { killSwitch = null, localCallResponse = 'fallback reply' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-loop-test-'));
+  scratchDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   if (killSwitch) {
@@ -931,7 +966,7 @@ function withMockedChat(scriptedTurns, fn, { killSwitch = null, localCallRespons
     const resolved = require.resolve(relId);
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports: exportsObj };
   };
-  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
     delete require.cache[require.resolve(relId)];
   }
   const sentBodies = [];
@@ -948,16 +983,35 @@ function withMockedChat(scriptedTurns, fn, { killSwitch = null, localCallRespons
     postJsonStream: async () => { throw new Error('streaming path not exercised in this test'); },
   });
   stub('./single-flight-lock.js', { withLock: (_dir, f) => f() });
+  const arbCalls = [];
+  stub('./gpu-arbiter.js', { withGpu: async (_dir, opts, f) => { arbCalls.push(opts); return f({ cancelled: () => false }); }, holdPlace: () => ({ release() {}, cancelled: () => false }) });
   stub('./local-client.js', { call: async () => ({ response: localCallResponse }), KEEP_ALIVE: '8760h' });
   try {
     const mod = require('./local-tool-client.js');
-    return fn(mod, dir, { sentBodies });
+    return fn(mod, dir, { sentBodies, arbCalls });
   } finally {
-    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
       delete require.cache[require.resolve(relId)];
     }
   }
 }
+
+// 2026-12-08 (the 600 s local-turn wait): a non-interactive caller (a lane's agentic write draft) takes a 'draft' arbiter ticket on the
+// Ollama ENDPOINT key for every model call, so an interactive chat/grill turn gets the GPU between two of the draft's turns.
+test('runPlanWithTools (non-interactive): every model call takes a draft-class arbiter ticket on the endpoint lock key', async () => {
+  const { localOllamaLockKey } = require('./lib/ollama-lock-key.js');
+  await withMockedChat([
+    { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_roots', arguments: {} } }] },
+    { role: 'assistant', content: 'done' },
+  ], async (mod, _dir, { arbCalls }) => {
+    await mod.runPlanWithTools({ prompt: 'hi' });
+    assert.ok(arbCalls.length >= 2, `one ticket per model call, got ${arbCalls.length}`);
+    for (const o of arbCalls) {
+      assert.equal(o.cls, 'draft');
+      assert.equal(o.lockKey, localOllamaLockKey());
+    }
+  });
+});
 
 // --- concept-build self-report (2026-09-06) -------------------------------------------
 
@@ -1083,18 +1137,60 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
   const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
   const earlyStop = { role: 'assistant', content: 'I have looked around and I think the modal lives in ui.js.' };
   const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file owns the header?' };
-  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
-    // cap is 10 but the model quits after turn 2 -- the forced turn still fires
+  await withMockedChat([toolTurn, earlyStop, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+    // cap is 10 but the model quits after turn 2 and again after the one-time nudge -- the forced turn still fires
     const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true });
     assert.equal(result.forcedSummary, true);
     assert.equal(result.forcedSummaryReason, 'voluntary-stop', 'the model stopped on its own with turns to spare -- NOT a turns-cap hit');
-    assert.equal(result.turnsUsed, 3, 'the early stop (2) plus the forced summary turn');
+    assert.equal(result.turnsUsed, 4, 'the early stop (2), the stop after the nudge (3) plus the forced summary turn');
     assert.match(result.response, /RESOLUTION: needs-human-decision/);
     const last = sentBodies[sentBodies.length - 1];
     assert.deepEqual(last.tools, []);
     // must NOT claim the model was out of turns -- it wasn't, it just omitted the sentinel
     assert.doesNotMatch(last.messages[last.messages.length - 1].content, /out of turns/i);
     assert.match(last.messages[last.messages.length - 1].content, /RESOLUTION/);
+  });
+});
+
+test('a pass that stops with no edit and no RESOLUTION line is asked ONCE to keep working, with its tools, before any forced summary', async () => {
+  const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
+  const earlyStop = { role: 'assistant', content: 'I have looked around; this needs splitting.' };
+  const edit = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'write_file', arguments: { path: 'out.txt', content: 'done' } } }] };
+  await withMockedChat([toolTurn, earlyStop, edit, { role: 'assistant', content: 'RESOLUTION: implemented' }], async (mod, dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true, allowWrite: true, source: 'manual', stage: 'agentic-write', taskId: 'vs-1' });
+    assert.equal(result.response, 'RESOLUTION: implemented');
+    assert.equal(result.forcedSummary, undefined, 'no forced summary: the nudge brought the work back');
+    assert.equal(fs.readFileSync(path.join(dir, 'out.txt'), 'utf8'), 'done');
+    const afterStop = sentBodies[2];
+    assert.ok(afterStop.tools && afterStop.tools.length > 0, 'the nudge turn still offers tools');
+    assert.ok(afterStop.messages.some((m) => m.role === 'user' && /still available/.test(String(m.content))), 'the nudge is in the conversation (the history array is shared, so look through it)');
+  });
+});
+
+test('a pass that already edited a file and then stops with no RESOLUTION line goes straight to the forced summary (no nudge)', async () => {
+  const edit = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'write_file', arguments: { path: 'out.txt', content: 'x' } } }] };
+  const stop = { role: 'assistant', content: 'I wrote the file.' };
+  await withMockedChat([edit, stop, { role: 'assistant', content: 'RESOLUTION: implemented' }], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true, allowWrite: true, source: 'manual', stage: 'agentic-write', taskId: 'vs-2' });
+    assert.equal(result.forcedSummaryReason, 'voluntary-stop');
+    assert.ok(!sentBodies[sentBodies.length - 1].messages.some((m) => /still available/.test(String(m.content))), 'no nudge in the conversation');
+  });
+});
+
+test('runPlanWithTools forced summary says tools are withheld only for this summary turn, and keeps the early-stop message in the history', async () => {
+  const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
+  const earlyStop = { role: 'assistant', content: 'Next I will write the change.' };
+  const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file?' };
+  await withMockedChat([toolTurn, earlyStop, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 35, forceSummaryOnCap: true });
+    assert.equal(result.forcedSummaryReason, 'voluntary-stop');
+    const last = sentBodies[sentBodies.length - 1];
+    assert.deepEqual(last.tools, []);
+    const msgs = last.messages;
+    assert.match(msgs[msgs.length - 1].content, /Tools are withheld only for this summary turn/);
+    assert.match(msgs[msgs.length - 1].content, /do not report a lack of tools as a fact about this pass/);
+    assert.equal(msgs[msgs.length - 2].role, 'assistant', 'the message the forced turn calls "your last message" is in the history');
+    assert.equal(msgs[msgs.length - 2].content, 'Next I will write the change.');
   });
 });
 
@@ -1507,6 +1603,19 @@ test('runPlanWithTools fires the CONTEXT-LOG nudge at most once per run, then ac
   });
 });
 
+test('runPlanWithTools keeps the streamed answer when the CONTEXT-LOG retry is only the block (summary-only retry)', async () => {
+  await withMockedChat([
+    { role: 'assistant', content: 'Here is the full answer text.' },
+    { role: 'assistant', content: 'CONTEXT-LOG: summary of the exchange' },
+  ], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 5, contextLogSessionId: 'sess-1' });
+    assert.match(result.response, /Here is the full answer text\./, 'the streamed answer survives a block-only retry');
+    assert.equal(result.response.includes('CONTEXT-LOG'), false, 'the block is extracted, not left in the response');
+    const retryMessages = sentBodies[1].messages;
+    assert.ok(retryMessages.some((m) => m.role === 'assistant' && /Here is the full answer text\./.test(m.content)), 'the first reply is sent back on the retry');
+  });
+});
+
 test('runPlanWithTools does not nudge when CONTEXT-LOG is already present (regression guard)', async () => {
   await withMockedChat([{ role: 'assistant', content: 'answer\nCONTEXT-LOG: already compliant' }], async (mod, _dir, { sentBodies }) => {
     const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 5, contextLogSessionId: 'sess-1' });
@@ -1766,6 +1875,18 @@ test('runPlanWithTools sums Ollama token counts across turns onto the result', a
   });
 });
 
+test('runPlanWithTools writes its running token sums and call count into the usageSink the caller passes', async () => {
+  const explore = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }], _usage: { prompt_eval_count: 1000, eval_count: 50, eval_duration: 7 } };
+  const finish = { role: 'assistant', content: 'RESOLUTION: implemented\ndid it', _usage: { prompt_eval_count: 1500, eval_count: 80, eval_duration: 9 } };
+  await withMockedChat([explore, finish], async (mod) => {
+    const usageSink = {};
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 5, usageSink });
+    assert.deepEqual(usageSink, { prompt_eval_count: 2500, eval_count: 130, eval_duration: 16, calls: 2 });
+    assert.equal(result.prompt_eval_count, 2500, 'the result is unchanged');
+  });
+  await withMockedChat([finish], async (mod) => { await mod.runPlanWithTools({ prompt: 'go' }); });   // no sink: nothing to write, no error
+});
+
 test('runPlanWithTools token counts default to 0 when the provider reports none', async () => {
   await withMockedChat([{ role: 'assistant', content: 'hi' }], async (mod) => {
     const result = await mod.runPlanWithTools({ prompt: 'go' });
@@ -1815,7 +1936,7 @@ test('buildToolHandlers/read_file forwards offset and limit', () => {
 // downstream ever looked past done_reason==='error'. These exercise the STREAMING path
 // (onChunk present), which withMockedChat's postJsonStream stub deliberately does not
 // support -- a separate, minimal stub here scripts a sequence of NDJSON line objects.
-function withMockedStreamingChat(turnsOfLines, fn) {
+async function withMockedStreamingChat(turnsOfLines, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-stream-test-'));
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
@@ -1824,7 +1945,7 @@ function withMockedStreamingChat(turnsOfLines, fn) {
     const resolved = require.resolve(relId);
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports: exportsObj };
   };
-  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
     delete require.cache[require.resolve(relId)];
   }
   stub('./ollama-http.js', {
@@ -1835,12 +1956,14 @@ function withMockedStreamingChat(turnsOfLines, fn) {
     },
   });
   stub('./single-flight-lock.js', { withLock: (_dir, f) => f() });
+  stub('./gpu-arbiter.js', { withGpu: async (_dir, _opts, f) => f({ cancelled: () => false }), holdPlace: () => ({ release() {}, cancelled: () => false }) });
   stub('./local-client.js', { call: async () => ({ response: 'fallback' }), KEEP_ALIVE: '8760h' });
   try {
     const mod = require('./local-tool-client.js');
-    return fn(mod, dir);
+    return await fn(mod, dir);
   } finally {
-    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
       delete require.cache[require.resolve(relId)];
     }
   }
@@ -2264,7 +2387,7 @@ test('read-only sibling: read_file, list_directory and list_roots work there, an
     const roots = h.list_roots().roots;
     assert.equal(roots.find((r) => r.path === sib).readOnly, true);
     assert.equal(roots.find((r) => r.path === dir).primary, true);
-    assert.equal(roots.find((r) => r.path === dir).readOnly, undefined);
+    assert.strictEqual(roots.find((r) => r.path === dir).readOnly, false);
     assert.ok(Array.isArray(h.grep_codebase({ query: 'acquire', root: sib })), 'grep accepts the sibling as a root');
   });
 });
@@ -2302,6 +2425,31 @@ test('read-only sibling: write_file and edit_file refuse it (file unchanged) whi
     assert.equal(fs.existsSync(path.join(sib, 'new.txt')), false);
     assert.equal(w.write_file({ path: 'made.txt', content: 'ok' }).written, true);
     assert.equal(w.edit_file({ path: 'mine.js', find: 'const a = 1;', replace: 'const a = 2;' }).edited, true);
+  });
+});
+
+test('read-only sibling: a root resolved from a NON-core task (registry sibling) is listed readOnly and every write tool refuses it', () => {
+  siblingFixture((mod, dir, sib) => {
+    const regPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ltc-reg-')), 'projects.json');
+    fs.writeFileSync(regPath, JSON.stringify([{ repoRoot: sib, label: 'sib' }, { repoRoot: dir, label: 'own' }]));
+    const prev = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+    process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = regPath;
+    try {
+      const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
+      const ro = resolveReadOnlySiblingRoots({ repoRoot: dir, worktreeDir: dir });
+      assert.deepEqual(ro, [sib]);
+      const h = mod.buildToolHandlers([dir, ...ro], dir, ro);
+      assert.equal(h.list_roots().roots.find((r) => r.path === sib).readOnly, true);
+      const w = mod.buildWriteToolHandlers([dir], dir, ro);
+      const target = path.join(sib, 'server', 'core', 'gpu.py');
+      const before = fs.readFileSync(target, 'utf8');
+      assert.match(w.write_file({ path: target, content: 'pwned' }).error, /read-only sibling repo/);
+      assert.match(w.edit_file({ path: target, find: 'acquire', replace: 'x' }).error, /read-only sibling repo/);
+      assert.equal(fs.readFileSync(target, 'utf8'), before);
+      assert.match(h.read_file({ path: path.join(sib, '.env') }).error, /credential-looking file/);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH; else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prev;
+    }
   });
 });
 
@@ -2731,7 +2879,9 @@ test('a chat turn that calls propose_command returns the accepted proposals on i
   const argv = ['python3', '-m', 'inventory', 'sales', 'email'];
   fs.writeFileSync(file, JSON.stringify({ commands: [{ repo, argv }] }));
   const prev = process.env.AGENT_MANAGER_CHAT_COMMAND_ALLOWLIST_PATH;
+  const prevRoots = process.env.AGENT_MANAGER_CHAT_REPO_ROOTS;
   process.env.AGENT_MANAGER_CHAT_COMMAND_ALLOWLIST_PATH = file;
+  process.env.AGENT_MANAGER_CHAT_REPO_ROOTS = root;
   const call = (a) => ({ role: 'assistant', content: 'proposing', tool_calls: [{ function: { name: 'propose_command', arguments: a } }] });
   try {
     await withMockedChat([call({ repo, argv, why: 'ingest' }), call({ repo, argv: ['rm', '-rf', '/'], why: 'bad' }), { role: 'assistant', content: 'Waiting for your confirmation.' }], async (mod) => {
@@ -2743,6 +2893,7 @@ test('a chat turn that calls propose_command returns the accepted proposals on i
     });
   } finally {
     if (prev === undefined) delete process.env.AGENT_MANAGER_CHAT_COMMAND_ALLOWLIST_PATH; else process.env.AGENT_MANAGER_CHAT_COMMAND_ALLOWLIST_PATH = prev;
+    if (prevRoots === undefined) delete process.env.AGENT_MANAGER_CHAT_REPO_ROOTS; else process.env.AGENT_MANAGER_CHAT_REPO_ROOTS = prevRoots;
   }
 });
 

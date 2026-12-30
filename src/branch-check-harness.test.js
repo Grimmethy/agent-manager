@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for branch-check-harness.js: which tests cover a change, and the command that runs them. The planning is checked on real temporary directories; the
 // end-to-end cases run a real `node --test` and a real `python3 -m unittest` through runBranchCheck on real temporary git repositories.

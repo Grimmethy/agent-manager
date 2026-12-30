@@ -2,7 +2,7 @@
 // original code (comments included) apart from its two inputs: `items` (that instance's assignable tasks) and `selectedType` (the type picked so far, '' for none) are parameters now instead of being
 // read from assignableByInstance and selectedWorkerTaskType. Used by the Workers tab cards and, later, the Graph node panel.
 // A plain global <script> holding only declarations, loaded by index.html before workers-tab.js; uses escapeHtml, escapeAttr and hubTag from the shared global scope.
-function buildTaskPickerHtml(inst, items, selectedType) {
+function buildTaskPickerHtml(inst, items, selectedType, fetchFailed, loading) {
           items = items || [];
           // Grouped by source (task TYPE) so the picker shows "pipeline_debrief (7)"
           // etc first, rather than one flat list where a deep single-type backlog
@@ -24,10 +24,11 @@ function buildTaskPickerHtml(inst, items, selectedType) {
           if (selectedType && !sourceKeys.includes(selectedType)) sourceKeys.push(selectedType);
           sourceKeys.sort();
           const typeSelect = `<select class="worker-type-select" data-instance-id="${escapeAttr(inst.instanceId)}" onclick="event.stopPropagation()" title="Assign a specific task to this worker, overriding the automated priority/tier claim order -- includes tasks already claimed by other workers, tier-filtered for this worker type">
-            <option value="">(assign a task…)</option>
+            <option value="">${loading && !items.length ? '(loading tasks…)' : fetchFailed && !items.length ? "(couldn't load tasks, open again to retry)" : '(assign a task…)'}</option>
             ${sourceKeys.map(k => `<option value="${escapeAttr(k)}" ${k === selectedType ? 'selected' : ''}>${escapeHtml(k)} (${(bySource[k] || []).length})</option>`).join('')}
           </select>`;
-          if (!selectedType) return typeSelect;
+          const pickBtn = `<button type="button" class="task-picker" data-instance-id="${escapeAttr(inst.instanceId)}" onclick="event.stopPropagation()">Pick task</button>`;
+          if (!selectedType) return typeSelect + pickBtn;
           const tasksOfSelectedType = bySource[selectedType] || [];
           // A native <select> sizes itself to its widest <option> text -- an untruncated
           // task title (adhoc/decompose titles especially routinely run 80-100+ chars)
@@ -62,10 +63,23 @@ function buildTaskPickerHtml(inst, items, selectedType) {
           };
           const taskSelect = `<select class="worker-task-select" data-instance-id="${escapeAttr(inst.instanceId)}" onclick="event.stopPropagation()" title="Pick a specific ${escapeAttr(selectedType)} task to assign to this worker">
             <option value="">${tasksOfSelectedType.length ? `(choose a ${escapeHtml(selectedType)} task…)` : `(no ${escapeHtml(selectedType)} tasks right now)`}</option>
-            ${tasksOfSelectedType.map(t => `<option value="${escapeAttr(t.id)}" data-title="${escapeAttr(t.title || t.id)}" data-source-lane="${escapeAttr(t.location && t.location !== 'pending' ? t.location.replace(/^drafting:/, '') : '')}" title="${escapeAttr(t.title || t.id)}">${escapeHtml(optionLabel(t))}</option>`).join('')}
+            ${tasksOfSelectedType.map(t => {
+              const badge = rankBadge(t);
+              const badgeHtml = badge.text ? `<span class="rank-badge" title="${escapeAttr(t.rankReason || '')}">${escapeHtml(badge.text)}</span>` : '';
+              return `<option value="${escapeAttr(t.id)}" data-title="${escapeAttr(t.title || t.id)}" data-source-lane="${escapeAttr(t.location && t.location !== 'pending' ? t.location.replace(/^drafting:/, '') : '')}" title="${escapeAttr(t.title || t.id)}">${escapeHtml(optionLabel(t))}${badgeHtml}</option>`;
+            }).join('')}
           </select>`;
-          return typeSelect + taskSelect;
+          return typeSelect + pickBtn + taskSelect;
 
 }
 
-if (typeof module !== 'undefined') module.exports = { buildTaskPickerHtml };
+// Wires the Pick task button under `card` (class task-picker): one click calls the loader for this worker's list.
+// Only the click triggers a fetch; no timer, and nothing here runs on redraw. Re-wiring the same button is a no-op.
+function wirePickTaskButton(card, inst, fetchFn, onDone) {
+  const btn = card && card.querySelector ? card.querySelector('.task-picker') : null;
+  if (!btn || (btn.dataset && btn.dataset.wired === '1')) return;
+  if (btn.dataset) btn.dataset.wired = '1';
+  btn.addEventListener('click', () => loadWorkerAssignable(inst.instanceId, fetchFn, onDone));
+}
+
+if (typeof module !== 'undefined') module.exports = { buildTaskPickerHtml, wirePickTaskButton };

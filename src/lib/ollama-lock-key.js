@@ -16,8 +16,11 @@ function ollamaLockKey(url) {
 }
 
 // The endpoint THIS process talks to (its OLLAMA_URL; the host's own Ollama when unset).
+// A one-shot lane (worker-once<n>) shares a cloud gateway with other lanes and must never wait behind them, so it has its own key.
 function localOllamaLockKey(env = process.env) {
-  return ollamaLockKey(env.OLLAMA_URL);
+  const key = ollamaLockKey(env.OLLAMA_URL);
+  const lane = String(env.AGENT_MANAGER_INSTANCE_ID || '');
+  return /^worker-once\d+$/.test(lane) ? `${key}-${lane}` : key;
 }
 
 // The P40 VM's endpoint key, or null when no P40 lane is configured (see lanes.js).

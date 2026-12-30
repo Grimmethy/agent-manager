@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // A dependsOn edge on a script-handled ('recorded') task is released, like noop. Run: node --test src/script-handler-dependency.test.js
 const test = require('node:test');
 const assert = require('node:assert/strict');

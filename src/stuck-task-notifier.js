@@ -35,6 +35,8 @@ const path = require('path');
 const { notify } = require('./notify.js');
 const { waitForChange, poolQueueDirs } = require('./wait-for-change.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
+const roleWake = require('./role-wake.js');
+const loopWatch = require('./loop-watch.js');
 
 const BLOCKED = 'blocked';
 const NEEDS_CLARIFICATION = 'needs-clarification';
@@ -67,13 +69,63 @@ function seenKey(queueDir, id, mtimeMs) {
   return `${queueDir}|${id}|${mtimeMs}`;
 }
 
-// ---- Core scan ----
+// ---- Dependents map builder ----
+// Scans every task in the given states across all queueDirs and returns a Map of
+// dependency (task id or hub id) -> count of tasks that list it as a prerequisite.
+// Used to populate dependentsIndex on each stuck-task payload.
 
-async function scanOnce({ queueDirs, seenPath, notifyFn, readTask }) {
+function buildDependentsMap(queueDirs, statesToScan) {
+  const map = new Map();
+  for (const queueDir of queueDirs) {
+    for (const state of statesToScan) {
+      const dir = path.join(queueDir, state);
+      let files;
+      try {
+        files = fs.readdirSync(dir).filter((n) => n.endsWith(JSON_EXT));
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        const fullPath = path.join(dir, file);
+        let task;
+        try {
+          const raw = fs.readFileSync(fullPath, 'utf8');
+          task = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        } catch {
+          continue;
+        }
+        if (!task || typeof task !== 'object') continue;
+        if (Array.isArray(task.dependsOn)) {
+          for (const dep of task.dependsOn) {
+            if (typeof dep === 'string' && dep) {
+              map.set(dep, (map.get(dep) || 0) + 1);
+            }
+          }
+        }
+        if (Array.isArray(task.prerequisiteHubs)) {
+          for (const hub of task.prerequisiteHubs) {
+            if (typeof hub === 'string' && hub) {
+              map.set(hub, (map.get(hub) || 0) + 1);
+            }
+          }
+        }
+      }
+    }
+  }
+  return map;
+}
+
+// homeDir is the pipeline folder the stall wake writes to (instances/wake.log and the question store). logFn gets one
+// line when a wake fails. wake holds extra arguments for wakeForStall (e.g. questions, fs) and is passed through.
+async function scanOnce({ queueDirs, seenPath, notifyFn, readTask, homeDir = process.env.AGENT_MANAGER_PIPELINE_DIR || path.join(__dirname, '..'), logFn = (line) => console.error(line), wake = {}, opsDir = path.join(homeDir, 'pipeline-ops'), readLoops = loopWatch.readLoops, wakeForLoops = roleWake.wakeForLoops }) {
   const entries = loadSeen(seenPath);
   const isNewInstall = !fs.existsSync(seenPath);
   let notified = 0;
   const pending = []; // {queueDir, state, id, mtimeMs} -- retry on timeout / resend
+
+  // Build dependents map: for each stuck task, count how many tasks depend on it.
+  const allStates = ['pending', 'review', 'approved', 'blocked', 'done', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'adhoc'];
+  const dependentsMap = buildDependentsMap(queueDirs, allStates);
 
   for (const queueDir of queueDirs) {
     for (const state of STATES) {
@@ -130,7 +182,8 @@ async function scanOnce({ queueDirs, seenPath, notifyFn, readTask }) {
           text = String(task.question).slice(0, TEXT_CAP);
         }
 
-        pending.push({ queueDir, state, id, mtimeMs, key, title: displayTitle, text });
+        const dependentsIndex = dependentsMap.get(id) || 0;
+        pending.push({ queueDir, state, id, mtimeMs, key, title: displayTitle, text, dependentsIndex });
       }
     }
   }
@@ -147,6 +200,13 @@ async function scanOnce({ queueDirs, seenPath, notifyFn, readTask }) {
       if (result && result.sent === true) {
         entries[p.key] = true;
         notified += 1;
+        // FF-38: a notice that was sent (not a duplicate) wakes the ceo. The wake files at most one open stall question.
+        // A failure is logged with the owning role and never stops the notices.
+        try {
+          roleWake.wakeForStall({ taskId: p.id, title: p.title, state: p.state, homeDir, log: logFn, ...wake });
+        } catch (e) {
+          logFn(`wake: stall of ${p.id} not woken for ceo: ${e && e.message ? e.message : e}`);
+        }
       } else if (result && result.reason === 'duplicate') {
         // Already suppressed by notify()'s window; still record so we don't keep trying.
         entries[p.key] = true;
@@ -157,6 +217,15 @@ async function scanOnce({ queueDirs, seenPath, notifyFn, readTask }) {
     } catch {
       // notifyFn must not throw per the contract, but be defensive: leave unseen.
     }
+  }
+
+  // FF-41: a stopped loop with work waiting wakes the ceo. Runs once per scan, after the notices; a failure is
+  // logged in one line and never stops the notices.
+  try {
+    const loops = readLoops({ opsDir, pipelineDir: homeDir, now: Date.now(), fs });
+    wakeForLoops({ loops, homeDir, questions: wake.questions, fs, log: logFn });
+  } catch (e) {
+    logFn(`loops: not checked for ceo: ${e && e.message ? e.message : e}`);
   }
 
   saveSeen(seenPath, entries);

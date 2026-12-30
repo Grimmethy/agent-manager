@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -26,6 +27,125 @@ const write = (dir, state, task) => fs.writeFileSync(
 const at = (dir, ...seg) => path.join(dir, 'queue', ...seg);
 const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const exists = (p) => fs.existsSync(p);
+const { pickCriticalReview } = require('./critical-review-pick.js');
+
+// --- kind, blocks and severity survive a requeue (friction fields, step 2 of 3) ---------------
+
+test('requeueBlockedTask: a requeued blocked record keeps kind, blocks and severity', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'k1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [],
+    kind: 'friction', blocks: ['HUB0001', 'HUB0002'], severity: 'red' });
+  const result = await requeueBlockedTask(dir, dir, 'k1', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'k1.json'));
+  assert.equal(moved.kind, 'friction');
+  assert.deepEqual(moved.blocks, ['HUB0001', 'HUB0002']);
+  assert.equal(moved.severity, 'red');
+});
+
+test('requeueBlockedTask: a blocked record without kind, blocks or severity gains none of those keys', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'k2', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 'k2', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'k2.json'));
+  for (const key of ['kind', 'blocks', 'severity']) assert.equal(key in moved, false, `${key} must not be added`);
+});
+
+test('pickCriticalReview: a review whose blocks names a critical item is selected', () => {
+  const home = makePipeline();
+  const proj = makePipeline();
+  fs.mkdirSync(at(proj, 'review'), { recursive: true });
+  write(proj, 'review', { id: 'repair-1', title: 'repair', blocks: ['HUB0042'], history: [] });
+  const instances = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-task-requeue-inst-'));
+  const pick = pickCriticalReview(home, instances, {
+    list: [{ id: 'HUB0042' }], projects: [{ pipelineDir: proj }], now: Date.now(), alive: () => false,
+  });
+  assert.ok(pick, 'the repair is picked');
+  assert.equal(pick.name, 'repair-1.json');
+  assert.equal(pick.pipelineDir, proj);
+});
+
+// --- sibling check helper follows ---------------------------------------------------------
+
+// --- requeueBlockedTask typed feedback (ordinary blocked task) ---------------------------
+
+test('requeueBlockedTask: an ordinary blocked task with feedback keeps the text in priorRejectionFeedback and the requeued history entry', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 'f1', { state: 'blocked', feedback: 'use the existing helper' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'f1.json'));
+  assert.deepEqual(moved.priorRejectionFeedback, ['use the existing helper']);
+  const entry = moved.history.find((h) => h.stage === 'requeued');
+  assert.equal(entry.requeueFeedback, 'use the existing helper');
+});
+
+test('requeueBlockedTask: typed feedback is appended to an earlier priorRejectionFeedback list', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f2', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [], priorRejectionFeedback: ['earlier note'] });
+  const result = await requeueBlockedTask(dir, dir, 'f2', { state: 'blocked', feedback: 'new note' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'f2.json'));
+  assert.deepEqual(moved.priorRejectionFeedback, ['earlier note', 'new note']);
+});
+
+test('requeueBlockedTask: an ordinary blocked task without feedback gets no priorRejectionFeedback (record unchanged)', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f3', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 'f3', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'f3.json'));
+  assert.equal('priorRejectionFeedback' in moved, false);
+  const entry = moved.history.find((h) => h.stage === 'requeued');
+  assert.equal('requeueFeedback' in entry, false);
+});
+
+// --- sibling check on requeue via Chat (a failing check is retried once, then refused) ----------
+
+function withStubbedSiblingCheck(stub, run) {
+  const shared = require('./lib/shared-branch.js');
+  const original = shared.liveSiblingsOnBranch;
+  const chatPath = require.resolve('./chat-task-requeue.js');
+  shared.liveSiblingsOnBranch = stub;
+  delete require.cache[chatPath];
+  try {
+    return run(require('./chat-task-requeue.js'));
+  } finally {
+    shared.liveSiblingsOnBranch = original;
+    delete require.cache[chatPath];
+  }
+}
+
+test('requeueBlockedTask (Chat): a sibling check that fails twice answers ok:false, moves nothing and deletes no branch', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'c1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/c1-branch' }] });
+  const calls = [];
+  const result = await withStubbedSiblingCheck(
+    (args) => { calls.push(args); return { siblings: [], error: 'timed out after 20s' }; },
+    (chat) => chat.requeueBlockedTask(dir, dir, 'c1', { state: 'blocked' }),
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.error, /timed out after 20s/);
+  assert.equal(calls.length, 2, 'the check is retried exactly once');
+  assert.equal(exists(at(dir, 'blocked', 'c1.json')), true, 'the record stays in blocked/');
+  assert.equal(exists(at(dir, 'pending', 'c1.json')), false, 'nothing is moved to pending/');
+});
+
+test('requeueBlockedTask (Chat): a sibling check that fails once and then finds no siblings goes on as today', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'c2', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/c2-branch' }] });
+  const answers = [{ siblings: [], error: 'timed out after 20s' }, { siblings: [] }];
+  const result = await withStubbedSiblingCheck(
+    () => answers.shift(),
+    (chat) => chat.requeueBlockedTask(dir, dir, 'c2', { state: 'blocked' }),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(exists(at(dir, 'pending', 'c2.json')), true);
+  assert.equal(exists(at(dir, 'blocked', 'c2.json')), false);
+});
 
 // --- answerNeedsClarification -----------------------------------------------------------
 
@@ -566,4 +686,79 @@ test('withdrawTask: reversible -- requeueBlockedTask(state archived) brings it b
   assert.equal(back.manualArchive, undefined);
   const stages = back.history.map((h) => h.stage);
   assert.deepEqual(stages, ['created', 'withdrawn', 'requeued']);
+});
+
+test('requeueBlockedTask: featureSlug is carried to the fresh record, like the other coordination fields; a task without one gains none', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f1', domain: 'core', source: 'manual', title: 'x', promptContext: {}, createdAt: 'x', featureSlug: 'sortable-feature-list' });
+  assert.equal((await requeueBlockedTask(dir, dir, 'f1', { state: 'blocked', force: true })).ok, true);
+  assert.equal(read(at(dir, 'pending', 'f1.json')).featureSlug, 'sortable-feature-list');
+  write(dir, 'blocked', { id: 'f2', domain: 'core', source: 'manual', title: 'x', promptContext: {}, createdAt: 'x' });
+  await requeueBlockedTask(dir, dir, 'f2', { state: 'blocked', force: true });
+  assert.equal('featureSlug' in read(at(dir, 'pending', 'f2.json')), false);
+});
+
+// --- redo-split carry (a rejected split requeued from Chat splits again with the reasons) ---
+
+const splitRecord = (id, extra = {}) => ({
+  id, domain: 'core', source: 'adhoc', title: 'big feature', createdAt: 'x',
+  promptContext: { rawText: 'Build the feature across the parts.\nFiles: src/a.js, src/b.js, src/c.js' },
+  adhocResolution: 'decompose', blockedStage: 'review',
+  blockedReason: 'REJECT: piece 2 depends on piece 3',
+  subTaskProposals: [{ title: 'one' }, { title: 'two' }],
+  ...extra,
+});
+
+test('requeueBlockedTask: a rejected decompose split gets redoSplit and the verbatim REJECT reason; history entry unchanged', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', splitRecord('r1'));
+  assert.equal((await requeueBlockedTask(dir, dir, 'r1', { state: 'blocked', force: true })).ok, true);
+  const moved = read(at(dir, 'pending', 'r1.json'));
+  assert.equal(moved.redoSplit, true);
+  assert.equal(moved.priorRejectionFeedback[0], 'REJECT: piece 2 depends on piece 3');
+  const entry = moved.history[moved.history.length - 1];
+  assert.equal(entry.stage, 'requeued');
+  assert.equal(entry.blockedReasonAtRequeue, 'REJECT: piece 2 depends on piece 3');
+});
+
+test('requeueBlockedTask: typed feedback follows the REJECT reasons, cleaned and capped', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', splitRecord('r2'));
+  await requeueBlockedTask(dir, dir, 'r2', { state: 'blocked', force: true, feedback: `split by layer\u0001${'x'.repeat(3000)}` });
+  const moved = read(at(dir, 'pending', 'r2.json'));
+  assert.equal(moved.priorRejectionFeedback[0], 'REJECT: piece 2 depends on piece 3');
+  const typed = moved.priorRejectionFeedback[1];
+  assert.match(typed, /^split by layerx/);
+  assert.equal(typed.includes('\u0001'), false);
+  assert.equal(typed.length, 2000);
+});
+
+test('requeueBlockedTask: a record blocked for another reason gets no redoSplit', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', splitRecord('r3', { blockedStage: 'apply' }));
+  await requeueBlockedTask(dir, dir, 'r3', { state: 'blocked', force: true });
+  const moved = read(at(dir, 'pending', 'r3.json'));
+  assert.equal('redoSplit' in moved, false);
+  assert.equal('priorRejectionFeedback' in moved, false);
+});
+
+test('requeueBlockedTask: a record whose last draft was a diff gets no redoSplit', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', splitRecord('r4', { rawDiff: 'diff --git a/x b/x\n+1' }));
+  await requeueBlockedTask(dir, dir, 'r4', { state: 'blocked', force: true });
+  const moved = read(at(dir, 'pending', 'r4.json'));
+  assert.equal('redoSplit' in moved, false);
+  assert.equal('priorRejectionFeedback' in moved, false);
+});
+
+test('requeueBlockedTask: a leaf or one-file record keeps today\'s pending shape with no redoSplit', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', splitRecord('r5', { promptContext: { rawText: 'piece', decomposedFrom: 'parent' } }));
+  write(dir, 'blocked', splitRecord('r6', { promptContext: { rawText: 'Fix one thing.\nFiles: src/only.js' } }));
+  for (const id of ['r5', 'r6']) {
+    await requeueBlockedTask(dir, dir, id, { state: 'blocked', force: true });
+    const moved = read(at(dir, 'pending', `${id}.json`));
+    assert.equal('redoSplit' in moved, false, id);
+    assert.equal('priorRejectionFeedback' in moved, false, id);
+  }
 });

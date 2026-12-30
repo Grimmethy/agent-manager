@@ -133,6 +133,19 @@ class ProjectsCase(unittest.TestCase):
             self.join()
         self.assertEqual(seen[self.roots["beta"]], (str(self.tmp / "beta-pipe"), True))
 
+    def test_failed_project_becomes_a_notice_and_healthy_project_still_contributes(self):
+        now = time.time()
+        with branch_projects._lock:
+            branch_projects._state["cache"][self.roots["beta"]] = {"at": now, "branches": [], "error": "fetch failed", "pipelineDir": str(self.tmp / "beta-pipe")}
+            branch_projects._state["cache"][self.roots["gamma"]] = {"at": now, "branches": [row("agent/g1")], "error": None, "pipelineDir": str(self.tmp / "gamma-pipe")}
+        rows, pending, notices = branch_projects.combined_branches_with_notices([row("agent/a1")], self.roots["alpha"])
+        self.assertEqual([r["branch"] for r in rows], ["agent/a1", "agent/g1"])
+        self.assertEqual(pending, [])
+        self.assertEqual(notices, [{"projectId": self.roots["beta"], "message": "fetch failed"}])
+        rows2, pending2 = branch_projects.combined_branches([row("agent/a1")], self.roots["alpha"])
+        self.assertEqual([r["branch"] for r in rows2], ["agent/a1", "agent/g1"])
+        self.assertEqual(pending2, [])
+
     def test_find_other_project_branch_only_matches_cached_rows(self):
         with mock.patch.object(app, "_list_unmerged_branches_uncached", return_value=[row("agent/b1")]):
             branch_projects.combined_branches([], self.roots["alpha"])

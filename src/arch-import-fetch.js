@@ -52,6 +52,17 @@ const MAX_CONTENT_CHARS = 12000;
 // grep-codebase-tool.js's own comment on an alternate root skipping AGENT_MANAGER_GREP_DIRS),
 // so multiplying by a dirs list that doesn't apply there would be meaningless, not more
 // thorough.
+// Widens a harness search query once: splits on hyphens/underscores/spaces and returns
+// each token as a fallback query. Used when the original query produces zero hits -- the
+// wider term is more likely to match the file's actual identifier (e.g. "harness-config"
+// → "harness" or "config"). Returns an array so callers can iterate without another branch.
+function widenTerms(query) {
+  if (!query) return [];
+  const tokens = query.split(/[-_ ]+/).filter(Boolean);
+  // Skip single-character tokens -- they're noise (e.g. a lone "x" in "foo-x-bar").
+  return tokens.filter((t) => t.length > 1);
+}
+
 function fetchForQueries(queries, { roots } = {}) {
   const { repoRoot, grepAllowedDirs } = getConfig();
   const extraRoots = (Array.isArray(roots) ? roots : [repoRoot]).slice(1);
@@ -60,12 +71,15 @@ function fetchForQueries(queries, { roots } = {}) {
   // happen to have a src/config.js) are never conflated into one fetched-content entry.
   const matchedFiles = new Map();
 
-  for (const query of queries) {
+  // runQuery: executes a single query across all search scopes (primary dirs + extra roots)
+  // and returns the accumulated hits (no dedup of hits -- file dedup is in matchedFiles).
+  function runQuery(query) {
+    const queryHits = [];
     for (const dir of grepAllowedDirs) {
       const raw = grepCodebase({ query, dir });
       const results = (Array.isArray(raw) ? raw : []).slice(0, MAX_HITS_PER_QUERY);
       for (const r of results) {
-        hits.push({ ...r, query });
+        queryHits.push({ ...r, query });
         matchedFiles.set(`${r.root || ''}::${r.file}`, { file: r.file, root: r.root || null });
       }
     }
@@ -73,8 +87,29 @@ function fetchForQueries(queries, { roots } = {}) {
       const raw = grepCodebase({ query, root });
       const results = (Array.isArray(raw) ? raw : []).slice(0, MAX_HITS_PER_QUERY);
       for (const r of results) {
-        hits.push({ ...r, query });
+        queryHits.push({ ...r, query });
         matchedFiles.set(`${r.root || root}::${r.file}`, { file: r.file, root: r.root || root });
+      }
+    }
+    return queryHits;
+  }
+
+  for (const query of queries) {
+    const initialHits = runQuery(query);
+    hits.push(...initialHits);
+
+    // FF-2: single retry with widened terms when initial search returns zero hits.
+    // Prevents false negatives when the original query is too narrow (e.g. a hyphenated
+    // identifier that doesn't appear verbatim in any file). Exactly one retry, no loop --
+    // complies with ADR-0024 (no setInterval, no sleep loops, no re-arming setTimeout).
+    if (initialHits.length === 0) {
+      const widened = widenTerms(query);
+      for (const w of widened) {
+        const retryHits = runQuery(w);
+        hits.push(...retryHits);
+        // Stop after the first widened query that returns something -- single retry, not
+        // a cascade through every token.
+        if (retryHits.length > 0) break;
       }
     }
   }

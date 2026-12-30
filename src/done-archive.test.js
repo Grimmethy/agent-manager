@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for done-archive.js -- built directly 2026-08-24 after the adhoc task meant
 // to build this exhausted 5 draft retries without ever producing a diff (twice hitting

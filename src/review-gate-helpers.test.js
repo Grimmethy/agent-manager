@@ -1,6 +1,8 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-gate-helpers.js: helpers the deterministic review gates use (P6.4a). review-task.js must keep exporting the same functions.
+// Invariant guards on this module (no import cycle, no literal require of review-task.js) live in src/review-gate.invariant.test.js.
 
 process.env.AGENT_MANAGER_REPO_ROOT = process.env.AGENT_MANAGER_REPO_ROOT || require('node:os').tmpdir();
 process.env.AGENT_MANAGER_PIPELINE_DIR = process.env.AGENT_MANAGER_PIPELINE_DIR || require('node:os').tmpdir();
@@ -13,6 +15,7 @@ const path = require('node:path');
 const helpers = require('./review-gate-helpers.js');
 const reviewTask = require('./review-task.js');
 const { clearRegistry, registerTaskSource } = require('./task-source-registry.js');
+const { scanModuleSpecifiers } = require('./lib/require-scan.js');
 
 test('review-task.js still exports the helpers it exported before the move, as the same functions', () => {
   for (const name of ['NON_IMPL_PATTERNS', 'namesExtractedPieces', 'verifyDeterministicScriptExtractDraft', 'verifyDeterministicOnePassDecomposeDraft']) {
@@ -92,8 +95,21 @@ test('validateRelocatedDraftSymbols keeps a symbol found nowhere, and forgives o
   assert.deepEqual(out.remaining.map((f) => f.detail), ['NOWHERE_SYMBOL', undefined]);
 });
 
-test('the helpers module does not require review-task.js (no import cycle)', () => {
-  const { buildGraph } = require('../scripts/import-cycles.js');
-  const graph = buildGraph(path.join(__dirname, '..'));
-  assert.equal(graph.all['src/review-gate-helpers.js'].includes('src/review-task.js'), false);
+test('scanModuleSpecifiers nine fixture cases: literal, non-literal, and masked-out', () => {
+  const cases = [
+    ['plain require single quotes', "require('fs')", ['fs'], 0],
+    ['plain require double quotes', 'require("path")', ['path'], 0],
+    ['require no-interp template', 'require(`x`)', ['x'], 0],
+    ['require with interpolation is non-literal', 'require(`x${y}`)', [], 1],
+    ['require.resolve is not a require call', "require.resolve('fs')", [], 0],
+    ['dynamic import with literal', "import('fs')", ['fs'], 0],
+    ['dynamic import with variable', 'import(x)', [], 1],
+    ['static from import', "import x from 'y'", ['y'], 0],
+    ['side-effect import', "import 'x'", ['x'], 0],
+  ];
+  for (const [desc, src, expLit, expNon] of cases) {
+    const r = scanModuleSpecifiers(src);
+    assert.deepEqual(r.literal, expLit, `${desc}: literal`);
+    assert.equal(r.nonLiteral, expNon, `${desc}: nonLiteral`);
+  }
 });

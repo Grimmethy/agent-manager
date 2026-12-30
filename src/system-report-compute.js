@@ -5,7 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const { readSamplesInWindow } = require('./uptime-log.js');
-const { signatureForTask } = require('./pipeline-self-audit.js');
+const { signatureForTask } = require('./blocked-task-classifiers.js');
 const { listArchivedMonthDirs } = require('./done-archive.js');
 const { getRegisteredSource, resolveSourceName } = require('./task-source-registry.js');
 
@@ -39,7 +39,7 @@ function classifyTask(task, queueState) {
   return declared || 'unclear';
 }
 
-function scanTaskActivity(pipelineDir, startIso, endIso) {
+function scanTaskActivity(pipelineDir, startIso, endIso, stats) {
   const queueDir = path.join(pipelineDir, 'queue');
   const start = new Date(startIso).getTime();
   const end = new Date(endIso).getTime();
@@ -57,6 +57,7 @@ function scanTaskActivity(pipelineDir, startIso, endIso) {
 
   const tasks = [];
   const skipped = [];
+  const skippedFiles = [];
   for (const { dir, state } of dirs) {
     let names;
     try {
@@ -66,9 +67,19 @@ function scanTaskActivity(pipelineDir, startIso, endIso) {
       continue;
     }
     for (const name of names) {
+      const filePath = path.join(dir, name);
+      // A record's file date is never earlier than its last event, so a file dated more than
+      // a minute before the window start cannot hold an in-window event: skip it unopened.
+      // A failed stat falls through to the open below, as before.
+      let fileMtime = null;
+      try { fileMtime = fs.statSync(filePath).mtimeMs; } catch { fileMtime = null; }
+      if (fileMtime !== null && fileMtime < start - 60000) {
+        skippedFiles.push(name);
+        continue;
+      }
       let task;
       try {
-        task = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+        task = JSON.parse(fs.readFileSync(filePath, 'utf8'));
       } catch (err) {
         console.warn(`[system-report] skipping ${name}: ${err.message}`);
         continue;
@@ -90,6 +101,10 @@ function scanTaskActivity(pipelineDir, startIso, endIso) {
         blockedReason: task.blockedReason, history: task.history,
       });
     }
+  }
+  if (stats) {
+    stats.skippedByFileDate = skippedFiles.length;
+    stats.skippedFiles = skippedFiles;
   }
   tasks.skipped = skipped;
   return tasks;

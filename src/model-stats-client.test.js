@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for model-stats-client.js -- previously untested entirely, despite being
 // the wrapper every real drafting/review call routes through to record into

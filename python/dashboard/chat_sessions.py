@@ -31,6 +31,7 @@ endpoint, so this module never needs its own git-mutex logic.
 import json
 import os
 import re
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -294,7 +295,32 @@ def _send_claude(session: dict, message: str) -> str:
     return result["response"].strip()
 
 
-_LOCAL_SYSTEM_PROMPT = (
+# Git-operation restriction. The text below describes enforcement that lives outside this
+# file: run_bash's refusal of git merge/push and queue_reviewed_task's refusal of git-operation
+# deliverables. That enforcement was NOT confirmed in python/dashboard during this change.
+# Review this text whenever run_bash or queue_reviewed_task changes.
+_GIT_OPERATION_RESTRICTION = (
+    "Also: run_bash will refuse any `git merge` or `git push` command, even disguised "
+    "inside a compound `&&` chain. This is deliberate, not a bug -- confirmed live: asked "
+    "to review a batch of unmerged branches, this same assistant correctly diagnosed which "
+    "ones had real work, but recommended merging one without ever checking the dashboard's "
+    "own /api/git/unmerged-branches API, which already knew that branch would conflict. "
+    "The pipeline does not perform git operations either, so there is NO hand-off for them: "
+    "for a merge, a push, a commit, or any other action that lands a change on shared history, "
+    "investigate and recommend as normal, then tell the user to merge the branch themselves "
+    "from the dashboard's Unmerged Branches tab, which checks for conflicts first. NEVER queue a "
+    "task whose deliverable is a git operation (\"commit X\", \"merge Y to master\", \"push Z\") -- "
+    "queue_reviewed_task refuses them, and even if it did not, a drafting sandbox cannot write "
+    "git history. Confirmed live 2026-09-19: a premium-priority \"commit the fix and merge to "
+    "master\" task queued from Chat could never be performed, held a GPU lane for an hour, and "
+    "survived every restart. queue_reviewed_task is only for describing a code CHANGE (which "
+    "files, what behavior); the pipeline commits by itself and lands an unmerged branch. "
+    "Read-only git commands (log/diff/show/status/branch/fetch) are completely unaffected -- "
+    "keep using them to investigate."
+)
+
+
+_LOCAL_SYSTEM_PROMPT_BODY = (
     "You are a coding assistant embedded in the agent-manager system's own dashboard, "
     "with real Read/Grep/Glob/Edit/Write/Bash access to live repositories via your tools "
     "-- not a sandbox, not a draft that goes through review. A human is directly present "
@@ -329,24 +355,9 @@ _LOCAL_SYSTEM_PROMPT = (
     "what it did, read its own log under ~/.local/state/agent-manager/logs/ (e.g. "
     "coordinator-sweep.log) or the task-level evidence it leaves (a stalenessFlag, an "
     "advisory history entry, a moved queue file) -- never a process-name search.\n\n"
-    "Also: run_bash will refuse any `git merge` or `git push` command, even disguised "
-    "inside a compound `&&` chain. This is deliberate, not a bug -- confirmed live: asked "
-    "to review a batch of unmerged branches, this same assistant correctly diagnosed which "
-    "ones had real work, but recommended merging one without ever checking the dashboard's "
-    "own /api/git/unmerged-branches API, which already knew that branch would conflict. "
-    "The pipeline does not perform git operations either, so there is NO hand-off for them: "
-    "for a merge, a push, a commit, or any other action that lands a change on shared history, "
-    "investigate and recommend as normal, then tell the user to merge the branch themselves "
-    "from the dashboard's Unmerged Branches tab, which checks for conflicts first. NEVER queue a "
-    "task whose deliverable is a git operation (\"commit X\", \"merge Y to master\", \"push Z\") -- "
-    "queue_reviewed_task refuses them, and even if it did not, a drafting sandbox cannot write "
-    "git history. Confirmed live 2026-09-19: a premium-priority \"commit the fix and merge to "
-    "master\" task queued from Chat could never be performed, held a GPU lane for an hour, and "
-    "survived every restart. queue_reviewed_task is only for describing a code CHANGE (which "
-    "files, what behavior); the pipeline commits by itself and lands an unmerged branch. "
-    "Read-only git commands (log/diff/show/status/branch/fetch) are completely unaffected -- "
-    "keep using them to investigate."
 )
+
+_LOCAL_SYSTEM_PROMPT = _LOCAL_SYSTEM_PROMPT_BODY + _GIT_OPERATION_RESTRICTION
 
 
 # TASK-REF as written by Chat (see src/context-log-marker.js TASK_REF_LINE_RE). The line
@@ -373,8 +384,26 @@ def _context_log_block(session: dict) -> str:
         return ""
     second_brain = os.environ.get("SECOND_BRAIN_DIR", "")
     project = Path(session["repoRoot"]).name
-    block_text, _injected = context_log_retrieval.retrieve_context_logs(
-        second_brain, project=project, task_ref=task_ref)
+    # Guard the boundary: the retriever's own cap is the source of truth, so an over-cap,
+    # non-string or raising result drops the block (logged, chat continues) rather than
+    # reaching the system prompt. Only the task ref and error type are logged, never the
+    # context-log text itself.
+    try:
+        block_text, _injected = context_log_retrieval.retrieve_context_logs(
+            second_brain, project=project, task_ref=task_ref)
+    except Exception as exc:
+        print(f"[chat] context-log retrieval failed for {task_ref} (non-fatal, block dropped): "
+              f"{type(exc).__name__}", file=sys.stderr, flush=True)
+        return ""
+    if not isinstance(block_text, str):
+        print(f"[chat] context-log retrieval for {task_ref} returned {type(block_text).__name__}, "
+              "not str (non-fatal, block dropped)", file=sys.stderr, flush=True)
+        return ""
+    cap = context_log_retrieval.CONTEXT_LOG_CHAR_CAP
+    if len(block_text) > cap:
+        print(f"[chat] context-log block for {task_ref} is {len(block_text)} chars, over the "
+              f"{cap}-char cap (non-fatal, block dropped)", file=sys.stderr, flush=True)
+        return ""
     return block_text
 
 

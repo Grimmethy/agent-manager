@@ -1,11 +1,12 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isSlowLane, gpuSlugFromName } = require('./lanes.js');
+const { cloudDefaultContextTokens, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isSlowLane, gpuSlugFromName } = require('./lanes.js');
 
 // A throwaway registry file; returns the env that points getLanes at it. Never reads the real <repo>/lanes.json.
 function withRegistry(content, base = { AGENT_MANAGER_LOCAL_GPU: '3090' }) {
@@ -141,6 +142,87 @@ test('CLI: --ids and --env print the registry lane for launch.sh', () => {
   assert.deepEqual(lines, ['OLLAMA_URL=http://100.96.112.78:11434', 'LOCAL_MODEL=qwen3-vl:8b-instruct', 'AGENT_MANAGER_GPU_YIELD_APPS=', 'LANE_TASK_CLASSES=', 'LANE_PROJECTS=', 'LANE_RAISED_FROM_PREFIX=', 'LANE_REVIEWS=']);
 });
 
+// --validate: the CLI and validateLanesFile (src/lanes.js). Fixtures are in test/fixtures; every run is isolated from the live registry.
+const LANES_JS = path.join(__dirname, 'lanes.js');
+const FIXTURE = (name) => path.join(__dirname, '..', 'test', 'fixtures', name);
+function runValidate(file) {
+  const { spawnSync } = require('node:child_process');
+  return spawnSync(process.execPath, [LANES_JS, '--validate', file], { env: { ...process.env, ...noRegistry, AGENT_MANAGER_LOCAL_GPU: '3090' }, encoding: 'utf8' });
+}
+
+test('--validate: the valid fixture exits 0 and every entry is accepted', () => {
+  const r = runValidate(FIXTURE('lanes-valid.json'));
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.entries.length, 2);
+  assert.ok(out.entries.every((e) => e.accept === true));
+});
+
+test('--validate: the colliding fixture exits non-zero; the shared ollamaUrl is refused and the replacing id is flagged', () => {
+  const r = runValidate(FIXTURE('lanes-colliding.json'));
+  assert.notEqual(r.status, 0);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.entries[1].accept, false);
+  assert.ok(out.entries[1].reason.includes('ollamaUrl'));
+  assert.ok(out.entries[1].reason.includes('http://10.0.0.1:11434'));
+  assert.equal(out.entries[2].accept, true);
+  assert.equal(out.entries[2].replaces, true, 'worker-rx580 replaces the earlier rx580 lane');
+});
+
+test('--validate: a missing file and a non-JSON file exit non-zero with a file-level error', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lanes-test-'));
+  const missing = runValidate(path.join(dir, 'nope.json'));
+  assert.notEqual(missing.status, 0);
+  assert.equal(JSON.parse(missing.stdout).error, 'file not found');
+  const bad = path.join(dir, 'bad.json');
+  fs.writeFileSync(bad, '{ not json');
+  const nonJson = runValidate(bad);
+  assert.notEqual(nonJson.status, 0);
+  assert.ok(JSON.parse(nonJson.stdout).error.startsWith('not valid JSON'));
+});
+
+test('validateLanesFile: a rejected entry is accept:false with the reason laneFromEntry gave; a valid sibling is still accepted', () => {
+  const { validateLanesFile } = require('./lanes.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lanes-test-'));
+  const file = path.join(dir, 'lanes.json');
+  fs.writeFileSync(file, JSON.stringify([{ gpu: 'bad1', model: 'm' }, RX580]));
+  const res = validateLanesFile(file);
+  assert.equal(res.error, undefined);
+  assert.equal(res.entries[0].accept, false);
+  assert.ok(res.entries[0].reason.includes('ollamaUrl'));
+  assert.equal(res.entries[1].accept, true);
+  assert.equal(res.entries[1].replaces, undefined);
+});
+
+test('--validate: a top level that is neither an array nor {"lanes": [...]} is a file-level error and exits 1', () => {
+  const r = runValidate(FIXTURE('lanes-not-a-list.json'));
+  assert.equal(r.status, 1);
+  const out = JSON.parse(r.stdout);
+  assert.ok(out.error.startsWith('not a JSON array of lanes'));
+  assert.deepEqual(out.entries, []);
+});
+
+test('--validate: a disabled entry sharing a URL is accepted with the disabled reason; the enabled entry on that URL is still accepted', () => {
+  const r = runValidate(FIXTURE('lanes-disabled-shares-url.json'));
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.entries[0].accept, true);
+  assert.equal(out.entries[0].reason, 'disabled, launches nothing');
+  assert.equal(out.entries[1].accept, true);
+  assert.equal(out.entries[1].replaces, undefined);
+});
+
+test('validateLanesFile: a replaced lane frees its old URL; a repeat of the same id and URL is accepted; a replacement onto a new URL frees the old one', () => {
+  const { validateLanesFile } = require('./lanes.js');
+  const res = validateLanesFile(FIXTURE('lanes-replace-frees-url.json'));
+  assert.equal(res.error, undefined);
+  assert.deepEqual(res.entries.map((e) => e.accept), [true, true, true, true]);
+  assert.equal(res.entries[0].replaces, undefined);
+  assert.equal(res.entries[1].replaces, true, 'same id, same URL is a replacement, not a collision');
+  assert.equal(res.entries[2].replaces, true);
+  assert.equal(res.entries[3].replaces, undefined, 'worker-y claims the URL the replaced lane freed');
+});
+
 test('slow: a registry lane may be marked slow (true/false only); the P40 always is; the host never is', () => {
   const env = withRegistry([{ ...RX580, slow: true }, { gpu: 'a770', ollamaUrl: 'http://b:11434', model: 'm', slow: 'yes' }]);
   const lanes = getLanes(env);
@@ -232,7 +314,7 @@ test('cloud: an entry with a taskClasses allowlist becomes a bounded lane carryi
   assert.equal(lane.preempt, 'never');
   assert.equal(lane.reviewer, false);
   assert.equal(lane.numCtx, null);
-  assert.deepEqual(lane.env, { OLLAMA_URL: 'http://127.0.0.1:7450', LOCAL_MODEL: 'claude-haiku-5-5', AGENT_MANAGER_GPU_YIELD_APPS: '' });
+  assert.deepEqual(lane.env, { OLLAMA_URL: 'http://127.0.0.1:7450', LOCAL_MODEL: 'claude-haiku-5-5', AGENT_MANAGER_GPU_YIELD_APPS: '', AGENT_MANAGER_LANE_NUM_CTX: '800000' });
 });
 
 test('cloud: taskClasses may be absent or null -- the lane carries null (any task source); an array stays an allowlist', () => {
@@ -308,7 +390,8 @@ test('cloud: numCtx and numBatch describe a GPU, so they are ignored (even inval
   assert.equal(lane.id, 'worker-cloud');
   assert.equal(lane.numCtx, null);
   assert.equal(lane.numBatch, null);
-  assert.deepEqual(Object.keys(lane.env).sort(), ['AGENT_MANAGER_GPU_YIELD_APPS', 'LOCAL_MODEL', 'OLLAMA_URL']);
+  assert.deepEqual(Object.keys(lane.env).sort(), ['AGENT_MANAGER_GPU_YIELD_APPS', 'AGENT_MANAGER_LANE_NUM_CTX', 'LOCAL_MODEL', 'OLLAMA_URL']);
+  assert.equal(lane.env.AGENT_MANAGER_LANE_NUM_CTX, '800000', 'the cloud context budget, not the ignored numCtx');
 });
 
 test('cloud: laneAllowsSource ignores the allowlist -- cloud lanes claim any source', () => {
@@ -379,7 +462,7 @@ test('script: an entry with a taskClasses allowlist becomes a bounded lane carry
   assert.equal(lane.preempt, 'never');
   assert.equal(lane.reviewer, false);
   assert.equal(lane.model, 'script');
-  assert.deepEqual(lane.env, { OLLAMA_URL: 'http://127.0.0.1:7449', LOCAL_MODEL: 'script', AGENT_MANAGER_GPU_YIELD_APPS: '' });
+  assert.deepEqual(lane.env, { OLLAMA_URL: 'http://127.0.0.1:7449', LOCAL_MODEL: 'script', AGENT_MANAGER_GPU_YIELD_APPS: '', AGENT_MANAGER_LANE_PROVIDER: 'script' });
 });
 
 test('script: an explicit model is kept, an empty or non-string model drops the entry', () => {
@@ -410,7 +493,7 @@ test('script: numCtx and numBatch describe a GPU, so they are ignored (even inva
   assert.equal(lane.id, 'worker-tuner');
   assert.equal(lane.numCtx, null);
   assert.equal(lane.numBatch, null);
-  assert.deepEqual(Object.keys(lane.env).sort(), ['AGENT_MANAGER_GPU_YIELD_APPS', 'LOCAL_MODEL', 'OLLAMA_URL']);
+  assert.deepEqual(Object.keys(lane.env).sort(), ['AGENT_MANAGER_GPU_YIELD_APPS', 'AGENT_MANAGER_LANE_PROVIDER', 'LOCAL_MODEL', 'OLLAMA_URL']);
 });
 
 test('script: laneAllowsSource honours the allowlist (the tuning source yes, an adhoc task and unknown sources no)', () => {
@@ -524,31 +607,31 @@ test('scope: both keys together, valid', () => {
 
 test('scope: laneAllowsTask fails on project mismatch', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'infra', raisedFrom: 'infra/fix' }), false);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'infra/fix' }, 'infra'), false);
 });
 
 test('scope: laneAllowsTask fails when raisedFrom is missing', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'core' }), false);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort' }, 'core'), false);
   assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/fix' }), false);
 });
 
 test('scope: laneAllowsTask succeeds when both match', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'core', raisedFrom: 'core/fix' }), true);
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'core', raisedFrom: 'core/another' }), true);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/fix' }, 'core'), true);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/another' }, 'core'), true);
 });
 
 test('scope: laneAllowsTask ignores scope for a reviewer lane', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
   const reviewer = { ...lane, reviewer: true };
-  assert.equal(laneAllowsTask(reviewer, { source: 'brain_dump_sort', project: 'wrong', raisedFrom: 'wrong/x' }), true);
+  assert.equal(laneAllowsTask(reviewer, { source: 'brain_dump_sort', raisedFrom: 'wrong/x' }, 'wrong'), true);
   assert.equal(laneAllowsTask(reviewer, { source: 'brain_dump_sort', raisedFrom: 'wrong/x' }), true, 'missing project is OK for reviewer');
 });
 
 test('scope: laneAllowsTask fails closed when project is null', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: null, raisedFrom: 'core/x' }), false);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/x' }, null), false);
 });
 
 test('scope: CLI --env prints LANE_PROJECTS and LANE_RAISED_FROM_PREFIX (empty for unscoped, comma-joined for scoped)', () => {
@@ -560,4 +643,61 @@ test('scope: CLI --env prints LANE_PROJECTS and LANE_RAISED_FROM_PREFIX (empty f
   assert.ok(unscoped.includes('LANE_RAISED_FROM_PREFIX='), 'unscoped lane prints LANE_RAISED_FROM_PREFIX=');
   assert.ok(scoped.includes('LANE_PROJECTS=core'), 'scoped lane prints its projects');
   assert.ok(scoped.includes('LANE_RAISED_FROM_PREFIX=core/'), 'scoped lane prints its raisedFromPrefix');
+});
+
+// ---- contextTokens: a cloud lane's own context budget (2026-12-02) ----
+test('contextTokens: a Claude 5.x cloud lane defaults to 80% of its 1M window (800000) in its env and on the lane object', () => {
+  const lane = getLanes(withRegistry([CLOUD]))[1];
+  assert.equal(lane.contextTokens, 800000);
+  assert.equal(lane.env.AGENT_MANAGER_LANE_NUM_CTX, '800000');
+});
+
+test('contextTokens: the default follows the model: every Claude 5.x model 800000, an older or unknown Claude model 160000, a lane value wins', () => {
+  const dflt = (model, extra = {}) => getLanes(withRegistry([{ ...CLOUD, model, ...extra }]))[1].contextTokens;
+  for (const m of ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-opus-5-6', 'claude-fable-5-2']) assert.equal(dflt(m), 800000, m);
+  for (const m of ['claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-test']) assert.equal(dflt(m), 160000, m);
+  assert.equal(dflt('claude-haiku-5-5', { contextTokens: 120000 }), 120000);
+  assert.equal(cloudDefaultContextTokens('claude-haiku-5-5'), 800000);
+  assert.equal(cloudDefaultContextTokens(undefined), 160000);
+});
+
+test('contextTokens: a whole number 8192..1000000 is used as given', () => {
+  assert.equal(getLanes(withRegistry([{ ...CLOUD, contextTokens: 8192 }]))[1].env.AGENT_MANAGER_LANE_NUM_CTX, '8192');
+  assert.equal(getLanes(withRegistry([{ ...CLOUD, contextTokens: 120000 }]))[1].contextTokens, 120000);
+  assert.equal(getLanes(withRegistry([{ ...CLOUD, contextTokens: 1000000 }]))[1].env.AGENT_MANAGER_LANE_NUM_CTX, '1000000');
+  assert.equal(getLanes(withRegistry([{ ...CLOUD, contextTokens: null }]))[1].contextTokens, 800000, 'null = the default');
+});
+
+test('contextTokens: out of range or not a whole number drops the cloud entry, siblings survive', () => {
+  const realWrite = process.stderr.write;
+  process.stderr.write = () => true;
+  try {
+    assert.deepEqual(idsOf([{ ...CLOUD, contextTokens: 8191 }, RX580]), ['worker-3090', 'worker-rx580']);
+    assert.deepEqual(idsOf([{ ...CLOUD, gpu: 'cbig', contextTokens: 1000001 }]), ['worker-3090']);
+    assert.deepEqual(idsOf([{ ...CLOUD, gpu: 'cfrac', contextTokens: 120000.5 }]), ['worker-3090']);
+    assert.deepEqual(idsOf([{ ...CLOUD, gpu: 'cstr', contextTokens: '120000' }]), ['worker-3090']);
+  } finally {
+    process.stderr.write = realWrite;
+  }
+});
+
+test('contextTokens: ollama and script lanes keep their exact shape (no contextTokens key, no context env unless numCtx)', () => {
+  const plain = getLanes(withRegistry([RX580]))[1];
+  assert.equal('contextTokens' in plain, false);
+  assert.equal(plain.env.AGENT_MANAGER_LANE_NUM_CTX, undefined);
+  const withKey = getLanes(withRegistry([{ ...RX580, contextTokens: 120000 }]))[1];
+  assert.equal(withKey.id, 'worker-rx580');
+  assert.equal('contextTokens' in withKey, false);
+  assert.equal(withKey.env.AGENT_MANAGER_LANE_NUM_CTX, undefined, 'contextTokens is ignored on an ollama lane');
+  const script = getLanes(withRegistry([{ gpu: 'tuner', provider: 'script', ollamaUrl: 'http://127.0.0.1:7449', taskClasses: ['x'] }]))[1];
+  assert.equal('contextTokens' in script, false);
+  assert.equal(script.env.AGENT_MANAGER_LANE_NUM_CTX, undefined);
+});
+
+test('contextTokens: gpu-capacity reads the cloud lane env as the pinned context the forced-summary check compares with', () => {
+  const { execFileSync } = require('node:child_process');
+  const env = getLanes(withRegistry([CLOUD]))[1].env;
+  const out = execFileSync(process.execPath, ['-e', "process.stdout.write(String(require('./src/gpu-capacity.js').PINNED_NUM_CTX))"],
+    { cwd: path.join(__dirname, '..'), env: { ...process.env, ...env } }).toString();
+  assert.equal(out, '800000');
 });

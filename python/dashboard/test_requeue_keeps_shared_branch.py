@@ -109,15 +109,29 @@ class TestRequeueKeepsSharedBranch(unittest.TestCase):
         pending = json.loads((repo / "queue" / "pending" / "HUB0022-01.json").read_text())
         self.assertIn("abandoned", [h["stage"] for h in pending["history"]])
 
-    def test_a_failing_sibling_check_keeps_the_branch(self):
+    def test_a_sibling_check_that_fails_twice_answers_503_and_changes_nothing(self):
         repo, bare = make_shared_branch(sibling_disposition="merged")  # would otherwise be deleted
-        with mock.patch("routes.task._shared_branch_siblings", return_value={"siblings": [], "error": "node missing"}):
+        failing = mock.Mock(return_value={"siblings": [], "error": "timed out after 20s"})
+        with mock.patch("routes.task._shared_branch_siblings", failing):
+            res = self._requeue(repo)
+        self.assertEqual(res.status_code, 503, res.get_json())
+        self.assertIn("timed out after 20s", res.get_json()["reason"])
+        self.assertEqual(failing.call_count, 2, "the check is retried exactly once")
+        self.assertIn(SHARED, remote_branches(repo, bare), "no branch is deleted")
+        self.assertTrue((repo / "queue" / "done" / "HUB0022-01.json").exists(), "the record stays in done/")
+        self.assertFalse((repo / "queue" / "pending" / "HUB0022-01.json").exists(), "nothing is moved to pending/")
+        self.assertFalse((repo / "queue" / "branch-removals.jsonl").exists())
+
+    def test_a_sibling_check_that_fails_once_then_finds_no_siblings_goes_on_as_today(self):
+        repo, bare = make_shared_branch(sibling_disposition="merged")
+        flaky = mock.Mock(side_effect=[{"siblings": [], "error": "timed out after 20s"}, {"siblings": []}])
+        with mock.patch("routes.task._shared_branch_siblings", flaky):
             res = self._requeue(repo)
         self.assertEqual(res.status_code, 200, res.get_json())
-        self.assertIn(SHARED, remote_branches(repo, bare))
+        self.assertEqual(flaky.call_count, 2)
+        self.assertNotIn(SHARED, remote_branches(repo, bare), "no siblings on the second answer: the branch is deleted as today")
         pending = json.loads((repo / "queue" / "pending" / "HUB0022-01.json").read_text())
-        kept = next(h for h in pending["history"] if h["stage"] == "branch-kept")
-        self.assertIn("sibling check failed", kept["detail"])
+        self.assertIn("abandoned", [h["stage"] for h in pending["history"]])
 
     def test_the_helper_reports_siblings_through_the_node_cli(self):
         repo, _bare = make_shared_branch()

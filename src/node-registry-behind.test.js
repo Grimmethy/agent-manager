@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-8/8b: one summary notice per behind episode and one on recovery (src/node-registry.js behindTooLong, src/node-registry-server.js heartbeat handler).
 

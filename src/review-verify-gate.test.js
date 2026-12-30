@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0811 · 2/3: Tests for gate failure recording and classification.
 // Run: node --test src/review-verify-gate.test.js

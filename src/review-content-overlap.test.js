@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the content-overlap check (src/review-content-overlap.js) and its wiring in review-task.js.
 // The finder tests build throwaway git repos in the OS temp dir (real commits, real diffs, remote-tracking refs made with update-ref); nothing touches a live

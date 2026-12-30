@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for scoped-test-runner.js, run against real temp directories with real
 // node --test / python3 -m unittest child processes -- this module's whole job is finding

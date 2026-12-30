@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // src/drain-registry.js: the watchdog side of the drain registration (2026-11-12). With a temp HOME and injected kill/alive no test signals a real process, except the one test that
 // runs the CLI against a real sleeping child of its own.

@@ -30,6 +30,7 @@ const REVIEW_LINES = [
   WHAT_A_POLL_IS,
   `If an ADDED line of the draft is a poll, vote REJECT unless that line or the line directly above carries \`${POLL_OK_TOKEN} <non-empty reason>\` or the plan names the event that replaces it.`,
   'Bounded retry waits, one-shot sleeps, tests and polls that were already in the file are NOT grounds to reject.',
+  'The phrase "Prefer a trigger over a poll or timer" is a STANDING system rule. A plan that FORBIDS repeating timers AGREES with this rule and must NOT be blocked on that basis -- the block reason must cite a specific added line that IS a poll (per WHAT_A_POLL_IS), not the plan\'s own prohibition.',
 ].join(' ');
 
 module.exports = { PLAN_LINES, IMPLEMENT_LINES, REVIEW_LINES, WHAT_A_POLL_IS, POLL_OK_TOKEN };

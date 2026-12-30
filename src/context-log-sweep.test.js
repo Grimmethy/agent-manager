@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -125,4 +126,77 @@ test('honors AGENT_MANAGER_CONTEXT_LOG_SWEEP=false kill switch', async () => {
 
 test('CONTEXT_LOG_SUBDIR is the machine-written report path convention', () => {
   assert.equal(CONTEXT_LOG_SUBDIR, path.join('Agent Manager Reports', 'Chat Context Logs'));
+});
+
+test('FF-3: chat notes get private/<topic> and private/people tags; the name never reaches the tag line', async () => {
+  const pipelineDir = tmpPipeline();
+  const secondBrainDir = tmpSecondBrain();
+  writeContextLogInbox({ summary: 'Reworked the taxharvest filing flow.' }, { sessionId: 'chat-9-tag', pipelineDir });
+  await sweep({ pipelineDir, repoRoot: pipelineDir, secondBrainDir });
+  writeContextLogInbox({ summary: 'Had a call with Zebediah Quill about next steps.' }, { sessionId: 'chat-9-tag', pipelineDir });
+  await sweep({ pipelineDir, repoRoot: pipelineDir, secondBrainDir });
+
+  const dest = notePath(secondBrainDir, 'chat-9-tag');
+  assert.ok(dest.startsWith(secondBrainDir));
+  const content = fs.readFileSync(dest, 'utf8');
+  const tagLines = content.split('\n').filter((l) => l.startsWith('Tags:')).join('\n');
+  assert.match(tagLines, /private\/taxharvest/);
+  assert.match(tagLines, /private\/people/);
+  assert.ok(!tagLines.includes('Zebediah'));
+  assert.ok(!tagLines.includes('Quill'));
+  assert.equal((content.match(/private\/taxharvest/g) || []).length, 1);
+});
+
+function ffFixture() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'context-log-sweep-ff5-'));
+  const repoRoot = path.join(base, 'agent-manager');
+  const pipelineDir = repoRoot;
+  fs.mkdirSync(path.join(pipelineDir, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(pipelineDir, 'queue', 'pending', 'adhoc-ff-task.json'), JSON.stringify({
+    id: 'adhoc-ff-task', raisedFrom: 'feature-forge:transcripts-indexed/FF-5',
+  }));
+  const inbox = path.join(pipelineDir, 'queue', 'context-log-inbox');
+  fs.mkdirSync(inbox, { recursive: true });
+  const writeRecord = (n) => fs.writeFileSync(path.join(inbox, `cl-${n}.json`), JSON.stringify({
+    sessionId: 'chat-ff5-x',
+    summary: 'Planned the taxharvest chat links.',
+    taskRef: 'adhoc-ff-task',
+    paths: [path.join(base, 'feature-forge', 'src', 'main.js'), 'docs/design/chat-links.md'],
+  }));
+  return { base, repoRoot, pipelineDir, writeRecord, secondBrainDir: tmpSecondBrain() };
+}
+
+test('FF-5: a chat note gets Feature Forge entry, repo and design-doc wikilinks plus tags, no duplicates on re-run', async () => {
+  const f = ffFixture();
+  f.writeRecord(1);
+  await sweep({ pipelineDir: f.pipelineDir, repoRoot: f.repoRoot, secondBrainDir: f.secondBrainDir, rebuildDiscussedIn: () => {} });
+  f.writeRecord(2);
+  await sweep({ pipelineDir: f.pipelineDir, repoRoot: f.repoRoot, secondBrainDir: f.secondBrainDir, rebuildDiscussedIn: () => {} });
+
+  const dest = notePath(f.secondBrainDir, 'chat-ff5-x');
+  assert.ok(dest.startsWith(path.join(f.secondBrainDir, CONTEXT_LOG_SUBDIR)));
+  const content = fs.readFileSync(dest, 'utf8');
+  assert.match(content, /## Feature Forge Entries\n\n- \[\[transcripts-indexed\]\]/);
+  assert.match(content, /## Repos and Files\n\n- \[\[feature-forge\]\]/);
+  assert.match(content, /## Design Docs Written\n\n- \[\[chat-links\]\]/);
+  assert.match(content, /^Tags:.*private\/taxharvest/m);
+  for (const link of ['[[transcripts-indexed]]', '[[feature-forge]]', '[[chat-links]]']) {
+    assert.equal(content.split(link).length - 1, 1, `${link} once`);
+  }
+  assert.equal((content.match(/Planned the taxharvest chat links\./g) || []).length, 2);
+});
+
+test('FF-5: a failing Discussed-in rebuild does not stop the note being written', async () => {
+  const f = ffFixture();
+  f.writeRecord(1);
+  let called = 0;
+  const s = await sweep({
+    pipelineDir: f.pipelineDir, repoRoot: f.repoRoot, secondBrainDir: f.secondBrainDir,
+    rebuildDiscussedIn: () => { called += 1; throw new Error('boom'); },
+  });
+  assert.equal(called, 1);
+  assert.equal(s.appended, 1);
+  assert.equal(s.discussedInError, true);
+  assert.match(fs.readFileSync(notePath(f.secondBrainDir, 'chat-ff5-x'), 'utf8'), /\[\[transcripts-indexed\]\]/);
+  assert.equal(fs.readdirSync(path.join(f.pipelineDir, 'queue', 'context-log-inbox')).length, 0);
 });

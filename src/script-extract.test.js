@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for script-extract.js -- the reusable core of scripts/extract-core-ui.js's
 // real V8-parser-oracle extraction, pulled out so both the original CLI and

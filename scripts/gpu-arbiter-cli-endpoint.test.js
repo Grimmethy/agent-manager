@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The chat's takeover must reach the LOCAL GPU lane and NEVER the P40 lane (2026-09-21, Grimmethy: "the in app chat [should] only take over the 3090. P40 should
 // remain in action"). Real holder processes on two real ticket dirs (one per Ollama endpoint), the real CLI as the dashboard invokes it.

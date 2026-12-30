@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression test for runPlanWithTools()'s rollback-on-poisoned-history behavior
 // (2026-08-26, Grimmethy: "no user query found in messages" investigation). Confirmed

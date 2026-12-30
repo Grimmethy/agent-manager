@@ -221,6 +221,7 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
       warm_elapsed=$(( $(date +%s) - warm_started_at ))
       if [[ "$warm_code" == "200" ]]; then
         printf '[launch] local model pre-warm succeeded (HTTP 200, %ss) -- %s is now resident and protected by keep_alive=-1\n' "$warm_elapsed" "$LOCAL_MODEL"
+        timeout 10 python3 "${SCRIPT_DIR}/release-model-cache.py" || printf '[launch] model file cache release did not finish; the start goes on\n'
       else
         printf '[launch] local model pre-warm returned HTTP %s after %ss -- continuing anyway, workers will load it lazily on first real use\n' "$warm_code" "$warm_elapsed"
       fi
@@ -252,10 +253,14 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
   # A lane's own env (e.g. the P40 VM's OLLAMA_URL/LOCAL_MODEL) is scoped to just that child
   # process via `env`, so the other lanes and the reviewer keep talking to the host's Ollama.
   # A remote lane's worker overrides LOCAL_MODEL in its own process; keep the host's model visible to src/lanes.js (capability tiers).
+  # Review work: when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true', lanes also pick up review work from queue/review/ (src/next-claimable-task.js
+  # pickClaimableTasks, and lane_take_review in scripts/agent-manager-common.sh). The switch is off by default. launch.sh does not set
+  # AGENT_MANAGER_LANE_DOES_REVIEW itself: it arrives through the set -a sourcing of agent-manager.env at the top of this script.
   export AGENT_MANAGER_HOST_LOCAL_MODEL="${AGENT_MANAGER_HOST_LOCAL_MODEL:-${LOCAL_MODEL:-}}"
   while IFS= read -r lane_id; do
     [[ -n "$lane_id" ]] || continue
     mapfile -t lane_env < <(node "${SCRIPT_DIR}/../src/lanes.js" --env "$lane_id")
+    node "$REPO_DIR/src/node-loaded-sha.js" write "$lane_id" || true
     start_bg "$lane_id" "${PID_DIR}/${lane_id}.pid" "${LOG_DIR}/${lane_id}.log" \
       env ${lane_env[@]+"${lane_env[@]}"} \
       bash "${SCRIPT_DIR}/local-worker.sh" "$lane_id"
@@ -277,6 +282,47 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
 
   start_bg "queue-watchdog" "${PID_DIR}/queue-watchdog.pid" "${LOG_DIR}/queue-watchdog.log" \
     bash "${SCRIPT_DIR}/queue-watcher.sh" watchdog
+
+  # Queue watcher (src/queue-watch.js): an fs.watch on queue/pending that rings the doorbell an idle lane waits on, so a new task wakes it in about a second instead of at the next poll.
+  # Same pid-file guard as the other instances. It takes the project root as its argument, which is where queue/pending lives.
+  start_bg "queue-watch" "${PID_DIR}/queue-watch.pid" "${LOG_DIR}/queue-watch.log" \
+    node "${SCRIPT_DIR}/queue-watch.js" "$AGENT_MANAGER_REPO_ROOT"
+
+  # Ollama proxy (observe mode only: a streaming pass-through on a spare port, src/ollama-proxy.js). Same pid-file guard as the other instances; it never queues or rejects a call.
+  start_bg "ollama-proxy" "${PID_DIR}/ollama-proxy.pid" "${LOG_DIR}/ollama-proxy.log" \
+    node "${REPO_DIR}/src/ollama-proxy.js"
+
+  # --- blocked-retry drain (begin) ---
+  # The per-project drain for blocked-task retries (src/blocked-retry-trigger.js), started the same way the singleton daemons are: start_singleton_bg takes a
+  # non-blocking flock on a lock in the instances dir, so a second launch exits at once and never starts a second drain. The drain runs the run command with sh -c
+  # in each project's own repo, so AGENT_MANAGER_BLOCKED_RETRY_CMD is the ABSOLUTE path to reject-retry-check.js (the same script pool-sweeps.sh runs).
+  source "${SCRIPT_DIR}/lib/start-singleton-bg.sh"
+  if [[ -n "${AGENT_MANAGER_PIPELINE_DIR:-}" ]]; then
+    BLOCKED_RETRY_INSTANCES_DIR="${AGENT_MANAGER_PIPELINE_DIR}/instances"
+    mkdir -p "$BLOCKED_RETRY_INSTANCES_DIR" 2>/dev/null || true
+    start_singleton_bg "${BLOCKED_RETRY_INSTANCES_DIR}/blocked-retry-drain.lock" "${LOG_DIR}/blocked-retry-drain.log" \
+      env AGENT_MANAGER_BLOCKED_RETRY_CMD="node ${REPO_DIR}/src/reject-retry-check.js" \
+      node "${REPO_DIR}/src/blocked-retry-trigger.js" --drain "${AGENT_MANAGER_PIPELINE_DIR}" "${BLOCKED_RETRY_INSTANCES_DIR}"
+    printf '[launch] blocked-retry drain start requested (lock: %s/blocked-retry-drain.lock)\n' "$BLOCKED_RETRY_INSTANCES_DIR"
+  fi
+  # --- blocked-retry drain (end) ---
+
+  # --- plugin trigger pass (begin) ---
+  # A start is the event that brings the plugin drains back (the verifier, Needs-Work worker, checker, merger, hub worker and the rest). A stop ends them, and each one is
+  # started again only by its plugin trigger script, which until 2026-11-29 only the watchdog tick ran, far down the tick after its slow sweeps: after a start or a project
+  # switch nothing was verified, judged or merged for 40 minutes or more (2026-11-29: stopped 05:35 UTC, no drain at 06:13; again at 22:18, none at 22:27). So the launch runs
+  # the same helper the watchdog runs (scripts/run-plugin-watchdog-scripts.sh) ONCE, here, after the pipeline-stopped marker is gone. Detached with its own log: the launch does
+  # not wait for it and a slow or failing trigger cannot fail the launch. No lock on purpose: the drains the triggers start are detached children that would inherit a lock's
+  # file descriptor and keep it held for as long as they live, and a second pass is harmless (every trigger takes its own lock). The watchdog still runs the helper every
+  # tick. AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off skips this as it skips the watchdog's call.
+  if [[ "${AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS:-on}" == "off" ]]; then
+    printf '[launch] plugin trigger pass skipped (AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off)\n'
+  else
+    ( HOME_LOGS="${HOME_LOGS:-$LOG_DIR}" PACKAGE_SRC_DIR="${SCRIPT_DIR}/../src" bash "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh" \
+        >>"${LOG_DIR}/launch-plugin-trigger-pass.log" 2>&1 </dev/null & ) >/dev/null 2>&1
+    printf '[launch] plugin trigger pass started (log: %s)\n' "${LOG_DIR}/launch-plugin-trigger-pass.log"
+  fi
+  # --- plugin trigger pass (end) ---
 
   if [[ "${AGENT_MANAGER_INCLUDE_APPLY:-false}" == "true" ]]; then
     # apply-task.sh is a deliberate single-shot pass (see its own header comment) -- not a

@@ -29,6 +29,10 @@ const { classifyRequeue } = require('./requeue-attribution.js');
 const { recordBranchRemoval } = require('./branch-removal-ledger.js');
 const { liveSiblingsOnBranch } = require('./lib/shared-branch.js');
 const { findTaskAnywhere } = require('./task-anywhere.js');
+const { isReviewRejection } = require('./lib/reject-retry-check.js');
+const { isLeafTask } = require('./lib/task-leaf.js');
+const { stampTaskShape, shapeBlocksDecompose } = require('./task-shape.js');
+const { captureBranchState, writeKeepRef } = require('./requeue-keep.js');
 
 function readJsonSafe(fullPath) {
   try {
@@ -109,14 +113,14 @@ async function classifyBestEffort(task, opts) {
   }
 }
 
-// Pure: the LAST `Files:` line of an answer replaces the FIRST `Files:` line of the task text (the one the guards read). Returns
+// Pure: the LAST `Files:` (or `CORRECTED Files:`) line of an answer/requeue feedback replaces the FIRST `Files:` line of the task text (the one the guards read). Returns
 // { rawText, replaced: { old, new } | null }. An answer with no `Files:` line, or a task with no earlier one, changes nothing.
 function replaceFilesLine(rawText, answer) {
   const text = String(rawText || '');
-  const answers = [...String(answer || '').matchAll(/^Files:[ \t]*(\S.*)$/gim)];
+  const answers = [...String(answer || '').matchAll(/^(?:CORRECTED )?Files:[ \t]*(\S.*)$/gim)];
   if (!answers.length) return { rawText: text, replaced: null };
   const next = answers[answers.length - 1][1].trim();
-  const earlier = /^Files:[ \t]*(\S.*)$/im.exec(text);
+  const earlier = /^(?:CORRECTED )?Files:[ \t]*(\S.*)$/im.exec(text);
   if (!earlier) return { rawText: text, replaced: null };
   const old = earlier[1].trim();
   if (old === next) return { rawText: text, replaced: null };
@@ -271,10 +275,82 @@ function repeatedBlockerMatch(task) {
   return best ? best[0] : null;
 }
 
+// Same cleaning and cap as python/dashboard/routes/task.py _clean_requeue_feedback: strip control characters, trim, cap at 2000 chars. null when nothing is left.
+const REQUEUE_FEEDBACK_MAX_CHARS = 2000;
+function cleanTypedFeedback(raw) {
+  if (typeof raw !== 'string') return null;
+  // eslint-disable-next-line no-control-regex
+  return raw.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, REQUEUE_FEEDBACK_MAX_CHARS) || null;
+}
+
+// True for a decompose record that review rejected and that is still worth splitting again: blocked/ or needs-clarification/, a review rejection, no diff drafted,
+// and not a confirmed-atomic leaf or one-file-fix shape.
+function isRejectedSplit(data, state) {
+  if (state !== 'blocked' && state !== 'needs-clarification') return false;
+  if (!data || data.adhocResolution !== 'decompose' || !isReviewRejection(data)) return false;
+  if (typeof data.rawDiff === 'string' && data.rawDiff.trim()) return false;
+  if (isLeafTask(data)) return false;
+  const probe = { ...data };
+  stampTaskShape(probe);
+  return !shapeBlocksDecompose(probe);
+}
+
+// The base the keep-ref capture diffs against: origin/master or origin/main, whichever this repo has
+// (the same pair already-exists-check.js looks for). Falls back to origin/master, so a repo with neither fails at capture.
+function doneCaptureBase(repoRoot) {
+  for (const ref of ['origin/master', 'origin/main']) {
+    try {
+      execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/remotes/${ref}`], { cwd: repoRoot, stdio: 'pipe' });
+      return ref;
+    } catch { /* this repo does not have that base */ }
+  }
+  return 'origin/master';
+}
+
+// Default remote-branch delete, used unless a caller injects deleteRemoteBranch (tests do).
+function defaultDeleteRemoteBranch(repoRoot, branch) {
+  execFileSync('git', ['push', 'origin', '--delete', branch], { cwd: repoRoot, stdio: 'pipe' });
+}
+
+// Runs before the remote delete of a done/ record's branch: captures the head commit and the
+// diff against base, pins the head under refs/keep/<taskId>, and writes both onto the record in
+// done/ with a requeue reason. Any failure returns { ok: false, error } naming the failed step;
+// nothing is deleted and the record stays in done/.
+function pinDoneBranchBeforeDelete(srcPath, data, taskId, repoRoot, branch) {
+  let captured;
+  try {
+    captured = captureBranchState(repoRoot, branch, doneCaptureBase(repoRoot));
+  } catch (err) {
+    return { ok: false, error: `capture failed for ${branch}: ${err.message}; nothing was deleted and the record stays in done/` };
+  }
+  let keepRef;
+  try {
+    keepRef = writeKeepRef(repoRoot, taskId, captured.headCommit);
+  } catch (err) {
+    return { ok: false, error: `keep ref ${err.step || 'write'} failed for ${branch}: ${err.message}; nothing was deleted and the record stays in done/` };
+  }
+  data.priorPartialDiff = captured.diff;
+  data.headCommit = captured.headCommit;
+  data.keepRef = keepRef;
+  data.requeueReason = 'manual requeue from done/ (via Chat)';
+  data.terminalDisposition = 'abandoned';
+  data.history = data.history || [];
+  data.history.push({
+    stage: 'abandoned', at: nowIso(),
+    detail: `superseded by a manual requeue from done/ (via Chat); prior branch ${branch} removal requested; head ${captured.headCommit.slice(0, 12)} kept at ${keepRef}`,
+  });
+  try {
+    fs.writeFileSync(srcPath, JSON.stringify(data, null, 2), 'utf8');
+  } catch (err) {
+    return { ok: false, error: `record write failed for ${taskId}: ${err.message}; nothing was deleted and the record stays in done/` };
+  }
+  return { ok: true };
+}
+
 // Mirrors api_task_requeue, task.py:188-367 (state ∈ blocked/done/archived -> pending),
 // the most complex of the four -- repeated-blocker guard, superseded-branch abandonment,
 // and the exact fresh-record field allowlist, all ported.
-async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false } = {}) {
+async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false, feedback, keepPriority = false, deleteRemoteBranch = defaultDeleteRemoteBranch } = {}) {
   if (typeof taskId !== 'string' || !taskId.trim()) {
     return { ok: false, error: 'taskId is required' };
   }
@@ -284,6 +360,22 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   const found = state === 'archived' ? findArchived(pipelineDir, taskId) : findAt(pipelineDir, state, taskId);
   if (!found) return notFoundError(taskId, state === 'archived' ? 'done/_archived*' : state);
   const { path: srcPath, data } = found;
+
+  // 2026-12-03 (HUB1166-01 burned 5 retries on a stale `Files:` line): a human-supplied
+  // requeue feedback containing a `Files:` or `CORRECTED Files:` line REPLACES the task's
+  // earlier one so the plan gate reads the corrected path on the next attempt. The original
+  // stays in history; only the planning view is corrected.
+  if (feedback) {
+    const swapped = replaceFilesLine(data.promptContext.rawText || '', feedback);
+    if (swapped.replaced) {
+      data.promptContext.rawText = swapped.rawText;
+      data.history = data.history || [];
+      data.history.push({
+        stage: 'files-line-replaced', at: nowIso(),
+        detail: `Files line replaced by requeue feedback: "${swapped.replaced.old}" -> "${swapped.replaced.new}"`,
+      });
+    }
+  }
 
   if (state === 'blocked' && !force) {
     const repeat = repeatedBlockerMatch(data);
@@ -309,16 +401,30 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
     }
     // A branch other live work sits on (a hub's shared branch) is KEPT: deleting it destroyed the siblings' approved, unmerged commits (HUB0018-01,
     // 2026-10-07; see lib/shared-branch.js). A failing sibling check also keeps it -- a stale pushed branch is the cheap mistake. The redraft stacks on top.
-    const shared = appliedBranch ? liveSiblingsOnBranch({ pipelineDir, branch: appliedBranch, selfId: data.id }) : { siblings: [] };
-    if (appliedBranch && (shared.error || shared.siblings.length)) {
+    let shared = { siblings: [] };
+    if (appliedBranch) {
+      shared = liveSiblingsOnBranch({ pipelineDir, branch: appliedBranch, selfId: data.id });
+      if (shared.error) {
+        // One retry: a single failed check must not decide the requeue on its own.
+        shared = liveSiblingsOnBranch({ pipelineDir, branch: appliedBranch, selfId: data.id });
+      }
+      if (shared.error) {
+        // Refused before any write or branch removal: the record stays where it is and the caller can send the task back again.
+        return { ok: false, error: `sibling check failed twice for ${appliedBranch}: ${shared.error}; nothing was changed, try again` };
+      }
+    }
+    if (appliedBranch && shared.siblings.length) {
       data.history = data.history || [];
       data.history.push({
         stage: 'branch-kept', at: nowIso(),
-        detail: `requeue (via Chat) kept ${appliedBranch}: ${shared.error ? `sibling check failed (${shared.error})` : `shared with ${shared.siblings.map((x) => x.id).join(', ')}`}; the redraft stacks on it`,
+        detail: `requeue (via Chat) kept ${appliedBranch}: shared with ${shared.siblings.map((x) => x.id).join(', ')}; the redraft stacks on it`,
       });
     } else if (appliedBranch && repoRoot) {
+      // done/ records pin the branch head and diff (refs/keep/<taskId>) BEFORE the delete; a failed pin keeps the branch and the record.
+      const pinned = state === 'done' ? pinDoneBranchBeforeDelete(srcPath, data, taskId, repoRoot, appliedBranch) : null;
+      if (pinned && !pinned.ok) return pinned;
       try {
-        execFileSync('git', ['push', 'origin', '--delete', appliedBranch], { cwd: repoRoot, stdio: 'pipe' });
+        deleteRemoteBranch(repoRoot, appliedBranch);
         recordBranchRemoval(pipelineDir, { branch: appliedBranch, taskId: data.id, cause: 'superseded-by-requeue', detail: `requeued from ${state}/`, actor: 'chat-requeue' });
       } catch {
         // Non-fatal, same reasoning as the Python route's own try/except: already gone,
@@ -327,23 +433,27 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
         // invalidate from this Node subprocess -- the dashboard's own cache has a TTL
         // and will pick up the deletion on its next natural refresh.)
       }
-      data.history = data.history || [];
-      data.history.push({
-        stage: 'abandoned', at: nowIso(),
-        detail: `superseded by a manual requeue from ${state}/ (via Chat); prior branch ${appliedBranch} deleted`,
-      });
-      data.terminalDisposition = 'abandoned';
+      if (!pinned) {
+        data.history = data.history || [];
+        data.history.push({
+          stage: 'abandoned', at: nowIso(),
+          detail: `superseded by a manual requeue from ${state}/ (via Chat); prior branch ${appliedBranch} deleted`,
+        });
+        data.terminalDisposition = 'abandoned';
+      }
     }
   }
 
   const destPath = path.join(pipelineDir, 'queue', 'pending', `${taskId}.json`);
   if (fs.existsSync(destPath)) return collisionError(taskId, 'pending');
 
+  const typedFeedback = cleanTypedFeedback(feedback);
   const history = Array.isArray(data.history) ? [...data.history] : [];
   history.push({
     stage: 'requeued', at: nowIso(), note: `manually requeued from ${state}/ (via Chat)`,
     blockedReasonAtRequeue: data.blockedReason,
     priorRejectionFeedbackAtRequeue: data.priorRejectionFeedback,
+    ...(typedFeedback ? { requeueFeedback: typedFeedback } : {}),
   });
   const fresh = {
     id: data.id || taskId,
@@ -358,13 +468,41 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   // Coordination fields -- never part of the drafting/review/apply history this reset
   // clears, always carried over verbatim when present (see task.py's own docstring on
   // two real incidents this allowlist protects against).
-  for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose']) {
+  for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose', 'featureSlug', 'kind', 'blocks', 'severity']) {
     if (key in data) fresh[key] = data[key];
   }
-  for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt']) {
+  // Branch pin fields (written only for done/ records by pinDoneBranchBeforeDelete); absent on every other record, so they add no keys there.
+  for (const key of ['priorPartialDiff', 'headCommit', 'keepRef', 'requeueReason']) {
     if (key in data) fresh[key] = data[key];
+  }
+  // Priority fields are dropped by default; a caller that means to keep them (the readmit sweep) passes keepPriority: true.
+  if (keepPriority) {
+    for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt']) {
+      if (key in data) fresh[key] = data[key];
+    }
   }
 
+  // A rejected split (decompose verdict that review refused) is redone with the reviewers' reasons rather than built whole (lib/draft-context.js reads redoSplit).
+  // Only that shape gets the two fields; every other record keeps today's shape.
+  if (isRejectedSplit(data, state)) {
+    const reasons = [];
+    for (const r of [data.blockedReason, ...(Array.isArray(data.priorRejectionFeedback) ? data.priorRejectionFeedback : [])]) {
+      if (typeof r === 'string' && r && !reasons.includes(r)) reasons.push(r);
+    }
+    const typed = cleanTypedFeedback(feedback);
+    if (typed) reasons.push(typed);
+    if (reasons.length) {
+      fresh.redoSplit = true;
+      fresh.priorRejectionFeedback = reasons;
+    }
+  }
+
+  // An ordinary blocked task keeps typed feedback in priorRejectionFeedback (the earlier list plus the text), as the dashboard route does.
+  // A redoSplit record already holds the text once, from the reasons above.
+  if (typedFeedback && !fresh.redoSplit) {
+    const earlier = Array.isArray(data.priorRejectionFeedback) ? data.priorRejectionFeedback : [];
+    fresh.priorRejectionFeedback = [...earlier, typedFeedback];
+  }
   writeAndUnlink(destPath, fresh, srcPath);
   await classifyBestEffort(data, { reasonHint: `manually requeued from ${state}/ via Chat` });
   return { ok: true, id: taskId };

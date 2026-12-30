@@ -15,6 +15,13 @@
 // path without re-fetching /api/plugins on every single click.
 let _persistentSidebarPlugins = [];
 
+// The chat plugin's show/hide controls (static/js/chat-layout-controls.js) go above its iframe, built at the same moment as the iframe
+// (the first show), so they add no request at page load. Only for the chat plugin: another sidebar plugin gets none.
+function addChatLayoutControls(aside, plugin, proxyBase) {
+  if (plugin.name !== 'agent-manager-chat-plugin' || typeof mountChatLayoutControls !== 'function') return;
+  mountChatLayoutControls(aside, { proxyBase, doc: document, fetchFn: fetch, getFrame: () => aside.querySelector('iframe') });
+}
+
 // Expand or collapse a persistent-sidebar plugin's sheet and keep its toggle pill in step: the pill carries .sidebar-open while the sheet
 // is expanded (on a phone the CSS moves it up to the sheet's top edge so the sheet cannot cover the one control that hides it), and the
 // choice is stored. Mounting does not call this (it must not overwrite a stored choice with the screen-size default).
@@ -22,6 +29,17 @@ function setPluginSidebarCollapsed(aside, toggle, collapsed) {
   aside.classList.toggle('sidebar-collapsed', collapsed);
   if (toggle) toggle.classList.toggle('sidebar-open', !collapsed);
   localStorage.setItem(`agentManagerPluginSidebar:${aside.dataset.plugin}`, collapsed ? 'collapsed' : 'expanded');
+}
+
+// Build the sheet's iframe and controls bar once. Idempotent: a second call finds the iframe and does nothing. Called at mount for an expanded
+// sheet (so it is not an empty panel after a reload), by the toggle before it expands a collapsed sheet, and by sendTextToChat.
+function ensurePluginSidebarBuilt(aside, plugin, proxyBase) {
+  if (aside.querySelector('iframe')) return;
+  addChatLayoutControls(aside, plugin, proxyBase);
+  const iframe = document.createElement('iframe');
+  iframe.src = `${proxyBase}/${plugin.homePath || 'chat'}`;
+  iframe.title = plugin.description || plugin.name;
+  aside.appendChild(iframe);
 }
 
 async function mountPersistentSidebarPlugins() {
@@ -57,10 +75,9 @@ async function mountPersistentSidebarPlugins() {
     const aside = document.createElement('aside');
     aside.className = 'plugin-sidebar' + (collapsed ? ' sidebar-collapsed' : '');
     aside.dataset.plugin = plugin.name;
-    const iframe = document.createElement('iframe');
-    iframe.src = `${proxyBase}/${pagePath}`;
-    iframe.title = plugin.description || plugin.name;
-    aside.appendChild(iframe);
+    // Defer iframe creation (and the network connection it opens) to the first
+    // time the sidebar is actually shown. The iframe stays in the DOM after hide
+    // so an in-flight chat turn is not lost.
     layout.appendChild(aside);
 
     const toggle = document.createElement('button');
@@ -69,8 +86,14 @@ async function mountPersistentSidebarPlugins() {
     toggle.dataset.plugin = plugin.name;
     toggle.title = `Show/hide ${plugin.description || plugin.name}`;
     toggle.textContent = plugin.sidebarLabel || 'Chat';
-    toggle.onclick = () => setPluginSidebarCollapsed(aside, toggle, !aside.classList.contains('sidebar-collapsed'));
+    toggle.onclick = () => {
+      // A collapsed sheet builds its iframe here on first show; an expanded one was built at mount, so this is a no-op.
+      ensurePluginSidebarBuilt(aside, plugin, proxyBase);
+      setPluginSidebarCollapsed(aside, toggle, !aside.classList.contains('sidebar-collapsed'));
+    };
     toggle.classList.toggle('sidebar-open', !collapsed);
+    // An expanded sheet is shown at load, so it gets its iframe and bar now; a collapsed one stays lazy until the first tap.
+    if (!collapsed) ensurePluginSidebarBuilt(aside, plugin, proxyBase);
     document.body.appendChild(toggle);
   }
 }
@@ -99,6 +122,8 @@ async function sendTextToChat(text) {
   await r.json().catch(() => null);
   const aside = document.querySelector(`.plugin-sidebar[data-plugin="${plugin.name}"]`);
   if (aside) {
+    // Ensure the iframe exists before posting (sidebar may not have been shown yet).
+    ensurePluginSidebarBuilt(aside, plugin, proxyBase);
     setPluginSidebarCollapsed(aside, document.querySelector(`.plugin-sidebar-toggle[data-plugin="${plugin.name}"]`), false);
     const iframe = aside.querySelector('iframe');
     if (iframe && iframe.contentWindow) iframe.contentWindow.postMessage({ type: 'agent-manager-chat-refresh' }, '*');
@@ -276,6 +301,24 @@ function openGlobalBrainDumpModal() {
   input.onkeydown = (e) => { if (e.key === 'Enter') submit(); };
 }
 
+// Text for the new-task dialog when /api/new-task answers 400. Reads the body once as text (never r.json(), which drops a non-JSON
+// body): a JSON message field, else the first paragraph's text, else the tag-stripped text, else 'HTTP <status>'.
+async function newTaskErrorText(response) {
+  const raw = await response.text();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.message === 'string' && parsed.message) return parsed.message;
+  } catch (e) {
+    // not JSON -- fall through to the HTML/text paths
+  }
+  const stripped = (s) => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  const para = /<p[^>]*>([\s\S]*?)<\/p>/i.exec(raw);
+  if (para && stripped(para[1])) return stripped(para[1]);
+  const all = stripped(raw);
+  if (all) return all;
+  return 'HTTP ' + response.status;
+}
+
 // Mirror of openGlobalBrainDumpModal for filing a new task into a chosen repo. Shares the
 // same modal-backdrop / modal-content pair, so it reuses the close() flow. The dialog has a
 // title input, a repo select populated from /api/projects/history (paths escaped), a
@@ -323,6 +366,13 @@ async function openNewTaskModal() {
   `;
   backdrop.classList.add('open');
   document.getElementById('nt-title').focus();
+  // Show a validation or server error inside the dialog (never a native alert, which blocks the tab).
+  const showNewTaskError = (msg) => {
+    const resultEl = document.getElementById('nt-result');
+    resultEl.hidden = false;
+    resultEl.textContent = msg;
+    resultEl.style.color = 'var(--err, #c0392b)';
+  };
   const submit = async () => {
     const title = document.getElementById('nt-title').value.trim();
     const repo = document.getElementById('nt-repo').value;
@@ -330,7 +380,7 @@ async function openNewTaskModal() {
     const premium = document.getElementById('nt-premium').checked;
     const raisedFrom = document.getElementById('nt-raised-from').value.trim() || undefined;
     if (!title || !repo) {
-      alert('Title and repo are required.');
+      showNewTaskError('Title and repo are required.');
       return;
     }
     const btn = document.getElementById('nt-submit-btn');
@@ -338,15 +388,16 @@ async function openNewTaskModal() {
     btn.textContent = 'Filing...';
     try {
       const body = { title, repo, description, premium };
-      if (raisedFrom) body.raised_from = raisedFrom;
+      if (raisedFrom) body.raisedFrom = raisedFrom;
       const r = await fetch('/api/new-task', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
       if (!r.ok) {
+        if (r.status === 400) throw new Error(await newTaskErrorText(r));
         const err = await r.json().catch(() => ({}));
-        throw new Error(err.description || err.detail || ('HTTP ' + r.status));
+        throw new Error(err.message || err.description || err.detail || ('HTTP ' + r.status));
       }
       const result = await r.json();
       const task = result.task || result;
@@ -370,7 +421,7 @@ async function openNewTaskModal() {
       }
       closeDetail();
     } catch (e) {
-      alert('Could not file task: ' + e.message);
+      showNewTaskError('Could not file task: ' + e.message);
       btn.disabled = false;
       btn.textContent = 'File task';
     }

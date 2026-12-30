@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for decompose-review-registry.js (deterministic-review hook, S4a of the
 // hub-tasks extraction, 2026-09-24). Run: node --test src/decompose-review-registry.test.js

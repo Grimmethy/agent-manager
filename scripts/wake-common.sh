@@ -16,8 +16,11 @@ wait_for_queue_change() {
   local subdirs="${1:-pending,adhoc}" home_queue="${2:-${QUEUE_DIR:-}}"
   local fallback="${AGENT_MANAGER_WAKE_FALLBACK_SECS:-120}" min_gap="${AGENT_MANAGER_WAKE_MIN_GAP_SECS:-10}" out reason now elapsed src="${PACKAGE_SRC_DIR:-${REPO_DIR:-.}/src}"
   LAST_WAKE=sleep
+  # The dispatch queue is the lane's first source of work (FF-12): a write to it wakes an idle lane too, for every wait except the review and apply daemons' own folders.
+  local dq_file=""
+  if [[ "$subdirs" == "pending,adhoc" ]]; then dq_file="${AGENT_MANAGER_DISPATCH_QUEUE:-$HOME/.local/state/agent-manager/dispatch-queue.json}"; fi
   if [[ "${AGENT_MANAGER_LANE_WAKE:-on}" == "off" ]] || "${ONCE:-false}"; then sleep "${ORC_TICK_SECS:-60}"; return; fi
-  if out="$(node "${src}/wait-for-change.js" --timeout "$fallback" --since "${LAST_TICK_START_MS:-0}" --subdirs "$subdirs" --pool-queues "$home_queue" 2>>"${LOG_FILE:-/dev/null}")"; then
+  if out="$(node "${src}/wait-for-change.js" --timeout "$fallback" --since "${LAST_TICK_START_MS:-0}" --subdirs "$subdirs" --pool-queues "$home_queue" ${dq_file:+--file "$dq_file"} 2>>"${LOG_FILE:-/dev/null}")"; then
     reason="${out%% *}"
     case "$reason" in event|catchup|timeout|sleep) LAST_WAKE="$reason" ;; *) LAST_WAKE=sleep ;; esac
   else

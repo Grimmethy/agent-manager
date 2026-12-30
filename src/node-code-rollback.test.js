@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -34,7 +35,7 @@ test('recordApply writes the marker with the default 10 minute deadline, restart
   const fs = memFs();
   const marker = apply(fs);
   assert.equal(DEFAULT_MINUTES, 10);
-  assert.deepEqual(marker, { previous: OLD, target: NEW, deadline: new Date(T0 + 10 * MIN).toISOString(), restartDone: false, state: 'applying' });
+  assert.deepEqual(marker, { previous: OLD, target: NEW, deadline: new Date(T0 + 10 * MIN).toISOString(), restartDone: false, restartAttemptedAt: null, state: 'applying' });
   assert.deepEqual(JSON.parse(fs.files[MARKER]), marker);
   assert.equal(Object.keys(fs.files).length, 1);
 });
@@ -306,4 +307,126 @@ test('with a real git repo the checkout goes back to the previous sha and the ba
   assert.equal(nodeFs.existsSync(path.join(pipe, 'instances', 'code-rollback.json')), false);
   assert.equal(notify.calls.length, 1);
   nodeFs.rmSync(dir, { recursive: true, force: true });
+});
+
+// FF-10/10b: judge with restartAttemptedAt (drain-limit aware).
+const R0 = Date.UTC(2026, 11, 1, 8, 0, 0);
+const ROLLBACK_MIN = 10;
+const DRAIN_MAX_MIN = 30;
+
+function applyWithRestart(fs, extra = {}) {
+  const marker = recordApply({ pipelineDir: PIPE, previous: OLD, target: NEW, env: {}, now: R0, fs });
+  const restartAt = new Date(R0 + 5 * MIN).toISOString();
+  const updated = { ...marker, restartAttemptedAt: restartAt };
+  fs.writeFileSync(MARKER, `${JSON.stringify(updated, null, 2)}\n`);
+  return { marker, restartAt };
+}
+
+function askWithRestart(fs, extra = {}) {
+  return judge({ pipelineDir: PIPE, heartbeatOk: true, reportedSha: NEW, now: R0 + 11 * MIN, fs, ...extra });
+}
+
+test('busy lane at 11 minutes with restartAttemptedAt returns waiting (within drain limit)', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  const result = askWithRestart(fs);
+  assert.equal(result.decision, 'waiting');
+  assert.equal(result.previous, OLD);
+  assert.equal(result.target, NEW);
+});
+
+test('busy lane past drain limit (30+ min) with restartAttemptedAt returns rollback', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  const result = judge({ pipelineDir: PIPE, heartbeatOk: true, reportedSha: NEW, now: R0 + 36 * MIN, fs });
+  assert.equal(result.decision, 'rollback');
+  assert.equal(result.previous, OLD);
+  assert.equal(result.target, NEW);
+});
+
+test('failed restart returns rollback at effective deadline (restartAttemptedAt + 10 min)', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  const result = judge({ pipelineDir: PIPE, heartbeatOk: false, now: R0 + 36 * MIN, fs });
+  assert.equal(result.decision, 'rollback');
+});
+
+test('idle node with restartAttemptedAt still judged good when restartDone and heartbeat ok', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  markRestartDone({ pipelineDir: PIPE, fs });
+  const result = judge({ pipelineDir: PIPE, heartbeatOk: true, reportedSha: NEW, now: R0 + 20 * MIN, fs });
+  assert.equal(result.decision, 'good');
+  assert.equal(MARKER in fs.files, false);
+});
+
+test('unanswered heartbeat with restartAttemptedAt still triggers rollback at effective deadline', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  const result = judge({ pipelineDir: PIPE, heartbeatOk: false, reportedSha: undefined, now: R0 + 36 * MIN, fs });
+  assert.equal(result.decision, 'rollback');
+});
+
+// --- the marker helpers the drain uses (carried): exported, and working with the real fs when none is passed ---
+
+test('readMarker and writeMarker are exported and round-trip on the real fs without an fs argument', () => {
+  const rb = require('./node-code-rollback.js');
+  assert.equal(typeof rb.readMarker, 'function');
+  assert.equal(typeof rb.writeMarker, 'function');
+  const dir = nodeFs.mkdtempSync(path.join(os.tmpdir(), 'rb-marker-'));
+  try {
+    assert.equal(rb.readMarker(dir), null, 'no marker yet');
+    rb.writeMarker(dir, { previous: 'p', target: 't', restartDone: false });
+    assert.deepEqual(rb.readMarker(dir), { previous: 'p', target: 't', restartDone: false });
+    rb.writeMarker(dir, { ...rb.readMarker(dir), restartAttemptedAt: '2026-01-01T00:00:00.000Z' });
+    assert.equal(rb.readMarker(dir).restartAttemptedAt, '2026-01-01T00:00:00.000Z');
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the restart planned by a rollback starts a new wait: it does not inherit the since or the alert of the stuck wait', async () => {
+  const fs = armed();
+  const pending = path.join(PIPE, 'instances', 'code-restart-pending.json');
+  fs.files[pending] = JSON.stringify({ oldSha: OLD, newSha: NEW, units: true, pipeline: true, matched: { units: ['src/a.js'], pipeline: [] }, since: new Date(T0 - 60 * MIN).toISOString(), alerted: true, stuckAlerted: true });
+  const r = await restore(fs, fakeRun(), async () => {});
+  assert.equal(r.action, 'restored');
+  const after = JSON.parse(fs.files[pending]);
+  assert.equal(after.since, new Date(T0 + 12 * MIN).toISOString(), 'the restart wait starts at the restore');
+  assert.equal(after.alerted, false);
+  assert.equal(after.stuckAlerted, undefined);
+  assert.equal(after.newSha, OLD);
+});
+
+test('a build that finishes 25 minutes after apply, with a pending restart record, does not roll back', () => {
+  const fs = memFs();
+  apply(fs);
+  fs.files[PENDING] = JSON.stringify({ oldSha: OLD, newSha: NEW, since: new Date(T0).toISOString(), units: true, pipeline: true });
+  assert.equal(judge({ pipelineDir: PIPE, heartbeatOk: false, now: T0 + 25 * MIN, fs, env: {} }).decision, 'waiting');
+});
+
+test('past the drain limit with a pending restart record still rolls back as today', () => {
+  const fs = memFs();
+  apply(fs);
+  fs.files[PENDING] = JSON.stringify({ oldSha: OLD, newSha: NEW, since: new Date(T0).toISOString(), units: true, pipeline: true });
+  assert.equal(judge({ pipelineDir: PIPE, heartbeatOk: false, now: T0 + 31 * MIN, fs, env: {} }).decision, 'rollback');
+});
+
+test('a pending restart record for another version does not hold the judge: past the deadline it rolls back', () => {
+  const fs = memFs();
+  apply(fs);
+  fs.files[PENDING] = JSON.stringify({ oldSha: OLD, newSha: OTHER, since: new Date(T0).toISOString(), units: true, pipeline: true });
+  assert.equal(judge({ pipelineDir: PIPE, heartbeatOk: false, now: T0 + 11 * MIN, fs, env: {} }).decision, 'rollback');
+});
+
+test('when code-bad-sha.json cannot be written the restore still stands, the log names it and one notice goes out', async () => {
+  const fs = armed();
+  fs.writeFileSync = (p, data) => { if (p.endsWith('code-bad-sha.json.tmp')) throw new Error('EACCES: permission denied'); fs.files[p] = String(data); };
+  const notify = notifier();
+  const r = await restore(fs, fakeRun(), notify);
+  assert.equal(r.action, 'restored');
+  assert.equal(BAD in fs.files, false);
+  assert.match(fs.files[path.join(PIPE, 'instances', 'code-sync.log')], /code-bad-sha\.json was not written/);
+  assert.equal(notify.calls.filter((c) => c.message.key === 'code-bad-sha-write:bbbbbbbb').length, 1);
+  assert.equal(notify.calls.length, 2);
 });

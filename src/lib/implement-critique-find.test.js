@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for checkFindStrings (src/lib/implement-critique.js) -- the
 // deterministic find-string uniqueness check for Group B edit items.

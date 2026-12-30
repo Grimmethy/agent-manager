@@ -1,0 +1,7 @@
+{
+  "id": "withdrawn-record",
+  "rawDiff": "--- a/src/x.js\n+++ b/src/x.js\n@@ -1 +1,2 @@\n const a = 1;\n+const b = a + 1;\n",
+  "votes": [
+    { "verdict": "REJECT", "response": "REJECT: wait, let me re-read the parser. That's fine." }
+  ]
+}

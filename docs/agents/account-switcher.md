@@ -34,7 +34,7 @@ A ledger of switches, one line per switch: timestamp, machine, from-account labe
 - **Missed reset time.** When `resetsAt` is null or already in the past, the default cooldown applies and the state is logged.
 - **One machine switches, the other does not.** State is per machine. The ledger shows the split.
 - **Gateway without the detector (grimm today).** The switch does not run. Traffic is not silently re-routed.
-- **Existing Claude-side limit logic is not a switcher.** `budget-monitor.js` reads Claude Code transcripts and `src/claude-pause.js` is a manual global pause flag. Neither selects or switches between logins, so neither can stand in for this design.
+- **Existing Claude-side limit logic is not a switcher.** `budget-monitor.js` reads Claude Code transcripts. It does not select or switch between logins, so it cannot stand in for this design.
 
 ## 6. Atomic buildable pieces
 

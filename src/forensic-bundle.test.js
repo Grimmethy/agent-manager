@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -8,7 +9,7 @@ const path = require('path');
 
 const {
   buildForensicBundle, findTaskRecordById, readModelCallsForTasks,
-  collectSubjectTasks, selectWinners, assembleText, summarizeDiffStat,
+  collectSubjectTasks, selectWinners, assembleText, summarizeDiffStat, renderWinnerDigest,
 } = require('./forensic-bundle.js');
 
 function makePipeline() {
@@ -209,6 +210,42 @@ test('summarizeDiffStat lists each touched file with added/removed line counts',
   ]);
   assert.deepEqual(summarizeDiffStat(''), []);
   assert.deepEqual(summarizeDiffStat(undefined), []);
+});
+
+const BINARY_ONLY = [
+  'diff --git a/assets/logo.png b/assets/logo.png',
+  'index 1111111..2222222 100644',
+  'Binary files a/assets/logo.png and b/assets/logo.png differ',
+].join('\n');
+
+const BINARY_PATCH = [
+  'diff --git a/bin/tool b/bin/tool',
+  'new file mode 100644',
+  'index 0000000..3333333',
+  'GIT binary patch',
+  'literal 12',
+  'zcmV+abc',
+  '',
+  'literal 0',
+  'HcmV?d00001',
+  '',
+].join('\n');
+
+test('summarizeDiffStat: a GIT binary patch section gets no added/removed counts', () => {
+  assert.deepEqual(summarizeDiffStat(BINARY_PATCH), []);
+});
+
+test('summarizeDiffStat: a mixed diff counts only the text files, unchanged', () => {
+  assert.deepEqual(summarizeDiffStat(`${WINNER_DIFF}\n${BINARY_ONLY}`), [
+    { path: 'src/reject-retry-check.js', added: 2, removed: 1 },
+    { path: 'src/new-file.js', added: 2, removed: 0 },
+  ]);
+});
+
+test('renderWinnerDigest: a binary-only winner shows binary, stats omitted and no +/- count', () => {
+  const out = renderWinnerDigest([{ task: { id: 'w1', source: 'adhoc', rawDiff: BINARY_ONLY }, state: 'done' }]);
+  assert.match(out, /assets\/logo\.png \(binary, stats omitted\)/);
+  assert.doesNotMatch(out, /assets\/logo\.png \(\+/);
 });
 
 test('buildForensicBundle: a winner digest with the winner\'s touched files is present even at a tiny budget', () => {

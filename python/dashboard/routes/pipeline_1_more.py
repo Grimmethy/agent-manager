@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import json
-import subprocess, drain_registry, stale_branch_lookup   # drain_registry: the detached plugin drains (python/dashboard/drain_registry.py); edits here stay line-neutral, the functions below are size-ratcheted
+import subprocess, drain_registry, stale_branch_lookup, reload_hold   # drain_registry: the detached plugin drains (python/dashboard/drain_registry.py); edits here stay line-neutral, the functions below are size-ratcheted
 
 # The app.py helpers these views call (ENV_FILE_PATH, _COMMIT_LOG_FIELD_SEP, _COMMIT_LOG_RECORD_SEP, _TASK_TRAILER_RE, _acquire_apply_lock, _archive_task_file, _find_task_log_anywhere, _find_task_record_anywhere, _invalidate_branch_cache, _pipeline_running, _pipeline_stoppable, _release_apply_lock, _run_git, _start_pipeline, _stop_pipeline, _summarize_task_record, _sync_live_checkout, get_active_repo_root, get_hub_data_provider, get_pipeline_dir, list_unmerged_branches, logger, queue_dir, read_env_file, read_json_safe) are
 # imported lazily inside each view: app.py imports THIS module to register the
@@ -171,6 +171,7 @@ def _record_held_merge_history(repo_root: Path, branch: str, main_branch: str):
 
 
 @pipeline_1_more_bp.route("/api/git/held-hub-branches/<path:branch>/merge-early", methods=["POST"])
+@reload_hold.held_until_sent
 def api_git_merge_held_hub_branch_early(branch):
     """Merge a held hub branch into master early, optionally bringing downstream held branches up to date.
 
@@ -192,6 +193,7 @@ def api_git_merge_held_hub_branch_early(branch):
         list_unmerged_branches,
         logger,
         partition_held_hub_branches,
+        _detect_main_branch,
     )
     import shutil
     import tempfile
@@ -350,14 +352,34 @@ def _registered_projects_payload():
     return out
 
 
+def _active_apply_fields(active_root):
+    """applyMode ('dedicated' only for an exact registry match, else 'in-place') and the hand-set applyRepoRoot
+    ('' when absent) for the ACTIVE project's registry entry. Reads projects.json through app.read_project_registry."""
+    from app import read_project_registry
+    entry = {}
+    if active_root:
+        want = os.path.realpath(str(active_root))
+        for e in read_project_registry() or []:
+            if isinstance(e, dict) and isinstance(e.get("repoRoot"), str) and os.path.realpath(e["repoRoot"]) == want:
+                entry = e
+                break
+    apply_root = entry.get("applyRepoRoot")
+    return {
+        "applyMode": "dedicated" if entry.get("applyMode") == "dedicated" else "in-place",
+        "applyRepoRoot": apply_root if isinstance(apply_root, str) else "",
+    }
+
+
 @pipeline_1_more_bp.route("/api/pipeline/status")
 def api_pipeline_status():
-    from app import ENV_FILE_PATH, _pipeline_running, _pipeline_stoppable, get_active_repo_root, read_env_file
+    from app import ENV_FILE_PATH, _pipeline_running, _pipeline_stoppable, get_active_repo_root, queue_dir, read_env_file
+    from routes.shared_misc import _parse_failure_records
     env = read_env_file(ENV_FILE_PATH)
     running = _pipeline_running()
     return jsonify({
         "activeRepoRoot": get_active_repo_root(),
         "running": running, "drains": drain_registry.running_drains(), "registeredProjects": _registered_projects_payload(),
+        "parseFailures": len(_parse_failure_records(queue_dir())),
         # "stoppable" is looser than "running": true whenever a real daemon process
         # exists, even if every heartbeat says otherwise. The frontend gates its Stop
         # control on (running || stoppable) so a wrong "running" can never hide the only
@@ -368,6 +390,7 @@ def api_pipeline_status():
         # implied by mode; they're per-repoRoot and persisted the same way REPO_ROOT is.
         "includeApply": env.get("AGENT_MANAGER_INCLUDE_APPLY", "false") == "true",
         "skipPush": env.get("AGENT_MANAGER_APPLY_SKIP_PUSH", "true") == "true",
+        **_active_apply_fields(get_active_repo_root()),
     })
 
 
@@ -425,13 +448,48 @@ def api_git_unmerged_branches():
     with _branch_cache_lock:
         filled = _branch_cache["at"]
     pending = []
-    if request.args.get("projects") == "all":
+    scan = None
+    notices = []
+    project_arg = request.args.get("project")
+    projects_arg = request.args.get("projects")
+    is_all = projects_arg == "all" or project_arg == "all"
+    if is_all or project_arg:
         # Every registered project, active first, each row tagged with its `project`. The default (no param) stays the active project's bare list: the verdict/merge
         # tooling and the verify-unmerged-branches skill read it and act on the active repo only.
         import branch_projects
         from app import get_active_repo_root
-        branches, pending = branch_projects.combined_branches(branches, get_active_repo_root())
-    resp = jsonify(branches)
+    if is_all:
+        rows, pending, notices = branch_projects.combined_branches_with_notices(branches, get_active_repo_root())
+        branches = rows
+        scan = branch_projects.scan_status()
+    elif project_arg:
+        # Single project by label or repoRoot. Lazy: only fetch that one project's branches.
+        import branch_projects
+        active_root = get_active_repo_root()
+        if not active_root:
+            return jsonify({"error": "no active project -- AGENT_MANAGER_REPO_ROOT is not resolvable", "project": project_arg}), 404
+        matched = None
+        for p in branch_projects.registered_projects(active_root):
+            if p["label"] == project_arg or os.path.realpath(p["repoRoot"]) == os.path.realpath(project_arg):
+                matched = p
+                break
+        if not matched:
+            return jsonify({"error": f"unknown project: '{project_arg}'", "project": project_arg}), 404
+        if os.path.realpath(matched["repoRoot"]) == os.path.realpath(active_root):
+            # The active project: its rows are the full active list (`branches`), never the other-projects cache, which has no entry for the active repo.
+            tag = {"label": matched["label"], "repoRoot": matched["repoRoot"], "active": True}
+            branches = [{**b, "project": tag} for b in branches if not (b.get("project") or {}).get("repoRoot") or os.path.realpath(b["project"]["repoRoot"]) == os.path.realpath(active_root)]
+        else:
+            other_branches = []
+            with branch_projects._lock:
+                cache_entry = branch_projects._state["cache"].get(os.path.realpath(matched["repoRoot"]))
+            if cache_entry and cache_entry.get("branches"):
+                other_branches = cache_entry["branches"]
+            else:
+                # Trigger a refresh for this single project
+                branch_projects.request_refresh(matched["repoRoot"])
+            branches = [{**b, "project": {"label": matched["label"], "repoRoot": matched["repoRoot"], "active": False}} for b in other_branches]
+    resp = jsonify({"branches": branches, "scan": scan, "notices": notices} if scan is not None else {"branches": branches, "notices": notices})
     resp.headers["X-Branch-Cache-Age"] = str(max(0, int(time.time() - filled))) if filled else "0"
     resp.headers["X-Branch-Projects-Pending"] = ",".join(pending)
     resp.headers["X-Branch-Refreshing"] = "1" if branch_list_refreshing() else "0"
@@ -440,6 +498,29 @@ def api_git_unmerged_branches():
     resp.headers["Cache-Control"] = "no-cache"
     resp.set_etag(hashlib.sha256(resp.get_data() + b"\0" + resp.headers["X-Branch-Projects-Pending"].encode() + b"\0" + resp.headers["X-Branch-Refreshing"].encode()).hexdigest())
     return resp.make_conditional(request)
+
+
+@pipeline_1_more_bp.route("/api/git/unmerged-branches/scan-project", methods=["POST"])
+def api_git_scan_project():
+    """Scan one project immediately, ahead of the queue. Takes ?project=<label or repoRoot>.
+
+    Returns the cached entry for that project (branches + error) after the scan completes (blocking
+    up to BRANCH_SCAN_TIMEOUT_S). If the project is not registered, returns 404 with an error entry.
+    """
+    import branch_projects
+    project_param = request.args.get("project") or (request.get_json(silent=True) or {}).get("project")
+    if not project_param:
+        return jsonify({"label": "", "error": "missing ?project=<label or repoRoot>"}), 400
+    entry, err = branch_projects.scan_one_now(project_param)
+    if entry is None:
+        return jsonify({"label": project_param, "error": err}), 404
+    if err:
+        return jsonify({"label": entry.get("label") or project_param, "error": err}), 200
+    return jsonify({
+        "label": entry.get("label") or project_param,
+        "branches": entry.get("branches") or [],
+        "at": entry.get("at"),
+    }), 200
 
 
 @pipeline_1_more_bp.route("/api/git/stale-branch-candidates")
@@ -456,7 +537,7 @@ def api_git_stale_branch_candidates():
         abort(404, description="no active project -- AGENT_MANAGER_REPO_ROOT is not resolvable")
     qdir = Path(get_pipeline_dir()) / "queue"
     branches = list_unmerged_branches(force=False, stale_ok=True)
-    branches, _pending = branch_projects.combined_branches(branches, repo_root)
+    branches, _pending, _notices = branch_projects.combined_branches_with_notices(branches, repo_root)
 
     def find_by_id(task_id):
         data, _state = _find_task_record_anywhere(qdir, task_id)
@@ -479,8 +560,11 @@ def api_git_stale_branch_candidates():
 @pipeline_1_more_bp.route("/api/git/held-hub-branches")
 def api_git_held_hub_branches():
     """Hubs with built-but-unlisted children, so the tab can say what each is waiting on."""
-    from app import list_held_hub_groups
-    return jsonify(list_held_hub_groups(include_other_projects=request.args.get("projects") == "all"))
+    from app import branch_list_refreshing, held_hub_cache_age, list_held_hub_groups
+    resp = jsonify(list_held_hub_groups(include_other_projects=request.args.get("projects") == "all"))
+    resp.headers["X-Branch-Cache-Age"] = str(held_hub_cache_age())
+    resp.headers["X-Branch-Refreshing"] = "1" if branch_list_refreshing() else "0"
+    return resp
 
 
 @pipeline_1_more_bp.route("/api/git/branches/<path:branch>/commits")
@@ -581,6 +665,70 @@ class MergeLockBusy(Exception):
 # import; by the time a helper runs, app.py is fully initialised and the import is a dict
 # lookup (and tests patch these names on `app`). ---
 
+def _is_waived_abandoned(hub, piece):
+    """True when `piece` is an abandoned piece the owner has waived (the hub's `abandonedPiecesWaived`,
+    set by POST /api/hub/<id>/waive-abandoned). Such a piece is finished for the hub but its work did not
+    ship, so it must not own a branch for the merge gate."""
+    return piece.get("status") == "abandoned" and hub.get("abandonedPiecesWaived") is True
+
+
+def _piece_for_branch(hub, branch, skipped=None):
+    """The hub's live piece (its `subTasks` entry) whose branch is `branch`, or None.
+
+    `hub["pieceBranches"]` maps piece_id -> branch name. Every entry naming `branch` is considered;
+    waived-abandoned pieces are skipped (their ids are appended to `skipped` when given), and the first
+    remaining match is returned. A single-branch hub, or a branch whose only pieces are waived-abandoned,
+    returns None so the caller keeps the whole-hub readiness gate."""
+    piece_branches = hub.get("pieceBranches") or {}
+    if not isinstance(piece_branches, dict):
+        return None
+    subtasks = {}
+    for st in hub.get("subTasks") or []:
+        if isinstance(st, dict):
+            subtasks.setdefault(str(st.get("id") or st.get("pieceId") or ""), st)
+    for pid, b in piece_branches.items():
+        if b != branch or str(pid) not in subtasks:
+            continue
+        st = subtasks[str(pid)]
+        if _is_waived_abandoned(hub, st):
+            if skipped is not None:
+                skipped.append(str(pid))
+            continue
+        return st
+    return None
+
+
+def _record_waived_skips(hub, branch, skipped, scope):
+    """Append one history event to the hub record for each waived-abandoned piece the merge gate skipped
+    while picking the branch's owner (see _piece_for_branch). Persisted so a wrongly skipped piece can be
+    found from the hub's own history. A record that cannot be read or written is logged, not silently dropped."""
+    import json
+    import logging
+    from datetime import datetime, timezone
+    from app import get_pipeline_dir
+    hub_id = hub.get('id')
+    if not hub_id:
+        return
+    qdir = Path(scope['qdir']) if scope and scope.get('qdir') else Path(get_pipeline_dir()) / 'queue'
+    hub_file = qdir / 'coordinating' / f'{hub_id}.json'
+    try:
+        record = json.loads(hub_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        logging.getLogger(__name__).warning('could not record the waived-piece skip on %s: %s', hub_file, e)
+        return
+    if not isinstance(record, dict):
+        return
+    record.setdefault('history', []).append({
+        'stage': 'waived-abandoned-skipped-by-merge-gate',
+        'at': datetime.now(timezone.utc).isoformat(),
+        'detail': f"waived-abandoned piece(s) {', '.join(skipped)} skipped by the merge gate for branch {branch}",
+    })
+    try:
+        hub_file.write_text(json.dumps(record, indent=2), encoding='utf-8')
+    except OSError as e:
+        logging.getLogger(__name__).warning('could not record the waived-piece skip on %s: %s', hub_file, e)
+
+
 def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
     """Step 1: prove this branch is one THIS process itself offered, then run the two
     409 gates (unmerged hub sibling that would conflict, then a hub that is not finished).
@@ -588,7 +736,6 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
     Returns the context dict the later helpers consume: {"match", "main_branch", "repo_root"}.
     Raises LookupError if the branch is not in a fresh list, PermissionError (the endpoint
     answers 409) if a gate blocks and the caller did not force."""
-    from app import _branch_cache_lock, _branch_fetch_state, list_unmerged_branches
 
     # Never trust a caller-supplied branch string as a raw git ref beyond what THIS
     # process already enumerated itself -- re-derive the current list (cheap: cached
@@ -599,9 +746,8 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
         branches = branch_projects.refresh_branches(scope)  # another project: gate on ITS list as it is right now
         fetched_at = time.time()  # refresh_branches raises when its fetch fails, so reaching here means it fetched
     else:
-        branches = list_unmerged_branches(force=True)
-        with _branch_cache_lock:
-            fetched_at = _branch_fetch_state["at"]  # set only by a fetch that finished: a timed-out fetch leaves the old time and the merge fetches again
+        from merge_gate_rows import merge_gate_rows  # lazy, as the other imports here
+        branches, fetched_at = merge_gate_rows(branch)  # this branch and its hub siblings only, never the whole list; fetched_at is set only by a fetch that finished
     match = next((b for b in branches if b["branch"] == branch), None)
     if not match:
         raise LookupError(f"'{branch}' is not a currently-listed, pushed-but-unmerged agent/* branch")
@@ -630,7 +776,24 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
     # branch still missing its wiring commit + integration-gate pass) is not safe to merge
     # -- doing so 404s the moved routes. Block it unless the caller explicitly forces.
     hub = match.get("hub")
-    if hub and not hub.get("readyToMerge") and not force:
+    skipped_waived = []
+    piece = _piece_for_branch(hub, branch, skipped_waived) if hub else None
+    if skipped_waived and hub:
+        _record_waived_skips(hub, branch, skipped_waived, scope)
+    if piece is not None:
+        # A piece branch of a hub is judged on ITS OWN readiness, not the whole hub's: a
+        # ready piece merges while its hub is still coordinating. Never forced: an unready
+        # piece is refused and its unmet prerequisite is named.
+        if not piece.get("readyToMerge"):
+            deps = [str(d) for d in (piece.get("dependsOn") or [])]
+            raise PermissionError(
+                f"'{branch}' is piece {piece.get('id') or piece.get('pieceId') or '?'} of coordinator "
+                f"hub {hub.get('id')}, which is not ready to merge yet (phase: "
+                f"{piece.get('phase') or 'unknown'}"
+                + (f"; waits on piece(s): {', '.join(deps)}" if deps else "")
+                + "). Merge its prerequisite piece(s) first."
+            )
+    elif hub and not hub.get("readyToMerge") and not force:
         prog = hub.get("progress") or {}
         gate = (hub.get("integrationGate") or {}).get("status")
         raise PermissionError(
@@ -641,7 +804,23 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
             '{"force": true} only if you have verified the branch is actually complete.'
         )
 
-    return {"match": match, "main_branch": match["mainBranch"], "repo_root": repo_root, "scope": scope, "fetchedAt": fetched_at}
+    # A person's record (chat or manual) on this branch's CURRENT head blocks the merge, even when forced, unless its verdict is "merge":
+    # a hold, needs-work, discard, or a record whose verdict is missing or unknown.
+    # The store is {branch: {sha: record}}, so only the record for match's headSha can match; a hold
+    # on an older sha does not.
+    head_sha = match.get("headSha")
+    if head_sha:
+        from app import queue_dir
+        from verdict_store import _read_verdicts_strict
+        qdir = (scope or {}).get("qdir") or queue_dir()
+        hold = (_read_verdicts_strict(qdir).get(branch) or {}).get(head_sha)
+        if isinstance(hold, dict) and hold.get("source") in ("chat", "manual") and hold.get("verdict") != "merge":
+            raise PermissionError(
+                f"'{branch}' carries a {hold['source']} {hold.get('verdict') or 'record without a verdict'} on its current head {head_sha}, so it "
+                "cannot be merged. A person has to replace it with a merge verdict first."
+            )
+
+    return {"match": match, "main_branch": match["mainBranch"], "repo_root": repo_root, "scope": scope, "fetchedAt": fetched_at, "skippedWaivedPieces": skipped_waived}
 
 
 def _merge_conflict_error(match, main_branch, merge_err):
@@ -696,7 +875,38 @@ def _execute_git_merge(context):
     Raises MergeLockBusy if the apply lock is held (the endpoint answers 409) and
     RuntimeError on any merge/push failure (the endpoint answers 500). The lock is released
     in `finally` on every path."""
-    from app import _acquire_apply_lock, _release_apply_lock, _run_git, logger, queue_dir
+    from app import _acquire_apply_lock, _release_apply_lock
+
+    try:
+        lock_fd = _acquire_apply_lock()  # the one global apply lock: apply-task.sh flocks the same file for every project
+    except RuntimeError as exc:
+        raise MergeLockBusy(str(exc)) from exc
+    try:
+        return _run_merge_under_lock(context)
+    finally:
+        _release_apply_lock(lock_fd)
+
+
+def _apply_lock_busy():
+    """True when another process holds apply-task.lock right now. Same lock dir rule as _acquire_apply_lock; takes and drops the lock at once."""
+    import fcntl
+    override = os.environ.get("AGENT_MANAGER_LOCK_DIR", "")
+    lock_dir = Path(override) if override else Path.home() / ".local" / "state" / "agent-manager" / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    fd = open(lock_dir / "apply-task.lock", "w")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        fd.close()
+
+
+def _run_merge_under_lock(context):
+    """The merge body (fetch, snapshot, checkout/reset/merge/push, best-effort remote delete). The CALLER must hold the apply lock."""
+    from app import _run_git, logger, queue_dir
 
     repo_root = context["repo_root"]
     match = context["match"]
@@ -705,11 +915,7 @@ def _execute_git_merge(context):
     scope = context.get("scope")
     qdir = scope["qdir"] if scope else queue_dir()  # another project's merge records into THAT project's queue
 
-    try:
-        lock_fd = _acquire_apply_lock()  # the one global apply lock: apply-task.sh flocks the same file for every project
-    except RuntimeError as exc:
-        raise MergeLockBusy(str(exc)) from exc
-    try:
+    if True:
         from app import _ACTION_FETCH_REUSE_SECONDS, _ACTION_FETCH_TIMEOUT_SECONDS
         if time.time() - (context.get("fetchedAt") or 0) > _ACTION_FETCH_REUSE_SECONDS:  # the check just before this fetched already: do not pay for a second one under the lock
             _run_git(["fetch", "origin"], repo_root, timeout=_ACTION_FETCH_TIMEOUT_SECONDS)
@@ -746,8 +952,7 @@ def _execute_git_merge(context):
             # (next list will filter it out via the ahead==0 check) rather than a real
             # failure worth reporting as one.
             logger.warning("Non-fatal: could not delete remote branch %r (repo: %s): %s", branch, repo_root, e)
-    finally:
-        _release_apply_lock(lock_fd)
+    return {"merged": True, "branch": branch}
 
 
 def _apply_post_merge_side_effects(context):
@@ -760,9 +965,16 @@ def _apply_post_merge_side_effects(context):
     if scope:
         import branch_projects
         branch_projects.after_action(scope)
-        # Only the dashboard's OWN repo is fast-forwarded (and may restart the dashboard); another project's checkout is left exactly as it is.
+        # The dashboard's OWN repo keeps its own path below (it may restart the dashboard). Another project's checkout is fast-forwarded too, when that is safe
+        # (project_checkout_sync: on its main branch, nothing modified, nothing local-only), so merged plugin and worker code is the code that runs.
         if os.path.realpath(str(scope["repoPath"])) != os.path.realpath(str(PACKAGE_ROOT)):
-            return {"skipped": "not the dashboard's own repo"}
+            import project_checkout_sync
+            from app import _run_git
+            import branch_projects
+            merged_real = os.path.realpath(str(scope["repoPath"]))
+            # Every other registered checkout of this project (same origin is checked inside project_checkout_sync) is fast-forwarded too (2026-12-28).
+            siblings = [{"path": p["repoRoot"]} for p in branch_projects.registered_projects(str(scope["repoPath"])) if p["repoRoot"] != merged_real]
+            return project_checkout_sync.sync_project_checkout(scope["repoPath"], context["main_branch"], _run_git, siblings=siblings)
         return _sync_live_checkout(context["main_branch"])
     _invalidate_branch_cache(drop_branch=(context.get("match") or {}).get("branch"))
     return _sync_live_checkout(context["main_branch"])
@@ -777,6 +989,17 @@ def _emit_branch_merged(qdir, branch, task_id):
     except Exception as exc:  # noqa: BLE001 -- never let the journal break a merge
         import logging
         logging.getLogger(__name__).warning("queue-events: branch_merged not journaled for %s: %s", branch, exc)
+
+
+def _enqueue_released_dependents(qdir, task_id):
+    """FF-11: task_id just merged, so every task in this project whose dependsOn is now fully merged becomes claimable: give each its dispatch entry
+    (dispatch_enqueue.py starts scripts/dispatch-enqueue.js --dependents-of in the background). Never fails the merge."""
+    try:
+        from dispatch_enqueue import enqueue_dependents
+        enqueue_dependents(task_id, Path(os.path.abspath(str(qdir))).parent)
+    except Exception as exc:  # noqa: BLE001 -- the merge already happened
+        import logging
+        logging.getLogger(__name__).warning("dispatch enqueue of dependents of %s skipped: %s", task_id, exc)
 
 
 def _guarded_post_merge_step(step, warnings, action):
@@ -846,6 +1069,7 @@ def _record_merge_in_task_file(branch, main_branch, qdir=None):
                     logger.error("Failed to persist merge-state for branch %r to %s: %s", branch, candidate, exc)
                     raise
                 _emit_branch_merged(qdir, branch, task_id)    # announced only after the merge-state write succeeded
+                _enqueue_released_dependents(qdir, task_id)   # FF-11: after mergedAt is on disk, so the dependency check sees it
             break
 
 
@@ -887,6 +1111,15 @@ def _record_merge_in_task_log(repo_root, branch, main_branch, qdir=None):
         logger.warning("Non-fatal: could not record merge disposition in task-logs/%s.json: %s", task_id, exc)
 
 
+_NETWORK_GIT_ERROR_PHRASES = ("could not resolve host", "temporary failure in name resolution", "connection timed out", "connection refused")
+
+
+def _is_network_git_error(exc):
+    """True when a git failure's text names a network-level cause (DNS failure, timeout, refused connection). Pure: no git calls and no I/O, so any route's push step can reuse it."""
+    text = str(exc).lower()
+    return any(phrase in text for phrase in _NETWORK_GIT_ERROR_PHRASES)
+
+
 def _git_busy_response(step, exc, changed):
     """A git command outlasted its limit because the host is busy: a retryable 503 that says what happened, never a bare 500. A timeout while checking changed nothing; one
     during the merge may have stopped anywhere, so that message sends the caller to the branch list before another try."""
@@ -896,7 +1129,112 @@ def _git_busy_response(step, exc, changed):
                     "reason": f"Git did not answer in time while {step} (`{cmd}` took longer than {exc.timeout:g} s; the machine is busy). {after}"}), 503
 
 
+def _git_error_response(exc):
+    """A git failure before anything was pushed: a retryable 503 when the network caused it, else a 500 with git's own text."""
+    if _is_network_git_error(exc):
+        return jsonify({"succeeded": False, "retryable": True, "reason": "network", "detail": str(exc)}), 503
+    return jsonify({"succeeded": False, "reason": str(exc)}), 500
+
+
+def _post_merge_steps(context, branch, repo_root, qdir):
+    """(label, fn) of what every landed merge still needs, the one that ran in its request and the one that was queued: both run this list."""
+    return (
+        ("syncing the dashboard checkout", lambda: _apply_post_merge_side_effects(context)),
+        ("stamping the task record", lambda: _record_merge_in_task_file(branch, context["main_branch"], qdir)),
+        ("closing the task log", lambda: _record_merge_in_task_log(repo_root, branch, context["main_branch"], qdir)),
+    )
+
+
+def _queue_merge_behind_apply(context, branch, repo_root, qdir):
+    """Busy apply lock: queue the merge; the worker blocks on the lock and runs it when the apply ends. 202 {status, merge_id}.
+
+    2026-12-27: the queued merge left the task record without mergedAt (30 of 113 merges that day), so its dependents waited hours for the reconcile sweep."""
+    import merge_queue
+    from app import logger
+
+    def _queued_merge():
+        result = _run_merge_under_lock(context)  # the worker holds the lock
+        for label, fn in _post_merge_steps(context, branch, repo_root, qdir):
+            try:
+                _guarded_post_merge_step(label, [], fn)
+            except Exception:
+                logger.warning("Non-fatal: %s failed for queued merge of %r", label, branch, exc_info=True)
+        return result
+
+    return jsonify({"status": "queued", "merge_id": merge_queue.enqueue(_queued_merge)}), 202
+
+
+def _log_merge_timings(logger, branch, totalS, validateS, mergeS, liveSyncS, stampS, taskLogS, pluginsBehindS, pluginsChecked):
+    try:
+        logger.info(
+            f"merge timings branch={branch} total={totalS} "
+            f"validate={validateS} merge={mergeS} "
+            f"liveSync={liveSyncS} stamp={stampS} "
+            f"taskLog={taskLogS} plugins={pluginsBehindS}({pluginsChecked})"
+        )
+    except Exception:
+        pass
+
+
+# Files a reviewer process loads when it starts (its bash daemon sources them). A merge that changes any of these needs the reviewer restarted
+# before the change takes effect, so the merge answer names 'reviewer' in restartNeeded. The scripts/lib/*.sh files are not listed: none of the four is sourced from there.
+REVIEWER_LOADED_PATHS = {
+    "scripts/review-runner.sh",
+    "scripts/agent-manager-common.sh",
+    "scripts/orc-common.sh",
+    "scripts/wake-common.sh",
+}
+
+
+def _branch_changed_paths(repo_root, branch, main_branch):
+    """Paths the branch changes against main, as the merge will see them (both origin refs). Raises RuntimeError when git fails."""
+    from app import _run_git
+    out = _run_git(["diff", "--name-only", f"origin/{main_branch}...origin/{branch}"], repo_root)
+    return [p for p in out.splitlines() if p.strip()]
+
+
+def _reviewer_touched_by_merge(repo_root, branch, main_branch, logger):
+    """True when the merge changes a file in REVIEWER_LOADED_PATHS. A failure to read the changed paths is logged and reads as not touched: the merge answer is still returned."""
+    try:
+        changed = _branch_changed_paths(repo_root, branch, main_branch)
+    except Exception:
+        logger.warning("Non-fatal: could not read the changed paths of %r, so the reviewer restart check is skipped", branch, exc_info=True)
+        return False
+    return any(p in REVIEWER_LOADED_PATHS for p in changed)
+
+
+def _plugins_behind_after_merge(logger):
+    """(restart_needed names, seconds taken, plugins checked) -- best-effort, mirrors routes/plugins.py's behind_checkout loop."""
+    restart_needed, seconds, checked = [], 0.0, 0
+    try:
+        t0 = time.monotonic()
+        from app import _read_plugins_manifest
+        import plugin_process_manager
+        pm = plugin_process_manager.PluginProcessManager()
+        for p in _read_plugins_manifest():
+            if p.get("slot") or p.get("processName"):
+                checked += 1
+                behind_info = pm.behind_checkout(p)
+                p["restartNeeded"] = bool(behind_info.get("behind"))
+                if behind_info.get("behind"):
+                    restart_needed.append(p.get("name") or p.get("slot") or str(p))
+        seconds = round(time.monotonic() - t0, 1)
+    except Exception:
+        logger.warning("Non-fatal: could not check plugin behind-status after merge", exc_info=True)
+    return restart_needed, seconds, checked
+
+
+@pipeline_1_more_bp.route("/api/git/merge-status/<merge_id>")
+def api_git_merge_status(merge_id):
+    import merge_queue
+    record = merge_queue.get_status(merge_id)
+    if record is None:
+        return jsonify({"error": f"unknown merge_id {merge_id}"}), 404
+    return jsonify(record)
+
+
 @pipeline_1_more_bp.route("/api/git/branches/<path:branch>/merge", methods=["POST"])
+@reload_hold.held_until_sent
 def api_git_merge_branch(branch):
     from app import get_active_repo_root, logger
     repo_root = get_active_repo_root()
@@ -925,77 +1263,57 @@ def api_git_merge_branch(branch):
         return jsonify({"succeeded": False, "reason": str(e)}), 409
     except subprocess.TimeoutExpired as e:
         return _git_busy_response("checking the branch", e, changed=False)
+    except RuntimeError as e:  # the fetch failed: nothing was checked, so nothing is merged
+        return _git_error_response(e)
+
+    if _apply_lock_busy():
+        return _queue_merge_behind_apply(context, branch, repo_root, scope["qdir"] if scope else None)
+
+    # Read before the merge runs: the branch's changed paths decide whether the reviewer must restart (see REVIEWER_LOADED_PATHS).
+    reviewer_touched = _reviewer_touched_by_merge(repo_root, branch, context["main_branch"], logger)
 
     try:
         _t_merge = time.monotonic()
         _execute_git_merge(context)
         mergeS = round(time.monotonic() - _t_merge, 1)
     except MergeLockBusy:
-        abort(409, description="the pipeline is mid-apply right now -- try again in a few seconds")
+        return jsonify({"succeeded": False, "reason": "the pipeline is mid-apply, try again in a few seconds"}), 409
     except subprocess.TimeoutExpired as e:
         return _git_busy_response("merging the branch", e, changed=True)
     except RuntimeError as e:
-        return jsonify({"succeeded": False, "reason": str(e)}), 500
+        return _git_error_response(e)
 
     # The merge is already on origin here, so nothing below may turn the response into a failure: each step is guarded on its own, a
     # failure becomes a warning, and the later steps still run (the task record must be stamped even when the live-checkout sync was too slow).
     warnings = []
     qdir = scope["qdir"] if scope else None
-    try:
-        _t_livesync = time.monotonic()
-        live_sync = _guarded_post_merge_step("syncing the dashboard checkout", warnings, lambda: _apply_post_merge_side_effects(context))
-        liveSyncS = round(time.monotonic() - _t_livesync, 1)
-    except Exception:
-        liveSyncS = 0.0
+    steps = _post_merge_steps(context, branch, repo_root, qdir)
+    results, secs = [], []
+    for label, fn in steps:
+        try:
+            _t0 = time.monotonic()
+            results.append(_guarded_post_merge_step(label, warnings, fn))
+            secs.append(round(time.monotonic() - _t0, 1))
+        except Exception:
+            results.append(None)
+            secs.append(0.0)
+    live_sync = results[0]
+    liveSyncS, stampS, taskLogS = secs
     if live_sync is None:
         live_sync = {"synced": False, "reason": warnings[-1]}
-    try:
-        _t_stamp = time.monotonic()
-        _guarded_post_merge_step("stamping the task record", warnings, lambda: _record_merge_in_task_file(branch, context["main_branch"], qdir))
-        stampS = round(time.monotonic() - _t_stamp, 1)
-    except Exception:
-        stampS = 0.0
-    try:
-        _t_tasklog = time.monotonic()
-        _guarded_post_merge_step("closing the task log", warnings, lambda: _record_merge_in_task_log(repo_root, branch, context["main_branch"], qdir))
-        taskLogS = round(time.monotonic() - _t_tasklog, 1)
-    except Exception:
-        taskLogS = 0.0
 
     # Check which plugins are behind after merge (if the merged repo is a plugin's repo).
     # Mirrors the pattern in routes/plugins.py: iterate manifest, call behind_checkout,
     # set restartNeeded field on each plugin entry.
-    restart_needed = []
-    pluginsBehindS = 0.0
-    pluginsChecked = 0
-    try:
-        _t_plugins = time.monotonic()
-        from app import _read_plugins_manifest
-        import plugin_process_manager
-        manifest = _read_plugins_manifest()
-        pm = plugin_process_manager.PluginProcessManager()
-        for p in manifest:
-            if p.get("slot") or p.get("processName"):
-                pluginsChecked += 1
-                behind_info = pm.behind_checkout(p)
-                p["restartNeeded"] = bool(behind_info.get("behind"))
-                if behind_info.get("behind"):
-                    restart_needed.append(p.get("name") or p.get("slot") or str(p))
-        pluginsBehindS = round(time.monotonic() - _t_plugins, 1)
-    except Exception:
-        logger.warning("Non-fatal: could not check plugin behind-status after merge", exc_info=True)
+    restart_needed, pluginsBehindS, pluginsChecked = _plugins_behind_after_merge(logger)
 
+    restart_available = list(restart_needed)  # the UI offers the same Restart button for these
+    if reviewer_touched:
+        # The reviewer is not a plugin and has no Restart button here: it is named in restartNeeded only.
+        restart_needed.append("reviewer")
     totalS = round(time.monotonic() - _t_start, 1)
 
-    try:
-        logger.info(
-            f"merge timings branch={branch} total={totalS} "
-            f"validate={validateS} merge={mergeS} "
-            f"liveSync={liveSyncS} stamp={stampS} "
-            f"taskLog={taskLogS} plugins={pluginsBehindS}({pluginsChecked})"
-        )
-    except Exception:
-        pass
+    _log_merge_timings(logger, branch, totalS, validateS, mergeS, liveSyncS, stampS, taskLogS, pluginsBehindS, pluginsChecked)
 
     return jsonify({
         "succeeded": True,
@@ -1004,6 +1322,7 @@ def api_git_merge_branch(branch):
         "liveSync": live_sync,
         "warnings": warnings,
         "restartNeeded": restart_needed,
+        "restartAvailable": restart_available,
         "timings": {
             "validateS": validateS,
             "mergeS": mergeS,

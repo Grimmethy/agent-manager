@@ -56,10 +56,15 @@ const { bandedPriority, readClaimBands } = require('./workflow-claim-order.js');
 // (-Infinity), before every registered source priority. Derived from live hub membership at rank time -- never stamped on the task
 // -- so it cannot drift. Within the tier the existing hub key (hubPriority, hub createdAt) and mtime decide.
 const BOT_ADHOC_PRIORITY_PENALTY = 30; // 10 -> 40, landing alongside brain_dump_sort (42) / secondbrain (40) -- thematically apt, since most bot-adhoc IS brain_dump_sort's own continued output
+const OWNER_SORT_BUMP = 1;
 function effectivePriority(task, basePriority, resolveSourceNameFn, hubTier = false) {
   if (task && task.premiumPriority) return -Infinity;
   if (hubTier) return HUB_TIER_PRIORITY;
-  if (task && resolveSourceNameFn(task) === 'adhoc' && !task.humanQueued) return basePriority + BOT_ADHOC_PRIORITY_PENALTY;
+  const source = task ? resolveSourceNameFn(task) : null;
+  if (source === 'adhoc' && !task.humanQueued) return basePriority + BOT_ADHOC_PRIORITY_PENALTY;
+  // The sort of a note the owner captured goes one place ahead of machine-filed sorts (2026-12-07: brain_dump_sort 42 -> 41, which is free;
+  // secondbrain is 40), so the owner's own brain dumps become tasks first. Premium and the hub tier still win above.
+  if (source === 'brain_dump_sort' && task.ownerCaptured === true) return basePriority - OWNER_SORT_BUMP;
   return basePriority;
 }
 
@@ -99,4 +104,4 @@ function rankPriorityResolved(task, opts = {}) {
   return Infinity;
 }
 
-module.exports = { BOT_ADHOC_PRIORITY_PENALTY, effectivePriority, rankPriorityResolved };
+module.exports = { BOT_ADHOC_PRIORITY_PENALTY, OWNER_SORT_BUMP, effectivePriority, rankPriorityResolved };

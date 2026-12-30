@@ -8,6 +8,8 @@ const { parseJsonMaybeFenced } = require('./json-fence.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { runExecutedVerificationStage } = require('./review-executed-verification.js');
 const { runAdvisoryChecks } = require('./review-advisory-checks.js');
+const { applyUnknownHunkGate } = require('./plan-truncation-gate.js');
+const { runPrincipleReview } = require('./review-principles.js');
 
 // ctx: { task, repoRoot, factCheckVerdict, recordModelOutcome, trimmedImplResponse }
 function editSetSyntaxGate(ctx) {
@@ -75,10 +77,96 @@ function hitCountGate(ctx) {
   return null;
 }
 
+// ctx: { task, factCheckVerdict, recordModelOutcome }
+function unnamedDeletionGate(ctx) {
+  const { task, factCheckVerdict, recordModelOutcome } = ctx;
+  // Unnamed-deletion gate (2026-12-09, agent-manager task ...1796787293658): a diff that DELETES a file the task text (title + raw text) does not name is
+  // blocked before any vote, like a failing test. The scope note below the vote (unnamedChangedFiles) was only advice, and the voters approved a patch that
+  // deleted four merged files (pipeline-ops src/dedupe-gate.js, src/dedupe-gate.test.js, bin/dedupe-gate.js, bin/dedupe-gate.test.js). A task that wants a
+  // file removed names it. AGENT_MANAGER_UNNAMED_DELETION_GATE=advisory (history note only) | off. Never throws.
+  const mode = String(process.env.AGENT_MANAGER_UNNAMED_DELETION_GATE || '').trim().toLowerCase();
+  if (mode === 'off') return null;
+  try {
+    const { unnamedDeletedFiles } = require('./lib/draft-side-effects.js');
+    const files = unnamedDeletedFiles(task);
+    if (!files.length) return null;
+    const reason = `Deterministic gate: unnamed-deletion -- the diff deletes ${files.length} file(s) the task text does not name: ${files.slice(0, 8).join(', ')}${files.length > 8 ? ', ...' : ''}. If the deletion is wanted, the task must name each file; otherwise cut the patch from the change's own commits (git diff origin/<base>..HEAD after rebasing).`.slice(0, 900);
+    if (mode === 'advisory') {
+      appendHistoryEvent(task, 'advisory', reason.slice(0, 600));
+      return null;
+    }
+    task.reviewProvider = 'deterministic-unnamed-deletion';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+    appendHistoryEvent(task, 'blocked', reason);
+    return { succeeded: true, verdict: 'blocked', blockedReason: reason, reasons: [reason], blockedStage: 'review', factCheckVerdict };
+  } catch (e) {
+    console.error(`[review] unnamed-deletion gate errored for ${task && task.id} (non-fatal, continuing): ${e && e.message}`);
+    return null;
+  }
+}
+
+// ctx: { task, repoRoot, factCheckVerdict, recordModelOutcome }
+function principleReviewGate(ctx) {
+  const { task, repoRoot, factCheckVerdict, recordModelOutcome } = ctx;
+  // FF-3: principle review gate. Applies each cited principle's review check to the diff.
+  // A failed check is a needs-work verdict naming the P-number and quoting the check.
+  // While the principles file is DRAFT, findings are recorded as notes (FF-1) and do
+  // not change the verdict. Principles unreadable -> review runs as today and the
+  // verdict says 'principles not checked (unreadable)'.
+  try {
+    const rawDiff = task.rawDiff || '';
+    const result = runPrincipleReview({ task, repoRoot, rawDiff });
+    if (!result) return null; // Principles disabled
+    if (result.problem) {
+      appendHistoryEvent(task, 'advisory', `principles not checked: ${result.problem}`.slice(0, 400));
+      return null;
+    }
+    // One short line on every review, P-number first, so the card shows what was checked (or that nothing applied).
+    const checkedLine = result.findings.length
+      ? `principles checked: ${result.findings.map((f) => `${f.principle} ${f.passed ? 'ok' : 'FAIL'}${f.response ? ` (response: ${String(f.response).replace(/\s+/g, ' ').slice(0, 60)})` : ''}`).join(', ')}`
+      : 'principles checked: none apply';
+    appendHistoryEvent(task, 'advisory', checkedLine.slice(0, 400));
+    const failed = result.findings.filter((f) => !f.passed);
+    if (!failed.length) return null;
+    if (result.isDraft) {
+      // DRAFT mode: record findings as notes, do not change verdict
+      for (const f of failed) {
+        appendHistoryEvent(task, 'advisory', `${f.reason}`.slice(0, 400));
+      }
+      return null;
+    }
+    // Live mode: needs-work verdict naming the first failed P-number
+    const firstFailed = failed[0];
+    const reason = `Principle review: ${firstFailed.reason}`;
+    task.reviewProvider = 'principle-review';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+    appendHistoryEvent(task, 'needs-work', reason);
+    return { succeeded: true, verdict: 'needs-work', blockedReason: reason, reasons: [reason], blockedStage: 'review', factCheckVerdict };
+  } catch (e) {
+    console.error(`[review] principle review gate errored for ${task && task.id} (non-fatal, continuing): ${e && e.message}`);
+    return null;
+  }
+}
+
 // base: { task, repoRoot, repoRootForCheck, pipelineDir, factCheckVerdict, recordModelOutcome, trimmedImplResponse, verifyDiffFn, findInertFn, findOverlapFn,
 // findUndefinedFn, findSkipPathsFn } -> a final review result, or null when the draft goes on to the vote.
 function runPreVoteChecks(base) {
   const { task, repoRoot, pipelineDir, factCheckVerdict, recordModelOutcome, verifyDiffFn, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn } = base;
+  
+  // Plan truncation gate (2026-11-XX, brain-dump): short-circuit drafts that claim "NO CORRECTNESS ISSUES"
+  // but contain UNKNOWN hunk verdicts -- a deterministic signal that the reviewer missed truncated hunks.
+  // Prevents the 3× burn (plan+implement+review all failing on the same UNKNOWN hunk).
+  const truncationGate = applyUnknownHunkGate({ draftText: task.implementResponse || task.planResponse || '', taskId: task.id, pipelineDir });
+  if (truncationGate) {
+    task.reviewProvider = 'deterministic-truncation-gate';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: truncationGate.blockedReason });
+    appendHistoryEvent(task, 'blocked', truncationGate.blockedReason);
+    return { succeeded: true, verdict: 'blocked', blockedReason: truncationGate.blockedReason, reasons: [truncationGate.blockedReason], blockedStage: 'review', factCheckVerdict };
+  }
+  
+  const deletionBlock = unnamedDeletionGate(base);
+  if (deletionBlock) return deletionBlock;
+
   const editSetBlock = editSetSyntaxGate(base);
   if (editSetBlock) return editSetBlock;
 
@@ -88,7 +176,10 @@ function runPreVoteChecks(base) {
   const advisoryBlock = runAdvisoryChecks({ task, repoRoot, factCheckVerdict, recordModelOutcome, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn });
   if (advisoryBlock) return advisoryBlock;
 
+  const principleBlock = principleReviewGate(base);
+  if (principleBlock) return principleBlock;
+
   return hitCountGate(base);
 }
 
-module.exports = { editSetSyntaxGate, hitCountGate, runPreVoteChecks };
+module.exports = { editSetSyntaxGate, hitCountGate, unnamedDeletionGate, principleReviewGate, runPreVoteChecks };

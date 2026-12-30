@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for requeue-attribution.js's recordSuppression() -- the durable attribution
 // record written for a suppressed (zero-hit) requeue event. Matches this codebase's own

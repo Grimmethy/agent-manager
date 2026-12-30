@@ -121,6 +121,11 @@ def _compute_signature(project_slugs):
     Returns a tuple of (project_slug, state_name, mtime_ns) sorted for stability.
     Empty/missing dirs contribute (slug, state, 0) so the signature is stable
     across runs even when dirs appear/disappear.
+
+    The signature uses only the directory's own mtime_ns and the entry count
+    from scandir -- no per-file stat() calls. An unchanged folder costs one
+    stat (the directory itself) and a single scandir; a file added/removed or
+    renamed into/out of the folder bumps the directory mtime and is detected.
     """
     sig = []
     for slug in project_slugs:
@@ -138,19 +143,16 @@ def _compute_signature(project_slugs):
                 mtime = state_dir.stat().st_mtime_ns
             except OSError:
                 mtime = 0
-            # Per-file mtimes: an in-place edit does not change the dir mtime.
-            files_sig = 0
+            # Entry count only -- no per-file stat().
+            count = 0
             try:
                 with os.scandir(state_dir) as scan:
                     for entry in scan:
                         if entry.name.endswith(".json"):
-                            try:
-                                files_sig ^= hash((entry.name, entry.stat().st_mtime_ns))
-                            except OSError:
-                                pass
+                            count += 1
             except OSError:
                 pass
-            sig.append((slug, state, mtime, files_sig))
+            sig.append((slug, state, mtime, count))
     sig.sort()
     return tuple(sig)
 

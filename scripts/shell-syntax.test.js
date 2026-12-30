@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Every shell script in scripts/ must parse. A script that does not parse fails only when something starts it, and the lane launcher starts
 // scripts/local-worker.sh for every lane, so one bad character in a comment kept ALL lanes from starting after a restart (2026-11-14: an

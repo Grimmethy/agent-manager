@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import app  # noqa: E402
 import branch_removals  # noqa: E402
+import branch_base_facts  # noqa: E402
 
 TRIAGE_SUBJECT = "Triage batch: 1 candidate-doc update(s)"
 DOC = "Docs/X_CANDIDATES.md"
@@ -151,6 +152,80 @@ class TestTriageBranchTitle(unittest.TestCase):
         with mock.patch("branch_removals.count_added_candidates", side_effect=RuntimeError("boom")):
             b = self.listed(repo)["agent/triage-queue"]
         self.assertEqual(b["title"], TRIAGE_SUBJECT)
+
+
+def _dict_memo():
+    store = {}
+
+    def memo(root, base_sha, head_sha, kind, compute, final=lambda value: True, extra=''):
+        key = (root, base_sha, head_sha, kind, extra)
+        if key not in store:
+            value = compute()
+            if not final(value):
+                return value
+            store[key] = value
+        return store[key]
+    return memo
+
+
+class TestCountMemo(unittest.TestCase):
+    def setUp(self):
+        app._invalidate_branch_cache()
+
+    def tearDown(self):
+        app._invalidate_branch_cache()
+
+    def row(self, repo, get, head, base):
+        return app._build_branch_row(str(repo), None, None, 'main', base, get, 'origin/agent/triage-queue', head, '', TRIAGE_SUBJECT)
+
+    def heads(self, repo):
+        head = _git(['rev-parse', 'origin/agent/triage-queue'], cwd=repo).strip()
+        base = _git(['rev-parse', 'origin/main'], cwd=repo).strip()
+        return head, base
+
+    def test_same_head_and_base_runs_the_diff_once(self):
+        repo = make_repo()
+        triage_branch(repo, counts=(1, 1))
+        head, base = self.heads(repo)
+        get = branch_base_facts.memo_for(str(repo), 'main', app._run_git, _dict_memo())
+        with mock.patch('branch_removals.count_added_candidates', side_effect=branch_removals.count_added_candidates) as spy:
+            first = self.row(repo, get, head, base)
+            second = self.row(repo, get, head, base)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(first['candidateCount'], 2)
+        self.assertEqual(second['candidateCount'], 2)
+
+    def test_a_new_base_sha_with_the_same_ahead_count_runs_no_diff(self):
+        repo = make_repo()
+        triage_branch(repo, counts=(1, 1))
+        head, base = self.heads(repo)
+        get = branch_base_facts.memo_for(str(repo), 'main', app._run_git, _dict_memo())
+        with mock.patch('branch_removals.count_added_candidates', side_effect=branch_removals.count_added_candidates) as spy:
+            self.row(repo, get, head, base)
+            self.row(repo, get, head, 'other-base-sha')
+        self.assertEqual(spy.call_count, 1)
+
+    def test_a_failed_count_is_asked_again_on_the_next_scan(self):
+        repo = make_repo()
+        triage_branch(repo, counts=(1, 1))
+        head, base = self.heads(repo)
+        get = branch_base_facts.memo_for(str(repo), 'main', app._run_git, _dict_memo())
+        with mock.patch('branch_removals.count_added_candidates', return_value=None) as spy:
+            first = self.row(repo, get, head, base)
+            second = self.row(repo, get, head, base)
+        self.assertEqual(spy.call_count, 2)
+        self.assertIsNone(first.get('candidateCount'))
+        self.assertIsNone(second.get('candidateCount'))
+
+    def test_the_kill_switch_runs_no_diff(self):
+        repo = make_repo()
+        triage_branch(repo, counts=(1, 1))
+        head, base = self.heads(repo)
+        get = branch_base_facts.memo_for(str(repo), 'main', app._run_git, _dict_memo())
+        with mock.patch.dict(os.environ, {'AGENT_MANAGER_BRANCH_TITLE_COUNT': 'false'}), mock.patch('branch_removals.count_added_candidates', side_effect=branch_removals.count_added_candidates) as spy:
+            row = self.row(repo, get, head, base)
+        self.assertEqual(spy.call_count, 0)
+        self.assertIsNone(row.get('candidateCount'))
 
 
 class TestCountAddedCandidates(unittest.TestCase):

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/policy-change.js (classification + routing), the 'policy-change' blocked-task classifier, the escalation through the real reject-retry sweep, and
 // scripts/policy-change-report.js. The review-task wiring is tested in review-task.test.js.

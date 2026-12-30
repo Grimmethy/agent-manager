@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Tests for scripts/mutation-spot-check.js. Each case builds a real temp git
 // repo with a tiny module and test, so nothing leaves the machine.
 const { test } = require('node:test');

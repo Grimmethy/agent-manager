@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // derived-premise-sweep.js: retires derived_task findings that are deterministically dead, before a lane drafts them. No model.
 // Run: node --test src/derived-premise-sweep.test.js
@@ -36,6 +37,38 @@ const fromRaiser = (id, taskId, over = {}) => dt(id, 'a finding about src/exists
 const present = { existsOnDisk: () => true, existsAtRef: () => false };
 const absent = { existsOnDisk: () => false, existsAtRef: () => false };
 const run = (dir, extra = {}) => sweepDerivedPremise({ pipelineDir: dir, repoRoot: '/r', mainBranch: 'main', now: NOW, fetch: false, ...present, ...extra });
+const idxDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'derived-index-'));
+
+test('INDEX: the same outcome with the done index and with it switched off, on the same fixture', () => {
+  const build = () => {
+    const dir = pipeline();
+    put(dir, 'done/_archived_no_action', { id: 'HUB0007-02', terminalDisposition: 'abandoned' });
+    put(dir, 'derived', fromRaiser('spin', 'HUB0007-02'));
+    put(dir, 'derived', dt('dead', 'Problem in `src/gone.ts`'));
+    put(dir, 'derived', dt('alive', 'a finding about src/exists.ts'));
+    return dir;
+  };
+  const onlyExists = { ...absent, existsOnDisk: (p) => p === 'src/exists.ts' };
+  const withIndex = run(build(), { ...onlyExists, indexDir: idxDir() });
+  const switchedOff = run(build(), { ...onlyExists, indexDir: null });
+  assert.deepEqual(withIndex, switchedOff);
+  assert.equal(withIndex.archived.length, 2);
+});
+
+test('INDEX: a second sweep over an unchanged fixture opens no done record', () => {
+  const dir = pipeline();
+  put(dir, 'done', { id: 'merged-one', source: 'derived_task', terminalDisposition: 'merged', mergedAt: iso(2) });
+  put(dir, 'derived', dt('alive', 'a finding about src/exists.ts'));
+  const indexDir = idxDir();
+  let opened = 0;
+  const read = (p) => { opened += 1; return JSON.parse(fs.readFileSync(p, 'utf8')); };
+  const opts = { ...absent, existsOnDisk: (p) => p === 'src/exists.ts', indexDir, read };
+  run(dir, opts);
+  assert.equal(opened, 1, 'first run reads the done record');
+  opened = 0;
+  run(dir, opts);
+  assert.equal(opened, 0, 'second run reads none');
+});
 
 test('CASCADE: a finding raised by an abandoned task is retired from every unworked state, and stamped with why', () => {
   const dir = pipeline();

@@ -25,9 +25,12 @@ try { heldHubsOpen = localStorage.getItem(HELD_HUBS_OPEN_KEY) === '1'; } catch (
 
 // The bucket a branch falls in. A stale verdict is "unverified" -- it vouches for an older commit.
 function branchVerdictKey(b) {
+  const rv = !!(b && b.reverify && Array.isArray(b.reverify.reasons) && b.reverify.reasons.length);
+  // A clean branch past the behind limit has no verdict but carries the server's fresh-check reason (branch_reverify.Reasons.of): Needs re-verify.
+  if (rv && !b.verdict) return 'reverify';
   if (!b || b.stale || !b.verdict) return 'unverified';
   // A 'merge' verdict the server (branch_reverify.py) says cannot be trusted now (conflicts, far behind, unfinished hub piece) is not "Ready to merge".
-  if (b.verdict === 'merge' && b.reverify && Array.isArray(b.reverify.reasons) && b.reverify.reasons.length) return 'reverify';
+  if (b.verdict === 'merge' && rv) return 'reverify';
   return ['merge', 'needs-work', 'hold', 'discard'].includes(b.verdict) ? b.verdict : 'unverified';
 }
 
@@ -106,6 +109,115 @@ function branchVerdictFilterBarHtml(branches, activeKey, heldGroups = [], heldOp
   }).join('') + heldHubsToggleHtml(heldGroups, heldOpen) + discardAllButtonHtml(branches, activeKey) + '</div>';
 }
 
+// ---- Merge verdict refusal (409) with Replace flow ----
+// Renders a 409 refusal body from the server: shows the reason, the standing verdict, its reasons,
+// a textarea for the supersede reason, and a Replace button. The button is disabled until the textarea
+// has content. Clicking it sends the POST with replaces_time and supersede_reason.
+//
+// Server contract (python/dashboard/branch_verdicts.py):
+//   409 body: { succeeded: false, reason: string, headSha: string, current: { verdict, verifiedAt, source, reasons: [] } }
+//
+// If `current` or any of its fields is missing, only the server reason is shown (no Replace button).
+function verdictRefusalHtml(body) {
+  if (!body || typeof body !== 'object') {
+    return '<div class="verdict-refusal" style="display:flex;flex-direction:column;gap:8px;padding:12px;background:var(--bg-soft);border-radius:6px"><div class="verdict-refusal-reason"></div></div>';
+  }
+  const reason = body.reason || '';
+  const current = body.current;
+  const hasCurrent = current && typeof current === 'object' && current.verifiedAt && current.source && Array.isArray(current.reasons);
+
+  let html = '<div class="verdict-refusal" style="display:flex;flex-direction:column;gap:8px;padding:12px;background:var(--bg-soft);border-radius:6px">';
+  html += `<div class="verdict-refusal-reason">${_bvEscape(reason)}</div>`;
+
+  if (hasCurrent) {
+    html += '<div class="verdict-refusal-standing" style="font-size:13px;line-height:1.5">';
+    html += `<div><strong>Standing verdict:</strong> ${_bvEscape(current.verdict || '')}</div>`;
+    html += `<div><strong>By:</strong> ${_bvEscape(current.source || '')}</div>`;
+    html += `<div><strong>At:</strong> ${_bvEscape(current.verifiedAt || '')}</div>`;
+    if (current.reasons.length) {
+      html += '<div><strong>Reasons:</strong></div><ul style="margin:4px 0 0 16px;padding:0">';
+      html += current.reasons.map((r) => `<li>${_bvEscape(r)}</li>`).join('');
+      html += '</ul>';
+    }
+    html += '</div>';
+
+    html += '<div class="verdict-refusal-reason-box" style="display:flex;flex-direction:column;gap:6px">';
+    html += '<label style="font-size:13px;font-weight:500">Why are you replacing this?</label>';
+    html += '<textarea class="verdict-refusal-reason-input" rows="3" style="width:100%;min-width:200px;padding:6px;font:inherit;border:1px solid var(--border);border-radius:4px;resize:vertical" disabled></textarea>';
+    html += '<button class="secondary" data-verdict-replace disabled style="padding:6px 12px;border-radius:4px;border:1px solid var(--border);background:var(--bg);cursor:pointer">Replace</button>';
+    html += '</div>';
+  }
+
+  html += '</div>';
+  return html;
+}
+
+// Builds the POST body for a replace verdict. The caller (the click handler) must pass the original
+// request body and the rendered 409 body. Returns the new body with replaces_time and supersede_reason added.
+function buildReplaceBody(originalBody, refusalBody) {
+  if (!originalBody || !refusalBody || !refusalBody.current) return null;
+  return {
+    ...originalBody,
+    replaces_time: refusalBody.current.verifiedAt,
+    supersede_reason: '',
+  };
+}
+
+// Sends a replace verdict POST. The click handler should call this with the textarea element and
+// the refusal body. If the trimmed reason is empty, nothing is sent. On 409 again, re-renders with
+// the new current. On network/5xx, shows an inline error and keeps the textarea value.
+function sendReplaceVerdict(textareaEl, refusalBody, branchName, onRender) {
+  const reason = textareaEl ? textareaEl.value.trim() : '';
+  if (!reason) return Promise.resolve();
+  if (!refusalBody || !refusalBody.current) return Promise.resolve();
+
+  const url = `/api/git/branches/${encodeURIComponent(branchName)}/verdict`;
+  const body = {
+    ...refusalBody._originalBody || {},
+    replaces_time: refusalBody.current.verifiedAt,
+    supersede_reason: reason,
+  };
+
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then((res) => {
+    if (res.status === 409) {
+      return res.json().then((newBody) => {
+        if (onRender && newBody && newBody.current) {
+          onRender(newBody);
+        }
+        return res;
+      });
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+    }
+    return res;
+  }).catch((err) => {
+    if (typeof document !== 'undefined' && textareaEl && textareaEl.parentElement) {
+      const errEl = document.createElement('div');
+      errEl.className = 'verdict-refusal-error';
+      errEl.style.color = 'var(--red)';
+      errEl.style.fontSize = '13px';
+      errEl.textContent = err.message || 'Request failed';
+      textareaEl.parentElement.appendChild(errEl);
+    }
+    throw err;
+  });
+}
+
+// Exports for testing
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    ...module.exports,
+    verdictRefusalHtml,
+    buildReplaceBody,
+    sendReplaceVerdict,
+  };
+}
+
 // ---- Discard all (owner request 2026-10-31) -- pure helpers; the browser wiring is wireDiscardAll below. Server: POST /api/git/branches/discard-batch.
 // The rolling candidate-doc branch is regenerated and handled separately: left out unless the owner opts in.
 const DISCARD_TRIAGE_BRANCH = 'agent/triage-queue';
@@ -168,20 +280,21 @@ function discardAllResultText(result) {
 }
 
 async function runDiscardAll(main) {
-  const triage = discardAllCandidates(currentBranches, true).filter((b) => b.branch === DISCARD_TRIAGE_BRANCH);
+  const branches = (typeof currentBranches !== 'undefined' && Array.isArray(currentBranches)) ? currentBranches : [];
+  const triage = discardAllCandidates(branches, true).filter((b) => b.branch === DISCARD_TRIAGE_BRANCH);
   let includeTriage = false;
   if (triage.length && confirm(`Also include ${DISCARD_TRIAGE_BRANCH}${_discardProjectLabel(triage[0])}? It is the rolling candidate-doc branch and normally left out. OK = include it, Cancel = leave it out.`)) includeTriage = true;
-  const candidates = discardAllCandidates(currentBranches, includeTriage);
+  const candidates = discardAllCandidates(branches, includeTriage);
   if (!candidates.length) return;
   const typed = prompt(discardAllDialogText(candidates));
   if (!discardAllConfirmOk(typed, candidates.length)) return;
   discardAllRunning = true;
-  refreshBranchVerdictFilterBar(main, currentBranches);
+  refreshBranchVerdictFilterBar(main, branches);
   let text;
   try {
     const resp = await fetch('/api/git/branches/discard-batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(discardAllPayload(candidates, includeTriage)) });
     const result = await resp.json();
-    text = resp.ok ? discardAllResultText(result) : `Nothing was discarded: ${result.reason || 'HTTP ' + resp.status}`;
+    text = resp.status === 409 ? `Nothing was discarded: the apply lock was busy (HTTP 409), so all ${candidates.length} branches were skipped and none were touched: ${candidates.map((b) => b.branch).join(', ')}. Retry when the pipeline finishes its apply.` : resp.ok ? discardAllResultText(result) : `Nothing was discarded: ${result.reason || 'HTTP ' + resp.status}`;
   } catch (e) {
     text = 'Discard all failed: ' + e.message;
   }
@@ -210,18 +323,25 @@ function heldHubRowHtml(g) {
     + (names ? `<div class="meta" style="margin:0 0 8px 16px">${names}</div>` : '');
 }
 
-// open=false renders the empty placeholder (so the poll can still find and swap the element); the default is open so a caller that only passes the groups sees them.
-function heldHubsHtml(groups, open = true) {
+// Group hubs by project label and sort the groups by label. Pure helper: no DOM, no HTML, no side effects. Returns an array of `{label, hubs}` objects sorted by label.
+function formatHeldHubs(groups) {
   const list = Array.isArray(groups) ? groups : [];
-  if (!list.length || !open) return '<div data-held-hubs></div>';
   const byProject = new Map();
   for (const g of list) {
     const label = (g.project && g.project.label) || '';
     if (!byProject.has(label)) byProject.set(label, []);
     byProject.get(label).push(g);
   }
-  const rows = [...byProject.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([label, gs]) => (label
-    ? `<div class="meta" style="margin:8px 0 4px"><b>${_bvEscape(label)}</b> (${gs.length})</div>` : '') + gs.map(heldHubRowHtml).join('')).join('');
+  return [...byProject.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([label, hubs]) => ({ label, hubs }));
+}
+
+// open=false renders the empty placeholder (so the poll can still find and swap the element); the default is open so a caller that only passes the groups sees them.
+function heldHubsHtml(groups, open = true) {
+  const list = Array.isArray(groups) ? groups : [];
+  if (!list.length || !open) return '<div data-held-hubs></div>';
+  const grouped = formatHeldHubs(list);
+  const rows = grouped.map(({label, hubs}) => (label
+    ? `<div class="meta" style="margin:8px 0 4px"><b>${_bvEscape(label)}</b> (${hubs.length})</div>` : '') + hubs.map(heldHubRowHtml).join('')).join('');
   return '<div data-held-hubs style="margin-top:16px;padding:8px 12px;border:1px dashed #888;border-radius:6px">'
     + `<div class="meta"><b>Hubs (${list.length})</b> -- pushed, but not listed (and not verified) until every piece of the hub is built</div>${rows}</div>`;
 }
@@ -239,18 +359,32 @@ function renderBranchListInto(main, branches) {
 }
 
 function wireBranchVerdictFilterBar(main) {
-  const all = main.querySelector('[data-discard-all]');
-  if (all) all.onclick = () => runDiscardAll(main);
-  const toggle = main.querySelector('[data-held-hubs-toggle]');
-  if (toggle) toggle.onclick = () => {
-    heldHubsOpen = !heldHubsOpen;
-    try { localStorage.setItem(HELD_HUBS_OPEN_KEY, heldHubsOpen ? '1' : '0'); } catch (e) { /* private mode: the choice lasts until reload */ }
-    refreshBranchVerdictFilterBar(main, currentBranches);
-    refreshHeldHubsPanel(main);
+  const bar = main.querySelector('[data-verdict-filter-bar]');
+  if (!bar) return;
+  // Remove any previous delegated listener to avoid duplicates after repeated refreshes.
+  bar.onmousedown = null;
+  bar.onmousedown = (event) => {
+    const target = event.target;
+    if (!target) return;
+    const btn = target.closest('[data-verdict-filter]');
+    if (btn) {
+      branchVerdictFilter = btn.dataset.verdictFilter;
+      renderBranchListInto(main, currentBranches);
+      return;
+    }
+    if (target.matches('[data-discard-all]') || target.closest('[data-discard-all]')) {
+      const all = main.querySelector('[data-discard-all]');
+      if (all && !all.disabled) runDiscardAll(main);
+      return;
+    }
+    if (target.matches('[data-held-hubs-toggle]') || target.closest('[data-held-hubs-toggle]')) {
+      heldHubsOpen = !heldHubsOpen;
+      try { localStorage.setItem(HELD_HUBS_OPEN_KEY, heldHubsOpen ? '1' : '0'); } catch (e) { /* private mode: the choice lasts until reload */ }
+      refreshBranchVerdictFilterBar(main, currentBranches);
+      refreshHeldHubsPanel(main);
+      return;
+    }
   };
-  main.querySelectorAll('[data-verdict-filter]').forEach((btn) => {
-    btn.onclick = () => { branchVerdictFilter = btn.dataset.verdictFilter; renderBranchListInto(main, currentBranches); };
-  });
 }
 
 // Background poll: only the counts on the bar change -- swap the bar, leave the cards alone.
@@ -269,4 +403,4 @@ function refreshHeldHubsPanel(main) {
   else main.insertAdjacentHTML('beforeend', html);
 }
 
-if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches };
+if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, formatHeldHubs, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches, verdictRefusalHtml, buildReplaceBody, sendReplaceVerdict };

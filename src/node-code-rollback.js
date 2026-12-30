@@ -36,7 +36,22 @@ function deadlineMinutes(env) {
   return Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_MINUTES;
 }
 
-function readMarker(pipelineDir, fs) {
+function drainMaxMinutes(env) {
+  const minutes = Number(env && env.AGENT_MANAGER_CODE_DRAIN_MAX_MIN);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes : 30;
+}
+
+// The pending restart record written by planRestart (instances/code-restart-pending.json). Returns null when there is none or it is unreadable.
+function readPendingRestart(pipelineDir, fs = nodeFs) {
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'instances', 'code-restart-pending.json'), 'utf8'));
+    return record && typeof record === 'object' && !Array.isArray(record) ? record : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function readMarker(pipelineDir, fs = nodeFs) {
   try {
     const marker = JSON.parse(fs.readFileSync(markerPath(pipelineDir), 'utf8'));
     return marker && typeof marker === 'object' && !Array.isArray(marker) ? marker : null;
@@ -45,7 +60,7 @@ function readMarker(pipelineDir, fs) {
   }
 }
 
-function writeMarker(pipelineDir, marker, fs) {
+function writeMarker(pipelineDir, marker, fs = nodeFs) {
   const file = markerPath(pipelineDir);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(`${file}.tmp`, `${JSON.stringify(marker, null, 2)}\n`);
@@ -64,6 +79,7 @@ function recordApply({ pipelineDir, previous, target, env = process.env, now = D
     target,
     deadline: new Date(now + deadlineMinutes(env) * 60000).toISOString(),
     restartDone: false,
+    restartAttemptedAt: null,
     state: 'applying',
   };
   writeMarker(pipelineDir, marker, fs);
@@ -83,14 +99,31 @@ function markRestartDone({ pipelineDir, fs = nodeFs } = {}) {
 }
 
 // Decides what the marker says now. Returns {decision: 'none' | 'good' | 'rollback' | 'waiting', previous, target, deadline} (the shas and deadline when there is a marker).
-function judge({ pipelineDir, heartbeatOk, reportedSha, now = Date.now(), fs = nodeFs } = {}) {
+// When restartAttemptedAt is set, the effective deadline is restartAttemptedAt + rollbackMinutes; the node gets up to drainMaxMinutes from
+// restartAttemptedAt before a rollback is forced (so a failed drain or a drain past its limit still rolls back). When restartAttemptedAt is
+// null the original apply-time deadline is used.
+function judge({ pipelineDir, heartbeatOk, reportedSha, now = Date.now(), fs = nodeFs, env = process.env } = {}) {
   const marker = readMarker(pipelineDir, fs);
   if (!marker) return { decision: 'none' };
-  const { previous, target, deadline } = marker;
+  const { previous, target, deadline, restartAttemptedAt } = marker;
   const info = { previous, target, deadline };
   if (marker.restartDone === true && heartbeatOk === true && reportedSha === target) {
     try { fs.unlinkSync(markerPath(pipelineDir)); } catch (e) { /* a leftover marker is judged good again next time */ }
     return { decision: 'good', ...info };
+  }
+  if (restartAttemptedAt) {
+    const restartAt = Date.parse(restartAttemptedAt);
+    if (Number.isFinite(restartAt)) {
+      const drainDeadline = restartAt + drainMaxMinutes(env) * 60000;
+      if (now < drainDeadline) return { decision: 'waiting', ...info };
+      return { decision: 'rollback', ...info };
+    }
+  }
+  // A restart planned for this target that has not been attempted yet: wait for the drain up to drainMaxMinutes from its since, then the apply-time rule applies again.
+  const pending = restartAttemptedAt ? null : readPendingRestart(pipelineDir, fs);
+  if (pending && pending.newSha === target) {
+    const since = Date.parse(pending.since);
+    if (Number.isFinite(since) && now <= since + drainMaxMinutes(env) * 60000) return { decision: 'waiting', ...info };
   }
   const due = Date.parse(deadline);
   if (!Number.isFinite(due) || now > due) return { decision: 'rollback', ...info };
@@ -153,17 +186,30 @@ async function restorePrevious({ repoDir, pipelineDir, run = defaultRun, notify 
   } catch (e) {
     return refuse(`git reset failed: ${(e && e.message) || e}`.slice(0, 300));
   }
+  let badShaError = null;
   try {
     fs.mkdirSync(instancesDir(pipelineDir), { recursive: true });
     const file = path.join(instancesDir(pipelineDir), BAD_SHA_FILE);
     fs.writeFileSync(`${file}.tmp`, `${JSON.stringify({ target, previous, at }, null, 2)}\n`);
     fs.renameSync(`${file}.tmp`, file);
-  } catch (e) { /* without the record the pull may try the sha again; the restore itself stands */ }
-  const restart = planRestart({ repoDir, oldSha: target, newSha: previous, pipelineDir, mode: 'on', run, fs, now });
+  } catch (e) {
+    badShaError = String((e && e.message) || e).slice(0, 200);
+  }
+  // freshWait: the restart that undoes this update must not inherit the start time of the wait this update was judged stuck in.
+  const restart = planRestart({ repoDir, oldSha: target, newSha: previous, pipelineDir, mode: 'on', run, fs, now, freshWait: true });
   try { fs.unlinkSync(markerPath(pipelineDir)); } catch (e) { /* a leftover marker is judged again */ }
+  if (badShaError) {
+    // The restore stands; the pull may try the sha again. The log line and the notice are the route for the operator.
+    try {
+      fs.mkdirSync(instancesDir(pipelineDir), { recursive: true });
+      fs.appendFileSync(path.join(instancesDir(pipelineDir), 'code-sync.log'), `${at} ${BAD_SHA_FILE} was not written: ${badShaError}\n`);
+    } catch (e) { /* the notice below still names it */ }
+    await tell(notify, env, now, { level: 'summary', key: `code-bad-sha-write:${t8}`, title: 'node code bad-sha record not written', text: `The rollback to ${p8} went ahead, but ${BAD_SHA_FILE} could not be written, so the pull may try ${t8} again.` });
+  }
   audit(fs, pipelineDir, { at, action: 'restored', target, previous, restart: restart ? { units: restart.units, pipeline: restart.pipeline } : null });
   await tell(notify, env, now, { level: 'summary', key: `code-rollback:${t8}`, title: 'node code rolled back', text: `The update to ${t8} was not confirmed in time, so the node went back to ${p8}.` });
   return { action: 'restored', previous, target, restart };
 }
 
-module.exports = { recordApply, markRestartDone, judge, restorePrevious, markerPath, MARKER_FILE, BAD_SHA_FILE, AUDIT_FILE, DEFAULT_MINUTES };
+// readMarker and writeMarker are exported because src/node-code-drain.js records restartAttemptedAt through them (without an fs argument, so the real one is the default).
+module.exports = { recordApply, markRestartDone, judge, restorePrevious, readMarker, writeMarker, markerPath, MARKER_FILE, BAD_SHA_FILE, AUDIT_FILE, DEFAULT_MINUTES };

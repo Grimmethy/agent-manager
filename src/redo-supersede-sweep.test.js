@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // redo-supersede-sweep.js: a merged redo retires the card of the task it replaced. Fixture projects on disk, an injected dashboard request, and an end-to-end
 // run of the real CLI against a fake dashboard http server. Run: node --test src/redo-supersede-sweep.test.js

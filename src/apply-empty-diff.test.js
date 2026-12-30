@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Empty-diff routing for adhoc drafts in apply-task.js (HUB0470 1/2).
 // - implemented (or absent-resolution) adhoc draft + empty diff, non-stacked:

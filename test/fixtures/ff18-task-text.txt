@@ -1,0 +1,14 @@
+## FF-18: Implement user authentication module
+
+The authentication module should handle user login, registration, and session management.
+
+WANTED:
+1. Create user registration endpoint with email validation
+2. Implement password hashing with bcrypt
+3. Add JWT token generation and validation
+4. Create session management with Redis
+5. Add rate limiting for login attempts
+6. Implement password reset flow with email verification
+
+ACCEPTANCE:
+- User can register with valid email and password, receives JWT token

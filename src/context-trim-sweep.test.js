@@ -1,4 +1,6 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
+process.env.AGENT_MANAGER_REPO_ROOT ||= require('os').tmpdir();   // config.js needs it at load; the merge check strips AGENT_MANAGER_* settings
 
 const test = require('node:test');
 const assert = require('node:assert/strict');

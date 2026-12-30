@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // node:test coverage for scopeComplexityGate (src/local-agentic-write-draft.js).
 //

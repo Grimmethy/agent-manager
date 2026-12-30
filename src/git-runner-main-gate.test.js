@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0364: every way git-runner.js can write to the remote's main branch goes through assertMainPushReady (src/lib/main-push-policy.js): pushMain,
 // push('<main branch>') and the fast-forward push inside resetToMain. Real temporary repositories; the pipeline directory is a temporary one so the READY

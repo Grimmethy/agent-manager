@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A lane that yields to a GPU session (a Forge job, a tuning session) must say so in its heartbeat and reload its model afterwards
 // (lane_note_gpu_pause / lane_warm_after_pause in agent-manager-common.sh). A stub `curl` stands in for Ollama: nothing here loads a model or

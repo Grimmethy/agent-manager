@@ -7,6 +7,7 @@ Run: .venv/bin/python -m unittest python.dashboard.test_merge_fetch_timeout -v
 """
 import subprocess
 import sys
+import types
 import tempfile
 import time
 import unittest
@@ -110,10 +111,21 @@ class TestSecondFetchIsSkippedWhenTheFirstWasRecent(unittest.TestCase):
         self.assertEqual(self._run(time.time() - 100), [])
         self.assertEqual(len(self._run(time.time() - 140)), 1)
 
+    def test_exactly_at_the_reuse_window_is_still_reused(self):
+        # Pins the comparison operator in pipeline_1_more: a fetch exactly 120 s old is reused (">", not ">="); 121 s old is fetched again.
+        fake_now = 1000.0
+        fake_time = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith("_")})
+        fake_time.time = lambda: fake_now
+        with mock.patch.object(route, "time", fake_time):
+            self.assertEqual(self._run(fake_now - 120.0), [])
+            self.assertEqual(len(self._run(fake_now - 121.0)), 1)
+
 
 class TestValidateRecordsAHonestFetchTime(unittest.TestCase):
     def test_active_project_uses_the_time_a_fetch_last_finished(self):
-        with mock.patch.object(app, "list_unmerged_branches", return_value=[{"branch": BRANCH, "mainBranch": "main"}]):
+        # No active project: merge_gate_rows then answers from the full list, so this test never fetches, whatever project the runner has set.
+        with mock.patch.object(app, "get_active_repo_root", return_value=None), \
+                mock.patch.object(app, "list_unmerged_branches", return_value=[{"branch": BRANCH, "mainBranch": "main"}]):
             with app._branch_cache_lock:
                 old = app._branch_fetch_state["at"]
                 app._branch_fetch_state["at"] = 1234.5
@@ -129,6 +141,35 @@ class TestValidateRecordsAHonestFetchTime(unittest.TestCase):
             before = time.time()
             ctx = route._validate_and_authorize_merge("/tmp/x", BRANCH, False, {"repoRoot": "/tmp/o"})
         self.assertGreaterEqual(ctx["fetchedAt"], before)
+
+
+class TestWaivedSkipRecordFallsBackToQueueDir(unittest.TestCase):
+    HUB = "HUB9001"
+
+    def _hub_file(self, qdir):
+        d = Path(qdir) / "coordinating"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"{self.HUB}.json"
+        f.write_text('{"id": "HUB9001"}', encoding="utf-8")
+        return f
+
+    def test_scope_without_qdir_writes_under_default_queue(self):
+        import json
+        with tempfile.TemporaryDirectory() as pipe:
+            f = self._hub_file(Path(pipe) / "queue")
+            with mock.patch.object(app, "get_pipeline_dir", return_value=pipe):
+                route._record_waived_skips({"id": self.HUB}, BRANCH, ["piece-1"], {"other": 1})
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        self.assertEqual(rec["history"][-1]["stage"], "waived-abandoned-skipped-by-merge-gate")
+
+    def test_scope_with_qdir_writes_under_that_qdir(self):
+        import json
+        with tempfile.TemporaryDirectory() as pipe, tempfile.TemporaryDirectory() as other:
+            f = self._hub_file(other)
+            with mock.patch.object(app, "get_pipeline_dir", return_value=pipe):
+                route._record_waived_skips({"id": self.HUB}, BRANCH, ["piece-1"], {"qdir": other})
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        self.assertEqual(rec["history"][-1]["stage"], "waived-abandoned-skipped-by-merge-gate")
 
 
 class TestTimeoutIsARetryable503(unittest.TestCase):

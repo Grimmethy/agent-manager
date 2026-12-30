@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // node-draft-pressure.js: a draft another machine built may be reviewed when the memory marker is critical only through the swap backstop.
 // Run: node --test src/node-draft-pressure.test.js

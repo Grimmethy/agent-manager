@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A push that times out but landed is a success (2026-11-04). apply's `git push -u origin agent/<id>` hit the 60 s cap while the branch was arriving on GitHub; apply recorded
 // a failure for work already on origin and its sanctioned retry then collided with its own first push (non-fast-forward). After a TIMED-OUT push, and only then, the runner asks

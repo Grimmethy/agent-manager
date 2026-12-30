@@ -2,7 +2,11 @@
 'use strict';
 
 // Fast size-ratchet check for a merge gate: scans only the source files a branch changed and compares them with the frozen allowlist.
-//   node scripts/size-ratchet-check.js --base <git ref>   exit 0 clean, 1 a violation (listed one per line), 2 usage / git failure
+//   node scripts/size-ratchet-check.js --base <git ref>   exit 0 (clean, or offenders listed), 2 usage / git failure
+// It NEVER fails a branch for size (owner decision 2026-11-28, feature 'over the size cap never blocks a change: it files a refactor task for the offending file'): a file or
+// function over its cap is LISTED, one per line on stdout after a count line, and the exit code stays 0. Before this the check exited 1, and the verifier refused every branch that
+// touched a file that was already over its cap, whatever the branch did to it (2026-11-29: a five-line fix to a file 57 lines over its cap was sent back as needs-work). The
+// refactor task for each listed file is filed by a separate step of the same feature. --strict restores exit 1 for a person who wants the old gate by hand.
 // Offenders are per file (a file's length and each function's length depend on that file alone), so scanning just the changed files finds exactly what the
 // full scan in src/size-ratchet.test.js would find in them, in seconds instead of minutes. It never writes the allowlist.
 // Test hooks (shared with size-ratchet-regen.js): AGENT_MANAGER_SIZE_RATCHET_ROOT, AGENT_MANAGER_SIZE_RATCHET_ALLOWLIST.
@@ -56,7 +60,11 @@ function main(argv) {
   try { allowlist = JSON.parse(fs.readFileSync(allowlistPath(), 'utf8')); } catch (e) { console.error(`cannot read the allowlist: ${e.message}`); return 2; }
   const problems = checkRatchet(scanOffenders(root, undefined, changed.files), allowlist);
   console.log(`size ratchet: scanned ${changed.files.length} changed file(s) against ${base}`);
-  if (problems.length) { console.error(problems.join('\n')); return 1; }
+  if (problems.length) {
+    console.log(`size ratchet: ${problems.length} over the cap (listed, not blocking; a refactor task is due for each file)`);
+    console.log(problems.join('\n'));
+    if (argv.includes('--strict')) return 1;
+  }
   return 0;
 }
 

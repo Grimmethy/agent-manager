@@ -72,6 +72,7 @@ class EdgeBase(unittest.TestCase):
         (self.qdir / "branch-verdicts.json").write_text(json.dumps(store))
 
     def post(self, path, json=None):
-        with mock.patch.object(app, "list_unmerged_branches", return_value=[]) as listing:
+        import merge_gate_rows  # the gate reads its rows here, not from the whole list
+        with mock.patch.object(merge_gate_rows, "merge_gate_rows", return_value=([], 0.0)) as listing:
             resp = self.client.post(path, json=json or {})
         return resp, listing
