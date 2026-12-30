@@ -4,7 +4,7 @@
 // the merge checker's trial supervisor, agent-manager-pipeline-ops src/trial-supervise.js and src/progress-watch.js). The chat keeps its fixed limit.
 //   node command-supervise.js <window ms> -- <command> [args...]
 // Stuck means: across one whole window the command wrote no output AND it and everything it started moved no I/O (processor time is not progress). The window is
-// how often the question is asked, not a limit on the run. It signals only the child it started itself. An ended run exits 124 and says STUCK on stderr; otherwise the
+// how often the question is asked, not a limit on the run. It signals only the child it started itself and what that child started. An ended run exits 124 and says STUCK on stderr; otherwise the
 // command's own status and output pass through.
 
 const childProcess = require('node:child_process');
@@ -55,6 +55,23 @@ function childPids(pid, fsImpl) {
   return kids;
 }
 
+// Ends everything the child started, deepest first, before the child itself: once the child is gone they are no longer found under it, and one that
+// holds the output pipe keeps the run from ever closing (2026-12-30: an ended test left its runner, and the lane waited on).
+function killDescendants(pid, fsImpl = fs, kill = process.kill.bind(process)) {
+  const found = [];
+  const walk = (p, seen) => {
+    for (const k of childPids(p, fsImpl)) {
+      if (!Number.isInteger(k) || k <= 1 || k === process.pid || seen.has(k)) continue;
+      seen.add(k);
+      walk(k, seen);
+      found.push(k);
+    }
+  };
+  if (Number.isInteger(pid) && pid > 1) walk(pid, new Set([pid]));
+  for (const k of found) { try { kill(k, 'SIGKILL'); } catch { /* it ended by itself */ } }
+  return found;
+}
+
 // One reading for a pid and its descendants: a string that changes whenever any of them moved I/O; null when none of them can be read. Processor time is left
 // out on purpose (owner 2026-12-22, as in the merge checker): a silent command that only computes is stuck.
 function readProgress(pid, fsImpl = fs, seen = new Set()) {
@@ -101,7 +118,9 @@ function advanced(last, now) {
   return now.wrote - last.wrote >= WRITE_FLOOR_BYTES;
 }
 
-function supervise({ command, args, windowMs, out = process.stdout, err = process.stderr, spawn = childProcess.spawn, read = readTree, timers = { set: setTimeout, clear: clearTimeout }, log = windowLogger() }) {
+function supervise({ command, args, windowMs, out = process.stdout, err = process.stderr, spawn = childProcess.spawn, read = readTree, timers = { set: setTimeout, clear: clearTimeout }, log = windowLogger(),
+  // Only a child this file really started has its tree ended: a stand-in's made-up pid may belong to someone else.
+  endDescendants = spawn === childProcess.spawn ? killDescendants : () => {} }) {
   read = read || readTree;
   return new Promise((resolve) => {
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -121,7 +140,14 @@ function supervise({ command, args, windowMs, out = process.stdout, err = proces
         windows += 1;
         const pids = r ? r.pids : [];
         try { log({ at: new Date().toISOString(), run: child.pid, window: windows, windowMs, pids: pids.slice(0, LOG_PIDS), pidCount: pids.length, printed: bytes, written: now.wrote, piped: now.piped, read: r ? r.read || 0 : 0, ended, command: what }); } catch { /* measurement only */ }
-        if (ended) { stuck = true; child.kill('SIGKILL'); return; }
+        if (ended) {
+          stuck = true;
+          endDescendants(child.pid);
+          child.kill('SIGKILL');
+          // A process that had already left the tree may still hold a pipe: stop listening, so the run closes all the same.
+          for (const s of [child.stdout, child.stderr]) if (s && s.destroy) s.destroy();
+          return;
+        }
         last = now;
         arm();
       }, windowMs);
@@ -147,4 +173,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { windowLogger, supervise, readProgress, readTree, WRITE_FLOOR_BYTES, ioCounters, STUCK, ENDED_STATUS };
+module.exports = { killDescendants, windowLogger, supervise, readProgress, readTree, WRITE_FLOOR_BYTES, ioCounters, STUCK, ENDED_STATUS };
