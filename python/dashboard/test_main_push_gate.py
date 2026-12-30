@@ -274,3 +274,24 @@ class TestEndToEnd(unittest.TestCase):
         self.assertTrue(res.get_json()["succeeded"])
         self.assertNotEqual(self.main_tip(), before)
         self.assertEqual(ledger(self.repo / "queue"), [])
+
+    def press(self, **body):
+        return self.client.post(f"/api/git/branches/agent%2F{self.task_id}/merge", json=body, headers={"X-Agent-Manager-Ui": "merge-button"})
+
+    def hold(self):
+        (self.repo / "queue").mkdir(exist_ok=True)
+        (self.repo / "queue" / "branch-verdicts.json").write_text(json.dumps({self.branch: {self.head(): rec(verdict="hold")}}))
+
+    def test_button_press_does_not_override_a_hold_the_card_did_not_show(self):
+        before = self.main_tip()
+        self.hold()
+        res = self.press(headSha=self.head(), seenVerdict="")
+        self.assertEqual((res.status_code, res.get_json()["code"]), (409, "verdict_unseen"))
+        self.assertEqual(self.main_tip(), before)
+
+    def test_button_press_overrides_a_hold_the_card_showed(self):
+        before = self.main_tip()
+        self.hold()
+        res = self.press(headSha=self.head(), seenVerdict="hold")
+        self.assertEqual(res.status_code, 200, res.get_json())
+        self.assertNotEqual(self.main_tip(), before)

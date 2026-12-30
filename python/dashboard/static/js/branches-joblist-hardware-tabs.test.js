@@ -44,3 +44,9 @@ test('the into confirm interpolates target and never hardcodes master', () => {
   assert.ok(literal.includes('${target}'), `the into confirm must interpolate \${target}; found: ${literal}`);
   assert.ok(!literal.includes('master'), `the into confirm must not contain the literal 'master'; found: ${literal}`);
 });
+
+test('the merge press sends the owner marker, the shown head and the shown verdict', () => {
+  assert.ok(src.includes("'X-Agent-Manager-Ui': 'merge-button'"));
+  assert.ok(src.includes("headSha: mergeBtn.dataset.headSha || '', seenVerdict"));
+  assert.ok(src.includes('buildHeldWarning(seenVerdict, mergeBtn.dataset.verdictWhy)'));
+});

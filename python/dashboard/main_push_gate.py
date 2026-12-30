@@ -25,6 +25,8 @@ _MERGE_PATH = re.compile(r"^/api/git/(?:branches/(?P<regular>.+)/merge|held-hub-
 
 
 UI_MERGE_MARKER = "merge-button"
+# Verdicts the owner's press may override only after the card showed them: the confirm box names them, and the page sends back what it showed.
+OWNER_MUST_HAVE_SEEN = ("hold", "needs-work", "discard")
 
 
 def guard_merge_request(request):
@@ -60,7 +62,10 @@ def guard_merge_request(request):
             if body.get("headSha") != head_sha:
                 return jsonify({"succeeded": False, "code": "head_moved", "reason": "the branch head moved since this card was shown; reload and merge the current head"}), 409
             try:
-                from branch_verdicts import record_owner_merge_verdict
+                from branch_verdicts import load_verdicts, record_owner_merge_verdict
+                standing = ((load_verdicts(qdir).get(branch) or {}).get(head_sha) or {}).get("verdict")
+                if standing in OWNER_MUST_HAVE_SEEN and body.get("seenVerdict") != standing:
+                    return jsonify({"succeeded": False, "code": "verdict_unseen", "reason": f"this branch is now marked {standing}, which the card did not show; reload and read why before merging"}), 409
                 row = record_owner_merge_verdict(qdir, branch, head_sha)
             except Exception as exc:  # noqa: BLE001 -- a verdict that cannot be recorded must not reach the gate
                 return jsonify({"succeeded": False, "code": "verdict_readback_failed", "reason": f"the owner merge verdict could not be recorded ({exc})"}), 500
