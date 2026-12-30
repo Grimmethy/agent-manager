@@ -139,6 +139,45 @@ test('mode off does nothing at all, not even state', async () => {
   assert.equal(fs.existsSync(path.join(w.pipelineDir, 'queue', STATE_FILE)), false);
 });
 
+test('a second sighting just before SETTLE_MS is not requeued; one at exactly SETTLE_MS is', async () => {
+  const w = conflictWorld();
+  const calls = [];
+  const requeue = async (...a) => { calls.push(a); return { ok: true }; };
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const early = await run(w, t0 + SETTLE_MS - 1, { requeue });
+  assert.equal(early.settling.length, 1); assert.equal(early.requeued.length, 0); assert.equal(calls.length, 0);
+  const exact = await run(w, t0 + SETTLE_MS, { requeue });
+  assert.equal(exact.requeued.length, 1); assert.equal(calls.length, 1);
+});
+
+test('a changed head sha restarts the settle window: the sighting after the change is a new first sighting', async () => {
+  const w = conflictWorld();
+  const calls = [];
+  const requeue = async (...a) => { calls.push(a); return { ok: true }; };
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO-branch2\nthree\n', 'origin/agent/t1');
+  const moved = await run(w, t0 + SETTLE_MS, { requeue });
+  assert.equal(moved.observed.length, 1); assert.equal(moved.requeued.length, 0); assert.equal(calls.length, 0);
+  const later = await run(w, t0 + 2 * SETTLE_MS, { requeue });
+  assert.equal(later.requeued.length, 1); assert.equal(calls.length, 1);
+});
+
+test('a task that conflicts again after its one redraft stays in done/, is reported exhausted, and gets no requeue call', async () => {
+  const w = conflictWorld();
+  const t = readTask(w.pipelineDir, 't1');
+  t.promptContext.priorVerdict = { verdict: 'needs-work', kind: 'main-moved', attempt: 1, reasons: ['x'] };
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'done', 't1.json'), JSON.stringify(t));
+  const calls = [];
+  const requeue = async (...a) => { calls.push(a); return { ok: true }; };
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS, { requeue });
+  assert.equal(s.exhausted.length, 1); assert.equal(s.requeued.length, 0); assert.equal(calls.length, 0);
+  assert.equal(readTask(w.pipelineDir, 't1').id, 't1');
+});
+
 test('a head sha that moved restarts the settling clock', async () => {
   const w = conflictWorld();
   const t0 = Date.now();
