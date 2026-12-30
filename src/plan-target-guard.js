@@ -298,6 +298,27 @@ function correctedPath(task, claimedPath, repoRoot) {
   return last && last.action === 'corrected' && typeof last.to === 'string' && fs.existsSync(path.join(repoRoot, last.to)) ? last.to : null;
 }
 
+// 2026-12-30 (path-token filter, step 1 of 3): a glob or shell-pattern token (containing *, ?, [ or {) is not a file, and an extension-only fragment
+// cut out of one (e.g. '.test.js' from '*.test.js') is not one either. A bare leading-dot name such as '.phantom.js' is kept only when git tracks it.
+const GLOB_CHARS_RE = /[*?[{]/;
+function isLeadingDotTracked(target, repoRoot) {
+  const { execFileSync } = require('child_process');
+  try {
+    return execFileSync('git', ['-C', repoRoot, 'ls-files', '--', target], { encoding: 'utf8', timeout: 15000 }).trim().length > 0;
+  } catch {
+    return true; // lookup failed: keep the target, so a real dotfile is never dropped
+  }
+}
+function dropPatternTargets(targets, text, repoRoot) {
+  return targets.filter((t) => {
+    if (GLOB_CHARS_RE.test(t)) return false;
+    const tokens = mentionIndexes(text, t).map((i) => pathTokenAt(text, i));
+    if (tokens.length && tokens.every((tok) => GLOB_CHARS_RE.test(tok))) return false;
+    if (t.startsWith('.') && !t.includes('/')) return isLeadingDotTracked(t, repoRoot);
+    return true;
+  });
+}
+
 function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef = null) {
   let targets = [];
   try { targets = extractDeclaredTargets(task, planText); } catch { targets = []; }
@@ -317,6 +338,8 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   targets = targets.filter((t) => !isRuntimePath(t, routeText, repoRoot));
   // 2026-12-10 (HUB1194): a read-only data path written by another item is not a repo target the plan is fabricating -- it is a side-input.
   targets = targets.filter((t) => !isReadOnlyDataPath(t, planText, taskTextOf(task)));
+  // 2026-12-30 (path-token filter, step 1 of 3): drop glob/shell-pattern tokens and extension-only fragments before any existence check.
+  targets = dropPatternTargets(targets, routeText, repoRoot);
 
   if (!targets.length || !repoRoot) return { blocked: false, fromTask: [] };
 
