@@ -1,6 +1,13 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+// Isolate HOME in a fresh temp directory before the module is loaded.
+process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'review-quota-'));
+
 const { classifyPlanLimit, isDeferred } = require('../src/review-quota.js');
 
 const NOW = Date.parse('2026-12-30T12:00:00.000Z');
@@ -65,4 +72,29 @@ test('isDeferred is false for missing or unparseable deferUntil', () => {
   assert.equal(isDeferred({}, NOW), false);
   assert.equal(isDeferred(null, NOW), false);
   assert.equal(isDeferred({ deferUntil: 'not a date' }, NOW), false);
+});
+
+test('429 plan-limit with past resetsAt is OTHER and the result is not deferred', () => {
+  const r = classifyPlanLimit(plan429(PAST), NOW);
+  assert.equal(r.kind, 'OTHER');
+  assert.equal(isDeferred({ deferUntil: r.deferUntil }, NOW), false);
+});
+
+test('five consecutive non-quota failures are each OTHER', () => {
+  const failures = [
+    'Ollama HTTP 500: upstream down',
+    'Ollama HTTP 503: upstream down',
+    `Ollama HTTP 500: ${JSON.stringify({ error: 'internal' })}`,
+    `Ollama HTTP 500: ${JSON.stringify({ error: 'internal' })}`,
+    'Ollama HTTP 503: upstream down',
+  ];
+  assert.equal(failures.length, 5);
+  for (const text of failures) {
+    assert.deepEqual(classifyPlanLimit(text, NOW), { kind: 'OTHER' });
+  }
+});
+
+test('plan-limit 429 with no resetsAt is OTHER and does not throw', () => {
+  assert.doesNotThrow(() => classifyPlanLimit(plan429(undefined), NOW));
+  assert.deepEqual(classifyPlanLimit(plan429(undefined), NOW), { kind: 'OTHER' });
 });
