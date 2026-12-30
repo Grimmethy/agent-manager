@@ -40,6 +40,7 @@
 // (src/review-task.js, the REVIEW step); the APPLY step is a separate file, src/apply-task.js.
 
 const fs = require('fs');
+const { pickVerdict } = require('./lib/vote-marker.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
 const { REVIEW_LINES: REVIEW_POLL_LINES } = require('./lib/poll-avoidance-lines.js');
 const { REVIEW_LINES: REVIEW_IO_LINES } = require('./lib/io-avoidance-lines.js');
@@ -481,8 +482,7 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
 // before use is undefined, is not counted (src/review-vote-discount.js); each such vote is pushed to opts.discounted when that array is given.
 function classifyVote(markers, minReasoningChars, opts = {}) {
   return (text) => {
-    const lower = text.toLowerCase();
-    const marker = markers.find((m) => lower.includes(m.toLowerCase()));
+    const marker = pickVerdict(text, markers);
     if (!marker) return null;
     if (minReasoningChars > 0) {
       const stripped = text.replace(new RegExp(`${marker}\\s*:?`, 'i'), '').trim();
