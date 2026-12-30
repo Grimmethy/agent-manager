@@ -32,7 +32,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { pickVerdict } = require('./lib/vote-marker.js');
+const { voteClassifier } = require('./lib/vote-marker.js');
 const { getConfig } = require('./config.js');
 const { isForgePause } = require('./gpu-guard.js');
 const { appendHistoryEvent } = require('./task-history.js');
@@ -69,15 +69,7 @@ function classifyVote(markers, minReasoningChars) {
       }
     }
   }
-  return (text) => {
-    const marker = pickVerdict(text, markers);
-    if (!marker) return null;
-    if (minReasoningChars > 0) {
-      const stripped = text.replace(new RegExp(`${marker}\\s*:?`, 'i'), '').trim();
-      if (stripped.length < minReasoningChars) return null;
-    }
-    return marker;
-  };
+  return voteClassifier(markers, minReasoningChars);
 }
 
 function clip(s, n) {
