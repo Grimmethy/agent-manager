@@ -103,3 +103,68 @@ test('an id in no project gives null', () => {
     assert.equal(r.state.project, undefined, 'no project set for an id in no project');
   } finally { slot2.restore(); }
 });
+
+// A slot dir holding one raw stored item (any keys), for tests that need an item with or without a project key.
+function rawSlot(item) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lookup-project-slot-'));
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  process.env.AGENT_MANAGER_INSTANCES_DIR = dir;
+  fs.writeFileSync(path.join(dir, cs.FILE_NAME), JSON.stringify({ ...item, items: [item] }));
+  return { dir, restore: () => { if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev; } };
+}
+
+// Run fn with the registry replaced by these projects, counting how many times the registry was asked. Restores it in finally.
+function countRegistryCalls(projects, fn) {
+  const prev = pp.registeredProjects;
+  const counter = { calls: 0, result: undefined };
+  pp.registeredProjects = () => { counter.calls += 1; return projects; };
+  try { counter.result = fn(); } finally { pp.registeredProjects = prev; }
+  return counter;
+}
+
+test('an item that already has a project key makes no registry lookup', () => {
+  const item = { type: 'task', id: 'keyed-1', setAt: '2026-12-01T08:00:00.000Z', setBy: 'operator-ui', project: '/already/known' };
+  const slot = rawSlot(item);
+  try {
+    const c = countRegistryCalls([], () => cs.readCriticalList(slot.dir));
+    assert.equal(c.calls, 0, 'no registry lookup for an item with a project key');
+    assert.equal(c.result[0].project, '/already/known');
+  } finally { slot.restore(); }
+});
+
+test('a feature item is never looked up in a project', () => {
+  const p = makeProject([['pending', 'some-feature.json', { id: 'some-feature' }]]);
+  const item = { type: 'feature', id: 'some-feature', setAt: '2026-12-01T08:00:00.000Z', setBy: 'operator-ui' };
+  const slot = rawSlot(item);
+  try {
+    const c = countRegistryCalls([p], () => cs.readCriticalList(slot.dir));
+    assert.equal(c.calls, 0, 'a feature is not looked up in the registry');
+    assert.equal(c.result[0].project, undefined, 'a feature gets no project key');
+  } finally { slot.restore(); }
+});
+
+test('an id no project holds is left as stored, with no write back', () => {
+  const p = makeProject([['pending', 'unrelated.json', { id: 'unrelated' }]]);
+  const slot = slotWithItem('nowhere-3');
+  try {
+    const file = path.join(slot.dir, cs.FILE_NAME);
+    const before = fs.readFileSync(file, 'utf8');
+    const items = withProjects([p], () => cs.readCriticalList(slot.dir));
+    assert.equal(items[0].project, undefined, 'no project key when nothing is found');
+    assert.equal(fs.readFileSync(file, 'utf8'), before, 'the stored file is not rewritten');
+  } finally { slot.restore(); }
+});
+
+test('a project found on read is written back, so the next read makes no lookup', () => {
+  const p = makeProject([['pending', 'wb-1.json', { id: 'wb-1' }]]);
+  const slot = slotWithItem('wb-1');
+  try {
+    const first = withProjects([p], () => cs.readCriticalList(slot.dir));
+    assert.equal(first[0].project, p.repoRoot);
+    const onDisk = JSON.parse(fs.readFileSync(path.join(slot.dir, cs.FILE_NAME), 'utf8'));
+    assert.equal(onDisk.items[0].project, p.repoRoot, 'the found project is stored in the file');
+    const second = countRegistryCalls([p], () => cs.readCriticalList(slot.dir));
+    assert.equal(second.calls, 0, 'the stored project is used, with no registry lookup');
+    assert.equal(second.result[0].project, p.repoRoot);
+  } finally { slot.restore(); }
+});
