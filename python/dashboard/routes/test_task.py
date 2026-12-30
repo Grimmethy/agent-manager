@@ -341,6 +341,21 @@ class RequeueFeatureSlugTest(AnswerClarificationTest):
             self.assertNotIn(key, pending)
 
 
+class RequeueResumesCardLineTest(unittest.TestCase):
+    """Source check: the blocked card shows the requeue response's resumes text as one escaped status line."""
+
+    def setUp(self):
+        self.js = (Path(__file__).parent.parent / "static/js/queue-tab.js").read_text(encoding="utf-8")
+
+    def test_requeue_response_resumes_is_kept_only_when_a_non_empty_string(self):
+        self.assertIn("typeof requeued.resumes === 'string'", self.js)
+        self.assertIn("if (resumes) requeueResumes[id] = resumes;", self.js)
+
+    def test_card_draws_the_resumes_line_as_escaped_text(self):
+        self.assertIn("${escapeHtml(requeueResumes[t.id])}", self.js)
+        self.assertIn("class=\"requeue-resumes-line\"", self.js)
+
+
 class RequeueCauseFixedTest(AnswerClarificationTest):
     """POST /api/task/needs-clarification/<id>/requeue with {"causeFixed": ...} for an adhoc-shaped task."""
 
