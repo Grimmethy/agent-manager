@@ -146,6 +146,43 @@ test('a repo whose node_modules is itself a symlink still gets a real, private c
   assert.equal(fs.readFileSync(path.join(realTree, 'pkg', 'index.js'), 'utf8'), 'orig');
 });
 
+// --- relative links to a sibling checkout (agent-manager-hygiene -> ../agent-manager), relinked in the copy ---
+
+test('a relative node_modules link to a sibling checkout is relinked in the worktree and readable through it', () => {
+  const repo = makeProject({ installed: false });
+  const sibling = tmp('sbx-sibling-');
+  fs.writeFileSync(path.join(sibling, 'index.js'), 'module.exports = 42;\n');
+  fs.mkdirSync(path.join(repo, 'node_modules'));
+  fs.symlinkSync(path.relative(path.join(repo, 'node_modules'), sibling), path.join(repo, 'node_modules', 'agent-manager'));
+  const wt = path.join(tmp('sbx-wt-parent-'), 'wt');
+  git(['worktree', 'add', wt, '-b', 'sbx-sib-' + Math.random().toString(36).slice(2), 'origin/main'], repo);
+  const r = copyNodeModules(repo, wt);
+  assert.equal(r.copied, true, r.reason);
+  assert.deepEqual(r.relinked, ['agent-manager']);
+  assert.equal(fs.readFileSync(path.join(wt, 'node_modules', 'agent-manager', 'index.js'), 'utf8'), 'module.exports = 42;\n');
+});
+
+test('a relative link inside node_modules/.bin keeps its relative link text in the worktree, and the tool still runs', () => {
+  const repo = makeProject();
+  const wt = path.join(tmp('sbx-wt-parent-'), 'wt');
+  git(['worktree', 'add', wt, '-b', 'sbx-bin-' + Math.random().toString(36).slice(2), 'origin/main'], repo);
+  assert.equal(copyNodeModules(repo, wt).copied, true);
+  assert.equal(fs.readlinkSync(path.join(wt, 'node_modules', '.bin', 'tsc')), '../typescript/bin/tsc');
+  assert.equal(execFileSync(path.join(wt, 'node_modules', '.bin', 'tsc'), { encoding: 'utf8' }).trim(), 'tsc-ok');
+});
+
+test('a repo node_modules link that does not resolve makes copyNodeModules return copied:false naming the link', () => {
+  const repo = makeProject({ installed: false });
+  fs.mkdirSync(path.join(repo, 'node_modules'));
+  fs.symlinkSync('../../sbx-no-such-checkout', path.join(repo, 'node_modules', 'ghost'));
+  const wt = path.join(tmp('sbx-wt-parent-'), 'wt');
+  git(['worktree', 'add', wt, '-b', 'sbx-ghost-' + Math.random().toString(36).slice(2), 'origin/main'], repo);
+  const r = copyNodeModules(repo, wt);
+  assert.equal(r.copied, false);
+  assert.ok(r.reason && /node_modules\/ghost/.test(r.reason), r.reason);
+  assert.equal(fs.existsSync(path.join(wt, 'node_modules')), false, 'no half-relinked copy is left behind');
+});
+
 // STDOUT is local-draft.js's machine channel: one JSON result line the worker JSON.parses. #420 logged here with console.log, so every draft that copied
 // node_modules read as "draft call failed" (2026-09-20: 58 wasted drafts, 4 tasks to needs-clarification).
 test('prepareAdhocWorktree writes NOTHING to stdout, for a copy and for the "no node_modules" note alike; the note goes to stderr', () => {
