@@ -84,6 +84,60 @@ class PostOpRouteTest(unittest.TestCase):
         concerns = Path(TEMPLATES, 'concerns.html').read_text(encoding='utf-8')
         self.assertIn("href='/post-op'", concerns)
 
+    def write_goal(self, obj):
+        folder = Path(self.tmp.name) / 'instances'
+        folder.mkdir(parents=True, exist_ok=True)
+        text = obj if isinstance(obj, str) else json.dumps(obj)
+        (folder / 'ceo-goal-checks.json').write_text(text, encoding='utf-8')
+
+    def test_newest_check_shown_and_store_unchanged(self):
+        self.write([json.dumps(row('2026-02-01T10:00:00Z', 'feat-a'))])
+        store = {'items': [{'id': 'goal-check-feat-a-1', 'featureId': 'feat-a'}],
+                 'results': [
+                     {'itemId': 'goal-check-feat-a-1', 'featureId': 'feat-a', 'verdict': 'not connected',
+                      'unmetSentence': 'the button does nothing', 'proof': {'kind': 'screen', 'text': 'old proof'},
+                      'at': '2026-02-02T10:00:00Z'},
+                     {'itemId': 'goal-check-feat-a-1', 'featureId': 'feat-a', 'verdict': 'works',
+                      'unmetSentence': '', 'proof': {'kind': 'screen', 'text': 'new proof'},
+                      'at': '2026-02-05T10:00:00Z'}],
+                 'repairs': []}
+        self.write_goal(store)
+        before = (Path(self.tmp.name) / 'instances' / 'ceo-goal-checks.json').read_text(encoding='utf-8')
+        page = self.page()
+        self.assertIn('Proof: new proof', page)
+        self.assertIn('works', page)
+        self.assertNotIn('Proof: old proof', page)
+        self.assertNotIn('the button does nothing', page)
+        after = (Path(self.tmp.name) / 'instances' / 'ceo-goal-checks.json').read_text(encoding='utf-8')
+        self.assertEqual(before, after)
+
+    def test_unreadable_goal_store_still_lists_features(self):
+        self.write([json.dumps(row('2026-02-01T10:00:00Z', 'feat-b'))])
+        self.write_goal('{not json')
+        resp = self.client.get('/post-op')
+        page = resp.get_data(as_text=True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('The goal-check results cannot be read.', page)
+        self.assertIn('feat-b', page)
+
+    def test_count_strip_reports_one_of_three(self):
+        self.write([json.dumps(row('2026-01-01T10:00:00Z', 'f1')),
+                    json.dumps(row('2026-01-02T10:00:00Z', 'f2')),
+                    json.dumps(row('2026-01-03T10:00:00Z', 'f3'))])
+        self.write_goal({'items': [{'id': 'i1', 'featureId': 'f1'}],
+                         'results': [{'itemId': 'i1', 'featureId': 'f1', 'verdict': 'works', 'unmetSentence': '',
+                                      'proof': {'kind': 'screen', 'text': 'ok'}, 'at': '2026-01-05T10:00:00Z'}],
+                         'repairs': []})
+        page = self.page()
+        self.assertIn('Goal check: 1 of 3 finished features checked', page)
+        self.assertIn('works: 1', page)
+        self.assertIn('not checked yet', page)
+
+    def test_layout_keeps_375px_single_column(self):
+        page = self.page()
+        self.assertIn('max-width: 375px', page)
+        self.assertNotIn('<table', page)
+
 
 if __name__ == '__main__':
     unittest.main()
