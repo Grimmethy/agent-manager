@@ -283,6 +283,8 @@ function invalidElementProblem(arr) {
 // (1) every numbered item must be covered; (2) every failure state and the live check named by the request must be named in some piece's rawText; (3) not every piece may say /do not edit/i. Returns null on pass.
 const NUMBERED_LINE_RE = /^\s*\d+[.)]\s+/;
 function checkDecompositionCoverage(taskText, pieces) {
+  // Only a split draft has pieces. A list with no rawText anywhere (the "tags" array of a sort answer, say) is not one, so there is nothing to cover.
+  if (Array.isArray(pieces) && !pieces.some((p) => p && typeof p.rawText === 'string')) return null;
   const items = String(taskText || '').split('\n').filter((l) => NUMBERED_LINE_RE.test(l)).map((l) => l.replace(NUMBERED_LINE_RE, '').trim());
   const list = Array.isArray(pieces) ? pieces.filter((p) => p && typeof p === 'object') : [];
   const covered = new Set();

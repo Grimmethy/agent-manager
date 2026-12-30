@@ -2011,7 +2011,11 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
         if (!retryResult.degenerate) task.implementResponse = retryResult.response;
         appendHistoryEvent(task, 'implement-retry', `coverage miss -- retried once naming the uncovered item${retryResult.degenerate ? ' (retry degenerate, original answer kept)' : ''}`);
         const retryPieces = checker.parseSubTaskArray(task.implementResponse);
-        coverageMiss = Array.isArray(retryPieces) ? checker.checkDecompositionCoverage(taskText, retryPieces) : null;
+        // The new answer does not go through the structure check again: a missing or unusable list keeps the block, it never counts as covered.
+        const unusable = Array.isArray(retryPieces) ? checker.invalidElementProblem(retryPieces) : 'no JSON array was found';
+        coverageMiss = unusable
+          ? { verdict: 'blocked', reason: `Decomposition re-ask gave no usable list (${unusable}). ${coverageMiss.reason}` }
+          : checker.checkDecompositionCoverage(taskText, retryPieces);
       }
     }
   } catch (e) {
