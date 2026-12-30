@@ -35,6 +35,8 @@ const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
 const { countHeldTasks, inFlightTaskIds, blockedTaskIds } = require('./node-pull-entry.js');
 const { readLoadedSha } = require('./node-loaded-sha.js');
+const { okMarkerFrom } = require('./node-pull.js');
+const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const GLOBAL_PAUSE_TTL_MIN = 3;
 
@@ -183,6 +185,18 @@ function applyReply(reply, env = process.env, now = Date.now()) {
   return 'none';
 }
 
+// After a successful POST (a 2xx answer with a JSON reply) writes the heartbeat.okMarker file named in the nodes config (src/node-pull.js okMarkerFrom), atomically, holding
+// the run's timestamp. Nothing is written when the key is unset. A write error is logged and never changes the run's result.
+function writeOkMarker(env, at, log = (s) => process.stderr.write(`${s}\n`)) {
+  try {
+    const markerPath = okMarkerFrom(env);
+    if (!markerPath) return;
+    writeJsonAtomicSync(markerPath, { at: new Date(at).toISOString() });
+  } catch (e) {
+    log(`node-heartbeat: could not write the ok marker: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
+
 async function runOnce({ env = process.env, now = () => Date.now(), post = defaultPost, deps = {} } = {}) {
   const cfg = config(env);
   const missing = [['AGENT_MANAGER_NODE_ID', cfg.id], ['AGENT_MANAGER_NODE_URL', cfg.url], ['AGENT_MANAGER_NODE_TOKEN_FILE', cfg.tokenFile]].filter(([, v]) => !v).map(([k]) => k);
@@ -213,7 +227,9 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   }
   const cap = reply && Number.isInteger(reply.concurrencyCap) && reply.concurrencyCap > 0 ? reply.concurrencyCap : null;
   const skillsSha = reply && typeof reply.skillsSha === 'string' && /^[0-9a-f]{40}$/.test(reply.skillsSha) ? reply.skillsSha : null;
-  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
+  const applied = applyReply(reply, env, at);
+  writeOkMarker(env, at, deps.log);
+  return { sent: true, applied, status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
 }
 
 // Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either
