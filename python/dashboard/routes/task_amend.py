@@ -15,6 +15,8 @@ from pathlib import Path
 from flask import Blueprint, jsonify, make_response, request
 from werkzeug.exceptions import HTTPException
 
+from prerequisite_repoint import moved_files, repoint_dependents
+
 task_amend_bp = Blueprint("task-amend-bp", __name__)
 
 AMEND_STATES = ("blocked", "needs-clarification")
@@ -321,6 +323,22 @@ def _settle_partial_work_for_amend(record, files):
     return ("drop", "partial work dropped: the Files line no longer lists " + ", ".join(omitted) + " from the partial diff")
 
 
+def _files_line_text(text):
+    """The last 'Files:' line of a task text, or '' when there is none."""
+    import re
+    found = re.findall(r"(?im)^Files:[ \t]*.*$", str(text or ""))
+    return found[-1].strip() if found else ""
+
+
+def _repoint_after_amend(qdir, task_id, old_files_line, record):
+    """Re-point unstarted dependents of files the amend moved. Returns the outcome dict, or None when nothing moved."""
+    new_files_line = _files_line_text((record.get("promptContext") or {}).get("rawText"))
+    moved = moved_files(old_files_line, new_files_line)
+    if not moved:
+        return None
+    return repoint_dependents(Path(qdir).parent, task_id, moved)
+
+
 @task_amend_bp.route("/api/task/<state>/<task_id>/amend", methods=["POST"])
 def api_task_amend(state, task_id):
     if state not in AMEND_STATES and state not in UNCLAIMED_STATES:
@@ -394,6 +412,7 @@ def api_task_amend(state, task_id):
         )
         if status != 200:
             return jsonify({"ok": False, "error": msg}), status
+    old_files_line = _files_line_text((record.get("promptContext") or {}).get("rawText"))
     # A new rawText replaces the draft basis, so the stale plan fields from the old text are stripped too, with the same
     # list the blocked path uses (one list, one helper). A text-free amend leaves them alone.
     if raw_text and state in UNCLAIMED_STATES:
@@ -432,6 +451,9 @@ def api_task_amend(state, task_id):
     if state in UNCLAIMED_STATES:
         payload = {"ok": True, "id": task_id, "amended": True, "state": state}
         payload.update(kept_fields)
+        dependents = _repoint_after_amend(qdir, task_id, old_files_line, record)
+        if dependents is not None:
+            payload["dependents"] = dependents
         return jsonify(payload), 200
 
     # Delegate the requeue to the existing view (same request context; it honors ?project= like this route).
@@ -449,6 +471,13 @@ def api_task_amend(state, task_id):
         if isinstance(data, dict):
             data.update(kept_fields)
             response = make_response(jsonify(data), response.status_code)
+    if response.status_code < 400:
+        dependents = _repoint_after_amend(qdir, task_id, old_files_line, record)
+        if dependents is not None:
+            data = response.get_json(silent=True)
+            if isinstance(data, dict):
+                data["dependents"] = dependents
+                response = make_response(jsonify(data), response.status_code)
     return response
 
 
