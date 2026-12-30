@@ -32,6 +32,34 @@ const stuck = (id, over = {}) => ({
 });
 const NOW = new Date('2026-09-20T07:00:00Z');
 
+test('a plan parked on the missing P-4 failure-state or P-5 visibility answer is released once by the planner entry', async () => {
+  const dir = pipeline();
+  const planner = byId['planner-missing-failure-state-answer'];
+  put(dir, 'needs-clarification', stuck('plan-p4', { priorRejectionFeedback: [], needsClarification: { reason: 'missing P-4 failure-state answer' } }));
+  put(dir, 'needs-clarification', stuck('plan-p5', { priorRejectionFeedback: [], needsClarification: { reason: 'missing P-5 visibility answer' } }));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, entries: [planner], now: NOW });
+  assert.deepEqual(s.requeued.map((r) => r.id).sort(), ['plan-p4', 'plan-p5']);
+  assert.equal(has(dir, 'needs-clarification', 'plan-p4'), false);
+  assert.deepEqual(read(dir, 'pending', 'plan-p4').requeuedForFixes, ['planner-missing-failure-state-answer']);
+  const again = await sweepKnownFixedFailures({ pipelineDir: dir, entries: [planner], now: new Date('2026-09-20T08:00:00Z') });
+  assert.deepEqual(again.requeued, [], 'a second sweep is a no-op');
+});
+
+test('the planner entry does not select a park for another reason, a review rejection, or a task that was applied to a branch', async () => {
+  const dir = pipeline();
+  const planner = byId['planner-missing-failure-state-answer'];
+  put(dir, 'needs-clarification', stuck('design-park', { priorRejectionFeedback: [], needsClarification: { reason: 'design-decision' } }));
+  put(dir, 'needs-clarification', stuck('review-park', { priorRejectionFeedback: ['review rejected the diff: the guard is missing'], needsClarification: undefined }));
+  put(dir, 'needs-clarification', stuck('applied-plan', { priorRejectionFeedback: [], needsClarification: { reason: 'missing P-4 failure-state answer' }, history: [at('2026-09-20T05:00:00Z'), { stage: 'applied', at: '2026-09-20T05:30:00Z', detail: 'agent/x' }] }));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, entries: [planner], now: NOW });
+  assert.deepEqual(s.requeued, []);
+  assert.equal(has(dir, 'needs-clarification', 'design-park'), true);
+  assert.equal(has(dir, 'needs-clarification', 'review-park'), true);
+  assert.equal(has(dir, 'needs-clarification', 'applied-plan'), true);
+  assert.equal(byId['planner-missing-failure-state-answer'].applies(stuck('x', { priorRejectionFeedback: [], needsClarification: { reason: 'missing P-4 failure-state answer' } })), true);
+  assert.equal(byId['planner-missing-failure-state-answer'].applies(stuck('y', { priorRejectionFeedback: ['review rejected the diff'] })), false);
+});
+
 test('each entry matches exactly its own failure class', () => {
   assert.equal(byId['wrong-block-whole-function-snippet'].applies(stuck('a')), true);
   assert.equal(byId['wrong-block-whole-function-snippet'].applies(stuck('a', { priorRejectionFeedback: [FIND_MISSING] })), false);

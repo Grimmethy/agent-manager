@@ -185,6 +185,15 @@ function ungroundedFailureLinesOnly(task) {
 
 const KNOWN_FIXED = [
   {
+    // 2026-12-30: the planner parked plans whose '## Principles' section lacked the P-4 failure-state answer or the P-5 visibility answer. The planner now asks for both
+    // (aab172f7b, 929c6c06d, 5cfd2c0be). Re-admits only the plans whose recorded park reason is one of those two; every other park reason stays parked.
+    id: 'planner-missing-failure-state-answer',
+    fixedIn: 'agent-manager (planner answers the P-4 failure-state and P-5 visibility lines, aab172f7b, 929c6c06d, 5cfd2c0be, 2026-12-30)',
+    description: 'a plan parked because its Principles section lacked the P-4 failure-state answer or the P-5 visibility answer',
+    dirs: ['needs-clarification'],
+    applies: (task) => failureText(task).includes('missing P-4 failure-state answer') || failureText(task).includes('missing P-5 visibility answer'),
+  },
+  {
     // 2026-12-26: a node-drafted build that arrived before the node sent its work log had no tool output for the gate to ground against, so the gate
     // flagged names the run had really printed. Re-admits only those builds whose only failure is ungrounded-field; any other reason keeps them parked.
     id: 'node-draft-ungrounded-field-before-work-log',
