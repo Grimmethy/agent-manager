@@ -7,7 +7,7 @@ const path = require('path');
 const { getConfig } = require('./config.js');
 const { writeAtomicSync } = require('./atomic-write.js');
 const { findDiffs } = require('./lib/exact-patch.js');
-const { requestLineProblem } = require('./plan-principles.js');
+const { requestLines, requestLineProblem } = require('./plan-principles.js');
 
 function slugify(str) {
   return str.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '').replace(/[^a-z0-9]+/g, '-');
@@ -144,7 +144,7 @@ function resolveReplaces(ids, { pipelineDir }) {
 
 // A request with a patch is never planned, so a bad P- line of its own would only be seen at review, after a build: refused here instead.
 function refuseBadPatchLines(promptContext, repoRoot) {
-  if (!findDiffs(promptContext.rawText)) return;
+  if (!findDiffs(promptContext.rawText) || !requestLines(promptContext.rawText).length) return;
   const problem = requestLineProblem(promptContext.rawText, { repoRoot: repoRoot || getConfig().repoRoot });
   if (problem) throw new Error(`queueAdhocTask: not filed, ${problem.reason}. ${problem.detail}`);
 }

@@ -64,3 +64,30 @@ test('a skipped plan with a bad P-4 line parks before the build', async () => {
 test('a skipped plan with a good P-4 line goes on to the build', async () => {
   assert.deepStrictEqual(await runPlanPass(patchTask(`${GOOD}\n${PATCH}`), { attempt: {} }), { blocked: false });
 });
+
+test('an answer is read after a patch that holds a ``` context line, and after a block left open', () => {
+  const md = ['```diff', 'diff --git a/d.md b/d.md', '--- a/d.md', '+++ b/d.md', '@@ -1,2 +1,3 @@', ' ```', ' b', '+c', '```'].join('\n');
+  for (const head of [md, '```\nleft open']) {
+    assert.strictEqual(requestLines(`${BAD}\n${head}\n\nHUMAN DESIGN DECISION (x):\n${GOOD}`)[0], GOOD);
+  }
+});
+
+test('a continuation whose earlier plan holds a bad line is planned again, not parked on a line no answer can replace', async () => {
+  const plan = ['## Principles', BAD, '', 'CRITERIA:', '- src/foo.js exports bar and `node -e "require(1)"` exits 0', '- src/foo.test.js contains a case for bar returning 42', '',
+    'Steps:', '1. In src/foo.js add a bar export that returns 42.', '2. In src/foo.test.js add a test for bar returning 42.', '3. Run the node check in the criteria above.'].join('\n');
+  // No patch: the exact-patch skip would come first and never reach the reused plan.
+  const task = { ...patchTask(`do it\n\nHUMAN DESIGN DECISION (x):\n${GOOD}`), source: 'adhoc', isAgenticContinuation: true, lastGoodPlan: plan };
+  try { await runPlanPass(task, { attempt: {}, maybeLocked: (_l, f) => f(), resolvedLocalCall: async () => ({ text: '' }), runOrientPassFn: async () => ({ skipped: true, turnsUsed: 0 }) }); } catch (_) { /* the stub plan pass may not finish */ }
+  assert.strictEqual(task.history.some((h) => /reused the prior plan/.test(String(h.detail))), false);
+});
+
+test('a patch with no P- line is filed when no repo folder is given or set', () => {
+  const prev = process.env.AGENT_MANAGER_REPO_ROOT;
+  delete process.env.AGENT_MANAGER_REPO_ROOT;
+  try {
+    const pipelineDir = fs.mkdtempSync(path.join(root, 'pipe-'));
+    const domainsPath = path.join(pipelineDir, 'task-domains.json');
+    fs.writeFileSync(domainsPath, JSON.stringify({ adhoc: {} }));
+    assert.ok(queueAdhocTask({ title: 'T', promptContext: { rawText: PATCH }, domain: 'adhoc' }, { pipelineDir, domainsPath }).filePath);
+  } finally { if (prev !== undefined) process.env.AGENT_MANAGER_REPO_ROOT = prev; }
+});
