@@ -60,6 +60,8 @@ trap 'printf "[review-%s] SIGTERM/SIGINT received -- exiting after current tick.
 HOME_LOGS="${HOME_LOGS:-$LOG_DIR}"                                                  # HOME_LOGS where we drop per-instance log files (so each daemon writes to its own file in a common folder rather than clobbering one another). Same idea as PowerShell's $env:LocalStatePath/log/$env:InstanceID pattern.
 LOG_FILE="${HOME_LOGS}/review-runner-${INSTANCE_ID}.log"          # per-instance log file — keeps reviewer status separate from worker (so operator can grep one without seeing other loops' output mixed in). Same pattern as PowerShell's `Start-Transcript -Path $jobLog` which each daemon script opens for its own status tracking.
 source "${SCRIPT_DIR}/wake-common.sh"   # wait_for_queue_change: the idle wait (ADR-0024 S3)
+source "${SCRIPT_DIR}/lib/script-reload.sh"
+remember_loaded_scripts "${SCRIPT_DIR}/review-runner.sh" "${SCRIPT_DIR}/orc-common.sh" "${SCRIPT_DIR}/agent-manager-common.sh" "${SCRIPT_DIR}/wake-common.sh" "${SCRIPT_DIR}/lib/script-reload.sh"
 LAST_WAKE=""; WAKE_RECONCILE_HITS=0; LAST_TICK_START=0; LAST_TICK_START_MS=0
 PACKAGE_SRC_DIR="${PACKAGE_SRC_DIR:-${SCRIPT_DIR}/../src}"
 
@@ -116,6 +118,16 @@ claim_review_item() {
   return 1
 }
 trap release_current_claim EXIT
+
+# The standing daemon ends itself before it takes more work when a script it loaded has changed; the watchdog starts it again at once on the new code
+# ('restarting' heartbeat, src/dead-process-check.js). A --once tick is a fresh process anyway.
+leave_if_scripts_changed() {
+  "$ONCE" && return 0
+  loaded_scripts_changed || return 0
+  printf '[review-%s] a script it loaded has changed on disk -- exiting so the watchdog starts it on the new code.\n' "$INSTANCE_ID" >&2
+  write_heartbeat_file "$INSTANCE_ID" "restarting" "${LOCAL_MODEL:-}" "" "" "$STARTED_AT"
+  exit 0
+}
 
 # Re-read a dashboard model-override for THIS instanceId once per tick (Workers tab
 # dropdown, 2026-08-18) -- exports LOCAL_MODEL for this tick so every write_heartbeat_file
@@ -247,6 +259,7 @@ borrow_premium_review_from_projects() {
 
 while :; do
   [[ "$STOP_REQUESTED" == 1 ]] && break                                       # a TERM/INT arrived: finish the previous tick (its approve/block move is done) and leave
+  leave_if_scripts_changed
   LAST_TICK_START="$(date +%s)"; LAST_TICK_START_MS="$(date +%s%3N)"                 # the idle wait measures its minimum gap from here and reports any review item that arrived after it (catch-up)
   # infinite iteration until script exits (or is SIGTERM'd by system). Bash doesn't have Python-style 'while True:' so uses ':' no-op as condition which always returns 0=success so loop body executes forever; same semantic effect of PowerShell's `$true` boolean we use above.
   refresh_active_model                                                          # pick up a dashboard model-override change (or its removal) before this tick does any real work.
@@ -362,6 +375,7 @@ while :; do
   for name in "${items[@]}"; do
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
     [[ "$STOP_REQUESTED" == 1 ]] && break                                     # TERM/INT during the previous item: its move is done, so stop before claiming another
+    leave_if_scripts_changed
     urgent_scope=''; [[ "${item_reason[$name]:-rest}" == premium ]] && urgent_scope=critical
     if "$did_work" && ! "$ONCE" && [[ "${item_reason[$name]:-rest}" != critical ]] && urgent_review_elsewhere "$urgent_scope"; then
       printf '[review-%s] another project holds a critical or premium review -- leaving the home list, the next tick takes it\n' "$INSTANCE_ID"

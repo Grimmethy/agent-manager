@@ -308,7 +308,8 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
       // status 'restarting'. Such a worker is restarted as soon as its daemon is gone, without waiting STALE_HEARTBEAT_SECONDS (before this every planned
       // lane restart left the lane down 5 to 13 minutes). Still alive = still finishing its exit: wait. The cooldown below still applies.
       const markerPath = restartMarkerPath(instancesDir, hb.instanceId);
-      const planned = hb.instanceId.startsWith('worker-') && (hb.status === 'restarting' || fs.existsSync(markerPath));
+      // A review daemon that leaves because its scripts changed writes 'restarting' too (scripts/review-runner.sh leave_if_scripts_changed).
+      const planned = /^(worker-|reviewer(-|$))/.test(hb.instanceId) && (hb.status === 'restarting' || fs.existsSync(markerPath));
       if (planned) {
         const plannedOwnerPid = hb.daemonPid != null ? hb.daemonPid : hb.pid;
         if (isProcessAlive(plannedOwnerPid)) continue;
