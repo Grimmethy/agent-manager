@@ -40,6 +40,14 @@ test('words that deny the yes are never the yes', () => {
   assert.strictEqual(pickVerdict('CONFIRM: yes.\nDENY: no.', PREMISE), null);
 });
 
+test('a yes buried in a sentence is not a yes, a no still is', () => {
+  for (const t of ['I decline to approve this draft.', "I don't think we should approve this.", 'Should I approve? No.', 'This is not good enough to approve.', 'Approved, but the test is missing, so I cannot approve.']) {
+    assert.strictEqual(pickVerdict(t, REVIEW), null, t);
+  }
+  assert.strictEqual(pickVerdict('This draft earns a reject.', REVIEW), 'REJECT');
+  assert.strictEqual(pickVerdict('**Verdict:** APPROVE', REVIEW), 'APPROVE');
+});
+
 test('a JSON reply answers in its verdict field, and other words there are no vote', () => {
   assert.strictEqual(pickVerdict(json('DENY', 'cannot confirm'), PREMISE), 'DENY');
   assert.strictEqual(pickVerdict(json('REJECT', 'I cannot confirm this'), PREMISE), null);
@@ -47,7 +55,7 @@ test('a JSON reply answers in its verdict field, and other words there are no vo
 });
 
 test('a correct yes is still counted', () => {
-  for (const t of ['CONFIRM: real and not a duplicate, nothing to deny.', json('CONFIRM', 'it is real'), 'No problems found, I confirm it.']) {
+  for (const t of ['CONFIRM: real and not a duplicate, nothing to deny.', json('CONFIRM', 'it is real'), 'Confirmed. It is real work.']) {
     assert.strictEqual(pickVerdict(t, PREMISE), 'CONFIRM', t);
   }
 });
