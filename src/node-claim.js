@@ -45,6 +45,7 @@ const { countOutstandingLent, resolveNodeCap } = require('./node-cap.js');
 const { overCap, latestFreshStart } = require('./cloud-pass-cap.js');
 const { SOURCE: QUESTION_SOURCE } = require('./question.js');
 const { SOURCE: CONCERN_SOURCE } = require('./concern.js');
+const { isLeftoverAdhocCopy } = require('./queue-presence.js');
 
 // Script-handled sources that write the primary queue. A node is never offered one of these, in any dir, and the reason is recorded in skipped.
 // A node with an older checkout has no worker for them and would draft them as code changes, and their results stay on the node.
@@ -323,6 +324,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const found = recordLookup(entry.taskId, { project: entry.project, pipelineDirs });
     if (!found) { giveBack('record-missing'); continue; }
     const { pipelineDir, file, record } = found;
+    if (isLeftoverAdhocCopy(file)) { giveBack('copy-elsewhere'); continue; }
     if (record.leasedTo && record.leasedTo !== claimant) { giveBack('leased-to-another-node'); continue; }
     if (record.pinnedWorker && record.pinnedWorker !== claimant) { giveBack('pinned-to-another-worker'); continue; }
     if (NEVER_OFFERED.has(record.source)) { giveBack(NEVER_OFFERED.get(record.source)); continue; }
@@ -466,6 +468,7 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
         }
         seen.add(taskId);
         if (leasedIds.has(taskId)) continue; // leased (unexpired)
+        if (isLeftoverAdhocCopy(file)) { skipped.push({ taskId, reason: 'copy-elsewhere' }); continue; }
         if (nodeBlockedCount(task, claimant) >= MAX_NODE_BLOCKS) {
           skipped.push({ taskId, reason: 'node-blocked-twice' }); // this node reported it blocked twice: another node (or wok) should try
           continue;
@@ -592,6 +595,7 @@ function claimNamed(taskArg, opts = {}) {
   const found = findDispatchRecord(taskId, { pipelineDirs });
   if (!found) return { task: null, reason: 'task-not-found', skipped, heldSkips: 0 };
   const { pipelineDir, record } = found;
+  if (isLeftoverAdhocCopy(found.file)) return refuse('copy-elsewhere');
   if (record.leasedTo && record.leasedTo !== claimant) return refuse('already-leased');
   if (listLeases(env).some((l) => l && l.taskId === taskId && l.state === 'lent' && Date.parse(l.expiresAt) > now)) return refuse('already-leased');
   const stampedOnly = splitList(env.AGENT_MANAGER_NODE_STAMPED_ONLY).includes(claimant);
