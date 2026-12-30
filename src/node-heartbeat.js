@@ -95,6 +95,8 @@ function pullStateFields(env = process.env) {
   }
 }
 
+// Repos this node refreshed (the clean copy pulled, src/node-heartbeat.js wikiRefreshAfterHeartbeat) and that the next POST reports as wikiRefreshed. Cleared only after a 2xx answer.
+let wikiRefreshedSaved = [];
 function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   let codeSha = null;
   try { codeSha = readCodeSha(deps.codeDir, deps); } catch (e) { codeSha = null; }
@@ -161,6 +163,7 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   if (blocked !== null) payload.blocked = blocked;
   if (blocked !== null && deps.blockedPlan) payload.blockedDetails = deps.blockedPlan.details;
   if (cfg.address) payload.address = cfg.address;
+  if (wikiRefreshedSaved.length) payload.wikiRefreshed = wikiRefreshedSaved.slice();
   return payload;
 }
 
@@ -273,6 +276,7 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   const ackedBefore = ackFile ? readBlockedAck(ackFile) : {};
   let blockedPlan = null;
   try { blockedPlan = planBlockedForHeartbeat(env, ackedBefore); } catch (e) { blockedPlan = null; }
+  const wikiSent = wikiRefreshedSaved.slice();
   let answer;
   try {
     let planLimit = null;
@@ -286,6 +290,8 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   if (answer.status < 200 || answer.status >= 300) return { sent: false, applied: 'none', status: answer.status, reason: `wok answered HTTP ${answer.status}` };
   // the ack map is written only after a 200 answer (the non-200 returns above)
   if (answer.status === 200 && blockedPlan && ackFile) writeBlockedAck(ackFile, mergeBlockedAck(ackedBefore, blockedPlan), deps.log);
+  // the reported repos are cleared only once wok answered 2xx: a lost POST sends them again on the next heartbeat
+  wikiRefreshedSaved = wikiRefreshedSaved.filter((r) => !wikiSent.includes(r));
   let reply;
   try {
     reply = JSON.parse(answer.text);
@@ -296,7 +302,8 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   const skillsSha = reply && typeof reply.skillsSha === 'string' && /^[0-9a-f]{40}$/.test(reply.skillsSha) ? reply.skillsSha : null;
   const applied = applyReply(reply, env, at);
   writeOkMarker(env, at, deps.log);
-  return { sent: true, applied, status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
+  const wikiRefresh = reply && Array.isArray(reply.wikiRefresh) ? reply.wikiRefresh.filter((r) => typeof r === 'string') : [];
+  return { sent: true, applied, status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha, ...(wikiRefresh.length ? { wikiRefresh } : {}) };
 }
 
 // Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either
@@ -366,6 +373,23 @@ async function skillsAfterHeartbeat(result, env, err, deps = {}) {
     err(`skills pull: ${String((e && (e.stderr || e.message)) || e).trim().slice(0, 200)}`);
   }
 }
+// Wiki refresh (step 2): for each repo the registry reply names in wikiRefresh, one git pull --ff-only in its clean copy under AGENT_MANAGER_WIKI_CLONES_DIR (60 s bound). A repo
+// that pulled is saved for the next POST as wikiRefreshed. A failure is one stderr line and that repo is not saved, so the registry keeps it pending. git is injectable for tests.
+async function wikiRefreshAfterHeartbeat(result, env, err, deps = {}) {
+  if (!result || result.sent !== true || !Array.isArray(result.wikiRefresh) || !result.wikiRefresh.length) return;
+  const base = String(env.AGENT_MANAGER_WIKI_CLONES_DIR || '').trim();
+  if (!base) { err('wiki refresh: AGENT_MANAGER_WIKI_CLONES_DIR is not set, nothing pulled'); return; }
+  const execGit = deps.execGit || ((args) => childProcess.execFileSync('git', args, { timeout: 60000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  for (const repo of result.wikiRefresh) {
+    try {
+      if (!/^[A-Za-z0-9._-]+$/.test(repo)) throw new Error(`not a repo name: ${repo.slice(0, 80)}`);
+      execGit(['-C', path.join(base, repo), 'pull', '--ff-only', '-q']);
+      if (!wikiRefreshedSaved.includes(repo)) wikiRefreshedSaved.push(repo);
+    } catch (e) {
+      err(`wiki refresh ${repo}: ${String((e && (e.stderr || e.message)) || e).trim().slice(0, 200)}`);
+    }
+  }
+}
 async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
   const argv = deps.argv || process.argv.slice(2);
   const requireReply = argv.includes('--require-reply');
@@ -379,6 +403,7 @@ async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n
   await feedAfterHeartbeat(env, err, deps.feedLanes, result);
   await handBackAfterHeartbeat(result, env, err, deps.handBack);
   await skillsAfterHeartbeat(result, env, err, deps.skills || {});
+  await wikiRefreshAfterHeartbeat(result, env, err, deps.wiki || {});
   if (requireReply && result.sent === false) {
     err(result.reason);
     return 1;
@@ -390,4 +415,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, skillsAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };
+module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, skillsAfterHeartbeat, wikiRefreshAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };

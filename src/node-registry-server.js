@@ -48,6 +48,7 @@ const { dispatchRelease, releaseUnheldNodeClaims } = require('./dispatch-claim.j
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
 const { REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
+const nodeRefreshPending = require('./wiki-index/node-refresh-pending.js');
 
 // A claim request carries the node's held task ids (src/node-pull-entry.js heldTaskIds, up to MAX_HELD_IDS of them), which is far over a heartbeat's size.
 const MAX_BODY_BYTES = 128 * 1024;
@@ -266,6 +267,21 @@ function createServer({
       return send(res, 400, { ok: false, error: e.message });
     }
     nodeShutdowns.delete(payload.id);
+    // Wiki refresh carry: a repo the node reports as refreshed is acknowledged only while it is still pending on that node (that is the set of known repos for it).
+    // Unknown names are dropped with one stderr line. Any failure here is one stderr line and never changes the reply.
+    let wikiField = {};
+    try {
+      const pendingNow = nodeRefreshPending.pendingFor(payload.id, env);
+      const reported = Array.isArray(payload.wikiRefreshed) ? payload.wikiRefreshed.filter((r) => typeof r === 'string') : [];
+      const known = reported.filter((r) => pendingNow.includes(r));
+      const unknown = reported.filter((r) => !known.includes(r));
+      if (unknown.length) console.error(`node-registry: ${payload.id} reported a wiki refresh for repos not pending on it, not acknowledged: ${unknown.join(', ').slice(0, 300)}`);
+      if (known.length) nodeRefreshPending.acknowledge(payload.id, known, env);
+      const wikiPending = nodeRefreshPending.pendingFor(payload.id, env);
+      if (wikiPending.length) wikiField = { wikiRefresh: wikiPending };
+    } catch (e) {
+      console.error(`node-registry: wiki refresh for ${payload.id} failed: ${String((e && e.message) || e).slice(0, 200)}`);
+    }
     await sendBehindNotices(rec);
     try {
       await sweep(env, now());
@@ -290,7 +306,7 @@ function createServer({
     }
     const pause = readPause('global', env, now());
     // concurrencyCap: the node's cap from its record, so its lane feed holds carries to one lane each, up to it (escalation lanes, owner 2026-12-09).
-    return send(res, 200, withMaxHeldIds({ ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env), ...shutdownField() }));
+    return send(res, 200, withMaxHeldIds({ ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env), ...shutdownField(), ...wikiField }));
   };
 
   const handleSkillsSha = async (res, payload) => {

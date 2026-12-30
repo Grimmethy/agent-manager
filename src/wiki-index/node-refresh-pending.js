@@ -55,4 +55,18 @@ function skippedRows(env = process.env) {
   return rows;
 }
 
-module.exports = { add, pendingFor, pendingFile, skippedFile, skippedRows };
+// Removes `repos` from `node`'s pending list once their clean copies are refreshed (the node's heartbeat reported them). A node left with no repos loses its key.
+// Writes only when something changed. An unknown node or repo changes nothing. -> { changed: boolean }
+function acknowledge(node, repos, env = process.env) {
+  const file = pendingFile(env);
+  const store = state.readJson(file, {});
+  const list = store[node] || [];
+  const left = list.filter((r) => !repos.includes(r));
+  if (left.length === list.length) return { changed: false };
+  if (left.length) store[node] = left;
+  else delete store[node];
+  state.writeText(file, `${JSON.stringify(store, null, 1)}\n`);
+  return { changed: true };
+}
+
+module.exports = { add, pendingFor, acknowledge, pendingFile, skippedFile, skippedRows };
