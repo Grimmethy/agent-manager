@@ -15,10 +15,17 @@ function pickVerdict(text, markers) {
   if (opened.size) return opened.size === 1 ? [...opened][0] : null;
   // 3. Otherwise exactly one of the words, leaving out the places that deny it ("cannot approve"). Both, or none, is no verdict.
   const used = new Set();
+  let yesDenied = false;
   for (const m of text.matchAll(new RegExp(`\\b(${words})`, 'gi'))) {
     if (!NEGATED.test(text.slice(Math.max(0, m.index - 40), m.index))) used.add(named(m[1]));
+    else if (named(m[1]) === markers[0]) yesDenied = true;
   }
-  return used.size === 1 ? [...used][0] : null;
+  if (used.size !== 1) return null;
+  const [found] = used;
+  // A yes is never read out of a sentence ("I decline to approve"): outside a verdict line or field it must be the reply's first word.
+  if (found !== markers[0]) return found;
+  if (yesDenied) return null; // "Approved, but ... I cannot approve."
+  return new RegExp(`^[\\s>#*_\`"-]*(?:(?:final )?(?:verdict|answer)[\\s*_\`]*:[\\s*_\`]*)?${found}(?:d|ed)?\\b[*_\`]*[ \\t]*(?:[.,;:!\u2013\u2014-]|$)`, 'im').test(text.trim().split('\n')[0]) ? found : null;
 }
 
 // The one classifier every reader uses. `markers` on the function lets the local vote ask the model for these very words.
