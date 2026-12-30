@@ -427,6 +427,42 @@ test('requeueBlockedTask: repeated-blocker match without force refuses; with for
   assert.equal(exists(at(dir, 'pending', 't6.json')), true);
 });
 
+test('requeueBlockedTask (done/): a branch-backed done record keeps headCommit, priorPartialDiff and the refs/keep ref before the remote delete', async () => {
+  const dir = makePipeline();
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-keep-bare-'));
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+  fs.writeFileSync(path.join(dir, 'README.md'), 'x\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: dir });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+  execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: dir });
+  execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: dir });
+  execFileSync('git', ['checkout', '-q', '-b', 'agent/t14-fix'], { cwd: dir });
+  fs.writeFileSync(path.join(dir, 'feature.txt'), 'work\n');
+  execFileSync('git', ['add', 'feature.txt'], { cwd: dir });
+  execFileSync('git', ['commit', '-q', '-m', 'work'], { cwd: dir });
+  execFileSync('git', ['push', '-q', 'origin', 'agent/t14-fix'], { cwd: dir });
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+  write(dir, 'done', {
+    id: 't14', domain: 'core', source: 'adhoc', title: 'x', promptContext: {}, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'y', detail: 'agent/t14-fix' }],
+  });
+  const deleted = [];
+  const result = await requeueBlockedTask(dir, dir, 't14', {
+    state: 'done', deleteRemoteBranch: (root, branch) => { deleted.push(branch); },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(deleted, ['agent/t14-fix']);
+  const moved = read(at(dir, 'pending', 't14.json'));
+  assert.equal(moved.headCommit, head);
+  assert.equal(typeof moved.priorPartialDiff, 'string');
+  assert.equal(moved.keepRef, 'refs/keep/t14');
+  const resolved = execFileSync('git', ['rev-parse', 'refs/keep/t14'], { cwd: dir, encoding: 'utf8' }).trim();
+  assert.equal(resolved, head);
+});
+
 test('requeueBlockedTask: done -> pending and archived (_archived_no_action) -> pending both resolve the right source', async () => {
   const dir = makePipeline();
   write(dir, 'done', { id: 't7', domain: 'core', source: 'adhoc', title: 'x', promptContext: {}, createdAt: 'x' });
