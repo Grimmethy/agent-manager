@@ -99,8 +99,10 @@ function checkKnownLeads(task, worktreeDir) {
     const known = ctx.rawText ? null : ctx.knownUrls;
     if (!Array.isArray(known) || known.length === 0) return null;
     const gitOpts = { cwd: worktreeDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1 << 24 };
-    const tracked = execFileSync('git', ['diff', 'HEAD', '-U1000000', '--no-color', '--no-ext-diff'], gitOpts);
-    const others = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], gitOpts)
+    const { draftGitCall } = require('./draft-git.js');
+    const git = (args) => { const c = draftGitCall(args, worktreeDir); return execFileSync('git', c.args, { ...gitOpts, env: c.env }); };
+    const tracked = git(['diff', 'HEAD', '-U1000000', '--no-color', '--no-ext-diff']);
+    const others = git(['ls-files', '--others', '--exclude-standard', '-z'])
       .split('\0')
       .filter((f) => /\.md$/i.test(f));
     const synthetic = others.map((rel) => newFileDiff(rel, fs.readFileSync(path.join(worktreeDir, rel), 'utf8')));

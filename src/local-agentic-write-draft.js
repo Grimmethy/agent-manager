@@ -1376,7 +1376,8 @@ function capDiffForPrompt(text) {
 // Runs a read-only git command in the worktree. Some git commands exit 1 to mean "there are differences", so okStatuses lists the codes to accept.
 function carryGitOut(worktreeDir, args, okStatuses = [0]) {
   try {
-    return execFileSync('git', args, { cwd: worktreeDir, encoding: 'utf8', timeout: 20000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    const call = require('./lib/draft-git.js').draftGitCall(args, worktreeDir);
+    return execFileSync('git', call.args, { cwd: worktreeDir, env: call.env, encoding: 'utf8', timeout: 20000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     if (e && okStatuses.includes(e.status)) return String(e.stdout || '');
     throw e;

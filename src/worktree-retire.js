@@ -29,6 +29,8 @@ function stateDir(env = process.env) {
   return String(env.AGENT_MANAGER_WORKTREE_RETIRE_STATE_DIR || '').trim() || path.join(env.HOME || os.homedir(), '.local', 'state', 'agent-manager', 'worktree-retire');
 }
 
+const { registerDraftWorktree, draftGitCall } = require('./lib/draft-git.js');
+
 function gitEnv(env) {
   const out = { ...env };
   for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_INDEX_FILE', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete out[k];
@@ -122,7 +124,11 @@ function plan(repoRoot, { env = process.env, hold = [], cwds = processCwds() } =
     const tip = git(repoRoot, ['rev-parse', `${base}^{commit}`], env).stdout.trim();
     if (tip === wt.head) { e.reason = `sits on the tip of ${base} (may be brand new)`; continue; }
     if (operationInProgress(repoRoot, wt.path, env)) { e.reason = 'a merge, rebase or similar is in progress'; continue; }
-    const st = git(wt.path, ['status', '--porcelain'], env);
+    // A finished worktree was written by a draft: its own config must not choose what this status starts (lib/draft-git.js).
+    if (!registerDraftWorktree(repoRoot, wt.path, { finished: true })) { e.reason = 'the repository does not list this folder as its worktree'; continue; }
+    let call;
+    try { call = draftGitCall(['status', '--porcelain'], wt.path, gitEnv(env)); } catch (err) { e.reason = err.message; continue; }
+    const st = spawnSync('git', call.args, { cwd: wt.path, env: call.env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (st.status !== 0) { e.reason = 'git status failed there'; continue; }
     if (st.stdout.trim()) { e.reason = 'not clean (uncommitted or untracked files)'; continue; }
     e.verdict = 'retire';

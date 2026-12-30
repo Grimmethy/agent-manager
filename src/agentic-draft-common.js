@@ -86,8 +86,10 @@ function buildChoiceNote(question) {
 }
 
 const { healAfterGitError, describeHeal } = require('./lib/git-empty-files.js');
+const { registerDraftWorktree, draftGitCall } = require('./lib/draft-git.js');
 function runGit(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS });
+  const call = draftGitCall(args, cwd, GIT_ENV);
+  return execFileSync('git', call.args, { cwd, encoding: 'utf8', env: call.env, timeout: GIT_TIMEOUT_MS });
 }
 
 // Renders the prior-review-rejection block for an implement prompt, if any.
@@ -655,6 +657,7 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   }
   try {
     runGit(['worktree', 'add', worktreeDir, '-b', branchName, base], resolvedRepoRoot);
+    if (!registerDraftWorktree(resolvedRepoRoot, worktreeDir)) throw new Error('the new worktree is not listed by the repository');
   } catch (e) {
     return { ok: false, reason: `could not create adhoc scratch worktree: ${e.message}` };
   }
