@@ -216,10 +216,16 @@ def _requeue_adhoc_cause_fixed(task_id, src, data, cause, qdir, scope, requeue_f
     from app import _record_manual_requeue
     now = datetime.now(timezone.utc).isoformat()
     data.setdefault("promptContext", {})
-    data["promptContext"]["rawText"] = str(data["promptContext"].get("rawText") or "") + (
-        f"\n\nNOTE (automatic requeue, {now}): the earlier attempt stalled on a cause that has since been fixed: {cause}\n"
+    raw_now = data["promptContext"].get("rawText")
+    note = (
+        f"NOTE (automatic requeue, {now}): the earlier attempt stalled on a cause that has since been fixed: {cause}\n"
         "No decision is needed from anyone. Implement the task as specified above."
     )
+    if isinstance(raw_now, str) and raw_now.strip():
+        data["promptContext"]["rawText"] = raw_now + "\n\n" + note
+    else:
+        # An empty request: the note must not become the whole request. It goes to priorRejectionFeedback (and the history event) instead.
+        requeue_feedback = note if requeue_feedback is None else f"{requeue_feedback}\n\n{note}"
     # Snapshot the existing priorRejectionFeedback BEFORE clean-slate strips it, so the
     # feedback append can see and preserve any prior entries (including a legacy string).
     prior_snapshot = data.get("priorRejectionFeedback")
@@ -1589,13 +1595,28 @@ def api_task_answer_clarification(task_id):
     data.setdefault("promptContext", {})
     # A `Files:` line in the answer REPLACES the task's stale first one (same rule as the chat answer), so the guards read the corrected paths.
     prior, files_replaced = replace_files_line(data["promptContext"].get("rawText", ""), answer)
-    data["promptContext"]["rawText"] = prior + (
-        f"\n\nHUMAN DESIGN DECISION (answered directly from the Needs Clarification "
+    decision = (
+        f"HUMAN DESIGN DECISION (answered directly from the Needs Clarification "
         f"picker, {datetime.now(timezone.utc).isoformat()}):\n{answer}\n"
         f"This answer resolves the open question(s) above -- implement against it "
         f"directly rather than re-asking for clarification."
     )
+    has_request = isinstance(prior, str) and bool(prior.strip())
+    prior_feedback = data.get("priorRejectionFeedback")
+    if has_request:
+        data["promptContext"]["rawText"] = prior + "\n\n" + decision
     _clean_slate_for_fresh_adhoc_attempt(data)
+    if not has_request:
+        # An empty request: the answer must not become the whole request. rawText stays empty; the decision goes to priorRejectionFeedback.
+        data["promptContext"]["rawText"] = prior
+        if prior_feedback is None:
+            entries = []
+        elif isinstance(prior_feedback, str):
+            entries = [prior_feedback]
+        else:
+            entries = list(prior_feedback)
+        entries.append(decision)
+        data["priorRejectionFeedback"] = entries
     if files_replaced:
         data.setdefault("history", []).append({
             "stage": "files-line-replaced", "at": datetime.now(timezone.utc).isoformat(),
