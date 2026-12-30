@@ -77,6 +77,40 @@ test('write tier: disabled via the shared queue/.chat-write-tools-disabled kill 
   });
 });
 
+// Negative side of the two gates: each must NOT block when its own trigger is absent.
+test('write tier: a kill-switch file at the repo root (not under queue/) does not block for that reason', async () => {
+  await withRepo(async (dir) => {
+    fs.writeFileSync(path.join(dir, '.chat-write-tools-disabled'), '');
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const res = await draftAdhocViaLocalAgenticWrite({ id: 'w4', source: 'manual', promptContext: { rawText: 'x' } }, {
+      runInWorktree: async () => ({ response: 'RESOLUTION: implemented' }),
+    });
+    assert.doesNotMatch(String(res.blockedReason || ''), /chat-write-tools-disabled/);
+  });
+});
+
+test('write tier: with no kill switch and no disabled env the run is not blocked', async () => {
+  await withRepo(async () => {
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const res = await draftAdhocViaLocalAgenticWrite({ id: 'w5', source: 'manual', promptContext: { rawText: 'x' } }, {
+      runInWorktree: async () => ({ response: 'RESOLUTION: implemented' }),
+    });
+    assert.notEqual(res.blocked, true);
+  });
+});
+
+test('write tier: AGENT_MANAGER_LOCAL_AGENTIC_WRITE set to a non-false value does not disable the tier', async () => {
+  await withRepo(async () => {
+    process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE = 'true';
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const res = await draftAdhocViaLocalAgenticWrite({ id: 'w6', source: 'manual', promptContext: { rawText: 'x' } }, {
+      runInWorktree: async () => ({ response: 'RESOLUTION: implemented' }),
+    });
+    assert.doesNotMatch(String(res.blockedReason || ''), /disabled/);
+    assert.notEqual(res.blocked, true);
+  });
+});
+
 // --- stale-premise re-grounding (2026-12-23) ---
 function staleTask(text) {
   return { id: 'sp1', source: 'manual', promptContext: { decomposedFrom: { pieces: [] }, rawText: text } };
