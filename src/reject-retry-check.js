@@ -43,6 +43,7 @@ const { reviewTextIsInfra } = require('./lib/infra-outage.js');
 const { strongerTierAvoid } = require('./lib/stronger-tier-retry.js');
 const { handleInconclusiveReview } = require('./lib/inconclusive-review-retry.js');
 const { escalateOversizedDraft } = require('./lib/escalate-oversized-draft.js');
+const { enqueueTask: defaultEnqueueTask } = require('./dispatch-enqueue.js');
 
 // Task-move lock (2026-09-27): every requeue/escalation below used to be a plain,
 // unguarded write-then-unlink -- no atomic rename, no check for whether a file for this
@@ -575,7 +576,7 @@ function buildSweepContext({ blockedDir, pipelineDir, needsClarificationDir, app
   return { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig };
 }
 
-function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome }) {
+function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome, enqueueTask = defaultEnqueueTask }) {
   const summary = { checked: 0, requeued: 0, exhausted: 0, recovered: 0, errors: 0 };
   const { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig } = buildSweepContext({
     blockedDir, pipelineDir, needsClarificationDir, approvedDir, repoRootOverride,
@@ -1132,6 +1133,12 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
       // differ, or we'd delete the file we just wrote.
       writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
       summary.requeued++;
+      // The first claim took the task's dispatch row away, so a requeue gives it a new one. After the move, never before it: enqueueTask reads the premium flag and the
+      // dependsOn from the record in the queue. A failure never undoes the requeue; the ranking pass adds the row later.
+      try {
+        const row = enqueueTask(task.id, pipelineDir, { event: 'requeued by reject-retry-check' });
+        if (row && row.reason === 'lock busy') console.warn('[reject-retry-check] no dispatch row for', task.id, '-- lock busy');
+      } catch (e) { console.warn('[reject-retry-check] no dispatch row for', task.id, '--', e.message); }
     } catch (e) {
       console.warn('[reject-retry-check] requeue failed for', filePath, e.message, e.code);
       summary.errors++;
