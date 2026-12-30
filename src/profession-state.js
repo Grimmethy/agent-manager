@@ -19,6 +19,8 @@ function entryOf(all, profession) {
     count: Number.isInteger(e.count) && e.count >= 0 ? e.count : 0,
     lastGoodCount: Number.isInteger(e.lastGoodCount) && e.lastGoodCount >= 0 ? e.lastGoodCount : 0,
     updatedAt: typeof e.updatedAt === 'number' ? e.updatedAt : null,
+    ...(e.lastRefusal && typeof e.lastRefusal === 'object' && typeof e.lastRefusal.reason === 'string'
+      ? { lastRefusal: { reason: e.lastRefusal.reason } } : {}),
   };
 }
 
@@ -57,8 +59,18 @@ function applyChange(profession, validate, apply) {
   }
   const before = entryOf(all, profession);
   const invalid = validate();
-  if (invalid) return result(false, before, invalid);
+  if (invalid) {
+    // A refusal is stored on the profession's record as lastRefusal, and the file is written so the reason survives until an accepted setter clears it.
+    all[profession] = { ...before, lastRefusal: { reason: invalid } };
+    try {
+      writeJsonAtomicSync(file, all);
+    } catch (e) {
+      return result(false, before, `could not write profession state: ${e.message}`);
+    }
+    return result(false, before, invalid);
+  }
   const next = apply(before);
+  delete next.lastRefusal;
   all[profession] = next;
   try {
     writeJsonAtomicSync(file, all);
@@ -99,4 +111,11 @@ function laneStillOn(state, heartbeatPath, fsImpl = fs) {
   return mtimeMs > updated;
 }
 
-module.exports = { setProfessionSwitch, setProfessionCount, laneStillOn };
+// The record map stored at AGENT_MANAGER_PROFESSION_STATE_PATH ({} when the file does not exist yet). Read-only: no write, no timer.
+function readProfessionState() {
+  const file = process.env.AGENT_MANAGER_PROFESSION_STATE_PATH;
+  if (!file) throw new Error('AGENT_MANAGER_PROFESSION_STATE_PATH is not set');
+  return readAll(file);
+}
+
+module.exports = { setProfessionSwitch, setProfessionCount, laneStillOn, readProfessionState };
