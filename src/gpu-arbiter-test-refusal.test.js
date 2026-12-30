@@ -6,6 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const arbiter = require('./gpu-arbiter.js');
+const { postJson } = require('./ollama-http.js');
 
 // Probe folders live outside every temp root (os.tmpdir(), /tmp, /dev/shm) on purpose, so the
 // refusal is what is being tested. Not under __dirname: a checkout can itself sit under /tmp.
@@ -46,4 +47,12 @@ test('acquire on a temp folder succeeds when NODE_TEST_CONTEXT is unset', () => 
   const handle = arbiter.acquire(dir, { model: 'm' });
   handle.release();
   assert.equal(fs.existsSync(dir), true);
+});
+
+test('postJson to the local Ollama port is refused under the test runner before any request is sent', async () => {
+  process.env.NODE_TEST_CONTEXT = 'child-v8';
+  await assert.rejects(
+    postJson('http://127.0.0.1:11434/api/generate', { model: 'm', prompt: 'x' }, 1000),
+    /refused inside a test run/,
+  );
 });

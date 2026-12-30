@@ -254,7 +254,29 @@ function needsGpuLease(bodyObj) {
   return !/^claude[-:]/i.test(String((bodyObj && bodyObj.model) || ''));
 }
 
+// The test-run refusal. Under the test runner (NODE_TEST_CONTEXT set), a model call to the local Ollama port 11434 is refused, and so is a call whose
+// AGENT_MANAGER_PIPELINE_DIR resolves to a folder outside the temp roots. No request is sent: a test must stub the model server instead.
+// lineDir() is the shared instances folder for the lease, or null when AGENT_MANAGER_PIPELINE_DIR is unset or (under the test runner) outside the temp roots.
+function lineDir() {
+  const pipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR;
+  if (!pipelineDir) return null;
+  const dir = require('./instances-dir.js').sharedInstancesDir(pipelineDir);
+  if (process.env.NODE_TEST_CONTEXT && !require('./gpu-arbiter.js').inTempDir(dir)) return null;
+  return dir;
+}
+function refusedUnderTest(urlString) {
+  if (!process.env.NODE_TEST_CONTEXT) return null;
+  const refuse = (what) => taggedError(`Ollama call ${what} refused inside a test run: no request was sent; stub the model server in this test`, OLLAMA_ERROR_CODES.CONNECTION_ERROR, { testRefused: true });
+  let port = '';
+  try { port = new URL(urlString).port; } catch { return null; }
+  if (port === '11434') return refuse(`to ${urlString}`);
+  if (process.env.AGENT_MANAGER_PIPELINE_DIR && !lineDir()) return refuse('with AGENT_MANAGER_PIPELINE_DIR outside the temp folders');
+  return null;
+}
+
 function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, cls) {
+  const refusal = refusedUnderTest(urlString);
+  if (refusal) return Promise.reject(refusal);
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
   // opts.model: serialization key for the lease (defaults to the URL's model if present).
@@ -262,7 +284,7 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, c
   // headers are merged into the request AFTER extraHeaders so callers can override.
   const leaseCls = (opts && opts.cls) || defaultLeaseClass();
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
-  const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
+  const instancesDir = lineDir();
   const withGpu = require('./gpu-arbiter.js').withGpu;
   const baseCall = () => {
     if (instancesDir && needsGpuLease(bodyObj)) {
@@ -439,6 +461,8 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cl
  * left for the caller to notice via onLine, same as any other line.
  */
 function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opts, ticketId, cls) {
+  const refusal = refusedUnderTest(urlString);
+  if (refusal) return Promise.reject(refusal);
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
   // opts.model: serialization key for the lease (defaults to the URL's model if present).
@@ -446,7 +470,7 @@ function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opt
   // headers are merged into the request AFTER extraHeaders so callers can override.
   const leaseCls = (opts && opts.cls) || defaultLeaseClass();
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
-  const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
+  const instancesDir = lineDir();
   const withGpu = require('./gpu-arbiter.js').withGpu;
   if (instancesDir && needsGpuLease(bodyObj)) {
     return withGpu(instancesDir, { cls: leaseCls, model, lockKey: endpointLeaseKey(urlString), oneCall: true, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls));
