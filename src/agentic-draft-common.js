@@ -14,6 +14,7 @@ const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
+const { exactPatchOf } = require('./lib/exact-patch.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { copyNodeModules, copyPythonVenv } = require('./lib/draft-sandbox.js');
@@ -1519,6 +1520,15 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
       return resolveNoResolutionForced(ctx);
     }
     return resolveNoResolutionUnforced(ctx);
+  }
+
+  if (resolution === 'decompose' && exactPatchOf(task)) {
+    // The builder may not cut an exact patch either: refused and counted like the size check's refused split, then asked of the owner.
+    const { refuseDecomposeDraft } = require('./lib/draft-context.js');
+    const verdict = refuseDecomposeDraft(task, { line: exactPatchOf(task).line });
+    if (verdict) return { ...verdict, ...meta };
+    task.retryableDraftBlock = true;
+    return { succeeded: true, blocked: true, blockedReason: 'The request carries an exact patch: apply it as it is, do not split it', ...meta, capturedDiff: bestEffortDiff() };
   }
 
   if (resolution === 'decompose') {
