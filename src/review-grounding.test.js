@@ -128,6 +128,17 @@ test('prepareFactCheck uses the second brain as the root for a secondBrainDir do
   assert.equal(out.repoRootForCheck, f.secondBrainDir);
 });
 
+test('prepareFactCheck reads the stored generation text when present and falls back otherwise', () => {
+  const f = Fx.fixture();
+  clearRegistry();
+  const stored = 'STORED GROUNDING SENTINEL 4242';
+  const run = (task) => grounding.prepareFactCheck({ task, repoRoot: f.repoRoot, secondBrainDir: f.secondBrainDir, domainsPath: f.domainsPath, deepDiveCoveragePath: null, pipelineDir: f.pipelineDir, recordModelOutcome: () => {} });
+  assert.equal(run(Fx.task({ generationGroundingText: stored, generationGroundingSource: 'test' })).groundingText, stored);
+  const fallback = run(Fx.task({ generationGroundingText: '' }));
+  assert.equal(typeof fallback.groundingText, 'string');
+  assert.notEqual(fallback.groundingText, stored);
+});
+
 test('end to end through reviewTask: the pre-validation block reaches the caller and logs under the pipelineDir runReview was given', async () => {
   const f = Fx.fixture();
   clearRegistry();
