@@ -18,6 +18,7 @@ const messageOf = (e) => (e && e.message) || String(e);
 // Two reasons are the same kind when they are equal without their numbers and quoted text. The words of a JSON error depend on the reply, so those are one kind.
 function kindOf(reason) {
   const s = String(reason || '');
+  if (/^the model asked for the bigger read/.test(s)) return 'the model asked for the bigger read';
   if (/JSON/.test(s)) return 'the reply was not one JSON object';
   return s.replace(/"[^"]*"|'[^']*'/g, '').replace(/\d+/g, '').replace(/\s+/g, ' ').trim();
 }

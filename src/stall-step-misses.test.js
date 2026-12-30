@@ -45,6 +45,18 @@ test('another step or another reason starts its own count; a call that threw nev
   assert.strictEqual(w.lines().length, 6);
 });
 
+test('the bigger-read misses with different model sentences are one kind; the second files one fix', async () => {
+  const w = world();
+  const a = 'the model asked for the bigger read: the list has 12 items and needs a closer look';
+  const b = 'the model asked for the bigger read: "requeue" is not clear from the text';
+  assert.strictEqual(kindOf(a), kindOf(b));
+  assert.strictEqual(kindOf(a), 'the model asked for the bigger read');
+  const base = { step: 'action', model: 'small', reply: 'bigger', chosen: { action: 'answer', text: 'ok' } };
+  assert.deepStrictEqual(await w.miss({ ...base, taskId: 'T-1', reason: a }), { count: 1, filed: null });
+  assert.deepStrictEqual(await w.miss({ ...base, taskId: 'T-2', reason: b }), { count: 2, filed: 'adhoc-new' });
+  assert.strictEqual(w.filed.length, 1);
+});
+
 test('kindOf: numbers, quoted text and the words of a JSON error make no difference', () => {
   assert.strictEqual(kindOf('prompt over limit (50000 > 45056 tokens)'), kindOf('prompt over limit (61234 > 45056 tokens)'));
   assert.strictEqual(kindOf('Unexpected token \'a\', "abc" is not valid JSON'), kindOf('the reply held no JSON object'));
