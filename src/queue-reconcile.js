@@ -204,9 +204,9 @@ function sweepDuplicates(pipelineDir, opts) {
   const records = [];
   for (const id of sorted) {
     const copies = copiesOfWithLanes(pipelineDir, id, { readdir });
-    const readable = copies.filter((c) => !('error' in c));
+    // One readable copy and no error entry is not a duplicate, whatever folder it sits in.
+    if (copies.length < 2 && !copies.some((c) => 'error' in c)) continue;
     const decision = planRetirements(copies);
-    if (readable.length < 2 && !decision.ambiguous) continue;
     records.push({ id, copies, decision });
   }
   return { records, scanned: sorted.length, skippedInvalid, unreadable, complete: unreadable.length === 0 };

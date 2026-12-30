@@ -289,6 +289,63 @@ class AnswerClarificationTest(unittest.TestCase):
         none = task_routes.find_moved_deliverables("use option A", self._REGISTRY)
         self.assertEqual(none, [])
 
+    # --- Answer route: success response, blank answer, unknown project, answer text recorded ---
+
+    def test_answer_success_reports_answered_true_and_the_task_id(self):
+        self._write_held_task("t1")
+        resp = self.client.post(
+            "/api/task/needs-clarification/t1/answer",
+            json={"answer": "use option A"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIs(body["answered"], True)
+        self.assertEqual(body["id"], "t1")
+
+    def test_blank_answer_leaves_held_task_and_writes_nothing_to_adhoc(self):
+        self._write_held_task("t1")
+        resp = self.client.post(
+            "/api/task/needs-clarification/t1/answer",
+            json={"answer": "   "},
+        )
+        self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+        self.assertTrue(
+            (self.queue / "needs-clarification" / "t1.json").exists(),
+            "a rejected answer must leave the held task where it was",
+        )
+        self.assertEqual(list((self.queue / "adhoc").iterdir()), [])
+
+    def test_blank_answer_400_description_says_answer_is_required(self):
+        self._write_held_task("t1")
+        resp = self.client.post(
+            "/api/task/needs-clarification/t1/answer",
+            json={"answer": "   "},
+        )
+        self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+        body = json.loads(resp.get_data(as_text=True))
+        self.assertIn("answer is required", body.get("description", ""))
+
+    def test_unknown_project_leaves_adhoc_empty(self):
+        self._write_held_task("t1")
+        with mock.patch.object(app, "read_project_registry", return_value=self._REGISTRY):
+            resp = self.client.post(
+                "/api/task/needs-clarification/t1/answer",
+                json={"answer": "use option A", "project": "no-such-project"},
+            )
+        self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+        self.assertEqual(list((self.queue / "adhoc").iterdir()), [])
+
+    def test_answer_text_is_recorded_in_the_requeue_record(self):
+        self._write_held_task("t1")
+        with mock.patch.object(app, "_record_manual_requeue", return_value=None) as rec:
+            resp = self.client.post(
+                "/api/task/needs-clarification/t1/answer",
+                json={"answer": "use option A"},
+            )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertEqual(rec.call_count, 1)
+        self.assertIn("use option A", rec.call_args.kwargs["reason_hint"])
+
 
 
 class RequeueFeatureSlugTest(AnswerClarificationTest):

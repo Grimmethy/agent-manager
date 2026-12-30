@@ -795,6 +795,14 @@ const VOTE_FORMAT = {
   required: ['verdict', 'reasoning'],
 };
 
+// The default schema asks for APPROVE or REJECT. A classifier that reads other words (CONFIRM, DENY) gets those words asked for, or
+// the model is forced to answer APPROVE/REJECT and its real verdict is left to be guessed from the reasoning.
+function voteFormatFor(format, classify) {
+  const markers = classify && classify.markers;
+  if (format !== VOTE_FORMAT || !markers) return format;
+  return { ...VOTE_FORMAT, properties: { ...VOTE_FORMAT.properties, verdict: { type: 'string', enum: markers } } };
+}
+
 async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, format = VOTE_FORMAT, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage, determinism = true, contextIsolation = true }) {
   // 2026-12-07: the defaults are TRUE because every caller of THIS majorityVote is the local model path, which the tri-state rule (34e579fa6)
   // itself says declares both properties. With null defaults no caller passed them, so every vote was excluded: 0/3 real votes on every
@@ -809,7 +817,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, format =
   for (let i = 0; i < n; i++) {
     let result;
     try {
-      result = await call({ prompt, think: false, format, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
+      result = await call({ prompt, think: false, format: voteFormatFor(format, classify), temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
     } catch (e) {
       if (gpuGuard.isForgePause(e)) throw e;   // the Forge family took the GPU mid-vote: abandon the whole vote (never tally the partial one)
       // This ONE vote hard-failed (e.g. a network timeout that survived call()'s own
@@ -909,25 +917,7 @@ if (require.main === module) {
       if (req.mode === 'majority-vote') {
         const markers = req.classifyMarkers || [];
         const minReasoningChars = req.minReasoningChars || 0;
-        const classify = (text) => {
-          const lower = text.toLowerCase();
-          const marker = markers.find((m) => lower.includes(m.toLowerCase()));
-          if (!marker) return null;
-          if (minReasoningChars > 0) {
-            // Strip the marker itself (plus a following colon) and require real reasoning
-            // text beyond it -- a bare "APPROVE" with the marker removed leaves nothing,
-            // and should not count as a real vote. Added 2026-08-03: repeated live cases
-            // where 3/3 bare "APPROVE" (zero reasoning) outvoted one correctly-reasoned
-            // REJECT that specifically identified real bugs in the draft -- the model was
-            // never asked to justify an APPROVE the way it was asked to justify a REJECT,
-            // so it never did. Votes failing this check are excluded from the tally
-            // entirely (same treatment as a degenerate vote), not counted as a weaker
-            // APPROVE -- an unreasoned vote carries no signal either way.
-            const stripped = text.replace(new RegExp(marker + '\\s*:?', 'i'), '').trim();
-            if (stripped.length < minReasoningChars) return null;
-          }
-          return marker;
-        };
+        const classify = require('./lib/vote-marker.js').voteClassifier(markers, minReasoningChars);
         const result = await majorityVote({ ...req, classify });
         process.stdout.write(JSON.stringify(result));
       } else {

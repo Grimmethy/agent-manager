@@ -630,16 +630,7 @@ if (require.main === module) {
       if (req.mode === 'majority-vote') {
         const markers = req.classifyMarkers || [];
         const minReasoningChars = req.minReasoningChars || 0;
-        const classify = (text) => {
-          const lower = text.toLowerCase();
-          const marker = markers.find((m) => lower.includes(m.toLowerCase()));
-          if (!marker) return null;
-          if (minReasoningChars > 0) {
-            const stripped = text.replace(new RegExp(marker + '\\s*:?', 'i'), '').trim();
-            if (stripped.length < minReasoningChars) return null;
-          }
-          return marker;
-        };
+        const classify = require('./lib/vote-marker.js').voteClassifier(markers, minReasoningChars);
         const result = await majorityVote({ ...req, classify });
         process.stdout.write(JSON.stringify(result));
       } else {

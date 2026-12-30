@@ -40,6 +40,7 @@
 // (src/review-task.js, the REVIEW step); the APPLY step is a separate file, src/apply-task.js.
 
 const fs = require('fs');
+const { pickVerdict, voteClassifier } = require('./lib/vote-marker.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
 const { REVIEW_LINES: REVIEW_POLL_LINES } = require('./lib/poll-avoidance-lines.js');
 const { REVIEW_LINES: REVIEW_IO_LINES } = require('./lib/io-avoidance-lines.js');
@@ -480,14 +481,10 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
 // opts.diffText (optional): the change under review; opts.fileExists(path) (optional) answers whether a path exists in the repo under review. A REJECT that withdraws its own objection, or whose only claim is that a name the diff declares
 // before use is undefined, is not counted (src/review-vote-discount.js); each such vote is pushed to opts.discounted when that array is given.
 function classifyVote(markers, minReasoningChars, opts = {}) {
-  return (text) => {
-    const lower = text.toLowerCase();
-    const marker = markers.find((m) => lower.includes(m.toLowerCase()));
+  const base = voteClassifier(markers, minReasoningChars);
+  const classify = (text) => {
+    const marker = base(text);
     if (!marker) return null;
-    if (minReasoningChars > 0) {
-      const stripped = text.replace(new RegExp(`${marker}\\s*:?`, 'i'), '').trim();
-      if (stripped.length < minReasoningChars) return null;
-    }
     if (marker === 'REJECT' && opts && typeof opts.diffText === 'string') {
       const why = discountReason(text, opts.diffText, opts);
       if (why) {
@@ -497,6 +494,8 @@ function classifyVote(markers, minReasoningChars, opts = {}) {
     }
     return marker;
   };
+  classify.markers = markers;
+  return classify;
 }
 
 function formatUndefinedRemovalSection(ua) {

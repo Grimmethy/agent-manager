@@ -217,7 +217,7 @@ function buildStalenessVotePrompt(task, flag) {
     `A deterministic check flagged this as "${flag.reason}" (${flag.disposition}). Evidence:`,
     ...flag.evidence.map((e) => `- ${e}`),
     '',
-    'Answer with CONFIRM or DENY on its own line, then 1-3 sentences of reasoning:',
+    'Start your reply with CONFIRM or DENY on a line of its own, then 1-3 sentences of reasoning:',
     '- CONFIRM = yes, this task is dead / should be retired or re-scoped (the evidence holds up).',
     '- DENY = no, this is still valid work the pipeline should keep trying (the evidence is wrong or weak).',
   ].join('\n');
