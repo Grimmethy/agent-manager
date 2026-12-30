@@ -28,8 +28,8 @@ function spawnChild(args, opts) {
   return cp;
 }
 afterEach(() => { for (const cp of children) cp.kill('SIGKILL'); });   // only processes this file started itself
-function child(js) {
-  return spawnChild( ['-e', `const arb = require(${JSON.stringify(MOD)}); ${js}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+function child(js, env = {}, stdin = 'ignore') {
+  return spawnChild( ['-e', `const arb = require(${JSON.stringify(MOD)}); ${js}`], { stdio: [stdin, 'pipe', 'pipe'], env: { ...process.env, ...env } });
 }
 function waitExit(cp) {
   return new Promise((res) => {
@@ -238,6 +238,47 @@ test('liveTickets sweeps a ticket whose pid is dead', async () => {
     JSON.stringify({ pid: 999999, cls: 'draft', holding: true }));
   assert.deepEqual(arb.liveTickets(inst, 'm'), []);
   assert.equal(fs.existsSync(path.join(dir, '0000000000000001.999999.dead.json')), false);
+});
+
+// 2026-12-30: a program held the flock without a live ticket, and its own model call queued behind a review that waited for that same flock.
+test('a call inside a lock this process holds without a ticket goes ahead of a higher class that waits for that lock', async () => {
+  const dir = tmpInst();
+  const cp = child(`
+    const sfl = require(${JSON.stringify(require.resolve('./single-flight-lock.js'))});
+    const dir = ${JSON.stringify(dir)};
+    sfl.withLock(dir, async () => {
+      console.log('outer');
+      await new Promise((r) => process.stdin.once('data', r));
+      const h = arb.acquire(dir, { cls: 'direct', lockKey: 'k', oneCall: true });
+      console.log('inner');
+      h.release();
+      console.log('still held ' + sfl.heldHere(dir, 'k'));
+    }, 'k').then(() => { console.log('after ' + sfl.heldHere(dir, 'k')); process.exit(0); }, (e) => { console.log(e.message); process.exit(1); });
+  `, { SINGLE_FLIGHT_LOCK_TIMEOUT_SECS: '3' }, 'pipe');
+  const done = waitExit(cp);
+  await new Promise((r) => cp.stdout.once('data', r));
+  // the waiting review: a live ticket of another process, kept fresh
+  const tdir = path.join(dir, '.gpu-tickets.k');
+  fs.mkdirSync(tdir, { recursive: true });
+  const other = spawnChild(['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(tdir, `0000000000000001.${other.pid}.abcd1234.json`), JSON.stringify({ pid: other.pid, cls: 'review', holding: false }));
+  cp.stdin.write('go');
+  const { code, out } = await done;
+  assert.equal(out, 'outer\ninner\nstill held true\nafter false\n');
+  assert.equal(code, 0);
+});
+
+test('heldHere is per key and false for a lock another process holds', async () => {
+  const sfl = require('./single-flight-lock.js');
+  const dir = tmpInst();
+  const cp = child(`const sfl = require(${JSON.stringify(require.resolve('./single-flight-lock.js'))}); sfl.acquire(${JSON.stringify(dir)}, 'k'); console.log('held'); setInterval(() => {}, 1000);`);
+  await new Promise((r) => cp.stdout.once('data', r));
+  assert.equal(sfl.heldHere(dir, 'k'), false);
+  const h = sfl.acquire(dir, 'other');
+  assert.equal(sfl.heldHere(dir, 'other'), true);
+  assert.equal(sfl.heldHere(dir, 'k'), false);
+  sfl.release(h);
+  assert.equal(sfl.heldHere(dir, 'other'), false);
 });
 
 test('classRank: unknown class falls back to the default (draft)', () => {
