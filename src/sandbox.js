@@ -158,6 +158,16 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
   for (const p of writableBinds) {
     if (fs.existsSync(p)) args.push('--bind', p, p);
   }
+  // The files that tell git where its folder and config are stay read-only: the pipeline runs git on the host in this worktree, and a draft
+  // that rewrote one of them would choose the config that git obeys. Bound last, so they win over the writable binds.
+  if (wt.writableBinds.length) {
+    const [gitDir] = wt.writableBinds;
+    // git reads config.worktree where the repo turns extensions.worktreeConfig on. It must exist to be bound, or the command would create it.
+    try { fs.writeFileSync(path.join(gitDir, 'config.worktree'), '', { flag: 'a' }); } catch { /* unwritable git folder: nothing can create it either */ }
+    for (const p of [path.join(workDir, '.git'), ...['commondir', 'gitdir', 'config.worktree'].map((n) => path.join(gitDir, n))]) {
+      if (fs.existsSync(p)) args.push('--ro-bind', p, p);
+    }
+  }
   // The sandbox's own one-line passwd and group (see sandboxUserFiles). Added last, so they win
   // over any /etc bind a caller passed in. If the folder cannot be written, neither is bound.
   let userFiles = null;
