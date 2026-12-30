@@ -68,3 +68,35 @@ test('groundingSha stays unset when rev-parse HEAD throws, and a stale value is 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('groundingSha is the worktree HEAD (the recorded commit), not the repoRoot HEAD', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-sha-src-'));
+  try {
+    const clone = makeOriginAndClone(dir);
+    const recorded = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: clone, encoding: 'utf8' }).trim();
+    // Advance the repoRoot HEAD past the recorded commit.
+    fs.writeFileSync(path.join(clone, 'a.txt'), 'second\n');
+    execFileSync('git', ['commit', '-qam', 'second'], { cwd: clone, stdio: 'ignore' });
+    const repoHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: clone, encoding: 'utf8' }).trim();
+    assert.notEqual(repoHead, recorded, 'fixture: repoRoot HEAD moved past the recorded commit');
+    const task = { id: 'grounding-sha-3', history: [], groundingSha: recorded };
+    await runAgenticDraftInWorktree(task, { repoRoot: clone, modelLabel: 'm', runInWorktree: NO_CHANGES });
+    assert.equal(task.groundingSha, recorded, 'groundingSha comes from the worktree built at the recorded commit');
+    assert.notEqual(task.groundingSha, repoHead, 'groundingSha must not be read from the repoRoot HEAD');
+    assert.equal(task._draftBaseSha, recorded);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('groundingSha is written to the draft record on the model-returns-changes path too', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-sha-chg-'));
+  try {
+    const clone = makeOriginAndClone(dir);
+    const expected = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: clone, encoding: 'utf8' }).trim();
+    const task = { id: 'grounding-sha-4', history: [] };
+    const CHANGES = async () => ({ response: 'RESOLUTION: implemented\nAdded a note to a.txt.' });
+    await runAgenticDraftInWorktree(task, { repoRoot: clone, modelLabel: 'm', runInWorktree: CHANGES });
+    assert.equal(task.groundingSha, expected, 'groundingSha is recorded before the model runs, not only on the no-changes branch');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
