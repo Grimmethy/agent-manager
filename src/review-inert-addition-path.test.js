@@ -195,3 +195,19 @@ test('chain (D): a note that is not two integers with N < M is blocked', () => {
     assert.ok(isReviewBlock(result), 'expected a review block for: ' + rawText);
   }
 });
+
+test('chain boundary: N=1 and N=M-1 are exempt, N=0, N=M and N>M are not, through inertExemptionPhrase', () => {
+  assert.equal(inertExemptionPhrase(chainTask('Step 1 of 3 of a chain.')), 'Step 1 of 3 of a chain');
+  assert.equal(inertExemptionPhrase(chainTask('Step 2 of 3 of a chain.')), 'Step 2 of 3 of a chain');
+  assert.equal(inertExemptionPhrase(chainTask('Step 3 of 3 of a chain.')), null);
+  assert.equal(inertExemptionPhrase(chainTask('Step 0 of 3 of a chain.')), null);
+  assert.equal(inertExemptionPhrase(chainTask('Step 4 of 2 of a chain.')), null);
+});
+
+test('chain (E): step 2 of 3 through the gate is not review-blocked and writes an advisory naming the module', () => {
+  const task = chainTask('Step 2 of 3 of a chain. Wire the callers next.');
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
+  assert.ok(!isReviewBlock(result), 'expected no review block for step 2 of 3');
+  const advisory = task.history.filter((e) => e && e.stage === 'advisory' && JSON.stringify(e).includes(MODULE));
+  assert.ok(advisory.length >= 1, 'expected an advisory history event naming ' + MODULE);
+});
