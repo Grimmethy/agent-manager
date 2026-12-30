@@ -40,7 +40,7 @@ const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
-const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate, readPrinciples, parsePrinciplesSection, plannedNewNonRustModules, taskNamedNewModules } = require('./plan-principles.js');
+const { requestLines, citedLineProblem, preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate, readPrinciples, parsePrinciplesSection, plannedNewNonRustModules, taskNamedNewModules } = require('./plan-principles.js');
 const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 const { recordPlanCall } = require('./plan-call-record.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
@@ -1081,15 +1081,9 @@ function applyPlanAcceptanceCriteria(task) {
   }
 }
 
-// The P- answers a person wrote in the task text: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
-// Empty when the text has none or the principles file is unreadable (P-4): the skip then goes on as today.
-const NO_ANSWER_RE = /^P-\d+\s*:\s*(<[^>]*>|n\/?a|not applicable|todo|tbd)?[\s.]*$/i;
+// The P- answers of the request's own lines (plan-principles.js requestLines). Empty when there are none or the principles file is unreadable.
 function citedInTaskText(task) {
-  let fenced = false;
-  const rawLines = String((task.promptContext && task.promptContext.rawText) || '').split('\n').filter((l) => {
-    if (/^\s*```/.test(l)) fenced = !fenced;
-    return !fenced && /^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l);
-  });
+  const rawLines = requestLines(task.promptContext && task.promptContext.rawText);
   if (!rawLines.length) return [];
   const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
   if (!read || !read.principles.length) return [];
@@ -1298,14 +1292,24 @@ function skipPlanForExactPatch(task, attempt) {
   return true;
 }
 
+// A skipped plan passed no gate, so the P- lines it carries go through it here: a bad one parks before the build, not at review after it.
+function parkBadCitedLine(task) {
+  const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
+  if (!read || !read.principles.length) return null;
+  const problem = citedLineProblem(task.planResponse, read.principles.map((p) => p.id));
+  if (!problem) return null;
+  task.needsClarification = { reason: problem.reason, openQuestions: `${problem.reason}: ${problem.detail} Write the corrected line in your answer; it replaces the old one.` };
+  appendHistoryEvent(task, 'needs-clarification', problem.reason);
+  return { blocked: false, needsClarification: true };
+}
+
 async function runPlanPass(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt,
   runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn, orientReuseFn = decideOrientReuse,
 }) {
-  if (skipPlanForExactPatch(task, attempt)) return { blocked: false };
-  if (reusePriorPlanForContinuation(task, attempt)) return { blocked: false };
-  if (skipPlanForDeterministicChecklist(task, attempt)) return { blocked: false };
-  if (applyNamedChangePlanSkip(task, attempt, fileExistsFn)) return { blocked: false };
+  const skipped = skipPlanForExactPatch(task, attempt) || reusePriorPlanForContinuation(task, attempt)
+    || skipPlanForDeterministicChecklist(task, attempt) || applyNamedChangePlanSkip(task, attempt, fileExistsFn);
+  if (skipped) return parkBadCitedLine(task) || { blocked: false };
   // Plan-cap context derived once per pass and threaded to every plan write site below.
   const { ruleId, expectedDisposition } = derivePlanCapContext(task);
   // 2026-08-25, root-caused live via a real blocked research_task (Toregem BioPharma
