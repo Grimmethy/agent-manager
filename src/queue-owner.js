@@ -130,6 +130,19 @@ function taskMoveInstancesDir(pipelineDir) {
   return process.env.AGENT_MANAGER_INSTANCES_DIR || path.join(pipelineDir, 'instances');
 }
 
+// Run fn while holding the move.<id> lock. Throws (and never calls fn) when the lock cannot be taken.
+// fn must be synchronous: the lock is released in finally, before any returned promise settles.
+// Do not nest another move-lock acquire for the same task inside fn; the production writeTask
+// in src/task-sources.js does not take this lock, so it is safe to call inside fn.
+function withTaskMoveLock(pipelineDir, taskId, fn) {
+  const handle = acquire(taskMoveInstancesDir(pipelineDir), taskMoveLockKey(taskId), { skipPriorityBackoff: true });
+  try {
+    return fn();
+  } finally {
+    release(handle);
+  }
+}
+
 // Returns true only if the entry was written. If the lock cannot be acquired within its bound,
 // or the record is gone, nothing is written and false is returned.
 function appendHistory(file, entry, pipelineDir, taskId, beforeWrite) {
@@ -257,4 +270,4 @@ function update(taskId, patch, opts) {
   return { updated: true, state: loc.state, record: next };
 }
 
-module.exports = { find, move, update, fingerprint, placeNoClobber };
+module.exports = { find, move, update, fingerprint, placeNoClobber, withTaskMoveLock };
