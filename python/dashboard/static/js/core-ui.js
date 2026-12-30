@@ -116,13 +116,8 @@ function renderStaleCheck() {
   return () => gen !== renderGeneration;
 }
 
-// First-fetch retry with loading placeholder (HUB1140 4/4): when a tab's first fetch
-// times out and there's no cached data in #main, show a loading skeleton and retry once
-// after a short fixed delay. This prevents the dashboard from flashing an error on a slow
-// initial load (e.g. adhoc-tasks taking 21s on first open) while still surfacing errors
-// on the retry. Bounded: exactly one retry, no re-arming timer.
-const FIRST_FETCH_RETRY_DELAY_MS = 3000;
-const MAX_FIRST_FETCH_RETRIES = 1;
+// First-fetch wrapper (HUB1140 4/4, ADR-0024): runs a tab's first-load render once. A timeout
+// with no cached data in #main surfaces as an error message in #main; no timer is scheduled.
 
 function _hasRealContent() {
   const main = document.getElementById('main');
@@ -133,37 +128,17 @@ function _hasRealContent() {
 }
 
 async function withFirstFetchRetry(renderFn) {
-  let attempts = 0;
-  let lastError = null;
-  while (attempts <= MAX_FIRST_FETCH_RETRIES) {
-    attempts += 1;
-    try {
-      await renderFn();
-      return; // success
-    } catch (e) {
-      lastError = e;
-      // Only retry on timeout/AbortError AND when there's no cached data
-      const isTimeout = e.message && (e.message.includes('timed out') || e.name === 'AbortError');
-      if (isTimeout && attempts <= MAX_FIRST_FETCH_RETRIES && !_hasRealContent()) {
-        // Show loading placeholder before retry
-        const main = document.getElementById('main');
-        if (main) {
-          main.innerHTML = typeof skeletonHtml === 'function'
-            ? skeletonHtml({ caption: 'Retrying...' })
-            : `<div class="empty">Retrying... (this may take a moment)</div>`;
-        }
-        // Single bounded retry after fixed delay
-        await new Promise((resolve) => setTimeout(resolve, FIRST_FETCH_RETRY_DELAY_MS));
-      } else {
-        // No more retries or not a timeout: surface the error
-        throw e;
-      }
+  try {
+    await renderFn();
+  } catch (e) {
+    const isTimeout = e && e.message && (e.message.includes('timed out') || e.name === 'AbortError');
+    if (!isTimeout || _hasRealContent()) throw e;
+    // No timer-driven retry here (ADR-0024: triggers, not polls). Retries happen on the next
+    // user action or load event, which call the renderer again.
+    const main = document.getElementById('main');
+    if (main) {
+      main.innerHTML = `<div class="empty">Error loading data: ${e.message || 'request failed'}</div>`;
     }
-  }
-  // Exhausted retries: surface last error
-  const main = document.getElementById('main');
-  if (main) {
-    main.innerHTML = `<div class="empty">Error loading data: ${lastError ? lastError.message : 'request failed'}</div>`;
   }
 }
 
@@ -502,17 +477,15 @@ async function ensurePluginTabStarted(tab, main) {
   if (!hasContent) main.innerHTML = typeof skeletonHtml === 'function' ? skeletonHtml({ caption: `Starting ${tab.label}...` }) : `<div class="empty">Starting ${escapeHtml(tab.label)}...</div>`;
   pluginTabStarting[tab.pluginName] = true;
   let why = '';
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 15000);
+  // AbortSignal.timeout (no timer of ours, ADR-0024): raises TimeoutError after 15 s.
   let r;
   try {
-    r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST', signal: controller.signal });
+    r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST', signal: AbortSignal.timeout(15000) });
     const body = await r.json().catch(() => ({}));
-    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; clearTimeout(timeoutId); return 'ready'; }
+    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; return 'ready'; }
     why = body.description || (r.ok ? 'it did not report healthy within its start window (it may still be starting; this retries on the next refresh)' : `HTTP ${r.status}`);
   } catch (e) {
-    clearTimeout(timeoutId);
-    if (e.name === 'AbortError') {
+    if (e.name === 'AbortError' || e.name === 'TimeoutError') {
       // The server may still finish starting on its own -- tell the user and let the next
       // render retry. We deliberately return 'failed' (not 'ready') so the caller at
       // renderPluginTab (line 516) takes its non-ready branch and skips the renderer.
@@ -590,11 +563,42 @@ function renderNavFoldHeader(label, { open, sub, severity, badge, here, path }) 
   return header;
 }
 
+// FF-2 Quick select: the ranking of FF-1's GET /api/nav/state, read ONCE when the page loads (loadNavQuickSelect, called from index.html's bootstrap) and
+// then frozen -- it is never re-fetched or re-sorted while the page is shown, so the buttons do not move under the user's finger. No timer, no poll. A
+// failed read leaves Quick select out and the rest of the nav as it was. Plugin tabs that arrive later only fill the frozen ranking's slots.
+let navQuickKeys = null;
+let navSavedOrder = null;   // FF-3: the saved tab/section order from /api/nav/state (shared by phone and desktop), or null for the default
+let navQuickSelectRequested = false;
+async function loadNavQuickSelect() {
+  if (navQuickSelectRequested) return;
+  navQuickSelectRequested = true;
+  try {
+    const data = await fetchJson('/api/nav/state');
+    navQuickKeys = pickQuickSelect(data && data.tabUsage, Date.now());
+    navSavedOrder = data && data.order ? data.order : null;
+  } catch (e) {
+    console.warn('loadNavQuickSelect: could not read /api/nav/state, Quick select is left out', e);
+    navQuickKeys = [];
+  }
+  if (typeof document !== 'undefined' && document.getElementById('nav')) renderNav();
+}
+
+function navBuildSections() {
+  return buildNavSections(TABS, { quickKeys: navQuickKeys || [], order: navSavedOrder });
+}
+
+// FF-3: nav-drag.js reads and sets the saved order through these.
+function navGetOrder() { return navSavedOrder; }
+function navSetOrder(order) {
+  navSavedOrder = order || null;
+  renderNav();
+}
+
 // The wide layout: sections (nav-sections.js) with a hairline divider between them. Fold choices persist per section / sub-group in localStorage.
 function renderNavSections(nav) {
   const countOf = (key) => counts[key];
   const severityOf = (key) => severityForTab(key, counts[key]);
-  buildNavSections(TABS).forEach((section, i) => {
+  navBuildSections().forEach((section, i) => {
     if (i > 0) {
       const divider = document.createElement('div');
       divider.className = 'nav-div';
@@ -603,18 +607,37 @@ function renderNavSections(nav) {
     const containsActive = navSectionContains(section, activeTab);
     const open = navSectionOpen({ stored: localStorage.getItem(navFoldKey(section.key)), defaultOpen: section.defaultOpen, containsActive });
     const { badge, severity } = navSectionSummary(section, { countOf, severityOf });
-    nav.appendChild(renderNavFoldHeader(section.label, { open, sub: false, severity, badge, here: containsActive, path: section.key }));
+    const head = renderNavFoldHeader(section.label, { open, sub: false, severity, badge, here: containsActive, path: section.key });
+    if (section.key !== 'quick') head.setAttribute('data-nav-section', section.key);
+    nav.appendChild(head);
     if (!open) return;
-    for (const tab of section.items) nav.appendChild(renderTabButton(tab, false));
+    for (const tab of section.items) {
+      const btn = renderTabButton(tab, false);
+      if (section.key !== 'quick') { btn.setAttribute('data-nav-tab', tab.key); btn.setAttribute('data-nav-group', section.key); }
+      nav.appendChild(btn);
+    }
     for (const sub of section.subgroups || []) {
       const path = `${section.key}.${sub.key}`;
       const subActive = sub.items.some((t) => t.key === activeTab);
       const subOpen = navSectionOpen({ stored: localStorage.getItem(navFoldKey(path)), defaultOpen: false, containsActive: subActive });
       const subSeverity = sub.items.map((t) => severityOf(t.key)).includes('bad') ? 'bad' : (sub.items.map((t) => severityOf(t.key)).includes('warn') ? 'warn' : null);
       nav.appendChild(renderNavFoldHeader(sub.label, { open: subOpen, sub: true, severity: subSeverity, badge: null, here: subActive, path }));
-      if (subOpen) for (const tab of sub.items) nav.appendChild(renderTabButton(tab, true));
+      if (subOpen) for (const tab of sub.items) {
+        const btn = renderTabButton(tab, true);
+        btn.setAttribute('data-nav-tab', tab.key);
+        btn.setAttribute('data-nav-group', path);
+        nav.appendChild(btn);
+      }
     }
   });
+  if (navSavedOrder && typeof navResetOrder === 'function') {
+    const reset = document.createElement('button');
+    reset.className = 'nav-reset-order';
+    reset.textContent = 'Reset order';
+    reset.title = 'Put the tabs and sections back in the default order';
+    reset.onclick = () => navResetOrder();
+    nav.appendChild(reset);
+  }
 }
 
 const NAV_COLLAPSE_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg>';
@@ -667,7 +690,7 @@ function renderNavRailButton(tab) {
 // The collapsed sidebar: an icon per tab for the sections that are open, one letter button per folded section (clicking it opens the section and widens
 // the sidebar again), and the same hairline dividers.
 function renderNavRail(nav) {
-  const sections = buildNavSections(TABS);
+  const sections = navBuildSections();
   const openOf = (section) => navSectionOpen({ stored: localStorage.getItem(navFoldKey(section.key)), defaultOpen: section.defaultOpen, containsActive: navSectionContains(section, activeTab) });
   for (const entry of navRailEntries(sections, openOf)) {
     if (entry.type === 'divider') {
@@ -728,6 +751,7 @@ function renderNav() {
     }
   }
   if (scrollLeft && isNarrowScreen()) nav.scrollLeft = scrollLeft;
+  if (typeof navDragInit === 'function' && sectioned && !rail) navDragInit(nav);
   if (typeof navNotchUpdate === 'function') navNotchUpdate(nav);
 }
 

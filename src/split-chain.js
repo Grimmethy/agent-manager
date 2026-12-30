@@ -4,8 +4,69 @@
 // Each step has its own branch and depends on the step before it, so it is claimed only after that step is merged into main. A shared
 // branch is kept only when the task being split is itself a piece of a hub that already has one: open hubs finish as they were built.
 
+// Every step is told this, the first one too: the step that changes shared code is often step 1.
+const KEEP_CALLERS = 'An existing function keeps its arguments and behaviour until the step that changes its callers.';
+
 function stepNote(step, total) {
-  return `\n\nStep ${step} of ${total} of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last.`;
+  return `\n\nStep ${step} of ${total} of a chain. This step is merged into main on its own before the next one starts, so main must work with this step and the ones before it only: add the new thing first, move callers to it, remove the old thing last. ${KEEP_CALLERS}`;
+}
+
+// Step 1 waits for nothing and so had no note (2026-12-29: a first step changed how a shared function behaved while its caller moved only in step 2).
+// Worded so that it is NOT a `Step N of M of a chain` note: that one exempts a step from the review's no-caller rule (review-advisory-checks.js).
+function firstStepNote(total) {
+  return `\n\nThis is the first step in a chain of ${total}. It is merged into main on its own before the later ones start, so main must work with this step alone. ${KEEP_CALLERS}`;
+}
+
+// A step that waits for nothing gets no chain note, so the no-caller check refused its correct build although a later step uses the new file.
+// Returns the line that says so, or null. It exempts the step from that check, so it is written only when every code file the step declares is new
+// (exists() says no) and is named by a LATER step that changes other code. later: [{ text, files }], the text without the tests folded into it.
+const GENERIC = new Set(['index', 'main', 'mod', 'lib', 'init', '__init__', '__main__']);
+// Sentences that name a file without using it.
+const NOT_A_USE = /\b(?:do not|don['’]t|never|without)\b|\bunchanged\b|\bsame \w+ as\b|\bin the style of\b/i;
+
+// Does the text name the file, by path, by name, or by a stem with a _ or a -? A name written with another folder in front is another file.
+function namesFile(text, file) {
+  const base = file.split('/').pop();
+  const stem = base.replace(/\.[^.]+$/, '');
+  for (const sentence of text.split(/\n|[.;!?]\s/)) {
+    if (NOT_A_USE.test(sentence)) continue;
+    for (const raw of sentence.match(/[\w+./-]+/g) || []) {
+      const word = raw.replace(/^\.\//, '').replace(/[./-]+$/, '');
+      if (word === file || (word.includes('/') && word.endsWith(`/${base}`) && file.endsWith(`/${word}`))) return true;
+      if (!GENERIC.has(stem) && (word === base || (/[_-]/.test(stem) && word === stem))) return true;
+    }
+  }
+  return false;
+}
+
+function noCallerYetLine({ step, steps, files, later, exists = () => false }) {
+  const { isTestPath } = require('./review-inert');
+  const isCode = (f) => !isTestPath(f) && !/\.md$/i.test(f);
+  const code = (files || []).filter(isCode);
+  if (!code.length || code.some((f) => exists(f))) return null;
+  // A shared contract names every file in every step, so it does not count.
+  const own = (later || []).map((s) => ({ text: String(s.text || '').replace(/shared contract[\s\S]*?(\n\s*\n|$)/gi, ''), files: (s.files || []).filter(isCode) }));
+  const users = code.map((f) => own.findIndex((s) => s.files.some((x) => !code.includes(x)) && namesFile(s.text, f)));
+  if (users.some((u) => u < 0)) return null;
+  return `\n\nStep ${step + 1 + Math.min(...users)} of ${steps} names ${code.join(', ')} and comes after this one, so this step has no caller yet.`;
+}
+
+// The files of a piece: its declared list, else its `Files:` line without the remarks in brackets.
+function filesOfPiece(declared, text) {
+  if (declared && declared.length) return declared;
+  const m = /^Files:(.*)$/im.exec(String(text || ''));
+  return m ? m[1].replace(/\([^)]*\)/g, '').split(',').map((f) => f.trim()).filter(Boolean) : [];
+}
+
+// Puts `line` before a closing `Files:` line, which stays last.
+function addBeforeFiles(text, line) {
+  return text.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => line + (files || ''));
+}
+
+// Reads a `Step N of M` note from a piece's text: {n, m}, or null when the text carries none.
+function parseStepNote(text) {
+  const m = /Step (\d+) of (\d+)/.exec(String(text || ''));
+  return m ? { n: Number(m[1]), m: Number(m[2]) } : null;
 }
 
 // Links one piece record. `prevId` is the step before it (null for the first). Returns true when the piece is a separate step.
@@ -16,6 +77,13 @@ function linkPiece(record, { nested, branch, seq, total, step, steps, prevId }) 
     return false;
   }
   // Before a closing `Files:` line, which stays the last line of the step's text.
+  const note = parseStepNote(record.promptContext.rawText);
+  if (note && note.n > 1 && !prevId) throw new Error(`linkPiece: step ${note.n} of ${note.m} has no previous step to link to (prevId is ${prevId})`);
+  if (!prevId) {
+    // No earlier step: the first step gets its own note, another step that waits on nothing is left untouched.
+    if (step === 1 && steps > 1) record.promptContext.rawText = record.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => firstStepNote(steps) + (files || ''));
+    return true;
+  }
   record.promptContext.rawText = record.promptContext.rawText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => stepNote(step, steps) + (files || ''));
   return true;
 }
@@ -37,19 +105,50 @@ function cutsIntoChain(task) {
 const KEPT = ['id', 'domain', 'source', 'title', 'promptContext', 'history', 'premiumPriority', 'featureSlug', 'humanQueued', 'createdAt', 'autoDecomposeCount'];
 
 // Turns the request's record into the last step. `piece` is the record queueSubTasks wrote for that step.
-function becomeLastStep(task, piece) {
-  const request = String((task.promptContext && task.promptContext.rawText) || task.title || '').trim();
+// `waitIds` are the siblings it waits for: all of them, unless the caller names the ones that end in a merge.
+function becomeLastStep(task, piece, siblingIds = [], waitIds = siblingIds) {
+  // The whole-feature criteria the request carried are kept aside for the record; the step gets only its own.
+  const oldCriteria = task.acceptanceCriteria;
+  const oldPromptCriteria = task.promptContext && task.promptContext.acceptanceCriteria;
   for (const key of Object.keys(task)) if (!KEPT.includes(key)) delete task[key];
+  const replaced = oldCriteria || oldPromptCriteria;
+  if (replaced) task.acceptanceCriteriaReplaced = replaced;
+  const ownCriteria = piece.promptContext.acceptanceCriteria;
+  const siblings = siblingIds.length ? siblingIds.join(', ') : 'none named';
+  // With no sibling to link to, the step note must not reach the task: strip it from the piece text.
+  const pieceText = siblingIds.length ? piece.promptContext.rawText : piece.promptContext.rawText.replace(/\n\nStep \d+ of \d+ of a chain\.[^\n]*/, '');
+  const gap = ownCriteria ? '' : '\n\nPlan gap: the plan gives this step no acceptance lines of its own; judge it against its Files line and its own text.';
   task.promptContext = {
     ...task.promptContext,
-    rawText: `${piece.promptContext.rawText}\n\nThe whole request this chain delivers, for context only (the earlier steps are already merged; do what is left of it):\n${request}`,
+    // Before a closing `Files:` line, which stays the last line of the step's text.
+    rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${piece.dependsOn ? '\n\nThe earlier steps of this chain are already merged; do what is left of it.' : ''}\n\nIn this chain, every file the earlier steps added has a caller after this step.${files || ''}`),
+    acceptanceCriteria: ownCriteria || [],
   };
-  if (piece.promptContext.acceptanceCriteria) task.promptContext.acceptanceCriteria = piece.promptContext.acceptanceCriteria; // the parent lines this step must meet
-  if (piece.dependsOn) task.dependsOn = piece.dependsOn;
-  if (piece.acceptanceCriteria) task.acceptanceCriteria = piece.acceptanceCriteria;
+  // The last step ends the request: it waits for every other step, not only for the ones its own plan names (a folded-in tests piece loses its waits).
+  const waits = [...new Set([...waitIds, ...(piece.dependsOn || [])])];
+  if (waits.length) task.dependsOn = waits;
+  task.acceptanceCriteria = piece.acceptanceCriteria || [];
   if (piece.prerequisiteHubs) task.prerequisiteHubs = piece.prerequisiteHubs;
   if (piece.autoDecomposeCount) task.autoDecomposeCount = piece.autoDecomposeCount; // one level deeper, so re-splits stay bounded
   task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
 }
 
-module.exports = { becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote };
+// Why a cut must not become a chain, or null when it is whole: `refused` = the pieces that were not filed, `texts` = the text of each filed step.
+// A file on the request's Files line that is not a test must be named by a step; a chain has at least two steps.
+function cutLoses(requestText, texts, refused = []) {
+  if (refused.length) return `${refused.length} step(s) could not be filed: ${refused.map((r) => r.title || r.reason || 'refused').join('; ')}`;
+  const files = [...String(requestText || '').matchAll(/^Files:([^\n]*)/gim)].flatMap((m) => m[1].match(/[\w./-]+\/[\w.-]+\.\w+|[\w-]+\.(?:js|py|sh|html|css|json|md)\b/g) || []);
+  const isTest = (f) => /(^|\/)tests?\/|\.test\.|(^|\/)test_[^/]*$/.test(f);
+  const missing = [...new Set(files)].filter((f) => !isTest(f) && !texts.some((x) => String(x || '').includes(f)));
+  if (missing.length) return `no step names ${missing.join(', ')}`;
+  return texts.length < 2 ? 'only one step is left' : null;
+}
+
+// Puts a request whose cut was withdrawn back as one task: its own words, lines and waits stay, what the draft and the review wrote goes.
+function keepWhole(task) {
+  const keep = [...KEPT, 'acceptanceCriteria', 'dependsOn', 'prerequisiteHubs', 'kind', 'blocks', 'severity'];
+  for (const key of Object.keys(task)) if (!keep.includes(key)) delete task[key];
+  task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
+}
+
+module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote, noCallerYetLine, filesOfPiece, addBeforeFiles };

@@ -4,6 +4,7 @@ written and only that process is signalled. The pipeline start/stop/restart help
 
 Run: .venv/bin/python -m unittest test_lane_restart_route -v   (from python/dashboard)
 """
+import contextlib
 import json
 import os
 import subprocess
@@ -98,6 +99,75 @@ class LaneRestartRouteTest(unittest.TestCase):
         self.assertFalse(resp.get_json()["ok"])
         self.assertIsNone(other.poll())
         self.assertFalse((self.inst / "worker-3090.restart").exists())
+
+
+class ReviewerRestartAfterMergeTest(unittest.TestCase):
+    """A merge that changes a file the reviewer loads names 'reviewer' in restartNeeded, never in restartAvailable (the plugin Restart button list)."""
+
+    def setUp(self):
+        import routes.pipeline_1_more as p1
+        self.p1 = p1
+        self.client = app.app.test_client()
+
+    def _merge(self, changed=None, read_error=None):
+        p1 = self.p1
+        context = {"match": {}, "main_branch": "master", "repo_root": "/unused", "scope": None, "fetchedAt": 0, "skippedWaivedPieces": []}
+        noop = lambda: {"synced": True}
+        if read_error is not None:
+            changed_paths = mock.patch.object(p1, "_branch_changed_paths", side_effect=read_error)
+        else:
+            changed_paths = mock.patch.object(p1, "_branch_changed_paths", return_value=changed)
+        patches = [
+            mock.patch.object(app, "get_active_repo_root", return_value="/unused"),
+            mock.patch("branch_projects.resolve_scope", return_value=None),
+            mock.patch.object(p1, "_validate_and_authorize_merge", return_value=context),
+            mock.patch.object(p1, "_apply_lock_busy", return_value=False),
+            mock.patch.object(p1, "_execute_git_merge", return_value=None),
+            mock.patch.object(p1, "_post_merge_steps", return_value=(("syncing", noop), ("stamping", noop), ("closing", noop))),
+            mock.patch.object(p1, "_plugins_behind_after_merge", return_value=([], 0.0, 0)),
+            changed_paths,
+        ]
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            resp = self.client.post("/api/git/branches/agent/fix-x/merge", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()
+
+    def test_a_changed_reviewer_loaded_file_names_the_reviewer(self):
+        body = self._merge(changed=["README.md", "scripts/agent-manager-common.sh"])
+        self.assertTrue(body["succeeded"])
+        self.assertIn("reviewer", body["restartNeeded"])
+        self.assertNotIn("reviewer", body["restartAvailable"])
+
+    def test_a_changed_unrelated_file_does_not_name_the_reviewer(self):
+        body = self._merge(changed=["python/dashboard/app.py", "docs/notes.md"])
+        self.assertTrue(body["succeeded"])
+        self.assertNotIn("reviewer", body["restartNeeded"])
+
+    def test_an_empty_changed_list_does_not_name_the_reviewer(self):
+        body = self._merge(changed=[])
+        self.assertTrue(body["succeeded"])
+        self.assertNotIn("reviewer", body["restartNeeded"])
+        self.assertNotIn("reviewer", body["restartAvailable"])
+
+    def test_each_reviewer_loaded_file_on_its_own_names_the_reviewer(self):
+        for path in sorted(self.p1.REVIEWER_LOADED_PATHS):
+            with self.subTest(path=path):
+                body = self._merge(changed=[path])
+                self.assertIn("reviewer", body["restartNeeded"])
+                self.assertNotIn("reviewer", body["restartAvailable"])
+
+    def test_a_path_that_only_looks_like_a_reviewer_file_does_not_name_the_reviewer(self):
+        for path in ("scripts/agent-manager-common.sh.orig", "scripts/review-runner.sh.bak", "old/scripts/orc-common.sh", "scripts/lib/agent-manager-common.sh"):
+            with self.subTest(path=path):
+                body = self._merge(changed=[path])
+                self.assertNotIn("reviewer", body["restartNeeded"])
+
+    def test_a_failed_read_of_the_changed_paths_still_returns_the_merge(self):
+        body = self._merge(read_error=RuntimeError("git diff failed"))
+        self.assertTrue(body["succeeded"])
+        self.assertNotIn("reviewer", body["restartNeeded"])
 
 
 if __name__ == "__main__":

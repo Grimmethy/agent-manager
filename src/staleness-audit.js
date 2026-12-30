@@ -259,21 +259,22 @@ function missingFilesLiveInNamedRepo(task, missing, repoRoot, knownRepoRoots) {
   return missing.every((p) => named.some((r) => fs.existsSync(path.join(r.root, p))));
 }
 
-// (repoRoot, task, cache) -> (claimedPath) => boolean, or null when the task is not stacked / its branch is not on origin. The branch lookup
-// (a fetch) is cached per branch for the sweep: many children of one hub share it.
-function stackedExistsAtRef(repoRoot, task, cache) {
+// (repoRoot, task, cache, tickCache?) -> (claimedPath) => boolean, or null when the task is not stacked / its branch is not on origin. The branch lookup
+// (a fetch) is cached per branch for the sweep: many children of one hub share it. Optional tickCache = { fetched: Set<string> } (created once per tick by the
+// caller) is passed through to resolveGroundingRef, which skips the fetch on a per-tick hit for the same repo+branch. Without tickCache, behavior is unchanged.
+function stackedExistsAtRef(repoRoot, task, cache, tickCache) {
   const branch = task && task.stacked && task.stacked.branch;
   if (!branch) return null;
   if (!cache.has(branch)) {
     let ref = null;
-    try { ref = resolveGroundingRef(task, repoRoot); } catch { ref = null; }
+    try { ref = resolveGroundingRef(task, repoRoot, tickCache); } catch { ref = null; }
     cache.set(branch, ref);
   }
   const ref = cache.get(branch);
   return ref ? (p) => !!resolveAtRef(repoRoot, ref, p) : null;
 }
 
-function findStalenessCandidates(tasks, coverage = {}, now = Date.now(), { repoRoot, corpusTasks, knownRepoRoots } = {}) {
+function findStalenessCandidates(tasks, coverage = {}, now = Date.now(), { repoRoot, corpusTasks, knownRepoRoots, tickCache } = {}) {
   let repoRoots = knownRepoRoots;   // read the registry once per pass, and only when an invalid-premise hit needs it
   const otherRepos = () => (repoRoots === undefined ? (repoRoots = defaultKnownRepoRoots()) : repoRoots);
   // One prefix-filter index per pass, so duplicate lookups don't rebuild it per task.
@@ -294,7 +295,7 @@ function findStalenessCandidates(tasks, coverage = {}, now = Date.now(), { repoR
 
     let touchedFiles = [];
     // A stacked task's real files live on its chain branch (null for every other task -- their behavior is unchanged).
-    const existsAtRef = repoRoot ? stackedExistsAtRef(repoRoot, task, stackedRefCache) : null;
+    const existsAtRef = repoRoot ? stackedExistsAtRef(repoRoot, task, stackedRefCache, tickCache) : null;
     if (repoRoot) {
       const gitCheck = findFilesTouchedSince(repoRoot, task);
       if (gitCheck.touched) {

@@ -16,12 +16,13 @@
 // Kill switch for this rule alone: AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false.
 // Not in this file (left to the review and apply stages of the same feature): refusing the same thing at review and at apply.
 
+const { requiredNames, coverageGaps } = require('./decompose-coverage-check.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { readResolution } = require('./agentic-draft-common.js');
 
 const HUB_PIECE_PREFIX = 'A piece of a hub is never split into a hub of its own.';
 const REQUIRED_PREFIX = 'Missing required sub-task JSON array of {title, rawText} objects for resolution=decompose.';
-const DECOMPOSE_RE = /RESOLUTION:\s*decompose\b/i;
 const MAX_PARSE_ATTEMPTS = 400;
 
 // Language / cross-repo validation for decompose pieces.
@@ -158,9 +159,10 @@ function validatePieceFiles(piece, repoProfile, { crossRepoNames = [], targetRep
 function runLanguageCheck(task, implementResponse, repoProfile, { crossRepoNames = [], targetRepoName = '' } = {}) {
   if (!repoProfile || !repoProfile.language) return null;
   const text = String(implementResponse || '');
-  if (!/RESOLUTION:\s*decompose\b/i.test(text)) return null;
+  const res = readResolution(text);
+  if (!res || res.verdict !== 'decompose') return null;
 
-  const arr = parseSubTaskArray(text);
+  const arr = parseSubTaskArray(res.tail);
   if (!Array.isArray(arr) || !arr.length) return null;
 
   for (let i = 0; i < arr.length; i++) {
@@ -228,7 +230,8 @@ function clip(s, n) {
 function isDecompose(task, text) {
   if (task && task.adhocResolution && task.adhocResolution !== 'decompose') return false;
   if (task && task.adhocResolution === 'decompose') return true;
-  return DECOMPOSE_RE.test(text);
+  const res = readResolution(text);
+  return Boolean(res) && res.verdict === 'decompose';
 }
 
 function tryParseArray(s) {
@@ -276,7 +279,7 @@ function invalidElementProblem(arr) {
 // DECOMPOSITION COVERAGE (chain step 1): a pure check, not yet called by runDecomposeStructureCheck.
 // Numbered items are the task's lines matching /^\s*\d+[.)]\s+/, counted 1.. in order. A piece covers item n when its `covers`
 // array names n as a number or digit string (the same 1-based convention as split-covers.js). Checks run in this fixed order:
-// (1) every numbered item must be covered; (2) not every piece may say /do not edit/i. Returns null on pass.
+// (1) every numbered item must be covered; (2) every failure state and the live check named by the request must be named in some piece's rawText; (3) not every piece may say /do not edit/i. Returns null on pass.
 const NUMBERED_LINE_RE = /^\s*\d+[.)]\s+/;
 function checkDecompositionCoverage(taskText, pieces) {
   const items = String(taskText || '').split('\n').filter((l) => NUMBERED_LINE_RE.test(l)).map((l) => l.replace(NUMBERED_LINE_RE, '').trim());
@@ -293,6 +296,12 @@ function checkDecompositionCoverage(taskText, pieces) {
     if (!covered.has(i + 1)) {
       return { verdict: 'blocked', reason: `Decomposition does not cover numbered item ${i + 1} "${items[i]}": no piece's covers array names it. Every numbered want and acceptance criterion must be named by a piece's covers.` };
     }
+  }
+  const names = requiredNames(taskText).filter((n) => !/^none\b/i.test(n));
+  const missing = coverageGaps(names, list).missing;
+  if (missing.length) {
+    const quoted = missing.map((m) => '"' + m + '"').join('; ');
+    return { verdict: 'blocked', reason: 'Decomposition leaves out ' + quoted + ": no piece's rawText names it. Copy each failure state and the live check word for word into the rawText of one piece." };
   }
   if (list.length && list.every((p) => /do not edit/i.test(String(p.rawText || '')))) {
     return { verdict: 'blocked', reason: 'Every piece says "do not edit", so the decomposition changes nothing. Give each piece a real code change.' };
@@ -321,7 +330,8 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
       excerpt,
     };
   }
-  const arr = parseSubTaskArray(text);
+  const verdictRead = readResolution(text);
+  const arr = parseSubTaskArray(verdictRead ? verdictRead.tail : text);
   if (arr === undefined) {
     return { verdict: 'blocked', reason: `${REQUIRED_PREFIX} No parseable JSON array was found in the draft.`, excerpt };
   }

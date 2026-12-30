@@ -168,6 +168,54 @@ function findUnresolvedContext(rows, resolve) {
   return out;
 }
 
+// The registry file, read once: the slugs whose one `S<tab><slug><tab><page>` line names a page under the root of its kind (doc or skill),
+// the page relative to that root. Any other slug is left out and is asked of the program. An unreadable file or a line of another shape
+// leaves the set empty, so every slug is asked.
+function fastRegistry(regFile, roots) {
+  const known = new Set();
+  let text;
+  try { text = fs.readFileSync(regFile, 'utf8'); } catch { return known; }
+  const pagesOf = new Map();
+  for (const line of text.split('\n')) {
+    if (line === '') continue;
+    const f = line.split('\t');
+    if (f.length !== 3 || f[0] !== 'S') return new Set();
+    pagesOf.set(f[1], [...(pagesOf.get(f[1]) || []), f[2]]);
+  }
+  for (const [slug, pages] of pagesOf) {
+    const kind = slug.split('/')[0];
+    const root = Object.prototype.hasOwnProperty.call(roots, kind) ? roots[kind] : null;
+    if (root && pages.length === 1 && fs.existsSync(path.join(root, pages[0]))) known.add(slug);
+  }
+  return known;
+}
+
+// The slugs the registry answers for itself, read once. A slug counts when it has exactly one registry line, its page is named under
+// the slug's own kind (doc or skill) and that page's file is there under that kind's root. Any other slug is left to the program. A
+// registry that cannot be read, or has a line of an unknown shape, leaves every slug to the program.
+function pagesOfRegistry(reg, roots) {
+  const found = new Set();
+  let lines;
+  try { lines = fs.readFileSync(reg, 'utf8').split('\n'); } catch { return found; }
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  const pagesOf = new Map();
+  for (const line of lines) {
+    const f = line.split('\t');
+    if (f.length !== 3 || f[0] !== 'S' || !f[1] || !f[2]) return new Set();
+    pagesOf.set(f[1], [...(pagesOf.get(f[1]) || []), f[2]]);
+  }
+  for (const [slug, pages] of pagesOf) {
+    const kind = slug.split('/')[0];
+    if (pages.length !== 1 || (kind !== 'doc' && kind !== 'skill') || !roots[kind]) continue;
+    const page = pages[0];
+    if (!page.startsWith(kind + '/')) continue;
+    const rel = page.slice(kind.length + 1);
+    if (!rel || path.isAbsolute(rel) || rel.split('/').includes('..')) continue;
+    if (fs.existsSync(path.join(roots[kind], rel))) found.add(slug);
+  }
+  return found;
+}
+
 // Asks the wikilink command about every Context slug, over the repo's docs/ and the skills folder. -> { checked, reason?, unresolved }
 function checkLinks(repoRoot, rows, { bin, skillsDir }) {
   const skip = (reason) => ({ checked: false, reason, unresolved: [] });
@@ -181,7 +229,11 @@ function checkLinks(repoRoot, rows, { bin, skillsDir }) {
     const reg = path.join(tmp, 'registry.txt');
     const built = spawnSync(bin, [...roots, '--out', reg, 'registry-build'], { encoding: 'utf8' });
     if (built.status !== 0) return skip(`registry-build failed: ${String((built.error && built.error.message) || `${built.stdout}${built.stderr}`).trim().slice(0, 300)}`);
+    const known = fastRegistry(reg, { doc: path.join(repoRoot, 'docs'), skill: skillsDir && fs.existsSync(skillsDir) ? skillsDir : null });
+    const fast = pagesOfRegistry(reg, { doc: path.join(repoRoot, 'docs'), skill: skillsDir && fs.existsSync(skillsDir) ? skillsDir : null });
     const resolve = (slug) => {
+      if (fast.has(slug)) return { ok: true };
+      if (known.has(slug)) return { ok: true };
       const r = spawnSync(bin, ['--registry', reg, ...roots, '--no-text', 'resolve', slug], { encoding: 'utf8' });
       let j = {};
       try { j = JSON.parse(r.stdout); } catch { /* an unreadable answer is a failure below */ }

@@ -231,6 +231,7 @@ function startLiveUpdates(deps) {
   function enterFallback() {
     if (fallbackTimer || closed) return;
     status('stream unavailable — polling fallback');
+    // poll-ok: existing closed-stream fallback; idle cost not measured in draft - verify
     fallbackTimer = setIntervalFn(() => { Promise.resolve(deps.poll()).catch(() => {}); }, pollMs);
   }
 

@@ -9,9 +9,112 @@ const path = require('path');
 
 const {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection,
+  parsePrinciplesSection, stripPrinciplesSection, isTestFile,
 } = require('./plan-principles.js');
 const { NOT_A_PLAN_NOTE, ONE_REPLY_RULE } = require('./plan-reply.js');
+const { P4_REASON, P4_EXAMPLE, checkP4, sendBackPrompt, enforcePrinciples } = require('./plan-principles.js');
+
+// Gate: every problem of a plan goes into one send-back, and a bad P-4 line is filled from the task's own P-4 line.
+const GATE_STEPS = '1. Open the lane module and add the retry handling for a failed claim.\n'
+  + '2. Create a new ledger file, lane-retries.jsonl, and append one row per retry.\n'
+  + '3. Run the test module and confirm both cases pass without touching other behaviour.\n';
+const GATE_LOADED = { principles: [{ id: 'P-4' }, { id: 'P-5' }] };
+const P4_BAD = 'P-4: the claim -> caught by the retry';
+const P4_GOOD = 'P-4: the retry fails -> caught by the claim check, goes to the lane owner';
+const P5_GOOD = 'P-5: shows in the Lanes tab, one card line at 375 px';
+const BOTH_BAD = `${GATE_STEPS}\n## Principles\nP-1: the claim event\n${P4_BAD}\n\nCRITERIA:\n- passes\n`;
+const P4_ONLY_BAD = `${GATE_STEPS}\n## Principles\nP-1: the claim event\n${P4_BAD}\n${P5_GOOD}\n\nCRITERIA:\n- passes\n`;
+
+async function gate(planText, replies, rawText) {
+  const task = { id: 'gate-test', promptContext: { rawText } };
+  const events = [];
+  const asked = [];
+  const replan = async (problem) => {
+    asked.push(problem);
+    return { response: replies[Math.min(asked.length, replies.length) - 1], degenerate: null };
+  };
+  const result = await enforcePrinciples(task, {
+    loaded: GATE_LOADED,
+    planText,
+    replan,
+    appendHistoryEvent: (t, kind, text) => events.push([kind, text]),
+  });
+  return { task, result, asked, events };
+}
+
+test('gate: a bad P-5 and a bad P-4 line are named in one send-back', async () => {
+  const { asked, result } = await gate(BOTH_BAD, [BOTH_BAD], '');
+  assert.equal(asked.length, 1);
+  const prompt = sendBackPrompt('PLAN PROMPT', asked[0]);
+  assert.ok(prompt.includes('missing P-5 visibility answer'), prompt);
+  assert.ok(prompt.includes(P4_REASON), prompt);
+  assert.match(prompt, /P-4 line must name/);
+  assert.equal(result.needsClarification, true);
+});
+
+test('gate: a bad P-4 line left after the send-back is replaced by the task text line, with one advisory row', async () => {
+  const rawText = `Fix the retry.\n${P4_GOOD}\nP-4: a second line -> caught by x, goes to y`;
+  const { task, result, asked, events } = await gate(BOTH_BAD, [P4_ONLY_BAD], rawText);
+  assert.equal(asked.length, 1);
+  assert.equal(task.needsClarification, undefined);
+  assert.ok(result.replacement.includes(P4_GOOD));
+  assert.ok(!result.replacement.includes(P4_BAD));
+  assert.equal(events.filter(([kind]) => kind === 'advisory').length, 1);
+  assert.equal(task.plan.principles.find((p) => p.id === 'P-4').answer, P4_GOOD.slice('P-4: '.length));
+});
+
+test('gate: without a good task P-4 line the plan is parked with the same reason', async () => {
+  for (const rawText of ['', 'P-4: the retry fails and is caught', 'Fix it.\nP-4: x -> caught by y, goes to']) {
+    const { task, result } = await gate(BOTH_BAD, [P4_ONLY_BAD], rawText);
+    assert.equal(result.needsClarification, true, rawText);
+    assert.equal(task.needsClarification.reason, P4_REASON, rawText);
+    assert.equal(task.plan, undefined, rawText);
+  }
+});
+
+const TWO_PARTS_ONE_BAD = `${GATE_STEPS}\n## Principles\nP-1: the claim event\nP-4: a retry fails -> caught by the claim check, goes to the lane owner; a lock is held -> caught by the lock timeout\n${P5_GOOD}\n\nCRITERIA:\n- passes\n`;
+
+test('gate: the send-back quotes only the refused P-4 part and says what it lacks', async () => {
+  const { asked } = await gate(TWO_PARTS_ONE_BAD, [TWO_PARTS_ONE_BAD], '');
+  assert.equal(asked.length, 1);
+  const prompt = sendBackPrompt('PLAN PROMPT', asked[0]);
+  assert.ok(prompt.includes(`"a lock is held -> caught by the lock timeout" lacks 'goes to <role>'`), prompt);
+  assert.ok(!prompt.includes('"a retry fails'), prompt);
+});
+
+test('prompt block: the P-4 writing rules and the example line, and the example passes checkP4', () => {
+  const block = buildPrinciplesPromptBlock(parsePrinciplesFile('## P-4 Failure states\nPlan question: What can go wrong?\n'));
+  assert.ok(block.includes('write one part per real failure and nothing else'), block);
+  assert.ok(block.includes('leave out anything that is not a failure'), block);
+  assert.ok(block.includes("put no ';' inside a part"), block);
+  assert.ok(block.includes("begin the line with exactly 'no new failure state:'"), block);
+  assert.ok(block.includes(P4_EXAMPLE), block);
+  assert.equal(checkP4(`## Principles\n${P4_EXAMPLE}\n`).ok, true);
+});
+
+test('checkP4: same ok or not-ok result for the existing forms and the five kinds of wrong line', () => {
+  const cases = [
+    ['a retry fails -> caught by the claim check, goes to the lane owner', true],
+    ['no new failure state: the change only renames a variable', true],
+    ['the claim -> caught by the retry', false],
+    ['a retry fails -> caught by , goes to the lane owner', false],
+    ['a retry fails -> caught by the claim check, goes to the lane owner; a lock is held -> caught by the lock timeout', false],
+    ['a retry fails -> caught by the claim check (uses [a; b]), goes to the lane owner', false],
+    ['null result -> not an error; a retry fails -> caught by the claim check, goes to the lane owner', false],
+    ['no new failure state the change renames a variable', false],
+  ];
+  for (const [answer, ok] of cases) assert.equal(checkP4(`## Principles\nP-4: ${answer}\n`).ok, ok, answer);
+});
+
+test('gate: a plan right the first time is not sent back and keeps its text', async () => {
+  const good = `${GATE_STEPS}\n## Principles\nP-1: the claim event\n${P4_GOOD}\n${P5_GOOD}\n\nCRITERIA:\n- passes\n`;
+  const { task, result, asked, events } = await gate(good, [good], P4_GOOD);
+  assert.equal(asked.length, 0);
+  assert.equal(result.needsClarification, false);
+  assert.equal(result.replacement, null);
+  assert.equal(events.length, 0);
+  assert.equal(task.plan.principles.find((p) => p.id === 'P-4').answer, P4_GOOD.slice('P-4: '.length));
+});
 
 const SKILL = `---
 name: principles
@@ -77,6 +180,62 @@ test('parser: section missing, empty, or P-n lines outside it', () => {
 
 test('parser: only not-applicable is found with an empty list', () => {
   assert.deepEqual(parsePrinciplesSection('## Principles\nnot applicable: P-1, P-2', ['P-1', 'P-2']), { found: true, principles: [] });
+});
+
+test('isTestFile: test_ names count only for code files; data files are not tests by name', () => {
+  for (const f of ['test_x.py', 'test_x.sh', 'test_x.gd', 'x_test.go', 'tests/data.json']) assert.equal(isTestFile(f), true, f);
+  for (const f of ['src/test_state.json', 'data/test_queue.jsonl', 'src/test_runner.js']) assert.equal(isTestFile(f), false, f);
+});
+
+test('front matter: a P-n line there is not a principle, and a duplicate id keeps only the first', () => {
+  const text = '---\nname: x\nP-9 Fake -- Not a principle\nPlan question: fake?\n---\n# Principles\n\n## P-1 First\nPlan question: First question?\n\n## P-1 Second\nPlan question: Second question?\n';
+  const parsed = parsePrinciplesFile(text);
+  assert.equal(parsed.principles.some((p) => p.id === 'P-9'), false);
+  assert.deepEqual(parsed.principles, [{ id: 'P-1', title: 'First', planQuestion: 'First question?' }]);
+});
+
+test('a principle with no plan question stays out when a later heading holds one; draftNote is capped at 400', () => {
+  const text = '## P-3 Empty\nSome notes only.\n\n## Other\nPlan question: leaked?\n';
+  assert.deepEqual(parsePrinciplesFile(text).principles, []);
+  const long = `DRAFT: ${'x'.repeat(500)}\n\nUnrelated paragraph here.\n`;
+  const note = parsePrinciplesFile(long).draftNote;
+  assert.ok(note.length <= 400, String(note.length));
+  assert.match(note, /^DRAFT:/);
+  assert.doesNotMatch(note, /Unrelated/);
+});
+
+test('loader: the .claude skill beats docs/agents under the repo root, and the env path beats both', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-root-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-home-'));
+  try {
+    const claude = path.join(root, '.claude', 'skills', 'principles');
+    const docs = path.join(root, 'docs', 'agents', 'skills', 'principles');
+    fs.mkdirSync(claude, { recursive: true });
+    fs.mkdirSync(docs, { recursive: true });
+    fs.writeFileSync(path.join(claude, 'SKILL.md'), '## P-1 From claude\nPlan question: A?\n');
+    fs.writeFileSync(path.join(docs, 'SKILL.md'), '## P-1 From docs\nPlan question: B?\n');
+    const r = readPrinciples({ repoRoot: root, env: {}, homeDir: home });
+    assert.equal(r.path, path.join(claude, 'SKILL.md'));
+    assert.equal(r.principles[0].title, 'From claude');
+    const pinned = path.join(root, 'pinned.md');
+    fs.writeFileSync(pinned, '## P-1 Pinned\nPlan question: C?\n');
+    assert.equal(readPrinciples({ repoRoot: root, env: { AGENT_MANAGER_PRINCIPLES_PATH: pinned }, homeDir: home }).path, pinned);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('prompt block: the P-5 visibility line appears only when P-5 is a loaded principle', () => {
+  const withP5 = buildPrinciplesPromptBlock(parsePrinciplesFile('## P-5 Visible\nPlan question: What shows?\n'));
+  const without = buildPrinciplesPromptBlock(parsePrinciplesFile(SKILL));
+  assert.match(withP5, /P-5: shows in </);
+  assert.doesNotMatch(without, /P-5: shows in </);
+});
+
+test('isTestFile: a real *.test.js counts; testing.py, contest_x.py and latest.js do not', () => {
+  assert.equal(isTestFile('src/x.test.js'), true);
+  for (const f of ['testing.py', 'contest_x.py', 'src/latest.js']) assert.equal(isTestFile(f), false, f);
 });
 
 test('strip: removes the section and keeps the rest', () => {
@@ -251,6 +410,13 @@ test('P-2: the prompt tells the planner to name the language and why', () => {
   assert.match(block, /the P-2 line must name the language and why.*P-2: JavaScript, because this repo is JavaScript/);
 });
 
+test('P-2: the language line appears only when P-2 is a loaded principle', () => {
+  const withP2 = buildPrinciplesPromptBlock(parsePrinciplesFile('## P-2 One source of truth\nPlan question: Where does this state live?\n'));
+  const withoutP2 = buildPrinciplesPromptBlock(parsePrinciplesFile('## P-5 Visible\nPlan question: What shows?\n'));
+  assert.match(withP2, /the P-2 line must name the language and why/);
+  assert.doesNotMatch(withoutP2, /the P-2 line must name the language and why/);
+});
+
 test('P-2: a plan creating a new .js module without a P-2 line gets one, once, before review; no model call', async () => {
   fs.writeFileSync(path.join(dir, 'package.json'), '{}');
   const { task, prompts } = await draft([NEW_JS_PLAN]);
@@ -299,6 +465,26 @@ test('P-2: an absolute path counts as its path under the repo, and a path outsid
   assert.deepEqual(plannedNewNonRustModules(outside, dir), []);
 });
 
+test('withP2Line returns the same text ensureP2Line does for a plan that needs the line', () => {
+  const { withP2Line, ensureP2Line } = require('./plan-principles.js');
+  const ids = ['P-1', 'P-2', 'P-5'];
+  const out = withP2Line(NEW_JS_PLAN, { repoRoot: dir, knownIds: ids });
+  assert.equal(out, ensureP2Line(NEW_JS_PLAN, { repoRoot: dir, knownIds: ids }).text);
+  assert.notEqual(out, NEW_JS_PLAN);
+  assert.match(out, /^P-2: /m);
+});
+
+test('withP2Line returns the plan unchanged when no new non-Rust module is planned', () => {
+  const { withP2Line } = require('./plan-principles.js');
+  const testOnly = NEW_JS_PLAN.replace('Create src/widget-cache.js', 'Edit the cache').replace(/src\/widget-cache\.js/g, 'the cache');
+  assert.equal(withP2Line(testOnly, { repoRoot: dir, knownIds: ['P-1', 'P-2'] }), testOnly);
+});
+
+test('withP2Line throws a TypeError when knownIds is omitted, rather than swallowing it', () => {
+  const { withP2Line } = require('./plan-principles.js');
+  assert.throws(() => withP2Line(NEW_JS_PLAN, { repoRoot: dir }), TypeError);
+});
+
 test('P-2: a section-only answer after a send-back gets the P-2 line on the appended plan', async () => {
   fs.writeFileSync(path.join(dir, 'package.json'), '{}');
   const first = `${NEW_JS_STEPS}\nCRITERIA:\n- the test passes\n`;
@@ -310,4 +496,49 @@ test('P-2: a section-only answer after a send-back gets the P-2 line on the appe
   assert.match(task.planResponse, /Create src\/widget-cache\.js/);
   assert.match(task.planResponse, /^P-2: JavaScript, because this repo is JavaScript/m);
   assert.deepEqual(task.plan.principles.map((p) => p.id).sort(), ['P-1', 'P-2']);
+});
+
+// Task-named new modules: a plan that names only the test file still gets the P-2 line when the task's Files line names a new module.
+const { ensureP2Line, taskNamedNewModules } = require('./plan-principles.js');
+const p2Repo = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-p2-'));
+fs.writeFileSync(path.join(p2Repo, 'package.json'), '{}');
+fs.mkdirSync(path.join(p2Repo, 'src'));
+after(() => fs.rmSync(p2Repo, { recursive: true, force: true }));
+const P2_IDS = ['P-1', 'P-2'];
+const TEST_ONLY_PLAN = '1. Add a focused test in src/stall-rule-facts.test.js.\n2. Run it.\n\n## Principles\nnot applicable: P-1\n\nCRITERIA:\n- the test passes\n';
+const FILES_TASK = { promptContext: { rawText: 'add the stall rule\nFiles: src/stall-rule-facts.test.js, src/widget-cache.js' } };
+
+test('task-named: a plan that names only a test file gets the P-2 line once for the task\'s new module', () => {
+  const taskFiles = taskNamedNewModules(FILES_TASK, p2Repo);
+  assert.deepEqual(taskFiles, ['src/widget-cache.js']);
+  const out = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles });
+  assert.equal(out.added, true);
+  assert.equal(out.text.match(/^P-2: /gm).length, 1);
+  assert.match(out.text, /^P-2: JavaScript, because this repo is JavaScript \(new module: src\/widget-cache\.js\)$/m);
+});
+
+test('task-named: a module that already exists in the checkout gets no P-2 line', () => {
+  fs.writeFileSync(path.join(p2Repo, 'src', 'existing-cache.js'), 'module.exports = {};\n');
+  const task = { promptContext: { rawText: 'Files: src/existing-cache.js, src/stall-rule-facts.test.js' } };
+  assert.deepEqual(taskNamedNewModules(task, p2Repo), []);
+  const out = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles: taskNamedNewModules(task, p2Repo) });
+  assert.equal(out.added, false);
+  assert.equal(out.text, TEST_ONLY_PLAN);
+});
+
+test('task-named: a plan with its own P-2 answer is unchanged even when the task names a new module', () => {
+  const planWithP2 = '1. Add a focused test in src/stall-rule-facts.test.js.\n\n## Principles\nP-2: JavaScript, because the cache is JavaScript\n\nCRITERIA:\n- the test passes\n';
+  const out = ensureP2Line(planWithP2, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles: taskNamedNewModules(FILES_TASK, p2Repo) });
+  assert.equal(out.added, false);
+  assert.equal(out.text, planWithP2);
+});
+
+test('task-named: a task with no Files line behaves exactly as before', () => {
+  const task = { promptContext: { rawText: 'tweak the cache update' } };
+  assert.deepEqual(taskNamedNewModules(task, p2Repo), []);
+  assert.deepEqual(taskNamedNewModules({}, p2Repo), []);
+  const before = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS });
+  const after2 = ensureP2Line(TEST_ONLY_PLAN, { repoRoot: p2Repo, knownIds: P2_IDS, taskFiles: taskNamedNewModules(task, p2Repo) });
+  assert.deepEqual(after2, before);
+  assert.equal(after2.added, false);
 });

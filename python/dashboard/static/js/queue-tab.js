@@ -10,6 +10,14 @@ var queueProjectFilter = { active: 'active', pending: 'active', done: 'active', 
 // The needs-clarification reasons handled as a design decision: an alias of the global DESIGN_DECISION_REASONS from nc-reasons.js, which must load before this script. A shared global: task-detail-modal.js reads it too.
 var QUEUE_TAB_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
 
+// One line per task.planPathResolutions entry (step 3 of the plan-path chain). The browser cannot require the CommonJS src/plan-path-resolver.js, so this mirrors its formatPlanPathLines output: `${path} [${action}]`. An optional error entry ({kind:'error'}, from a failed git ls-files) renders as its own line. Returns [] when the field is missing or empty, so old tasks render exactly as before.
+function planPathResolutionLines(resolutions) {
+  if (!Array.isArray(resolutions) || !resolutions.length) return [];
+  return resolutions.map((r) => (r && r.kind === 'error')
+    ? `plan path check failed: ${r.message || 'unknown error'}`
+    : `${r.path} [${r.action}]`);
+}
+
 // The row's own project (HUB0677-01): every row button carries data-project, the project label the list route gave the row ("active" or a registry
 // label), and it is sent in the body so the server acts on that row's queue, never on whichever project is active. No project -> no field (as before).
 function taskActionBody(body, project) {
@@ -205,12 +213,39 @@ function ncQuestionHtml(nc) {
   return `<div class="nc-row-question" style="font-size:12px;white-space:normal;word-break:break-word">${s.question ? escapeHtml(s.question) : ''}${s.options ? ` <span class="chip">${s.options} option${s.options === 1 ? '' : 's'}</span>` : ''}</div>`;
 }
 
+// Set premium (HUB1332 3/3): one POST per click, disabled while pending, a failure keeps the row and shows the error beside the button. No retry, no timer.
+function wireNcPremium(root) {
+  root.querySelectorAll('.nc-premium-btn').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const errEl = btn.parentElement.querySelector('.nc-premium-error');
+      btn.disabled = true;
+      if (errEl) errEl.textContent = '';
+      try {
+        const res = await fetch(`/api/task-anywhere/${encodeURIComponent(btn.dataset.id)}/premium-priority`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        showToast(`Premium priority set on '${btn.dataset.id}'.`, 'info');
+      } catch (err) {
+        if (errEl) errEl.textContent = `Could not set premium: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  });
+}
+
 // The question as its own row under the task row, pinned to the left edge of the scrolling table (position:sticky) and no wider than the screen, so on a phone it is read
 // without a sideways swipe. Clicking it opens the same modal as the task row.
 function ncQuestionRowHtml(t) {
   const q = ncQuestionHtml(t.needsClarification);
-  if (!q) return '';
-  return `<tr class="clickable nc-question-row" data-id="${t.id}" data-state="needs-clarification"><td colspan="9" style="padding-top:0"><div style="position:sticky;left:0;max-width:calc(100vw - 48px)">${q}</div></td></tr>`;
+  const st = (typeof QueueView !== 'undefined' && QueueView.ncOwnerStatus) ? QueueView.ncOwnerStatus(t) : '';
+  const statusLine = st ? `<div class="meta nc-owner-status" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:375px">${escapeHtml(st)}</div>` : '';
+  const hidden = t.hiddenRepeats > 0 ? `<div class="meta nc-repeats-hidden" style="font-size:12px">+${t.hiddenRepeats} repeats hidden</div>` : '';
+  return `<tr class="clickable nc-question-row" data-id="${escapeAttr(t.id)}" data-state="needs-clarification"><td colspan="9" style="padding-top:0"><div style="position:sticky;left:0;max-width:calc(100vw - 48px)">${q}${statusLine}${hidden}<div class="nc-premium-cell" style="margin-top:4px"><button type="button" class="secondary nc-premium-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Set premium</button> <span class="nc-premium-error" role="alert" style="color:var(--err, #c00);font-size:12px"></span></div></div></td></tr>`;
 }
 
 async function renderQueueTab(state) {
@@ -334,7 +369,7 @@ async function renderQueueTab(state) {
     // root-cause report, held for a human read BEFORE its RECOMMENDED FOLLOW-UP FIX is
     // filed as an AC-NNN pipeline-fix candidate (applyForensicsReport pass 1 -> pass 2).
     const isForensicsConfirm = state === 'awaiting-confirm' && t.source === 'pipeline_forensics';
-    const detailCell = t.needsClarification
+    const detailCellBase = t.needsClarification
       ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : QUEUE_TAB_DESIGN_DECISION_REASONS.includes(t.needsClarification.reason) ? 'needs a human decision' : 'no anchor match'}</span>`
       : isAdhocConfirm
         ? '<span style="color:var(--warn)">⚠ real code diff ready to apply</span>'
@@ -354,6 +389,12 @@ async function renderQueueTab(state) {
             // wraps long words, producing broken markup. Slice the raw text first instead,
             // matching the sibling branch just above.
             : (t.blockedReason ? '<span style="color:var(--bad)">' + escapeHtmlBright(t.blockedReason.slice(0, 80)) + '</span>' : (t.branch || t.doneMarker || ''));
+    // Plan-path resolution lines (one per entry, single column). Shown under the existing detail text.
+    const planPathLines = planPathResolutionLines(t.planPathResolutions);
+    const planPathHtml = planPathLines.length
+      ? '<div class="plan-path-lines" style="margin-top:4px;display:flex;flex-direction:column;max-width:100%;word-break:break-all">' + planPathLines.map((l) => '<div>' + escapeHtmlBright(l) + '</div>').join('') + '</div>'
+      : '';
+    const detailCell = detailCellBase + planPathHtml;
     // Dead-adhoc-task flag (adhoc-staleness-flag.js). Chip + evidence tooltip; the
     // retire action is the row's existing Archive/Reject button, plus a Keep to dismiss.
     const sf = t.stalenessFlag;
@@ -444,6 +485,7 @@ async function renderQueueTab(state) {
   if (isStale()) return;
   const focus = isHubs ? hubFocusSnapshot(document) : null;
   main.innerHTML = filterHtml + `<div class="table-scroll"><table><thead><tr><th>ID</th><th>Title</th><th>Domain/Source</th><th>Detail</th>${actionHeader}</tr></thead><tbody>${rows}</tbody></table></div>${footer}`;
+  wireNcPremium(main);
   main.querySelectorAll('.queue-load-more').forEach((more) => { more.onclick = () => { queueLoadedCount[state] = (queueLoadedCount[state] || QUEUE_PAGE_SIZE) + QUEUE_PAGE_SIZE; renderQueueTab(state); }; });
   wireQueueSourceFilter(state);
   wireQueueProjectFilter(state, projects);

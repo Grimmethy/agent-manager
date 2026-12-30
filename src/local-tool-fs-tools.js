@@ -5,11 +5,13 @@
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const { getConfig } = require('./config.js');
 const { wrapWithSandbox } = require('./sandbox.js');
 const { isSecretLookingPath } = require('./accessible-roots.js');
 const { listProjects } = require('./chat-projects.js');
+const { STUCK, ENDED_STATUS } = require('./command-supervise.js');
+const { readPluginsManifest, enabledRegisterPaths } = require('./plugins-manifest.js');
 
 const MAX_READ_FILE_CHARS = 8000;
 
@@ -17,7 +19,17 @@ const READ_FILE_DEFAULT_LINES = 400;
 
 const READ_FILE_MAX_LINES = 800;
 
+// The chat's fixed limit per run_bash command.
 const CHAT_BASH_TIMEOUT_MS = 30_000;
+
+// A drafting or escalation command has NO time limit: it is ended only when it is stuck (src/command-supervise.js: no output and no I/O across one window).
+// AGENT_MANAGER_DRAFT_COMMAND_STALL_MS sets the window; unset, it is the number that used to be the fixed limit, now only how often the question is asked.
+const COMMAND_SUPERVISE = path.join(__dirname, 'command-supervise.js');
+
+function draftCommandStallMs(env = process.env) {
+  const n = Number.parseInt(env.AGENT_MANAGER_DRAFT_COMMAND_STALL_MS, 10);
+  return Number.isFinite(n) && n > 0 ? n : CHAT_BASH_TIMEOUT_MS;
+}
 
 const MAX_BASH_OUTPUT_CHARS = 8000;
 
@@ -26,6 +38,13 @@ const MAX_BASH_OUTPUT_CHARS = 8000;
 const LIST_DIR_MAX_ENTRIES = 200;
 
 const APPLY_LOCK_PATH = path.join(os.homedir(), '.local', 'state', 'agent-manager', 'locks', 'apply-task.lock');
+
+// The apply lock file to take now. AGENT_MANAGER_LOCK_DIR overrides the folder (tests use it so they never hold the machine's real merge
+// lock), read on every call; an empty value counts as unset. Same rule as _acquire_apply_lock in python/dashboard/app_source_plugin_helpers.py.
+function applyLockPath(env = process.env) {
+  const dir = env.AGENT_MANAGER_LOCK_DIR;
+  return typeof dir === 'string' && dir !== '' ? path.join(dir, 'apply-task.lock') : APPLY_LOCK_PATH;
+}
 
 const APPLY_LOCK_CHILD_FD = 3;
 
@@ -447,15 +466,81 @@ function editFileTool(a, b) {
   return { path: relPath, edited: true };
 }
 
-function withApplyLock(fn) {
-  fs.mkdirSync(path.dirname(APPLY_LOCK_PATH), { recursive: true });
-  const fd = fs.openSync(APPLY_LOCK_PATH, 'w');
+function withApplyLock(fn, lockPath = applyLockPath()) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const fd = fs.openSync(lockPath, 'w');
   try {
     execFileSync('flock', [String(APPLY_LOCK_CHILD_FD)], { stdio: ['ignore', 'ignore', 'ignore', fd] });
     return fn();
   } finally {
     fs.closeSync(fd);
   }
+}
+
+// The projects registry file: AGENT_MANAGER_PROJECTS_REGISTRY_PATH, else projects.json at the package root. Read and named in the log line.
+function projectsRegistryPath() {
+  return process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || path.join(__dirname, '..', 'projects.json');
+}
+
+// Set once the first time the registry is unreadable, so a process logs that once, not per command.
+let registryWarned = false;
+function noteRegistryUnreadable(err) {
+  if (registryWarned) return;
+  registryWarned = true;
+  console.error(`[agent-manager] projects registry unreadable at ${projectsRegistryPath()}: ${err && err.message}. Shell commands will wait for each other on the machine-wide apply lock until it is fixed.`);
+}
+function resetForTests() {
+  registryWarned = false;
+}
+
+// Every live checkout the pipeline knows: projects.json repoRoots, enabled plugin repos, and the package's own checkout. THROWS when the
+// registry cannot be read or is not a list -- the caller then cannot tell a lane worktree from a live checkout and takes the lock.
+function readRegisteredRoots() {
+  const parsed = JSON.parse(fs.readFileSync(projectsRegistryPath(), 'utf8'));
+  if (!Array.isArray(parsed)) throw new Error('projects registry is not a list');
+  const roots = parsed.filter((e) => e && typeof e.repoRoot === 'string' && e.repoRoot).map((e) => e.repoRoot);
+  for (const rp of enabledRegisterPaths(readPluginsManifest())) roots.push(path.dirname(rp));
+  roots.push(path.join(__dirname, '..'));
+  return roots;
+}
+
+function realOrResolved(p) {
+  try { return fs.realpathSync(p); } catch { return path.resolve(String(p)); }
+}
+
+// True ONLY when `root` is positively a linked git worktree (its `.git` is a file pointing into <repo>/.git/worktrees/<name>) AND is not a
+// registered live checkout. A sandboxed draft can write only to its own worktree, so such a command needs no machine-wide apply lock.
+// Returns false for: a main checkout, no `.git`, a registered root (even a linked worktree), a root that does not exist, and an unreadable or
+// malformed registry (which also logs once via noteRegistryUnreadable) -- i.e. take the lock. I/O errors reading the root or its `.git` THROW
+// to the caller. `registeredRoots` is a list or a function returning one (may throw).
+function writeRootIsWorktree(root, registeredRoots = readRegisteredRoots) {
+  // Only the registry read is guarded: an unreadable or non-list registry takes the lock (false) and is logged once.
+  let list;
+  try {
+    list = typeof registeredRoots === 'function' ? registeredRoots() : registeredRoots;
+  } catch (e) {
+    noteRegistryUnreadable(e);
+    return false;
+  }
+  if (!Array.isArray(list)) {
+    noteRegistryUnreadable(new Error('projects registry is not a list'));
+    return false;
+  }
+  if (!fs.existsSync(root)) return false;
+  const real = fs.realpathSync(root);
+  if (list.some((r) => typeof r === 'string' && realOrResolved(r) === real)) return false;
+  const dotGit = path.join(real, '.git');
+  if (!fs.existsSync(dotGit)) return false;
+  if (!fs.lstatSync(dotGit).isFile()) return false;
+  const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+  if (!m) return false;
+  const gitdir = path.resolve(real, m[1].trim());
+  return path.basename(path.dirname(gitdir)) === 'worktrees';
+}
+
+function runWithWriteLock(root, fn, opts = {}) {
+  if (writeRootIsWorktree(root, opts.registeredRoots)) return fn();
+  return withApplyLock(fn, opts.lockPath);
 }
 
 // Debian and Ubuntu put the plain `cargo`/`rustc` only in /usr/lib/rust-X.Y/bin (/usr/bin has just the versioned names). The newest
@@ -474,7 +559,8 @@ function rustToolchainBin(libDir = '/usr/lib') {
 // The sandboxed shell's whole environment. Explicit because --clearenv wipes it, and bash does not export its default PATH, so without
 // this every child (node, touch, ...) saw no PATH.
 function sandboxShellEnv(libDir) {
-  const env = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' };
+  // OLLAMA_URL: this shell shares the network, and code without an address falls back to the real model server. Nothing listens here.
+  const env = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', OLLAMA_URL: 'http://127.0.0.1:9' };
   const rustBin = rustToolchainBin(libDir);
   if (rustBin) {
     env.PATH += `:${rustBin}`;
@@ -500,8 +586,20 @@ function runBashTool(a, b) {
         + 'for conflicts first). Investigate and recommend; do not queue a task to merge, push or commit.',
     };
   }
+  // A builder's whole-suite run is refused here, before anything starts: the answer names the covering test files instead (costs no sandbox run).
+  // A task whose own text asks for the whole suite passes allowWholeSuite and runs as before. Chat (readOnly) is not a builder and is never refused.
+  if (!readOnly && args.allowWholeSuite !== true) {
+    const { isWholeSuiteCommand, wholeSuiteAnswer } = require('./scoped-test-runner.js');
+    if (isWholeSuiteCommand(command)) {
+      let repoForSelection = allowedRoots[0];
+      try { repoForSelection = fs.realpathSync(allowedRoots[0]); } catch { /* keep the raw root */ }
+      return { error: wholeSuiteAnswer(repoForSelection, args.changedFiles, command) };
+    }
+  }
   const realRoots = allowedRoots.map((r) => fs.realpathSync(r));
-  const wrapped = wrapWithSandbox('bash', ['-c', command], {
+  // args.sandboxWrap / args.lockPath / args.registeredRoots are test seams (the tool handlers never set them).
+  const wrap = typeof args.sandboxWrap === 'function' ? args.sandboxWrap : wrapWithSandbox;
+  const wrapped = wrap('bash', ['-c', command], {
     workDir: realRoots[0],
     // Every accessible repo is still BOUND (must be, or --chdir into it fails and every
     // command errors, read or write) -- just read-only instead of writable when this is
@@ -529,23 +627,38 @@ function runBashTool(a, b) {
     // no local-model shell access, full stop.
     return { error: 'sandbox (bwrap) is not available on this host -- run_bash is disabled without it' };
   }
+  // readOnly is the chat (buildChatToolHandlers). Every other caller is a drafting or escalation pass.
+  const run = readOnly
+    ? { command: wrapped.command, args: wrapped.args, limit: { timeout: CHAT_BASH_TIMEOUT_MS } }
+    : { command: process.execPath, args: [COMMAND_SUPERVISE, String(draftCommandStallMs()), '--', wrapped.command, ...wrapped.args], limit: {} };
   try {
-    const rawStdout = withApplyLock(() => execFileSync(wrapped.command, wrapped.args, {
-      encoding: 'utf8', timeout: CHAT_BASH_TIMEOUT_MS, maxBuffer: 1024 * 1024,
-    }));
-    const { text: stdout, truncated } = capBashOutput(rawStdout);
-    return { command, stdout, exitCode: 0, truncated };
+    // A command whose writable root is a lane's own linked worktree does not take the machine-wide apply lock; anything else does.
+    const done = runWithWriteLock(realRoots[0], () => spawnSync(run.command, run.args, {
+      encoding: 'utf8', maxBuffer: 1024 * 1024, ...run.limit,
+    }), { lockPath: args.lockPath, registeredRoots: args.registeredRoots });
+    if (done.error || done.status !== 0) {
+      // The same failure shape execFileSync threw; the catch below reads stdout, stderr, status and signal from it.
+      const failure = done.error || new Error(`Command failed: ${run.command}`);
+      throw Object.assign(failure, { stdout: done.stdout, stderr: done.stderr, status: done.status, signal: done.signal, killed: done.signal != null });
+    }
+    const { text: stdout, truncated } = capBashOutput(done.stdout);
+    // A successful command's stderr (e.g. a test runner's summary) is returned too, capped like the failure path.
+    const stderr = (done.stderr || '').toString();
+    return { command, stdout, exitCode: 0, truncated, ...(stderr ? { stderr: stderr.slice(0, 2000) } : {}) };
   } catch (e) {
     const { text: stdout, truncated } = capBashOutput(e.stdout);
+    const stderr = (e.stderr || e.message || '').toString();
+    const stuck = !readOnly && e.status === ENDED_STATUS && stderr.includes(STUCK);
     return {
       command,
       stdout,
-      stderr: (e.stderr || e.message || '').toString().slice(0, 2000),
+      stderr: stderr.slice(0, 2000),
       exitCode: e.status != null ? e.status : null,
-      timedOut: e.signal === 'SIGTERM' && e.killed === true,
+      timedOut: stuck || (e.signal === 'SIGTERM' && e.killed === true),
+      ...(stuck ? { stoppedBecause: STUCK } : {}),
       truncated,
     };
   }
 }
 
-module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS };
+module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, applyLockPath, writeRootIsWorktree, resetForTests, runWithWriteLock, readRegisteredRoots, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };

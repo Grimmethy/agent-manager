@@ -51,6 +51,9 @@ const WRITE_FILE_PHRASE_RE = /\bwrite\s+(?:(?:the|a|an|one|single|new)\s+)+file[
 // it only matters for a path that does not exist, so "Add a summary of the problem, then edit src/x.js" still leaves src/x.js an ordinary target.
 const DIRECT_CREATE_RE = /\b(?:create|creates|creating|add|adds|adding)\s+(?:(?:the|a|an|one|single|new)\s+)*(?:file\s+)?[\s`'"*_(]*$/i;
 const ONCE_IT_EXISTS_AFTER_RE = /^[\s`'"*_)(,.;:-]{0,6}once[\s*_]+it[\s*_]+(?:exists|is[\s*_]+(?:created|written))\b/i;
+// 2026-12-30 (Cletus handler FF-29, blocked on every try): a task whose Files line says "src/x.js (new)" has said that the file is created. Only the mark directly behind
+// the path in the TASK text counts; the same mark in a plan does not, so a plan cannot excuse a path it made up.
+const NEW_MARK_AFTER_RE = /^[`'"*_]*\s*\(new(?:\s+file)?\)/i;
 // 2026-11-18 (this task: plan cites main.ts/main.tsx and instances/code-bad-sha.json as missing, both clearly create intents): broader create-signal patterns that
 // catch "make X", "generate X", "produce X", "output X", "introduce X", "build X" phrasings the tighter regexes above miss. Checked at every mention, same strict form as
 // DIRECT_CREATE_RE: the verb must sit DIRECTLY against the path (only articles, "file" and punctuation or quotes between), so "Make a summary, then edit src/x.js" still
@@ -146,7 +149,7 @@ function isDeclaredCreateTarget(planText, targetPath, taskText = '') {
   // "Files:" line that EXACTLY lists the target path AND the task title (first line) contains a create-intent verb near its start, treat the path as a create
   // target. The guard only reaches this branch for missing files, so no new exemption is added for existing files.
   if (hasFilesLineListing(task, targetPath) && hasCreateVerbInTitle(task)) return true;
-  return tIdxs.length > 0 && (CREATE_FILE_VERBS_RE.test(win(tIdxs[0])) || tIdxs.some((i) => WRITE_FILE_PHRASE_RE.test(win(i)) || DIRECT_CREATE_RE.test(win(i)) || ONCE_IT_EXISTS_AFTER_RE.test(afterWin(i))));
+  return tIdxs.length > 0 && (CREATE_FILE_VERBS_RE.test(win(tIdxs[0])) || tIdxs.some((i) => WRITE_FILE_PHRASE_RE.test(win(i)) || DIRECT_CREATE_RE.test(win(i)) || ONCE_IT_EXISTS_AFTER_RE.test(afterWin(i)) || NEW_MARK_AFTER_RE.test(afterWin(i))));
 }
 
 // 2026-11-09 (pf-lessons hub pieces): does the task text have a "Files:" line that
@@ -287,6 +290,14 @@ function isRuntimePath(target, text, repoRoot = '') {
   return runtimeHits > 0 && repoHits === 0;
 }
 
+// A short name the plan path stage (local-draft.js runPlanPathStage) already resolved to one tracked file: that answer stands here too. The newest entry
+// for the name counts; anything but a correction to a file that exists leaves the name unresolved.
+function correctedPath(task, claimedPath, repoRoot) {
+  const rows = Array.isArray(task && task.planPathResolutions) ? task.planPathResolutions : [];
+  const last = rows.filter((r) => r && r.path === claimedPath).pop();
+  return last && last.action === 'corrected' && typeof last.to === 'string' && fs.existsSync(path.join(repoRoot, last.to)) ? last.to : null;
+}
+
 function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef = null) {
   let targets = [];
   try { targets = extractDeclaredTargets(task, planText); } catch { targets = []; }
@@ -307,9 +318,18 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   // 2026-12-10 (HUB1194): a read-only data path written by another item is not a repo target the plan is fabricating -- it is a side-input.
   targets = targets.filter((t) => !isReadOnlyDataPath(t, planText, taskTextOf(task)));
 
-  if (!targets.length || !repoRoot) return { blocked: false };
+  if (!targets.length || !repoRoot) return { blocked: false, fromTask: [] };
 
+  targets = [...new Set(targets.map((t) => correctedPath(task, t, repoRoot) || t))];
   const checked = checkFilePaths(targets.join(', '), repoRoot, extraRoots);
+  // checkFilePaths only reports names its PATH_EXT_RE whitelist matches, so a declared target with another extension (or a dotfile such as
+  // src/.no-such-rc.yml) was dropped silently and never reached targetSummary or the block/revise decision. Reconcile: every file-shaped
+  // declared target it did not return gets an entry here, checked on disk directly.
+  const returnedPaths = new Set(checked.map((entry) => entry.claimedPath));
+  for (const t of targets) {
+    if (returnedPaths.has(t) || !isFileShapedTarget(t)) continue;
+    checked.push({ claimedPath: t, exists: fs.existsSync(path.join(repoRoot, t)) });
+  }
   
   // 2026-11-08: categorize targets by type, using resolvedPath when available
   const createPaths = [];
@@ -342,6 +362,7 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   const missing = checked.filter((entry) => {
     if (entry.exists !== false) return false;
     if (existsOnBranch(existsAtRef, entry.claimedPath)) return false;
+    if (isNotARepoFileName(entry)) return false;
     // Explicit type 'create' exempts the target
     if (explicitTypes.get(entry.claimedPath) === 'create') return false;
     // Explicit "create / mark-as-create" syntax exempts the target
@@ -351,7 +372,7 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
     return true;
   });
 
-  if (missing.length === 0) return { blocked: false, targetSummary: { create: createPaths, modify: modifyPaths } };
+  if (missing.length === 0) return { blocked: false, fromTask: [], targetSummary: { create: createPaths, modify: modifyPaths } };
 
   // 2026-11-08: for missing files, check if they were resolved to a different location
   const resolvedMissing = missing.map((entry) => {
@@ -370,10 +391,14 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   
   // If all missing files were resolved, treat as not blocked
   if (resolvedMissing.every((e) => e.wasResolved)) {
-    return { blocked: false, targetSummary: { create: createPaths, modify: modifyPaths } };
+    return { blocked: false, fromTask: [], targetSummary: { create: createPaths, modify: modifyPaths } };
   }
 
   const paths = resolvedMissing.map((entry) => entry.effectivePath);
+  // 2026-12-27: a missing path the task text names but the plan does not. When every missing path is one of these, the plan is not the source: stop at once, no revise.
+  const fromTask = resolvedMissing.filter((e) => mentionIndexes(taskTextOf(task), e.claimedPath).length > 0 && mentionIndexes(String(planText || ''), e.claimedPath).length === 0).map((e) => e.effectivePath);
+  const taskOnly = fromTask.length > 0 && fromTask.length === resolvedMissing.length;
+  const TASK_ONLY_SENTENCE = ' The plan does not name these files, the task text does; correct the task.';
   
   // 2026-11-08: include actionable feedback suggesting to mark as create target
   // Ambiguous: a bare name matched more than one real file. List the candidates so the operator can pick one.
@@ -387,14 +412,22 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   const feedback = ' -- mark as a create target (' + offers + ') or correct the path to an existing file' + candidateNote + nearNote;
   // First attempt for this task: hand back a revise outcome so the caller can ask for a corrected plan. Second attempt blocks as before.
   const revisionCount = Number.isFinite(task && task.revisionCount) ? task.revisionCount : 0;
-  if (revisionCount === 0) {
-    return { blocked: false, revise: { feedback: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback, revisionCount: 1 } };
+  if (revisionCount === 0 && !taskOnly) {
+    return { blocked: false, fromTask, revise: { feedback: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback, revisionCount: 1 } };
   }
   
   return {
     blocked: true,
-    reason: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback + (hasHumanDecision(task) ? HUMAN_DECISION_HINT : ''),
+    reason: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback + (hasHumanDecision(task) ? HUMAN_DECISION_HINT : '') + (taskOnly ? TASK_ONLY_SENTENCE : ''),
     missing: paths,
+    fromTask,
+    // Records, per missing path, which resolution was attempted, so a stuck block is distinguishable from an unattempted one.
+    attempted: resolvedMissing.map((e) => ({
+      path: e.effectivePath,
+      createIntent: false,
+      correction: Array.isArray(e.candidates) && e.candidates.length > 1 ? 'ambiguous:' + e.candidates.length : 'none',
+      revisionCount,
+    })),
     targetSummary: { create: createPaths, modify: modifyPaths },
   };
 }
@@ -404,6 +437,23 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
 // Appended AFTER the comma-joined path list so consumers that match only the prefix (src/lib/gate-readmit.js PLAN_TARGET_REASON_RE) are unaffected.
 const HUMAN_DECISION_HINT = ' -- a human decision exists on this task: answer it again with a "Files:" line naming the real paths to correct the target';
 const hasHumanDecision = (task) => /HUMAN DESIGN DECISION/.test((task && task.promptContext && task.promptContext.rawText) || '');
+
+// 2026-12-23: two kinds of bare name that are no repo file. A product name spelled with its capital (Node.js), and a .json name that no tracked file carries: the pipeline's data files
+// (branch-verdicts.json, dispatch-queue.json) live outside the repo. Replayed over 122 past blocks: every path with a folder and every bare code file name is still a missing target.
+const PRODUCT_NAME_RE = /^(Node|Next|Nuxt|Vue|React|Express|Three|Chart|Backbone|Ember)\.js$/;
+const REPO_JSON_RE = /^(package|package-lock|tsconfig|jsconfig|composer|deno|manifest)\.json$/;
+function isNotARepoFileName(entry) {
+  const name = String((entry && entry.claimedPath) || '');
+  if (name.includes('/') || entry.resolvedPath || (Array.isArray(entry.candidates) && entry.candidates.length > 0)) return false;
+  return PRODUCT_NAME_RE.test(name) || (/^[\w-]+(\.[\w-]+)*\.json$/.test(name) && !REPO_JSON_RE.test(name));
+}
+
+// A declared target that names a file: its last segment carries an extension, or it is a dotfile name (.env, .no-such-rc.yml). Folder
+// references (src/lib, src/checks/) and bare words are not checked as files.
+function isFileShapedTarget(t) {
+  const base = String(t).split('/').pop();
+  return /\.[A-Za-z0-9]+$/.test(base) || /^\.[\w@-][\w.@-]*$/.test(base);
+}
 
 const taskTextOf = (task) => `${(task && task.title) || ''}\n${(task && task.promptContext && task.promptContext.rawText) || ''}`;
 

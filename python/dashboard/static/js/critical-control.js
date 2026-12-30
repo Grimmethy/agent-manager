@@ -31,4 +31,11 @@ function criticalNoteText(task, critical) {
   return `critical now: ${critical.type} ${critical.id}`;
 }
 
-if (typeof module !== 'undefined' && module.exports) module.exports = { criticalControlState, criticalNoteText };
+// The success line after Set Critical: names the number the item got in the list, e.g. 'Critical, number 4 of 5'. items = GET /api/critical items (each with
+// position). Falls back to the plain line when the item is not in the list (it was not found, so nothing claims a number).
+function criticalSetMessage(items, id) {
+  const hit = (Array.isArray(items) ? items : []).find((item) => item && item.id === id);
+  return hit && hit.position ? `Critical, number ${hit.position} of 5` : 'Critical set: every lane that is on takes this task first';
+}
+
+if (typeof module !== 'undefined' && module.exports) module.exports = { criticalControlState, criticalNoteText, criticalSetMessage };

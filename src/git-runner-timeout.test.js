@@ -61,7 +61,7 @@ test('a fetch that times out once is retried after a short pause with a three ti
     w.runner.fetchMain();
     assert.equal(w.calls.length, 2);
     assert.deepEqual(w.calls.map((c) => c.timeout), [60000, 180000]);
-    assert.deepEqual(w.calls[0].args.slice(0, 2), ['fetch', 'origin']);
+    assert.deepEqual(w.calls[0].args.slice(0, 3), ['fetch', '--prune', 'origin']);
     assert.deepEqual(w.slept, [2000]);
   } finally { w.restore(); }
 });
@@ -69,7 +69,7 @@ test('a fetch that times out once is retried after a short pause with a three ti
 test('a fetch that times out twice throws the annotated timeout error naming the longer limit, after exactly two attempts', () => {
   const w = runnerWith(['timeout', 'timeout']);
   try {
-    assert.throws(() => w.runner.fetchMain(), /git fetch origin main timed out after 180000ms \(ETIMEDOUT\)/);
+    assert.throws(() => w.runner.fetchMain(), /git fetch --prune origin main timed out after 180000ms \(ETIMEDOUT\)/);
     assert.equal(w.calls.length, 2);
   } finally { w.restore(); }
 });

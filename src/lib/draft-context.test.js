@@ -351,3 +351,21 @@ test('a redo that gives no usable split keeps the split already made, and a gap 
   assert.equal(b.hints.length, 1 + MAX_LOCAL_REJECT_RETRIES);
   assert.equal(stays.adhocResolution, 'decompose');
 });
+
+// ---- askBackAllowed agrees with the size check ----
+const { askBackAllowed, BUILD_CHOICE_RE } = require('../agentic-draft-common.js');
+
+test('askBackAllowed agrees with the size check for build-choice questions', () => {
+  const questions = [
+    'Should we use `src/foo.js` or `src/bar.js`?',
+    'Option A or Option B?',
+    'Keep `working: true` set?',
+    'Put it in scout-trigger.json?',
+    'Use TypeScript or JavaScript?',
+  ];
+  for (const question of questions) {
+    const allowedByHelper = askBackAllowed(question, undefined);
+    const allowedBySizeCheck = BUILD_CHOICE_RE.test(question);
+    assert.equal(allowedByHelper, allowedBySizeCheck, `agreement for: ${question}`);
+  }
+});

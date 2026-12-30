@@ -58,4 +58,11 @@ function withToolTimeout({ tool, limitMs, handler, log = defaultLog } = {}) {
   };
 }
 
-module.exports = { withToolTimeout };
+// One tool call under the tool time limit, except a handler that ends its own command only when stuck (the drafting run_bash, buildWriteToolHandlers): the limit
+// would throw away the result of a command that ran longer and finished.
+async function runToolHandler({ tool, limitMs, handler, args, log }) {
+  if (handler.endsOnlyWhenStuck) return handler(args);
+  return withToolTimeout({ tool, limitMs, handler: () => handler(args), log })();
+}
+
+module.exports = { withToolTimeout, runToolHandler };

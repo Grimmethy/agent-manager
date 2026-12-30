@@ -77,6 +77,84 @@ test('write tier: disabled via the shared queue/.chat-write-tools-disabled kill 
   });
 });
 
+// --- stale-premise re-grounding (2026-12-23) ---
+function staleTask(text) {
+  return { id: 'sp1', source: 'manual', promptContext: { decomposedFrom: { pieces: [] }, rawText: text } };
+}
+function writeLines(dir, rel, lines) {
+  const abs = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, Array.from({ length: lines }, (_, i) => `// line ${i + 1}`).join('\n'));
+}
+
+test('stale premise (a): a cited line past the end goes on; the record holds stalePremiseReport', async () => {
+  await withRepo(async (dir) => {
+    writeLines(dir, 'src/x.js', 10);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/x.js at line 5000, reduce the handler.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => ({ response: 'RESOLUTION: implemented' }) });
+    assert.notEqual(res.needsClarification && res.needsClarification.reason, 'stale-decompose-premise');
+    assert.match(task.stalePremiseReport.text, /^src\/x\.js: line 5000 is past the end \(10 lines\); the line moved, look for the code by name$/);
+    assert.ok(task.stalePremiseReport.at);
+  });
+});
+
+test('stale premise (b): a missing file still blocks and the open question holds the report', async () => {
+  await withRepo(async (dir) => {
+    writeLines(dir, 'src/other.js', 3);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/gone.js at line 20, fix the handler.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => { throw new Error('must not run'); } });
+    assert.equal(res.blocked, true);
+    assert.equal(res.needsClarification.reason, 'stale-decompose-premise');
+    assert.match(res.needsClarification.openQuestions[0], /src\/gone\.js: not found/);
+    assert.equal(task.stalePremiseReport, undefined);
+  });
+});
+
+test('stale premise (c): a missing file together with an overshoot still blocks', async () => {
+  await withRepo(async (dir) => {
+    writeLines(dir, 'src/x.js', 10);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/x.js at line 5000, reduce it. Then in src/gone.js at line 20, fix it.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => { throw new Error('must not run'); } });
+    assert.equal(res.blocked, true);
+    assert.equal(res.needsClarification.reason, 'stale-decompose-premise');
+  });
+});
+
+test('stale premise (d): a corrected re-run carries no STALE PREMISE paragraph and clears the old record', async () => {
+  // withRepo's finally runs at the first await of its callback, so this test sets and restores the env itself (two draft calls, awaited).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'law-draft-d-'));
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test' });
+  delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
+  try {
+    writeLines(dir, 'src/x.js', 10);
+    const adc = require('./agentic-draft-common.js');
+    const realRun = adc.runAgenticDraftInWorktree;
+    adc.runAgenticDraftInWorktree = async (_t, { runInWorktree }) => { await runInWorktree(dir, {}); return { succeeded: true, blocked: false, response: 'RESOLUTION: implemented' }; };
+    try {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      const prompts = [];
+      const runPlan = async (opts) => { prompts.push(opts.prompt); return { response: 'RESOLUTION: implemented' }; };
+      const stale = staleTask('In src/x.js at line 5000, reduce the handler.');
+      await draftAdhocViaLocalAgenticWrite(stale, { runPlan });
+      assert.match(prompts[0], /STALE PREMISE/);
+      const fixed = staleTask('In src/x.js, reduce the handler.');
+      fixed.stalePremiseReport = { at: 'old', text: 'old report' };
+      await draftAdhocViaLocalAgenticWrite(fixed, { runPlan });
+      assert.doesNotMatch(prompts[1], /STALE PREMISE/);
+      assert.equal(fixed.stalePremiseReport, undefined);
+    } finally { adc.runAgenticDraftInWorktree = realRun; }
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // --- AC-13a: external-dependency feasibility gate (2026-09-06) -----------------------
 // Real field names verified against this codebase's actual task shape -- NOT task.ask/
 // task.plan (those fields don't exist anywhere here). See detectExternalDependency's
@@ -304,6 +382,51 @@ test('the implement prompt offers BLOCKER-TYPE: missing-prerequisite and defines
   assert.match(prompt, /missing-prerequisite: code, a file or an earlier piece this task needs is not on this branch yet/);
   assert.match(prompt, /VERY NEXT line MUST be exactly one of these four/);
   assert.match(prompt, /BLOCKER-TYPE: infra-error/);
+});
+
+test('python test command note: the built write prompt contains pythonTestCommandNote() exactly', async () => {
+  await withRepo(async () => {
+    const { buildWriteAgenticPrompt } = freshModule();
+    const { pythonTestCommandNote } = require('./review-verify.js');
+    const p = buildWriteAgenticPrompt({ title: 'T', promptContext: { rawText: 'the ask' } });
+    assert.ok(p.includes(pythonTestCommandNote()));
+  });
+});
+
+test('draft python: a worktree with a .venv interpreter gets .venv/bin/python, otherwise python3', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { draftPython } = require('./review-verify.js');
+  const withVenv = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-py-venv-'));
+  fs.mkdirSync(path.join(withVenv, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(withVenv, '.venv', 'bin', 'python'), '');
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-py-bare-'));
+  assert.equal(draftPython(withVenv), '.venv/bin/python');
+  assert.equal(draftPython(bare), 'python3');
+  assert.equal(draftPython(undefined), 'python3');
+});
+
+test('draft python: the test note uses the worktree interpreter only when a root is given', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { pythonTestCommandNote } = require('./review-verify.js');
+  const withVenv = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-py-note-'));
+  fs.mkdirSync(path.join(withVenv, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(withVenv, '.venv', 'bin', 'python'), '');
+  const withRoot = pythonTestCommandNote(withVenv).split('\n').filter((l) => l.includes(' -m unittest'));
+  assert.ok(withRoot.length > 0);
+  assert.ok(withRoot.every((l) => l.startsWith('.venv/bin/python ')), withRoot.join(' | '));
+  const noRoot = pythonTestCommandNote().split('\n').filter((l) => l.includes(' -m unittest'));
+  assert.ok(noRoot.length > 0);
+  assert.ok(noRoot.every((l) => l.startsWith('python3 ')), noRoot.join(' | '));
+});
+
+test('write tier: buildWriteAgenticPrompt holds the split-copy sentence for an ordinary task', () => {
+  const { buildWriteAgenticPrompt } = freshModule();
+  const p = buildWriteAgenticPrompt({ id: 'x', title: 'Fix countPending', promptContext: { rawText: 'narrow the catch' } });
+  assert.ok(p.includes('If you split: copy each FAILURE STATES entry and the live-check line of the task word for word into the rawText of exactly one sub-task.'));
 });
 
 test('write tier: buildWriteAgenticPrompt asks for real edits + targeted checks + the 4 RESOLUTION verbs', async () => {
@@ -767,6 +890,90 @@ test('write tier: turn cap default is 35, env override still wins', async () => 
   });
 });
 
+// --- draft python (worktree-aware python note) -----------------------------------------------------------------------------------------------
+function draftPythonWorktree({ venv }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-python-wt-'));
+  if (venv) {
+    fs.mkdirSync(path.join(dir, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.venv', 'bin', 'python'), '#!/bin/sh\n', { mode: 0o755 });
+  }
+  return dir;
+}
+
+// Drives the real doRun path with the model call injected (runPlan) and returns the prompt it was sent.
+async function writePromptFor(worktree) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-python-cfg-'));
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const manifest = path.join(dir, 'plugins.json');
+  fs.writeFileSync(manifest, '[]');
+  const applyClone = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-python-apply-'));
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_PLUGINS_MANIFEST', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_PROJECTS_REGISTRY_PATH'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(dir, 'no-registry.json'), AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_PLUGINS_MANIFEST: manifest, AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
+  delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
+  for (const m of ['./plugins-manifest.js', './accessible-roots.js', './agentic-draft-common.js']) delete require.cache[require.resolve(m)];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (_t, { runInWorktree }) => { await runInWorktree(worktree, {}); return { succeeded: true, blocked: false, response: 'RESOLUTION: implemented' }; };
+  try {
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const calls = [];
+    const task = { id: 'draft-python', source: 'manual', title: 'verify', promptContext: { rawText: 'change the helper' } };
+    await draftAdhocViaLocalAgenticWrite(task, { runPlan: async (opts) => { calls.push(opts); return { response: 'RESOLUTION: implemented' }; } });
+    assert.equal(calls.length, 1);
+    return calls[0].prompt;
+  } finally {
+    adc.runAgenticDraftInWorktree = realRun;
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+    for (const m of ['./plugins-manifest.js', './accessible-roots.js']) delete require.cache[require.resolve(m)];
+    for (const d of [dir, applyClone]) fs.rmSync(d, { recursive: true, force: true });
+  }
+}
+
+test('draft python: draftPython names .venv/bin/python only when the root has a .venv, python3 otherwise', () => {
+  const { draftPython } = require('./review-verify.js');
+  const withVenv = draftPythonWorktree({ venv: true });
+  const without = draftPythonWorktree({ venv: false });
+  try {
+    assert.equal(draftPython(withVenv), '.venv/bin/python');
+    assert.equal(draftPython(without), 'python3');
+  } finally {
+    fs.rmSync(withVenv, { recursive: true, force: true });
+    fs.rmSync(without, { recursive: true, force: true });
+  }
+});
+
+test('draft python: the write prompt sent to the model names the worktree .venv python and not python3; a worktree without one still uses python3', async () => {
+  const withVenv = draftPythonWorktree({ venv: true });
+  const without = draftPythonWorktree({ venv: false });
+  try {
+    const venvPrompt = await writePromptFor(withVenv);
+    assert.match(venvPrompt, /\.venv\/bin\/python/);
+    assert.match(venvPrompt, /^\.venv\/bin\/python -m unittest <folder>\.<test_file>$/m);
+    assert.doesNotMatch(venvPrompt, /^python3 -m /m);
+    const plainPrompt = await writePromptFor(without);
+    assert.match(plainPrompt, /^python3 -m unittest <folder>\.<test_file>$/m);
+  } finally {
+    fs.rmSync(withVenv, { recursive: true, force: true });
+    fs.rmSync(without, { recursive: true, force: true });
+  }
+});
+
+test('draft python: the covering-tests python note for a root with a .venv uses the same draftPython result', () => {
+  const { draftPython, pythonTestCommandNote } = require('./review-verify.js');
+  const root = draftPythonWorktree({ venv: true });
+  try {
+    const py = draftPython(root);
+    assert.equal(py, '.venv/bin/python');
+    const note = pythonTestCommandNote(root);
+    const cmdLines = note.split('\n').filter((l) => l.startsWith(py + ' '));
+    assert.ok(cmdLines.length > 0, note);
+    assert.doesNotMatch(note, /^python3 /m);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // scopeComplexityGate's own generalized-anchor contract is covered in the dedicated
 // scope-complexity-gate.test.js, not duplicated here.
 
@@ -902,7 +1109,11 @@ test('TIME BUDGET line: buildTimeBudgetLine states the ceiling in seconds for 24
   const line = buildTimeBudgetLine(240000);
   assert.match(line, /Keep your thinking to a few sentences/);
   assert.match(line, /several small edit_file calls/);
-  assert.match(line, /~30 s/);
+  assert.match(line, /no time limit: it is ended only when it is stuck/);
+  assert.match(line, /must show progress as it runs/);
+  const prompt = freshModule().buildWriteAgenticPrompt({ title: 'T', promptContext: { rawText: 'the ask' } });
+  assert.match(prompt, /processor time does not count/);
+  assert.match(prompt, /do not pipe a long test run through `\| tail`/);
 });
 
 test('TIME BUDGET line: with the switch on the prompt gains exactly that line, after the TURN BUDGET line, using the lane ceiling', async () => {
@@ -957,6 +1168,47 @@ test('write tier: a Forge pause thrown from the pass is rethrown, an ordinary er
     adc.runAgenticDraftInWorktree = realRun;
     delete require.cache[require.resolve('./local-agentic-write-draft.js')];
   }
+});
+
+// --- Copy-failed venv note (HUB1798473603960 follow-up): the prompt names a failed .venv copy only when the repo has Python ---
+async function venvPromptRun({ venv, python }) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree('/fake/worktree', { venv });
+    return { succeeded: true, blocked: false, response: r.response };
+  };
+  try {
+    return await heldRepo(async () => {
+      const repo = process.env.AGENT_MANAGER_REPO_ROOT;
+      if (python) { fs.mkdirSync(path.join(repo, '.venv', 'bin'), { recursive: true }); fs.writeFileSync(path.join(repo, '.venv', 'bin', 'python'), ''); }
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      const prompts = [];
+      const runPlan = async (opts) => { prompts.push(opts.prompt); return { response: 'RESOLUTION: implemented\n\nDone', turnsUsed: 1 }; };
+      await draftAdhocViaLocalAgenticWrite({ id: 'venv-note', source: 'manual', promptContext: { rawText: 'do it' } }, { runPlan });
+      return prompts[0];
+    });
+  } finally {
+    adc.runAgenticDraftInWorktree = realRun;
+  }
+}
+
+test('venv note: a failed copy in a repo with Python puts the reason in the prompt', async () => {
+  const prompt = await venvPromptRun({ venv: { copied: false, reason: 'the .venv is 3689 MB, over the 800 MB copy cap' }, python: true });
+  assert.match(prompt, /This worktree has no copy of the repo's \.venv/);
+  assert.ok(prompt.includes('the .venv is 3689 MB, over the 800 MB copy cap'));
+  assert.match(prompt, /Report those tests as not run/);
+});
+
+test('venv note: a successful copy adds no paragraph', async () => {
+  const prompt = await venvPromptRun({ venv: { copied: true, reason: null }, python: true });
+  assert.doesNotMatch(prompt, /This worktree has no copy of the repo's \.venv/);
+});
+
+test('venv note: a repo without Python adds no paragraph', async () => {
+  const prompt = await venvPromptRun({ venv: { copied: false, reason: 'the .venv is 3689 MB, over the 800 MB copy cap' }, python: false });
+  assert.doesNotMatch(prompt, /This worktree has no copy of the repo's \.venv/);
 });
 
 // --- In-pass resume on premature budget-exhausted (HUB1146) --------------------------------------------------------------------------
@@ -1151,6 +1403,35 @@ test('every claude-* lane (Haiku too) runs uncapped with the repeat stop and no 
   assert.match(haiku, /TOO LARGE/, 'the split advice stays for Haiku');
 });
 
+test('a rented escalation model (enabled tier file) gets the escalation limits; a local model keeps 35 turns; no tier file means small-model rules', () => {
+  const fs2 = require('fs');
+  const os2 = require('os');
+  const path2 = require('path');
+  const home = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'rented-home-'));
+  const noTierHome = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'rented-none-'));
+  try {
+    fs2.mkdirSync(path2.join(home, '.config', 'agent-manager'), { recursive: true });
+    fs2.writeFileSync(path2.join(home, '.config', 'agent-manager', 'rented-tier.json'), JSON.stringify({ enabled: true, model: 'rented-test-model' }));
+    const m = freshModule();
+    const env = { HOME: home, LOCAL_MODEL: 'rented-test-model' };
+    const carry = m.isCarryRun({}, env);
+    const uncapped = carry || m.isUncappedRun(env);
+    assert.equal(carry, true, 'rented carry');
+    assert.equal(m.isUncappedRun(env), true, 'rented uncapped');
+    assert.deepEqual(m.runLimits({ promptContext: {} }, carry, uncapped), { maxTurns: Infinity, repeatStop: m.CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false });
+    const localEnv = { HOME: home, LOCAL_MODEL: 'ornith:35b' };
+    assert.equal(m.isCarryRun({}, localEnv), false, 'local carry');
+    assert.equal(m.isUncappedRun(localEnv), false, 'local uncapped');
+    assert.equal(m.runLimits({ promptContext: {} }, false, false).maxTurns, m.LOCAL_AGENTIC_WRITE_MAX_TURNS, 'local turn cap');
+    const noTierEnv = { HOME: noTierHome, LOCAL_MODEL: 'rented-test-model' };
+    assert.equal(m.isCarryRun({}, noTierEnv), false, 'no tier file carry');
+    assert.equal(m.isUncappedRun(noTierEnv), false, 'no tier file uncapped');
+  } finally {
+    fs2.rmSync(home, { recursive: true, force: true });
+    fs2.rmSync(noTierHome, { recursive: true, force: true });
+  }
+});
+
 test('implementTurnsOf records turns, model, cap and what stopped the run; the implement-done line shows it', () => {
   const m = freshModule();
   assert.deepEqual(m.implementTurnsOf({ turnsUsed: 13 }, null, { LOCAL_MODEL: 'claude-haiku-5-5' }), { turnsUsed: 13, model: 'claude-haiku-5-5', cap: null, stoppedBy: null });
@@ -1206,6 +1487,7 @@ async function followUpRun(answers, taskExtra = { acceptanceCriteria: ['the list
   try {
     return await heldRepo(async () => {
       const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      if (followModel) process.env.LOCAL_MODEL = followModel;
       const task = { id: 'follow-1', source: 'manual', promptContext: { rawText: 'do it' }, ...taskExtra };
       const calls = [];
       const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
@@ -1214,6 +1496,84 @@ async function followUpRun(answers, taskExtra = { acceptanceCriteria: ['the list
     });
   } finally { adc.runAgenticDraftInWorktree = realRun; }
 }
+
+// Like followUpRun, but the caller scripts runPlan directly (needed for a follow-up that throws).
+async function followUpRunWith(runPlan, taskExtra = { acceptanceCriteria: ['the list shows held rows'] }) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: false, response: r.response, turnsUsed: r.turnsUsed };
+  };
+  try {
+    return await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      if (followModel) process.env.LOCAL_MODEL = followModel;
+      const task = { id: 'follow-rec', source: 'manual', promptContext: { rawText: 'do it' }, ...taskExtra };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      return { res, task };
+    });
+  } finally { adc.runAgenticDraftInWorktree = realRun; }
+}
+
+test('follow-up record: a replacing follow-up keeps the first Acceptance block and the trigger lines, marked replaced', async () => {
+  const calls = [];
+  const answers = [
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ];
+  const { res, task } = await followUpRunWith(async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; });
+  assert.equal(calls.length, 2);
+  assert.equal(task.followUp.outcome, 'replaced');
+  assert.match(task.followUp.firstAnswer.acceptance, /could not check/);
+  assert.match(task.followUp.firstAnswer.response, /could not check/);
+  assert.match(task.followUp.triggerLines, /says could not check for 1 line/);
+  assert.match(String(res.response), /PASS 3 pass/);
+  assert.doesNotMatch(String(res.response), /could not check/);
+  assert.match(JSON.stringify(task), /follow-up pass replaced/);
+});
+
+test('follow-up record: a follow-up with no RESOLUTION line is kept-first and the first answer stays the result', async () => {
+  const calls = [];
+  const answers = [
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: 'I looked but could not finish.', turnsUsed: 2, toolCallLog: [] },
+  ];
+  const { res, task } = await followUpRunWith(async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; });
+  assert.equal(calls.length, 2);
+  assert.equal(task.followUp.outcome, 'kept-first');
+  assert.match(task.followUp.firstAnswer.response, /could not check/);
+  assert.match(String(res.response), /could not check/);
+  assert.match(JSON.stringify(task), /follow-up pass kept-first/);
+});
+
+test('follow-up record: a follow-up that throws is marked failed, keeps the first answer, and writes a history line', async () => {
+  const calls = [];
+  const first = { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] };
+  const { res, task } = await followUpRunWith(async (opts) => {
+    calls.push(opts);
+    if (calls.length === 2) throw new Error('model down');
+    return first;
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(task.followUp.outcome, 'failed');
+  assert.match(task.followUp.firstAnswer.acceptance, /could not check/);
+  assert.match(task.followUp.triggerLines, /says could not check for 1 line/);
+  assert.match(String(res.response), /could not check/);
+  assert.match(JSON.stringify(task), /follow-up pass failed/);
+});
+
+test('follow-up record: a build with no follow-up gets no followUp field and no follow-up history line', async () => {
+  const calls = [];
+  const { task } = await followUpRunWith(async (opts) => {
+    calls.push(opts);
+    return { response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] };
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(task.followUp, undefined);
+  assert.doesNotMatch(JSON.stringify(task), /follow-up pass/);
+});
 
 test('could-not-check helpers: a runnable line is found, a sandbox limit is not, and an edit after the last run is seen', () => {
   const { couldNotCheckLines, editedAfterLastRun } = freshModule();
@@ -1224,6 +1584,87 @@ test('could-not-check helpers: a runnable line is found, a sandbox limit is not,
   assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'run_bash' }]), false);
   assert.equal(editedAfterLastRun([{ tool: 'read_file' }]), false);
   assert.equal(editedAfterLastRun(undefined), false);
+});
+
+test('not-run widening: not run, not checked and unverified list lines are found; a sandbox-limit line is not', () => {
+  const { couldNotCheckLines } = freshModule();
+  assert.equal(couldNotCheckLines('Acceptance:\n1. x -- y -- not run\n2. x -- not checked yet\n3. unverified: parser\n').length, 3);
+  assert.equal(couldNotCheckLines('Acceptance:\n1. not run: needs network\n').length, 0);
+  assert.equal(couldNotCheckLines('Some text: not run here, no list marker\n').length, 0);
+assert.equal(couldNotCheckLines('Acceptance:\n1. the server list shows held rows -- node --test x.test.js -- could not check -- no time\n').length, 1);
+assert.equal(couldNotCheckLines('Acceptance:\n1. run the check -- node --test x.test.js -- could not check -- no network\n').length, 0);
+assert.equal(couldNotCheckLines('Acceptance:\n1. live dashboard row shows -- not run -- no time\n2. server list -- unverified\n').length, 2);
+});
+
+test('fails-before route: the follow-up note and the implement prompt name git show HEAD and never a git write', () => {
+  const { checkFollowUpNote, buildWriteAgenticPrompt } = freshModule();
+  const note = checkFollowUpNote({ acceptanceCriteria: ['a'] }, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- node --test x.test.js -- not run\n', toolCallLog: [] });
+  assert.match(note, /git show HEAD:/);
+  assert.match(note, /new, empty temp folder/);
+  assert.doesNotMatch(note, /revert|checkout|stash|\bcommit\b|branch/i);
+  const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
+  assert.match(text, /git show HEAD:/);
+  assert.match(text, /new, empty temp folder/);
+});
+
+test('review input: the verdict carries exactly the final answer, with or without the follow-up record', async () => {
+  const noFollow = await followUpRunWith(async () => ({ response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] }));
+  const answers = [
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ];
+  const calls = [];
+  const withFollow = await followUpRunWith(async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; });
+  assert.equal(calls.length, 2);
+  assert.equal(task_followUp_outcome(withFollow.task), 'replaced');
+  assert.equal(String(withFollow.res.response), IMPLEMENTED_PASS);
+  assert.equal(String(withFollow.res.response), String(noFollow.res.response));
+  assert.doesNotMatch(String(withFollow.res.response), /could not check/);
+});
+
+function task_followUp_outcome(task) { return task.followUp && task.followUp.outcome; }
+
+test('checkFollowUpNote: a finished draft with a FAIL acceptance line gets a note that quotes it', () => {
+  const { checkFollowUpNote } = freshModule();
+  const draftText = 'Acceptance:\n1. the stub -- ran x -- FAIL as literally worded\nRESOLUTION: implemented';
+  const task = { id: 'test-1', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: draftText } };
+  const result = { turnsUsed: 5, response: draftText };
+  const note = checkFollowUpNote(task, result);
+  assert.ok(note.length > 0, 'expected a non-empty note');
+  assert.ok(note.includes('FAIL as literally worded'), 'note should quote the FAIL line');
+  assert.ok(note.includes('not met'), 'note should say "not met"');
+  assert.doesNotMatch(note, /change a FAIL to a PASS/);
+});
+
+test('checkFollowUpNote: every follow-up note says the uncommitted diff is this task\'s own first-pass work', () => {
+  const { checkFollowUpNote } = freshModule();
+  const acc = { acceptanceCriteria: ['a'] };
+  const notMet = checkFollowUpNote(acc, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the stub -- ran x -- FAIL as literally worded\n', toolCallLog: [] });
+  const couldNot = checkFollowUpNote(acc, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- node --test x.test.js -- not run\n', toolCallLog: [] });
+  const stale = checkFollowUpNote(acc, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- ran x -- PASS\n', toolCallLog: [{ tool: 'run_bash' }, { tool: 'edit_file' }] });
+  for (const note of [notMet, couldNot, stale]) {
+    assert.ok(note.length > 0, 'expected a follow-up note');
+    assert.ok(note.includes('whole `git diff HEAD` plus new files'), 'note should cover the whole diff');
+    assert.ok(note.includes("this task's own work from the first pass"), 'note should say the uncommitted changes are the first pass\'s own work');
+  }
+});
+
+test('checkFollowUpNote: a finished draft whose only FAIL is expected gets no note', () => {
+  const { checkFollowUpNote } = freshModule();
+  const draftText = 'Acceptance:\n1. the stub -- FAIL before: `# pass 0` / `# fail 5`. After ... -- PASS.\nRESOLUTION: implemented';
+  const task = { id: 'test-2', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: draftText } };
+  const result = { turnsUsed: 5, response: draftText };
+  const note = checkFollowUpNote(task, result);
+  assert.equal(note, '', `expected an empty note for an expected FAIL, got: ${JSON.stringify(note)}`);
+});
+
+test('checkFollowUpNote: a draft with no Acceptance header gets no note (marker skipped)', () => {
+  const { checkFollowUpNote } = freshModule();
+  const draftText = 'RESOLUTION: implemented';
+  const task = { id: 'test-3', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: draftText } };
+  const result = { turnsUsed: 5, response: draftText };
+  const note = checkFollowUpNote(task, result);
+  assert.equal(note, '', 'expected an empty note when no Acceptance header exists');
 });
 
 test('the Acceptance instruction says checks run after the last edit and could-not-check is only for sandbox limits', () => {
@@ -1276,4 +1717,292 @@ test('write tier: a follow-up pass that gives no RESOLUTION keeps the first resu
   ]);
   assert.equal(calls.length, 2);
   assert.match(String(res.response), /could not check/);
+});
+
+let followModel = null;
+async function withLocalModel(model, fn) {
+  followModel = model;
+  try { return await fn(); } finally { followModel = null; }
+}
+
+test('an uncapped claude-* lane with a not-run Acceptance line gets exactly one extra pass, with no turn cap and the repeat stop', async () => {
+  const { CARRY_REPEAT_STOP } = freshModule();
+  const notRun = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- not run\n';
+  const { calls, res } = await withLocalModel('claude-haiku-5-5', () => followUpRun([
+    { response: notRun, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ]));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].maxTurns, Infinity);
+  assert.equal(calls[1].repeatStop, CARRY_REPEAT_STOP);
+  assert.match(calls[1].prompt, /says could not check for 1 line/);
+  assert.match(String(res.response), /PASS 3 pass/);
+});
+
+test('a line naming a real sandbox limit gets no extra pass on an uncapped lane', async () => {
+  const limit = await withLocalModel('claude-haiku-5-5', () => followUpRun([{ response: 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. it posts -- curl the live dashboard -- not run -- no network here\n', turnsUsed: 6, toolCallLog: [] }]));
+  assert.equal(limit.calls.length, 1);
+});
+
+test('a local lane with no turns left gets no extra pass', async () => {
+  const { LOCAL_AGENTIC_WRITE_MAX_TURNS } = freshModule();
+  const notRun = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- not run\n';
+  const spent = await withLocalModel('ornith:35b', () => followUpRun([{ response: notRun, turnsUsed: LOCAL_AGENTIC_WRITE_MAX_TURNS, toolCallLog: [] }]));
+  assert.equal(spent.calls.length, 1);
+});
+
+// --- ask-back (step 2 of 3): the production path with a stand-in model. runPlan is the model boundary; runAgenticDraftInWorktree is NOT stubbed. ---
+const ASK_NEEDS_FILE = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nShould the parser go in `src/parse.js` or in `src/lib/parse.js`?\n';
+const ASK_NEEDS_SECOND = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nWhich naming scheme should the new config keys use?\n';
+const ASK_IMPLEMENTED = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. parser exists -- node --test x.test.js -- PASS 1 pass\n';
+const askAns = (response) => ({ response, turnsUsed: 4, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] });
+
+// A real git repo with origin/main, so the production worktree path (git fetch origin main, git worktree add) can run without any stub.
+async function askBackRepo(fn) {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'askback-repo-'));
+  const g = (args) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+  g(['init', '-q', '-b', 'main']);
+  g(['config', 'user.email', 'askback@example.invalid']);
+  g(['config', 'user.name', 'askback']);
+  fs.writeFileSync(path.join(dir, 'README.md'), 'x\n');
+  g(['add', '.']);
+  g(['commit', '-q', '-m', 'init']);
+  g(['remote', 'add', 'origin', dir]);
+  g(['fetch', '-q', 'origin', 'main']);
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) process.env[k] = dir;
+  try { return await fn(); } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}
+
+async function askBackRun(answers) {
+  return askBackRepo(async () => {
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = { id: 'askback-1', source: 'manual', acceptanceCriteria: ['parser exists'], promptContext: { rawText: 'add the parser' } };
+    const calls = [];
+    const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+    return { calls, res, task };
+  });
+}
+
+test('ask-back: a how-to question naming another file is asked back once, and the second answer implemented is used', async () => {
+  const { calls, res } = await askBackRun([askAns(ASK_NEEDS_FILE), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 2, 'the stand-in model is called exactly twice');
+  assert.match(calls[1].prompt, /Choose one option and proceed/);
+  assert.ok(!JSON.stringify(res).includes('Should the parser go in'), 'the first question is not the parked outcome');
+});
+
+test('ask-back: a second needs-human-decision parks the task with the second question; the model is called exactly twice', async () => {
+  const { calls, res } = await askBackRun([askAns(ASK_NEEDS_FILE), askAns(ASK_NEEDS_SECOND)]);
+  assert.equal(calls.length, 2, 'the stand-in model is called exactly twice');
+  assert.ok(JSON.stringify(res).includes('Which naming scheme should the new config keys use'), 'parked with the second question');
+});
+
+test('ask-back: a question about deleting data makes one model call and parks with the first question', async () => {
+  const q = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nShould I delete the old data in `src/data.js` before the change?\n';
+  const { calls, res } = await askBackRun([askAns(q), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 1, 'exactly one model call');
+  assert.ok(JSON.stringify(res).includes('delete the old data'), 'parked with the first question');
+});
+
+test('ask-back: a needs-human-decision tagged missing-prerequisite makes one model call and parks with the first question', async () => {
+  const mp = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: missing-prerequisite\nNeeds `src/parse.js` from an earlier piece, which is not on this branch yet.\n';
+  const { calls, res } = await askBackRun([askAns(mp), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 1, 'exactly one model call');
+  assert.ok(JSON.stringify(res).includes('from an earlier piece'), 'parked with the first question');
+});
+
+// --- mutant-check gap: pin the exact return value and the edit/run classification ---
+test('could-not-check: the returned line is trimmed and keeps its list marker', () => {
+  const { couldNotCheckLines } = freshModule();
+  const out = couldNotCheckLines('Acceptance:\n  1. the check -- node --test x.test.js -- could not check -- no time\n');
+  assert.equal(out.length, 1);
+  assert.equal(out[0], '1. the check -- node --test x.test.js -- could not check -- no time');
+});
+
+test('could-not-check: empty or missing text yields no lines', () => {
+  const { couldNotCheckLines } = freshModule();
+  assert.deepEqual(couldNotCheckLines(''), []);
+  assert.deepEqual(couldNotCheckLines(undefined), []);
+});
+
+test('editedAfterLastRun: write_file counts as an edit, and a write after the last run is seen', () => {
+  const { editedAfterLastRun } = freshModule();
+  assert.equal(editedAfterLastRun([{ tool: 'write_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'run_bash' }, { tool: 'write_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'write_file' }, { tool: 'run_bash' }]), false);
+});
+
+test('editedAfterLastRun: a read-only tool is neither an edit nor a run', () => {
+  const { editedAfterLastRun } = freshModule();
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'read_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'run_bash' }]), false);
+  assert.equal(editedAfterLastRun([]), false);
+  assert.equal(editedAfterLastRun(undefined), false);
+});
+
+test('editedAfterLastRun: null entries in the log are skipped', () => {
+  const { editedAfterLastRun } = freshModule();
+  assert.equal(editedAfterLastRun([null, { tool: 'edit_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, null, { tool: 'run_bash' }]), false);
+});
+
+test('run listed tests: the write prompt orders a run of the tests an edit result lists', () => {
+  const { buildWriteAgenticPrompt } = require('./local-agentic-write-draft.js');
+  const prompt = buildWriteAgenticPrompt({ id: 't', title: 't', source: 'adhoc', promptContext: { rawText: 'x' } }, {});
+  assert.match(prompt, /run each listed test; if one fails, fix it, or say why it already fails without your change/);
+});
+
+// --- carry-over block for the follow and resume passes: the earlier pass's edits are already on disk, so the next pass must not make them again ---
+function makeCarryRepo() {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'carry-block-'));
+  const git = (args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git(['init', '-q']);
+  git(['config', 'user.email', 'test@example.invalid']);
+  git(['config', 'user.name', 'test']);
+  fs.writeFileSync(path.join(dir, 'a.js'), 'const limit = 1;\n');
+  git(['add', 'a.js']);
+  git(['commit', '-q', '-m', 'base']);
+  return { dir, fs, path, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+test('carryOverBlock: a clean worktree gets no block', () => {
+  const { carryOverBlock } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    assert.equal(carryOverBlock(repo.dir), '');
+  } finally { repo.cleanup(); }
+});
+
+test('carryOverBlock: an edited tracked file gives the sentence, then the file, then the changed line', () => {
+  const { carryOverBlock, CARRY_SENTENCE } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    repo.fs.writeFileSync(repo.path.join(repo.dir, 'a.js'), 'const limit = 42;\n');
+    const block = carryOverBlock(repo.dir);
+    const s = block.indexOf(CARRY_SENTENCE);
+    const f = block.indexOf('- a.js');
+    const c = block.indexOf('+const limit = 42;');
+    assert.ok(s > -1 && f > s && c > f, block);
+  } finally { repo.cleanup(); }
+});
+
+test('carryOverBlock: a new untracked file is listed and its lines are in the diff', () => {
+  const { carryOverBlock } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    repo.fs.writeFileSync(repo.path.join(repo.dir, 'b.js'), 'export const made = 7;\n');
+    const block = carryOverBlock(repo.dir);
+    assert.match(block, /- b\.js/);
+    assert.match(block, /\+export const made = 7;/);
+  } finally { repo.cleanup(); }
+});
+
+test('carryOverBlock: a diff over the cap is cut and the block says it was shortened', () => {
+  const { carryOverBlock, CARRY_DIFF_CAP } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    const big = Array.from({ length: 2000 }, (_, i) => `const v${i} = ${i};`).join('\n') + '\n';
+    repo.fs.writeFileSync(repo.path.join(repo.dir, 'big.js'), big);
+    const block = carryOverBlock(repo.dir);
+    assert.match(block, /the diff was shortened/);
+    const body = block.split('```diff\n')[1].split('\n```')[0];
+    assert.ok(body.length <= CARRY_DIFF_CAP, 'diff part is ' + body.length + ' characters');
+  } finally { repo.cleanup(); }
+});
+
+test('carryOverBlock: a failed git read still gives the sentence and says the diff could not be read', () => {
+  const { carryOverBlock, CARRY_SENTENCE } = freshModule();
+  const os = require('os');
+  const path = require('path');
+  const block = carryOverBlock(path.join(os.tmpdir(), 'carry-block-missing-' + Date.now()));
+  assert.ok(block.includes(CARRY_SENTENCE), block);
+  assert.match(block, /the diff could not be read/);
+});
+
+test('resume pass: buildResumePrompt with the block carries the sentence and the changed line before the nudge', () => {
+  const { buildResumePrompt, carryOverBlock, CARRY_SENTENCE } = freshModule();
+  const repo = makeCarryRepo();
+  try {
+    repo.fs.writeFileSync(repo.path.join(repo.dir, 'a.js'), 'const limit = 42;\n');
+    const p = buildResumePrompt('TASK TEXT', 4, carryOverBlock(repo.dir));
+    const s = p.indexOf(CARRY_SENTENCE);
+    const c = p.indexOf('+const limit = 42;');
+    const n = p.indexOf('You have 4 turns left');
+    assert.ok(s > -1 && c > s && n > c, p);
+  } finally { repo.cleanup(); }
+});
+
+test('resume pass: with no block the prompt is the old form', () => {
+  const { buildResumePrompt } = freshModule();
+  assert.equal(buildResumePrompt('TASK TEXT', 4), 'TASK TEXT\n\nYou have 4 turns left; continue with your next steps and finish the task');
+});
+
+// Runs the drafter on a REAL temp worktree (the stub passes its path to runInWorktree), with a scripted runPlan.
+async function followWithRealWorktree(repo, runPlanFake) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree(repo.dir, {});
+    return { succeeded: true, blocked: false, response: r.response, turnsUsed: r.turnsUsed };
+  };
+  try {
+    return await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      if (followModel) process.env.LOCAL_MODEL = followModel;
+      const task = { id: 'follow-carry', source: 'manual', promptContext: { rawText: 'do it' }, acceptanceCriteria: ['the list shows held rows'] };
+      return draftAdhocViaLocalAgenticWrite(task, { runPlan: runPlanFake });
+    });
+  } finally { adc.runAgenticDraftInWorktree = realRun; }
+}
+
+test('follow pass: the second prompt says the earlier edits are on disk, then the changed line, then the follow note', async () => {
+  const { CARRY_SENTENCE } = freshModule();
+  const repo = makeCarryRepo();
+  const prompts = [];
+  let n = 0;
+  try {
+    await followWithRealWorktree(repo, async (opts) => {
+      prompts.push(opts.prompt);
+      n += 1;
+      if (n === 1) {
+        repo.fs.writeFileSync(repo.path.join(repo.dir, 'a.js'), 'const limit = 42;\n');
+        return { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] };
+      }
+      return { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] };
+    });
+  } finally { repo.cleanup(); }
+  assert.equal(prompts.length, 2);
+  const second = prompts[1];
+  const s = second.indexOf(CARRY_SENTENCE);
+  const c = second.indexOf('+const limit = 42;');
+  const f = second.indexOf('says could not check for 1 line');
+  assert.ok(s > -1 && c > s && f > c, second);
+});
+
+test('follow pass: a first pass that changed nothing gets no carry-over block', async () => {
+  const { CARRY_SENTENCE } = freshModule();
+  const repo = makeCarryRepo();
+  const prompts = [];
+  let n = 0;
+  try {
+    await followWithRealWorktree(repo, async (opts) => {
+      prompts.push(opts.prompt);
+      n += 1;
+      if (n === 1) return { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'run_bash' }] };
+      return { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] };
+    });
+  } finally { repo.cleanup(); }
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].includes(CARRY_SENTENCE), false);
 });

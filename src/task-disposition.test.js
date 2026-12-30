@@ -20,7 +20,7 @@ test('resolveDisposition returns null for a record that was never applied', () =
 });
 
 test('resolveDisposition returns null when a stable terminal event is already the tail', () => {
-  for (const stage of ['merged', 'filed', 'dismissed', 'noop', 'abandoned', 'applied-direct', 'superseded']) {
+  for (const stage of ['merged', 'filed', 'dismissed', 'noop', 'abandoned', 'applied-direct', 'superseded', 'aged-out', 'recorded']) {
     const r = { id: 't', history: [{ stage: 'applied', detail: 'agent/t' }, { stage, detail: 'x' }] };
     assert.equal(resolveDisposition(r, { ctx: ctx() }), null, `${stage} tail must be left alone`);
   }
@@ -249,6 +249,55 @@ test('lastAppliedEvent picks the LAST applied event when a task was applied twic
 test('a superseded tail is respected as terminal -- the sweep never re-opens it', () => {
   const r = { id: 't', history: [{ stage: 'applied', detail: 'agent/t' }, { stage: 'superseded', detail: 'fix landed via ac-121' }] };
   assert.equal(resolveDisposition(r, { ctx: ctx() }), null, 'superseded must not be re-resolved back to abandoned');
+});
+
+// --- ls-remote check before 'abandoned' (2026-12-24) ---------------------------------
+// A fake injected git: answers ls-remote from a canned string (or throws), records every call,
+// and never touches a real remote.
+function fakeOrigin({ lines = '', throws = false } = {}) {
+  const calls = [];
+  const git = (repoRoot, args) => {
+    calls.push(args);
+    if (args[0] === 'ls-remote') {
+      if (throws) throw new Error('network down');
+      return lines;
+    }
+    return '';
+  };
+  return { git, calls };
+}
+const GONE = 'agent/observability-fix-ac-36';
+const goneRecord = () => ({ id: 'ac-36', ...applied(GONE) });
+
+test('ls-remote: branch missing locally but listed on origin -> pending-merge, not abandoned', () => {
+  const { git, calls } = fakeOrigin({ lines: `abc123\trefs/heads/${GONE}\n` });
+  const out = resolveDisposition(goneRecord(), { ctx: ctx(), repoRoot: '/fake/repo', git });
+  assert.equal(out.stage, 'pending-merge');
+  assert.deepEqual(calls.find((a) => a[0] === 'ls-remote'), ['ls-remote', '--heads', 'origin', GONE]);
+});
+
+test('ls-remote: branch missing locally AND missing on origin -> still abandoned', () => {
+  const { git, calls } = fakeOrigin({ lines: '' });
+  const out = resolveDisposition(goneRecord(), { ctx: ctx(), repoRoot: '/fake/repo', git });
+  assert.equal(out.stage, 'abandoned');
+  assert.match(out.detail, /work lost/);
+  assert.ok(calls.some((a) => a[0] === 'ls-remote'), 'the remote was asked before the verdict');
+});
+
+test('ls-remote: a failing call gives no terminal stage this pass, with one log line', () => {
+  const { git } = fakeOrigin({ throws: true });
+  const logs = [];
+  const orig = console.error;
+  console.error = (m) => logs.push(String(m));
+  let out;
+  try {
+    out = resolveDisposition(goneRecord(), { ctx: ctx(), repoRoot: '/fake/repo', git });
+  } finally {
+    console.error = orig;
+  }
+  assert.equal(out, null, 'no terminal stage when the remote check fails');
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /ls-remote origin agent\/observability-fix-ac-36 failed/);
 });
 
 test('TERMINAL_STAGES is the closed vocabulary', () => {
@@ -524,6 +573,29 @@ test('isNoopApplyDetail: an agent/ branch name is never a no-op, whatever words 
   assert.equal(isNoopApplyDetail('False positive. The catch block is not silent.'), true);
 });
 
+test('resolveDisposition: a no-op title with a pushed branch 1 commit ahead ends pending-merge, not noop', () => {
+  const branch = 'agent/adhoc-candidate-dedupe-is-a-no-op-unless-x-1792334530880';
+  const rec = { id: 'adhoc-candidate-dedupe-is-a-no-op-unless-x-1792334530880', ...applied(branch) };
+  const out = resolveDisposition(rec, { ctx: ctx({ branches: { 'adhoc-candidate-dedupe-is-a-no-op-unless-x-1792334530880': 1 } }) });
+  assert.equal(out.stage, 'pending-merge');
+});
+
+test('isNoopApplyDetail: a branch token not at the start of the detail does not make a no-op word count', () => {
+  assert.equal(isNoopApplyDetail('pushed agent/adhoc-x-no-op-y-1792334530880'), false);
+  assert.equal(isNoopApplyDetail('pushed agent/adhoc-x-skipped-y-1792334530880 and nothing to do'), true);
+});
+
+test('resolveDisposition: a genuine no-op (no branch token, nothing ahead) is noop with a no-op verdict history line', () => {
+  const out = resolveDisposition({ id: 'adhoc-genuine-x', ...applied('nothing to do') }, { ctx: ctx() });
+  assert.equal(out.stage, 'noop');
+  assert.match(out.detail, /^no-op verdict: nothing to do/);
+});
+
+test('resolveDisposition: a bare agent/ detail with no local ref is not noop', () => {
+  const out = resolveDisposition({ id: 'adhoc-bare-x', ...applied('agent/adhoc-bare-no-op-x-1792334530880') }, { ctx: ctx() });
+  assert.notEqual(out && out.stage, 'noop');
+});
+
 test('resolveDisposition: a branch apply whose name contains a no-op word is classified by its branch, never noop', () => {
   const id = 'adhoc-premium-head-of-line-starvation-a-task-degenerated-on-1792061032268';
   const rec = { id, ...applied(NOOP_WORD_BRANCH) };
@@ -538,4 +610,43 @@ test("'recorded' (a script-handled task) is terminal and stable, so the reconcil
   const { STABLE_TERMINAL_STAGES } = require('./task-disposition.js');
   assert.ok(TERMINAL_STAGES.has('recorded'));
   if (STABLE_TERMINAL_STAGES) assert.ok(STABLE_TERMINAL_STAGES.has('recorded'));
+});
+
+// --- terminal-stage vocabulary and the never-reopen guard (strengthened coverage) ---
+test('TERMINAL_STAGES recognises all ten terminal stages', () => {
+  for (const s of ['merged', 'applied-direct', 'filed', 'dismissed', 'noop', 'pending-merge', 'abandoned', 'superseded', 'aged-out', 'recorded']) {
+    assert.ok(TERMINAL_STAGES.has(s), `${s} must be a terminal stage`);
+  }
+});
+
+test('TERMINAL_STAGES does not recognise an unknown stage', () => {
+  assert.equal(TERMINAL_STAGES.has('bogus-stage'), false);
+});
+
+test('aged-out and recorded tails are stable: resolveDisposition leaves them alone', () => {
+  for (const stage of ['aged-out', 'recorded']) {
+    const r = { id: 't', history: [{ stage: 'applied', detail: 'agent/t' }, { stage }] };
+    assert.equal(resolveDisposition(r, { ctx: ctx() }), null, `${stage} tail must be left alone`);
+  }
+});
+
+test('never-reopen guard refuses a closed tail, but allowReopenFrom lets that stage re-resolve', () => {
+  const r = { id: 'x1', history: [{ stage: 'applied', detail: 'agent/x1' }, { stage: 'filed', detail: 'old' }] };
+  const c = ctx({ onMain: { x1: 'abcdef012345' } });
+  assert.equal(resolveDisposition(r, { ctx: c }), null);
+  const out = resolveDisposition(r, { ctx: c, allowReopenFrom: new Set(['filed']) });
+  assert.equal(out.stage, 'merged');
+});
+
+// Pins the branch-token strip in isNoopApplyDetail: the word boundary, the global flag over every token, and the token character class.
+test('isNoopApplyDetail: a branch token needs a word boundary before agent/ (myagent/ is not stripped)', () => {
+  assert.equal(isNoopApplyDetail('pushed myagent/fix-no-op-x-1792334530880'), true);
+});
+
+test('isNoopApplyDetail: every branch token in a detail is stripped, not only the first', () => {
+  assert.equal(isNoopApplyDetail('pushed agent/a-no-op-x then agent/b-no-op-y'), false);
+});
+
+test('isNoopApplyDetail: a branch token stops at whitespace, so a no-op word after it still counts', () => {
+  assert.equal(isNoopApplyDetail('pushed agent/adhoc-x no-op'), true);
 });

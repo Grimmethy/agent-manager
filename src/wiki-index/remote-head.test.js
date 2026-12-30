@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
 const { resolveHead, showFile } = require('./remote-head.js');
 const { listFiles } = require('./files.js');
 const { writeSystemIndex } = require('./system.js');
@@ -99,4 +99,53 @@ test('an origin that cannot be read is named "remote unreadable", never "no map 
   execFileSync('git', ['init', '-q', '-b', 'main', solo]);
   assert.strictEqual(resolveHead(solo).kind, 'local');
   assert.deepStrictEqual(writeSystemIndex([{ name: 'solo', repoRoot: solo }], { env }).indexed, ['solo']);
+});
+
+// Each run is its own process, as on a merge. A wrapper named git in front of the real one writes a line per fetch and can make it slow or fail.
+function fetchWorld(t) {
+  const world = laggingRepo(t, 'main');
+  const bin = path.join(world.dir, 'bin');
+  const log = path.join(world.dir, 'fetches');
+  const real = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  put(bin, { git: `#!/bin/bash\nfor a in "$@"; do if [ "$a" = fetch ]; then echo "$$" >> '${log}'; sleep "\${FAKE_SLOW:-0}"; [ -n "$FAKE_FAIL" ] && { echo no-network >&2; exit 1; }; fi; done\nexec '${real}' "$@"\n` });
+  fs.chmodSync(path.join(bin, 'git'), 0o755);
+  const run = (env = {}) => new Promise((resolve, reject) => {
+    const code = `const m = require(${JSON.stringify(path.join(__dirname, 'remote-head.js'))}); const head = m.resolveHead(${JSON.stringify(world.local)}); console.log(JSON.stringify({ head, counts: m.fetchCounts }))`;
+    execFile(process.execPath, ['-e', code], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env } }, (e, out) => (e ? reject(e) : resolve(JSON.parse(out))));
+  });
+  const mark = path.join(world.local, '.git', 'wiki-index-fetch');
+  return { ...world, run, mark, fetches: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').length : 0) };
+}
+
+test('runs that overlap share one fetch; a run that starts later fetches again', async (t) => {
+  const w = fetchWorld(t);
+  const all = await Promise.all([1, 2, 3, 4].map(() => w.run({ FAKE_SLOW: '1.5' })));
+  // The first fetch starts before the last process may have started, so at most one more is needed; never one per run.
+  assert.ok(w.fetches() <= 2, `${w.fetches()} fetches for 4 runs`);
+  assert.strictEqual(all.reduce((n, r) => n + r.counts.shared, 0), 4 - w.fetches());
+  for (const r of all) assert.strictEqual(r.head.kind, 'ref');
+  const before = w.fetches();
+  assert.deepStrictEqual((await w.run()).counts, { fetched: 1, shared: 0 });
+  assert.strictEqual(w.fetches(), before + 1);
+});
+
+test('only a good fetch that started after the run did is shared', async (t) => {
+  const w = fetchWorld(t);
+  fs.writeFileSync(w.mark, `${Date.now() - 1000}\n`);
+  assert.deepStrictEqual((await w.run()).counts, { fetched: 1, shared: 0 }, 'started before the run');
+  fs.writeFileSync(w.mark, `${Date.now() + 3600 * 1000}\n`);
+  assert.deepStrictEqual((await w.run()).counts, { fetched: 1, shared: 0 }, 'a time in the future');
+  fs.writeFileSync(w.mark, 'garbage\n');
+  assert.deepStrictEqual((await w.run()).counts, { fetched: 1, shared: 0 }, 'not a time');
+  const good = fs.readFileSync(w.mark, 'utf8');
+  const failed = await w.run({ FAKE_FAIL: '1' });
+  assert.deepStrictEqual([failed.head.stale, failed.counts], ['no-network', { fetched: 0, shared: 0 }]);
+  assert.strictEqual(fs.readFileSync(w.mark, 'utf8'), good, 'a failed fetch is not recorded as a good one');
+});
+
+test('with no place for the lock the run fetches alone', async (t) => {
+  const w = fetchWorld(t);
+  fs.mkdirSync(w.mark);
+  assert.deepStrictEqual((await w.run()).counts, { fetched: 1, shared: 0 });
+  assert.strictEqual(w.fetches(), 1);
 });

@@ -26,6 +26,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { extractCreateModeTargets, isCreateTarget } = require('../fact-checker.js');
 
 const EXT_RE = /\.(?:js|jsx|ts|tsx|mjs|cjs|py|md|json|ya?ml|sh|css|html?|txt|toml|cfg|lock)$/i;
 const TRAILING_PUNCT_RE = /[.:]+$/;
@@ -100,4 +101,37 @@ function isDegenerateRevision(result) {
   return false;
 }
 
-module.exports = { validateDraftPaths, findCloseMatch, isDegenerateRevision };
+// Backtick-quoted, repo-path-like tokens in draftText that are missing under repoRoot and are not create targets.
+// A token resolving outside repoRoot is reported missing without a stat call.
+function missingBacktickPaths(draftText, repoRoot) {
+  const text = typeof draftText === 'string' ? draftText : '';
+  if (!text) return [];
+  const root = path.resolve(repoRoot);
+  const re = /`([^`\s]+)`/g;
+  const seen = new Set();
+  const candidates = [];
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const tok = m[1].replace(TRAILING_PUNCT_RE, '');
+    if (!tok || tok.includes('://')) continue;
+    if (!(tok.includes('/') || EXT_RE.test(tok))) continue;
+    if (seen.has(tok)) continue;
+    seen.add(tok);
+    candidates.push(tok);
+  }
+  if (candidates.length === 0) return [];
+  const createModeTargets = extractCreateModeTargets(text);
+  const splitCreateTargets = new Set();
+  const missing = [];
+  for (const p of candidates) {
+    const abs = path.resolve(root, p);
+    const escapes = abs !== root && !abs.startsWith(root + path.sep);
+    if (escapes) { missing.push(p); continue; }
+    if (fs.existsSync(abs)) continue;
+    if (isCreateTarget({ claimedPath: p, exists: false }, createModeTargets, splitCreateTargets)) continue;
+    missing.push(p);
+  }
+  return missing;
+}
+
+module.exports = { validateDraftPaths, findCloseMatch, isDegenerateRevision, missingBacktickPaths };

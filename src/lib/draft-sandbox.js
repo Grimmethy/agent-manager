@@ -78,12 +78,64 @@ function copyNodeModules(repoRoot, worktreeDir, { run = execFileSync, env = proc
     catch { return { copied: false, reason: 'node_modules is not gitignored in this repo' }; }
     // realpath: if the repo's node_modules is itself a symlink, `cp -a` would copy the LINK and the sandbox would share the real tree.
     run('cp', ['-a', '--reflink=auto', fs.realpathSync(path.join(repoRoot, 'node_modules')), path.join(worktreeDir, 'node_modules')], { timeout: COPY_TIMEOUT_MS, stdio: 'ignore' });
-    return { copied: true, ms: Date.now() - started, sizeMb: plan.sizeMb };
+    // The copy keeps the repo's relative links to sibling checkouts, which dangle one level deeper in the worktree: relink them (see relinkExternalLinks).
+    let relinked;
+    try { relinked = relinkExternalLinks(repoRoot, worktreeDir); }
+    catch (e) {
+      try { fs.rmSync(path.join(worktreeDir, 'node_modules'), { recursive: true, force: true }); } catch { /* best-effort */ }
+      return { copied: false, reason: String((e && e.message) || e).slice(0, 300) };
+    }
+    return { copied: true, ms: Date.now() - started, sizeMb: plan.sizeMb, ...(relinked.length ? { relinked } : {}) };
   } catch (e) {
     // A partial copy is worse than none: the model would see a half-installed tree and blame its own change.
     try { fs.rmSync(path.join(worktreeDir, 'node_modules'), { recursive: true, force: true }); } catch { /* best-effort */ }
     return { copied: false, reason: `copy failed: ${String((e && e.message) || e).slice(0, 200)}` };
   }
+}
+
+// True when p is dir itself or lies inside it.
+function sandboxPathInside(p, dir) { return p === dir || p.startsWith(dir + path.sep); }
+
+// A relative link in the repo's node_modules whose target leaves the repo (agent-manager-hygiene: node_modules/agent-manager -> ../../agent-manager)
+// dangles once cp -a copies it into a worktree, because the copy sits one folder deeper. Rewrites such links IN THE COPY ONLY to the absolute real path
+// the repo link resolves to (the same folder, so nothing becomes reachable that was not already). Only the top level and one @scope level are checked;
+// links that stay inside the repo (.bin, workspace links) are untouched. A link that cannot be resolved throws, and copyNodeModules reports it.
+// Returns the names relinked.
+function relinkExternalLinks(repoRoot, worktreeDir) {
+  const relinked = [];
+  const realRepo = fs.realpathSync(repoRoot);
+  const srcNm = fs.realpathSync(path.join(repoRoot, 'node_modules'));
+  const copyNm = path.join(worktreeDir, 'node_modules');
+  const consider = (rel) => {
+    const srcLink = path.join(srcNm, rel);
+    const copyLink = path.join(copyNm, rel);
+    let isLink = false;
+    try { isLink = fs.lstatSync(copyLink).isSymbolicLink(); } catch { return; }
+    if (!isLink) return;
+    const linkText = fs.readlinkSync(copyLink);
+    if (path.isAbsolute(linkText)) return;
+    if (sandboxPathInside(path.resolve(path.dirname(srcLink), linkText), realRepo)) return;
+    let real;
+    try { real = fs.realpathSync(srcLink); }
+    catch { throw new Error(`node_modules/${rel} links to ${linkText}, which does not resolve in the repo`); }
+    try { fs.unlinkSync(copyLink); fs.symlinkSync(real, copyLink); }
+    catch (e) {
+      try { fs.symlinkSync(linkText, copyLink); } catch { /* best-effort restore */ }
+      throw new Error(`could not relink node_modules/${rel} to ${real}: ${String((e && e.message) || e).slice(0, 120)}`);
+    }
+    relinked.push(rel);
+  };
+  for (const entry of fs.readdirSync(srcNm)) {
+    if (entry.startsWith('.')) continue;
+    if (entry.startsWith('@')) {
+      let isDir = false;
+      try { isDir = fs.lstatSync(path.join(srcNm, entry)).isDirectory(); } catch { /* not a dir */ }
+      if (isDir) for (const sub of fs.readdirSync(path.join(srcNm, entry))) consider(path.join(entry, sub));
+      continue;
+    }
+    consider(entry);
+  }
+  return relinked;
 }
 
 // A Python project's virtual environment (2026-10-23, chat plugin HUB0008-03). The sandbox worktree holds tracked files only and `.venv` is gitignored, so a Python
@@ -115,6 +167,27 @@ function copyPythonVenv(repoRoot, worktreeDir, { run = execFileSync, env = proce
     try { fs.rmSync(dest, { recursive: true, force: true }); } catch { /* best-effort */ }
     return { copied: false, reason: `copy failed: ${String((e && e.message) || e).slice(0, 200)}` };
   }
+}
+
+// Whether a repo has a Python virtual environment to give a draft (<repoRoot>/.venv/bin/python exists). Never throws.
+function repoHasPython(repoRoot) {
+  try { return fs.statSync(path.join(repoRoot || '', '.venv', 'bin', 'python')).isFile(); } catch { return false; }
+}
+
+// What a worktree's virtual environment can do: <worktree>/.venv/bin/python plus whether `import unittest` and `import pytest` succeed in it, each run
+// through the injected `run` with a short timeout (no real interpreter in tests). A failed import (nonzero exit) is just false for that runner; any other
+// throw means the probe itself broke, so the result is { present:false }. Never throws.
+const VENV_PROBE_TIMEOUT_MS = 10_000;
+function describeWorktreeVenv(worktreeDir, { run = execFileSync } = {}) {
+  try {
+    const python = path.join(worktreeDir || '', '.venv', 'bin', 'python');
+    if (!fs.statSync(python).isFile()) return { present: false };
+    const importable = (mod) => {
+      try { run(python, ['-c', `import ${mod}`], { cwd: worktreeDir, stdio: 'ignore', timeout: VENV_PROBE_TIMEOUT_MS }); return true; }
+      catch (e) { if (e && (typeof e.status === 'number' || e.signal)) return false; throw e; }
+    };
+    return { present: true, python, runners: { unittest: importable('unittest'), pytest: importable('pytest') } };
+  } catch { return { present: false }; }
 }
 
 // A NESTED package's node_modules (TaxHarvest/frontend/node_modules). copyNodeModules above only knows <repoRoot>/node_modules, so a monorepo's packages had no
@@ -220,4 +293,4 @@ function filterCriteriaForSandbox({ criteria, source, repoRoot, env = process.en
   return dropToolchainCriteria(list);
 }
 
-module.exports = { planNodeModules, sandboxHasToolchain, copyNodeModules, copyPythonVenv, copyPackageNodeModules, dropToolchainCriteria, filterCriteriaForSandbox, isJsProject, externalDependencyLinks, codeBindPaths, CODE_ENTRIES, TOOLCHAIN_CRITERION_RE };
+module.exports = { planNodeModules, sandboxHasToolchain, copyNodeModules, copyPythonVenv, repoHasPython, describeWorktreeVenv, copyPackageNodeModules, dropToolchainCriteria, filterCriteriaForSandbox, isJsProject, externalDependencyLinks, codeBindPaths, CODE_ENTRIES, TOOLCHAIN_CRITERION_RE };

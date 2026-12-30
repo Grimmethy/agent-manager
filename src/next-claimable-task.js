@@ -164,14 +164,18 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const names = cache.names();
   // Review queue (AGENT_MANAGER_LANE_DOES_REVIEW === 'true' only, read per call): <pipelineDir>/queue/review/ items join the candidate set, deduped by name
   // with pending winning. Nothing touches queue/review/ while the switch is off.
-  const reviewOn = process.env.AGENT_MANAGER_LANE_DOES_REVIEW === 'true';
+  // A script lane (provider 'script': src/lanes.js puts AGENT_MANAGER_LANE_PROVIDER=script in its env) never takes a review item, not even a pinned one: its
+  // OLLAMA_URL is the service its script talks to (GPU broker, dashboard), not a model server, so every review vote failed 'Ollama HTTP 404' and the task was
+  // blocked after 5 failures (2026-12-19, worker-tuner / worker-uiconf). Mirrors the guard in lane_take_review (scripts/agent-manager-common.sh).
+  const scriptLane = process.env.AGENT_MANAGER_LANE_PROVIDER === 'script';
+  const reviewOn = !scriptLane && process.env.AGENT_MANAGER_LANE_DOES_REVIEW === 'true';
   const reviewDir = path.join(pendingDir, '..', 'review'); // always resolve; we read pinned items from here regardless of the switch
   const reviewCache = reviewOn ? openQueueCache(reviewDir) : null; // an unreadable/missing directory lists as [] (same as pending/)
   const pendingSet = new Set(names);
   // When review is on: every non-pending review item joins the candidate set (existing behaviour).
   // When review is off: only items pinned to this instance are offered (a pinned review item is a one-shot "run this on this lane" even though the lane's review switch is down).
   let reviewNames = reviewOn ? reviewCache.names().filter((n) => !pendingSet.has(n)) : [];
-  if (!reviewOn && reviewNames.length === 0) {
+  if (!scriptLane && !reviewOn && reviewNames.length === 0) {
     try {
       const reviewNamesRaw = reviewCache ? reviewCache.names() : fs.readdirSync(reviewDir).filter((n) => n.endsWith('.json'));
       for (const n of reviewNamesRaw) {
@@ -211,6 +215,10 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     criticalList = readCriticalList(pipelineDir);
   }
   const noHubKey = { rank: Infinity, createdAt: null };
+  // AGENT_MANAGER_CRITICAL_BORROW_TICK=true (local-worker.sh sets it on the borrowed tick, borrow_critical_from_project): only tasks on the critical list are
+  // claimable this tick, pinned ones included. Nothing critical waiting = nothing returned, so the borrowed tick ends and the lane's home tick runs.
+  // Without the variable nothing here changes.
+  const borrowOnly = process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK === 'true';
 
   const { sourceEligibleHere, activeRepoIsCore } = require('./lib/source-scope.js');
   const coreActive = activeRepoIsCore();
@@ -251,11 +259,17 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const rankable = [];
   // Lane scope (FF-1/1b): how many tasks were skipped by the scope filter this tick.
   let scopeSkipCount = 0;
+  // Held tasks: a task whose own hold is active (hold.active === true and hold.id === task.id) is skipped here, and its id is returned in skippedHeld.
+  const skippedHeld = [];
   for (const { name, dir, src } of candidates) {
     const { task, mtimeMs } = readTaskCached(src, path.join(dir, name));
     const premium = !!(task && task.premiumPriority === true); // same test the shell side used to re-read every file for
     const pinnedWorker = task && task.pinnedWorker;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
+    // Critical-borrow tick: a task not on the critical list is not claimable here, pinned or not (see borrowOnly above).
+    if (borrowOnly && (!task || criticalRank(task, criticalList, { pipelineDir, cache: featureSlugCache }) === Infinity)) continue;
+    // Hold check: a task whose own hold is active (hold.id names this task) is skipped. Predicate only skips; it never accepts a task.
+    if (task && task.hold && task.hold.active === true && task.hold.id === task.id) { skippedHeld.push(task.id); continue; }
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
     const supNote = pinnedWorker === instanceId ? null : supersededNote(task);
     if (supNote) { // flagged superseded by a merged sibling: skipped like a record pinned elsewhere, and the skip says why
@@ -329,6 +343,15 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // A lane with a taskClasses allowlist (lanes.js; e.g. an 8 GB GPU given only small bounded sources) is only offered tasks of
     // those sources. Fail closed: a task whose source can't be resolved is not offered to a restricted lane. An operator pin to
     // this lane was handled above and bypasses this, same as it bypasses lane avoidance.
+    // listedLanesOnly (derived_recheck, task-sources.js): a waiting task of a source registered with this flag is taken only by a lane whose own taskClasses
+    // list names that source. A lane without a list, and a cloud lane, leave it pending. The probing exception below does not apply to it.
+    if (task) {
+      let listedName = null;
+      try { listedName = resolveSourceName(task); } catch (_) { listedName = null; }
+      const listedSrc = listedName ? getRegisteredSource(listedName) : null;
+      if (listedSrc && listedSrc.listedLanesOnly === true && !(thisLane && Array.isArray(thisLane.taskClasses) && thisLane.taskClasses.includes(listedName))) continue;
+    }
+
     if (task && thisLane && Array.isArray(thisLane.taskClasses)) {
       let sourceName = null;
       try { sourceName = resolveSourceName(task); } catch (_) { sourceName = null; }
@@ -446,7 +469,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // opts.withPremium: rows { name, premium } instead of names, so a caller that wants only the premium tasks (a premium-only borrowed tick) needs no second read of every file.
   // opts.withScopeSkipCount: when true, also returns { scopeSkipCount } alongside the list, so a caller can log how many tasks the scope filter dropped this tick.
   if (opts.withScopeSkipCount) {
-    return { items: opts.withPremium ? ordered.map((r) => ({ name: r.name, premium: r.premium })) : ordered.map((r) => r.name), scopeSkipCount };
+    return { items: opts.withPremium ? ordered.map((r) => ({ name: r.name, premium: r.premium })) : ordered.map((r) => r.name), scopeSkipCount, skippedHeld };
   }
   return opts.withPremium ? ordered.map((r) => ({ name: r.name, premium: r.premium })) : ordered.map((r) => r.name);
 }
@@ -455,8 +478,14 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
 // directly (it claims as many pending items as fit in one tick, not just one); this
 // exists for callers/tests that only care about "what would this instance claim next."
 function pickNextPendingTask(pendingDir, instanceId) {
-  const [first] = pickClaimableTasks(pendingDir, instanceId);
-  return first || null;
+  // FF-26: the claim order goes through the manager's dependency-aware pick (src/manager-assign.js).
+  const { pickAssignment } = require('./manager-assign.js');
+  const rankedPending = pickClaimableTasks(pendingDir, instanceId).map((name) => {
+    const { task } = readTaskSafe(path.join(pendingDir, name));
+    return { taskId: name.replace(/\.json$/, ''), dependsOn: (task && task.dependsOn) || [] };
+  });
+  const pick = pickAssignment({ pipelineDir: path.join(pendingDir, '..', '..'), freeLane: instanceId, rankedPending });
+  return pick ? `${pick.taskId}.json` : null;
 }
 
 // The Workers tab's "assign a task to this worker" dropdown (2026-09-06/07, Grimmethy:

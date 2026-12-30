@@ -15,7 +15,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { applyAdhocDiff, renameSources, unquoteGitPath } = require('./apply-adhoc-diff.js');
+const { applyAdhocDiff, renameSources, unquoteGitPath, slugify } = require('./apply-adhoc-diff.js');
 
 // Queued hub members lead with `HUB#### · i/n · ` (hub-serial.js); most assertions here care about the piece's own title.
 const plain = (s) => String(s).replace(/^HUB\d{4,} · \d+\/\d+ · /, '');
@@ -113,6 +113,17 @@ test('applyAdhocDiff does NOT set emptyDiff for adhocResolution === no-changes-n
 
   assert.equal(result.skipped, true);
   assert.equal(result.emptyDiff, false, 'no-changes-needed is a legitimate noop, emptyDiff is false');
+});
+
+test('applyAdhocDiff applies a non-empty diff even when the model claimed no-changes-needed', () => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v2\n'));
+  const task = { id: 'apply-test-nochange-with-diff', rawDiff, implementResponse: 'Claims nothing to change.', adhocResolution: 'no-changes-needed' };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+
+  assert.deepEqual(result.files, ['tracked.txt']);
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v2\n');
 });
 
 test('applyAdhocDiff does NOT set emptyDiff for a decompose parent', () => {
@@ -270,6 +281,79 @@ test('applyAdhocDiff queues each sub-task and turns the parent into a coordinato
   assert.deepEqual(third.dependsOn, [first.id]);
 });
 
+// 2026-12-24: a tests-only piece folded into its code piece leaves one surviving piece. That is one plain task, not a hub of one.
+test('single survivor: [code, tests-only] queues one plain task carrying the tests text, with no hub serial', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = {
+    id: 'apply-test-solo-1',
+    rawDiff: '',
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
+    subTaskProposals: [
+      { title: 'Add the widget parser', rawText: 'Parse widgets from the input.' },
+      { title: 'Add tests for the widget parser', rawText: 'Cover the empty input and the malformed widget cases.' },
+    ],
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+
+  assert.equal(result.hubSerial, null, 'a single surviving piece must take no hub serial');
+  assert.equal(result.hubLabel, null);
+  const queued = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].title, 'Add the widget parser', 'a plain title, no HUB prefix');
+  assert.match(queued[0].promptContext.rawText, /Cover the empty input and the malformed widget cases\./);
+  assert.match(result.reason, /Folded down to one task/);
+  assert.doesNotMatch(result.reason, /Decomposed into 1 sub-task/);
+});
+
+test('single survivor: [code, tests, fixtures/] queues one plain task carrying both the tests and the fixture text', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = {
+    id: 'apply-test-solo-2',
+    rawDiff: '',
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
+    subTaskProposals: [
+      { title: 'Add the widget parser', rawText: 'Parse widgets from the input.' },
+      { title: 'Add tests for the widget parser', rawText: 'Cover the empty input and the malformed widget cases.' },
+      { title: 'Add the widget fixtures', files: ['fixtures/widget.json'], rawText: 'Sample widget input for the parser.' },
+    ],
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+
+  assert.equal(result.hubSerial, null, 'a single surviving piece must take no hub serial');
+  const queued = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].title, 'Add the widget parser');
+  assert.match(queued[0].promptContext.rawText, /Cover the empty input and the malformed widget cases\./);
+  assert.match(queued[0].promptContext.rawText, /Sample widget input for the parser\./);
+  assert.match(result.reason, /Folded down to one task/);
+  assert.doesNotMatch(result.reason, /Decomposed into 1 sub-task/);
+});
+
+test('two surviving code pieces plus one tests piece still make a two-piece hub', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = {
+    id: 'apply-test-hub-2',
+    rawDiff: '',
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
+    subTaskProposals: [
+      { title: 'Add the widget parser', rawText: 'Parse widgets from the input.' },
+      { title: 'Add the widget renderer', rawText: 'Render parsed widgets.' },
+      { title: 'Add tests for the widget parser', rawText: 'Cover the empty input.' },
+    ],
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+
+  assert.match(result.hubLabel, /^HUB\d{4}$/, 'two surviving pieces keep the hub serial');
+  assert.equal(result.subTasks.length, 2);
+  assert.match(result.reason, /Decomposed into 2 sub-task\(s\), now coordinating/);
+});
+
 // premiumPriority propagation (2026-09-07, Grimmethy: "This decompose should be the
 // absolute highest priority job and we need a way to make sure it stays that way until
 // completion" -- confirmed live: the real task this was built for hit exactly this gap,
@@ -376,36 +460,37 @@ test('inferMissingAfterLinks: only links to an EARLIER index, never a later one'
   assert.equal(linked[0].after, undefined, 'the creator comes AFTER this proposal in the array -- nothing to link to yet');
 });
 
-// --- isVerificationOnlySubTask / fold-into-acceptanceCriteria (2026-09-12, real live
+// --- isVerificationOnlyPiece / fold-into-acceptanceCriteria (2026-09-12, real live
 // incident: "add a comment" + "run the test suite to confirm it" split into two
 // sub-tasks, the second had no diff of its own to offer any implementation tier and got
 // deadlocked on a dependency it never actually needed) ---
 
-const { isVerificationOnlySubTask, queueSubTasks } = require('./apply-adhoc-diff.js');
+const { queueSubTasks } = require('./apply-adhoc-diff.js');
+const { isVerificationOnlyPiece } = require('./lib/tests-only-fold.js');
 
-test('isVerificationOnlySubTask flags the real incident\'s exact title', () => {
-  assert.equal(isVerificationOnlySubTask({ title: 'Run the reconcile test module to confirm' }), true);
+test('isVerificationOnlyPiece flags the real incident\'s exact title', () => {
+  assert.equal(isVerificationOnlyPiece({ title: 'Run the reconcile test module to confirm' }), true);
 });
 
-test('isVerificationOnlySubTask flags other verification-leading titles with no code-change verb', () => {
-  assert.equal(isVerificationOnlySubTask({ title: 'Confirm the guard rejects a duplicate event' }), true);
-  assert.equal(isVerificationOnlySubTask({ title: 'Verify the migration is idempotent' }), true);
-  assert.equal(isVerificationOnlySubTask({ title: 'Check that the new endpoint returns 200' }), true);
+test('isVerificationOnlyPiece flags other verification-leading titles with no code-change verb', () => {
+  assert.equal(isVerificationOnlyPiece({ title: 'Confirm the guard rejects a duplicate event' }), true);
+  assert.equal(isVerificationOnlyPiece({ title: 'Verify the migration is idempotent' }), true);
+  assert.equal(isVerificationOnlyPiece({ title: 'Check that the new endpoint returns 200' }), true);
 });
 
-test('isVerificationOnlySubTask does NOT flag a real code-change title even when it mentions "verification"', () => {
+test('isVerificationOnlyPiece does NOT flag a real code-change title even when it mentions "verification"', () => {
   // The real incident's own sibling task -- must stay a real, independent task.
-  assert.equal(isVerificationOnlySubTask({ title: 'Add verification comment to task-log-reconcile test' }), false);
+  assert.equal(isVerificationOnlyPiece({ title: 'Add verification comment to task-log-reconcile test' }), false);
 });
 
-test('isVerificationOnlySubTask does NOT flag a title with a code-change verb anywhere, even alongside a verification lead-in', () => {
-  assert.equal(isVerificationOnlySubTask({ title: 'Run a check and fix the guard if it fails' }), false);
+test('isVerificationOnlyPiece does NOT flag a title with a code-change verb anywhere, even alongside a verification lead-in', () => {
+  assert.equal(isVerificationOnlyPiece({ title: 'Run a check and fix the guard if it fails' }), false);
 });
 
-test('isVerificationOnlySubTask does not throw and returns false for a missing/blank title', () => {
-  assert.equal(isVerificationOnlySubTask({}), false);
-  assert.equal(isVerificationOnlySubTask({ title: '' }), false);
-  assert.equal(isVerificationOnlySubTask(null), false);
+test('isVerificationOnlyPiece does not throw and returns false for a missing/blank title', () => {
+  assert.equal(isVerificationOnlyPiece({}), false);
+  assert.equal(isVerificationOnlyPiece({ title: '' }), false);
+  assert.equal(isVerificationOnlyPiece(null), false);
 });
 
 test('queueSubTasks folds a verification-only proposal into its `after` target\'s acceptanceCriteria instead of creating a standalone task', () => {
@@ -503,7 +588,7 @@ test('queueSubTasks: a split files separate tasks chained by dependsOn, with no 
   assert.equal(first.stacked, undefined);
   assert.equal(second.stacked, undefined);
   assert.deepEqual(second.dependsOn, [queued.find((q) => q.title === first.title).id]);
-  assert.match(first.promptContext.rawText, /Step 1 of 2 of a chain/);
+  assert.match(first.promptContext.rawText, /^add X\n\nThis is the first step in a chain of 2\./, 'the first step gets its own note');
   assert.match(second.promptContext.rawText, /Step 2 of 2 of a chain/);
   assert.equal(parent.decomposeHub, true);
 });
@@ -788,6 +873,19 @@ test('applyAdhocDiff lists owner-gated pieces in the result, and none when no pi
 
 const renameHeader = (from, to) => `diff --git a/${from} b/${to}\nsimilarity index 98%\nrename from ${from}\nrename to ${to}\nindex 1111111..2222222 100644\n--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-a\n+b\n`;
 
+test('slugify: lowercases and joins words with single hyphens', () => {
+  assert.equal(slugify('Hello, World!'), 'hello-world');
+  assert.equal(slugify('a/b.c'), 'a-b-c');
+});
+
+test('slugify: strips leading and trailing non-alphanumerics', () => {
+  assert.equal(slugify('  --Foo__Bar--  '), 'foo-bar');
+});
+
+test('slugify: collapses a run of separators into one hyphen', () => {
+  assert.equal(slugify('x  --  y'), 'x-y');
+});
+
 test('renameSources: the old path of each rename, in patch order, each once', () => {
   const diff = renameHeader('tests/a.test.js', 'src/a.test.js') + renameHeader('docs/x.md', 'docs/y.md') + renameHeader('tests/a.test.js', 'src/a2.test.js');
   assert.deepEqual(renameSources(diff), ['tests/a.test.js', 'docs/x.md']);
@@ -971,6 +1069,34 @@ test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimm
   assert.ok(run({ featureSlug: 7 }).every((q) => !('featureSlug' in q)));
 });
 
+// Chain split (cutRequestIntoChain, request-path-check.js): paths the request names are carried into the step text, and the history says so.
+const chainRequest = 'Write the ledger reader.\nRead ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl {date, batch, merged} rows on one line.\n';
+test('a chain split carries a request path and its brace row format into the step text, with a history line', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-paths', rawDiff: '', adhocResolution: 'decompose', promptContext: { rawText: chainRequest },
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  const steps = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(steps.length, 1);
+  const line = steps[0].promptContext.rawText.split('\n').find((l) => l.includes('merge-batch-ledger.jsonl'));
+  assert.ok(line, 'step text names the path');
+  assert.match(line, /\{date, batch, merged\}/);
+  assert.ok(task.history.some((h) => h.includes('added ~/.local/state/pipeline-ops/merge-batch-ledger.jsonl')));
+});
+
+test('a chain split with unreadable request text keeps its pieces and says the comparison did not run', () => {
+  const repoDir = makeRepo();
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const task = { id: 'apply-test-chain-unreadable', rawDiff: '', adhocResolution: 'decompose', promptContext: {},
+    subTaskProposals: [{ title: 'Step one', rawText: 'Add the reader.' }, { title: 'Step two', rawText: 'Wire the reader.' }] };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  assert.equal(result.requeue, true);
+  assert.equal(readQueuedAdhocTasks(pipelineDir).length, 1);
+  assert.ok(task.history.some((h) => /did not run/.test(h)));
+});
+
 // 2026-12-03 (this task): empty-diff classification -- a draft that produced no diff
 // must be blocked when the task itself names files to change, but kept as noop when the
 // task text signals no code is expected.
@@ -1017,6 +1143,21 @@ test('applyAdhocDiff: empty diff + task mentions file in Files: line → classif
   assert.equal(result.skipped, true);
   assert.match(result.reason, /empty draft: no diff for a task that names files to change/);
   assert.equal(result.emptyDiff, true);
+});
+
+test('applyAdhocDiff: empty diff + task names a code file but claims no-changes-needed → still flagged as an empty draft', () => {
+  const repoDir = makeRepo();
+  const task = {
+    id: 'apply-test-empty-files-line-noop-claim',
+    rawDiff: '',
+    rawText: 'Fix the bug\nFiles: src/apply-task.js',
+    implementResponse: 'Already fixed, nothing to do.',
+    adhocResolution: 'no-changes-needed',
+  };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  assert.equal(result.skipped, true);
+  assert.match(result.reason, /empty draft: no diff for a task that names files to change/);
+  assert.equal(result.emptyDiff, true, 'a code-naming task with an empty diff is a failed draft even if the model claimed no-changes-needed');
 });
 
 test('applyAdhocDiff: empty diff + task says "write a doc" without naming files → legacy emptyDiff path (ambiguous intent)', () => {
@@ -1277,4 +1418,120 @@ test('queueSubTasks: an `after` that points at itself or a later piece is ignore
   assert.equal(byTitle('Add first').dependsOn, undefined);
   assert.equal(byTitle('Add second').dependsOn, undefined);
   assert.deepEqual(byTitle('Add third').dependsOn, [idOf('Add first')]);
+});
+
+// 2026-12-19 (adhoc-split-prerequisite-name): tests for the prerequisite line feature.
+// The dependent piece's text should name the prerequisite's file and export, so the lane
+// can locate the merged code without guessing from a description.
+test('discoverExportName finds the first named export in source', () => {
+  const { discoverExportName } = require('./apply-adhoc-diff.js');
+  assert.equal(discoverExportName('export function foo() {}'), 'foo');
+  assert.equal(discoverExportName('export const bar = 1;'), 'bar');
+  assert.equal(discoverExportName('export class Baz {}'), 'Baz');
+  assert.equal(discoverExportName('export async function qux() {}'), 'qux');
+  assert.equal(discoverExportName('module.exports = { quux, corge }'), 'quux');
+  assert.equal(discoverExportName('no exports here'), null);
+  assert.equal(discoverExportName(''), null);
+  assert.equal(discoverExportName(null), null);
+});
+
+test('prerequisiteLine builds the correct line for each case', () => {
+  const { prerequisiteLine } = require('./apply-adhoc-diff.js');
+  assert.equal(
+    prerequisiteLine({ file: 'src/foo.js', exportName: 'foo' }),
+    'Prerequisite: src/foo.js exports foo'
+  );
+  assert.equal(
+    prerequisiteLine({ file: 'src/bar.js', exportName: null }),
+    'Prerequisite: src/bar.js; export not found in the file, read it to find the function'
+  );
+  assert.equal(
+    prerequisiteLine({ file: null }),
+    'Prerequisite: no declared file on the earlier piece; find it from the task text'
+  );
+});
+
+test('queueSubTasks: a dependent piece with a declared file that exports gets the prerequisite line with file and export', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
+  fs.mkdirSync(adhocDir, { recursive: true });
+  
+  // Create a fixture file that exports a function
+  const fixtureFile = path.join(adhocDir, '..', 'src', 'writerStage.js');
+  fs.mkdirSync(path.dirname(fixtureFile), { recursive: true });
+  fs.writeFileSync(fixtureFile, 'export function writerStage() { return "stage"; }\n');
+  
+  const subTasks = [
+    { title: 'Define the stage mapper', rawText: 'Create src/writerStage.js with writerStage export.', files: ['src/writerStage.js'] },
+    { title: 'Use the stage mapper', rawText: 'Import and use writerStage.', after: 0, files: ['src/other.js'] },
+  ];
+  
+  queueSubTasks(subTasks, pipelineDir, 'parent-prereq-1', {});
+  
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const user = tasks.find((t) => plain(t.title) === 'Use the stage mapper');
+  
+  assert.ok(user, 'the dependent piece should be queued');
+  assert.match(
+    user.promptContext.rawText,
+    /Prerequisite: src\/writerStage\.js exports writerStage/,
+    'the dependent piece text should contain the prerequisite line with file and export'
+  );
+  
+  // Clean up
+  fs.unlinkSync(fixtureFile);
+  fs.rmdirSync(path.dirname(fixtureFile));
+});
+
+test('queueSubTasks: a dependent piece with a declared file that has no export gets the not-found line', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
+  fs.mkdirSync(adhocDir, { recursive: true });
+  
+  // Create a fixture file with NO exports at all
+  const fixtureFile = path.join(adhocDir, '..', 'src', 'noExport.js');
+  fs.mkdirSync(path.dirname(fixtureFile), { recursive: true });
+  fs.writeFileSync(fixtureFile, 'function helper() { return "helper"; }\nvar x = 1;\n');
+  
+  const subTasks = [
+    { title: 'Define a helper', rawText: 'Create src/noExport.js.', files: ['src/noExport.js'] },
+    { title: 'Use the helper', rawText: 'Import and use the helper.', after: 0, files: ['src/other.js'] },
+  ];
+  
+  queueSubTasks(subTasks, pipelineDir, 'parent-prereq-2', {});
+  
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const user = tasks.find((t) => plain(t.title) === 'Use the helper');
+  
+  assert.ok(user, 'the dependent piece should be queued');
+  assert.match(
+    user.promptContext.rawText,
+    /Prerequisite: src\/noExport\.js; export not found in the file, read it to find the function/,
+    'the dependent piece text should contain the not-found line'
+  );
+  
+  // Clean up
+  fs.unlinkSync(fixtureFile);
+  fs.rmdirSync(path.dirname(fixtureFile));
+});
+
+test('queueSubTasks: a dependent piece with no declared file gets the no-file line', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  
+  const subTasks = [
+    { title: 'Define something', rawText: 'Define it.', files: [] },
+    { title: 'Use it', rawText: 'Use it.', after: 0, files: ['src/other.js'] },
+  ];
+  
+  queueSubTasks(subTasks, pipelineDir, 'parent-prereq-3', {});
+  
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const user = tasks.find((t) => plain(t.title) === 'Use it');
+  
+  assert.ok(user, 'the dependent piece should be queued');
+  assert.match(
+    user.promptContext.rawText,
+    /Prerequisite: no declared file on the earlier piece; find it from the task text/,
+    'the dependent piece text should contain the no-file line'
+  );
 });

@@ -408,6 +408,33 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       }
     }
   }
+  // Runs body(), then returns the checkout to the branch it started on (an agent/* start returns to mainBranch). Plain checkout only:
+  // never --force, reset --hard, clean, stash or branch -D. A dirty tree is left exactly as it is and reported.
+  let checkoutStuckLine = null;
+  function withReturnToStartBranch(body) {
+    checkoutStuckLine = null;
+    const start = String(run(['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+    let result;
+    let bodyError = null;
+    try { result = body(); } catch (e) { bodyError = e; }
+    if (start && start !== 'HEAD') {
+      const target = start.startsWith('agent/') ? mainBranch : start;
+      let dirty = null;
+      try { dirty = String(run(['status', '--porcelain'])).trim(); } catch (e) { console.error(`[git-runner] status failed; not returning to ${target}: ${e.message}`); }
+      if (dirty === '') {
+        try { run(['checkout', target]); } catch (e) {
+          console.error(`[git-runner] could not return to ${target} from ${start}: ${e.stderr ? e.stderr.toString() : e.message}`);
+          checkoutStuckLine = `checkout stuck on ${repoRoot}: ${start}`;
+          console.error(checkoutStuckLine);
+        }
+      } else if (dirty) {
+        console.error(`[git-runner] uncommitted changes on ${start}`);
+      }
+    }
+    if (bodyError) throw bodyError;
+    return result;
+  }
+
   return {
     mainBranch,
     fetchMain: () => run(['fetch', '--prune', 'origin', mainBranch]),
@@ -524,7 +551,28 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // Best-effort fetch of one non-main branch (stacked decompose: pick up a prior step's
     // commit if this host's local ref is behind or missing). A failure is non-fatal.
     fetchBranch: (name) => {
-      try { return run(['fetch', 'origin', name]); } catch { return ''; }
+      try { return run(['fetch', 'origin', name]); } catch (e) {
+        console.error(`[git-runner] fetchBranch(${name}) failed: ${e && e.message}`);
+        return null;
+      }
+    },
+    // Batched fetch: ONE `git fetch origin <branches...>` for the whole list. Returns Map<branch, boolean>. `timeoutMs` is required and is the limit for this
+    // call; run()'s own fetch retry does not change it. Git fails the whole command when ANY listed ref is missing, so the result cannot say which ref failed:
+    // every listed branch is marked false (fail-closed) and the git error is logged to stderr.
+    fetchBranches: (targetRoot, branches, timeoutMs) => {
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('fetchBranches: timeoutMs must be a positive number of milliseconds');
+      if (path.resolve(String(targetRoot)) !== path.resolve(repoRoot)) throw new Error(`fetchBranches: repoRoot ${targetRoot} does not match this runner's root ${repoRoot}`);
+      const list = [...new Set(branches || [])];
+      const result = new Map();
+      if (list.length === 0) return result;
+      try {
+        run(['fetch', 'origin', ...list], { timeout: timeoutMs });
+        for (const b of list) result.set(b, true);
+      } catch (e) {
+        console.error(`[git-runner] fetchBranches(${list.join(', ')}) failed: ${e && e.message}`);
+        for (const b of list) result.set(b, false);
+      }
+      return result;
     },
     // Reset-or-create a local branch to track origin/<name> exactly (stacked decompose,
     // when the local ref is missing or stale but origin has the prior step's commit).
@@ -733,7 +781,7 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // once the push actually lands; false if the rebase itself hits a real conflict (left
     // aborted, tree unchanged) -- the caller's existing "kept local, not rolled back"
     // fallback still covers that case.
-    retryPushAfterRebase: (name, attempts = 2) => {
+    retryPushAfterRebase: (name, attempts = 2) => withReturnToStartBranch(() => {
       for (let i = 0; i < attempts; i++) {
         try { run(['fetch', 'origin', name]); } catch { /* best-effort */ }
         try {
@@ -748,7 +796,7 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
         } catch { /* origin moved again -- retry */ }
       }
       return false;
-    },
+    }),
     // Plain re-push of a kept local branch after a failed push (no fetch or rebase, unlike retryPushAfterRebase): true once a push lands.
     retryPush: (name, attempts = 2) => {
       for (let i = 0; i < attempts; i++) {
@@ -767,6 +815,10 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // would otherwise silently destroy an un-pushed local commit on the very next apply
     // -- confirmed live 2026-08-16, see apply-task.js's own comment on this path.
     pushMain: pushMainGated,
+    // Test handle only: the private return-to-start-branch wrapper, so its missing-branch case can be exercised directly.
+    _withReturnToStartBranch: withReturnToStartBranch,
+    // The 'checkout stuck on <repo>: <branch>' line from the last withReturnToStartBranch run, or null when it returned cleanly.
+    checkoutStuck: () => checkoutStuckLine,
   };
 }
 
@@ -808,6 +860,13 @@ function createFakeGitRunner(opts = {}) {
       return (opts.remoteBranches || []).includes(name);
     },
     fetchBranch: (name) => record('fetchBranch', name),
+    fetchBranches: (targetRoot, branches, timeoutMs) => {
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('fetchBranches: timeoutMs must be a positive number of milliseconds');
+      const list = [...new Set(branches || [])];
+      record('fetchBranches', list.join(' '));
+      const failed = new Set(opts.unfetchableBranches || []);
+      return new Map(list.map((b) => [b, !failed.has(b)]));
+    },
     checkoutTracking: (name) => record('checkoutTracking', name),
     deleteBranch: (name) => record('deleteBranch', name),
     // Fake decision logic mirroring the real adapter's prepareStackedBranch (see its own

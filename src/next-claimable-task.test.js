@@ -1999,3 +1999,45 @@ test('cloud pass cap audit: several capped tasks give one line each per lane how
   assert.equal(lines().length, 7 + 3);
   assert.equal(fs.readdirSync(path.join(instancesDir, 'cloud-cap-seen')).filter((n) => n.endsWith('.tmp')).length, 0);
 });
+
+// Critical-borrow tick (AGENT_MANAGER_CRITICAL_BORROW_TICK=true, set by local-worker.sh on the borrowed tick): only critical work is offered.
+describe('critical-borrow tick offers only critical work', () => {
+  let savedBorrow;
+  beforeEach(() => { savedBorrow = process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK; });
+  afterEach(() => {
+    if (savedBorrow === undefined) delete process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK;
+    else process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK = savedBorrow;
+  });
+
+  test('variable set and only ordinary tasks waiting: nothing is returned', () => {
+    process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK = 'true';
+    const pendingDir = setupPending();
+    writeTask(pendingDir, 'ord-1', { source: 'adhoc', humanQueued: true });
+    writeTask(pendingDir, 'ord-2', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { criticalState: [] }), []);
+  });
+
+  test('variable set, a critical piece and ordinary tasks waiting: the critical piece is returned', () => {
+    process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK = 'true';
+    const pendingDir = setupPending();
+    writeTask(pendingDir, 'ord-1', { source: 'adhoc', humanQueued: true });
+    writeTask(pendingDir, 'crit-1', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { criticalState: [{ type: 'task', id: 'crit-1' }] }), ['crit-1.json']);
+  });
+
+  test('variable set: a task of a listed feature counts as critical and is returned', () => {
+    process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK = 'true';
+    const pendingDir = setupPending();
+    writeTask(pendingDir, 'ord-1', { source: 'trouble_log' });
+    writeTask(pendingDir, 'feat-1', { source: 'trouble_log', featureSlug: 'sign-in' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { criticalState: [{ type: 'feature', id: 'sign-in' }] }), ['feat-1.json']);
+  });
+
+  test('variable unset: the critical piece still sorts first and ordinary tasks are still offered', () => {
+    delete process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK;
+    const pendingDir = setupPending();
+    writeTask(pendingDir, 'ord-1', { source: 'adhoc', humanQueued: true });
+    writeTask(pendingDir, 'crit-1', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { criticalState: [{ type: 'task', id: 'crit-1' }] }), ['crit-1.json', 'ord-1.json']);
+  });
+});

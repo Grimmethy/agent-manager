@@ -363,6 +363,9 @@ function ticketRank(qdir, name) {
 }
 
 // The ticket that may try the flock next: lowest rank first, then the oldest name (the name starts with the 20-digit ms time).
+// am_single_flight_head in scripts/agent-manager-common.sh must match this rule: lowest rank, then oldest name,
+// with a ticket whose rank text is empty, unreadable or non-integer counting as rank 2 (UNRANKED_RANK).
+// Keep the two copies in step.
 function queueHead(qdir) {
   const names = fs.readdirSync(qdir).filter((n) => /^\d{20}\./.test(n)).sort();
   let best;

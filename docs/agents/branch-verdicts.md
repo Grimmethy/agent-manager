@@ -8,7 +8,7 @@ Code: `python/dashboard/branch_reverify.py` (the new logic) called from `python/
 ## What the tab does now
 * **Needs re-verify** is its own filter bucket right after "Ready to merge". A branch whose newest verdict is `merge` goes there, and the card lists every reason, when ANY of these holds (`Reasons.of` in `branch_reverify.py`, pure, from fields the list build already has):
   * `conflicts with <main> now` (`willConflict` is true; unknown/None is not a reason);
-  * `verified <age> ago, <n> commits behind <main>`: behind more than N commits, or the verdict is older than the age limit AND the base moved at all (behind >= 1). A verdict that is old on a branch with behind 0 is still fresh;
+  * `behind master past the limit; needs a fresh check on today's master`: behind more than N commits, or the verdict is older than the age limit AND the base moved at all (behind >= 1). Being too far behind means "check again": a branch that merges cleanly goes here for a fresh check, and its reason has no commit count, so the reason does not change as master moves. A verdict that is old on a branch with behind 0 is still fresh;
   * `hub piece: an earlier piece or the hub is unfinished` (the branch belongs to a hub whose state is not done/retired).
 * Every card shows the verdict age (`verdict 3 h old`, `verdict 6 days old`) from `verifiedAt`, and `duplicate of <branch>` when other open branches (not discard) name the same task (`taskId`).
 * The branch dict gains `verdictAgeHours`, `reverify {reasons, verdictAgeHours}` (only when there is a reason) and `duplicateOf` (only for duplicates).
@@ -24,6 +24,13 @@ Code: `python/dashboard/branch_reverify.py` (the new logic) called from `python/
 The list build (the page's counts/branches events kick it when main moves or a branch is pushed; no timer) now also looks at a `merge` verdict of ANY source on a branch whose `willConflict` is true. It replaces that record with a deterministic `needs-work` verdict ("conflicts with <main> on: files; the earlier <source> merge verdict (<time>) no longer applies") and journals `verdict_recorded`. The Needs-Work worker takes every branch whose current verdict is needs-work, so the branch is re-queued without a person. The replaced record is kept inside the new one under `supersedes`; when the conflict clears, the list build puts it back. `willConflict` unknown (None) changes nothing.
 
 A `merge` verdict that is only old or far behind (no conflict) is NOT rewritten: it shows in Needs re-verify. WORKER verdicts are already re-judged by the pipeline-ops verifier when the base moves (`agent-manager-pipeline-ops` `docs/branch-verifier.md`, `src/verify-carry.js`); chat and manual verdicts, and pieces of unfinished hubs (the verifier skips them), are the ones nothing re-judges, and they are exactly the ones this bucket surfaces.
+
+## Age, conflicts and the merge gate
+* Being too far behind master means "check again", not a fault of the branch. A branch past the behind limit that merges cleanly goes to Needs re-verify for a fresh check on today's master.
+* A conflict with master is needs-work, with the conflict as the reason (`conflicts with <main> on: <files>`, the text `branch_verdicts.py` writes today), including a branch that is past the limit too.
+* A merge test that cannot run is needs-work, with the reason `merge test with <main> could not run`.
+* Records are rewritten only when the normalized reason changes (`normalize_reasons` in `branch_verdicts.py` strips commit counts and verified ages), not when only the commit count does.
+* No branch merges without the trial-merge tests on today's master. A fresh check on today's master stays required, exactly as before.
 
 ## Known gap
 The merge loop's checker (`checker-ledger.jsonl` in pipeline-ops) can answer NOT-READY for a branch that still reads `merge` (for example "not the reviewed diff: the task record was not found"). That answer is not on the branch dict, so the tab cannot show it yet; a later task can read the ledger into the list build.

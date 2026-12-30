@@ -86,4 +86,29 @@ registerScriptHandler(concerns.SOURCE, handleConcern);
 
 require('./question-handler.js'); // the manager worker: registers the 'role_question' source the same way
 
-module.exports = { handleConcern, buildPrompt, parseDecision, skillSections };
+// Offers a handed concern to the worker for its role. workers maps a role id to a function(concern). With a worker it runs and the hand is consumed.
+// With none, or when the worker throws, the concern waits for its role: state 'waiting', waitingSince set, and a history entry says why.
+function takeHand(concern, role, workers = {}) {
+  const note = (action, text) => {
+    if (!Array.isArray(concern.log)) concern.log = [];
+    concern.log.push({ at: new Date().toISOString(), by: 'takeHand', action, role, note: text });
+  };
+  const worker = workers ? workers[role] : undefined;
+  if (typeof worker !== 'function') {
+    concern.state = 'waiting';
+    concern.waitingSince = new Date().toISOString();
+    note('waiting', `no worker for role ${role}`);
+    return { consumed: false };
+  }
+  try {
+    worker(concern);
+    return { consumed: true };
+  } catch (e) {
+    concern.state = 'waiting';
+    concern.waitingSince = new Date().toISOString();
+    note('hand-failed', `the ${role} worker threw: ${e && e.message ? e.message : String(e)}`);
+    return { consumed: false };
+  }
+}
+
+module.exports = { handleConcern, buildPrompt, parseDecision, skillSections, takeHand };

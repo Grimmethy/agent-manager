@@ -67,6 +67,7 @@ function append(pipelineDir, event, { fs = realFs, now = () => new Date(), maxBy
       stage: event.stage || null,
       reason: event.reason || null,
       since: event.since || null,
+      fromTask: Array.isArray(event.fromTask) ? event.fromTask : undefined,
     };
   } else {
     rec = {
@@ -78,6 +79,7 @@ function append(pipelineDir, event, { fs = realFs, now = () => new Date(), maxBy
       verdict: event.verdict || null,
       source: event.source || null,
       project,
+      ...(event.refused === true ? { refused: true, reason: typeof event.reason === 'string' ? event.reason.slice(0, 200) : null } : {}),
     };
   }
   const line = `${JSON.stringify(rec)}\n`;

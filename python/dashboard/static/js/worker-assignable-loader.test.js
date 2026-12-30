@@ -49,6 +49,21 @@ test('one open of a lane picker fetches only that lane, once, even when pointerd
   assert.equal(ctx.workerAssignableState('worker-tuner').loaded, false, 'the other lane was not fetched');
 });
 
+test('wireWorkerAssignableOpen is exported as a (root, fetchFn, onDone) function, and one select fires one fetch for all three events', async () => {
+  const mod = require('./worker-assignable-loader.js');
+  assert.equal(typeof mod.wireWorkerAssignableOpen, 'function');
+  assert.equal(mod.wireWorkerAssignableOpen.length, 3);
+  const ctx = load();
+  const calls = [];
+  const sel = fakeSelect('worker-single');
+  ctx.wireWorkerAssignableOpen({ querySelectorAll: () => [sel] }, async (url) => { calls.push(url); return { items: [] }; });
+  sel.handlers.pointerdown[0]();
+  sel.handlers.touchstart[0]();
+  sel.handlers.focus[0]();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 1);
+});
+
 test('opening the picker again fetches the list again', async () => {
   const ctx = load();
   let n = 0;

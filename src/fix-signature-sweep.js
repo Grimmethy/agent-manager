@@ -23,9 +23,39 @@ const path = require('path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { KNOWN_FIXED } = require('./known-fixed-failures.js');
 const { isDesignDecisionReason } = require('./nc-reasons.js');
+const finishedRecords = require('./finished-records.js');
+
+// The records of one done folder read directly, used when the shared finished-records index cannot open. Same facts as the index.
+function readFolderDirectly(dir) {
+  const facts = [];
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort(); } catch { return facts; }
+  for (const name of names) {
+    const task = readJson(path.join(dir, name));
+    if (task && typeof task === 'object') facts.push(finishedRecords.factsOfRecord(task, name));
+  }
+  return facts;
+}
+
+// The facts of the records in one done folder, through the shared finished-records index. If the index cannot open, one log line names the run and the folder is read directly.
+function doneFacts(doneDir, { indexDir = null, runId = null, log = (l) => console.error(l) } = {}) {
+  let handle = null;
+  try {
+    handle = finishedRecords.openFinishedRecords({ indexDir, projects: { [doneDir]: doneDir }, runId, log });
+    return handle.readFactsByProject(doneDir);
+  } catch (err) {
+    if (!err || err.code !== 'FINISHED_RECORDS_OPEN') throw err;
+    log(`[fix-signature-sweep] finished-records index unavailable (run ${runId}); reading the done folder directly: ${err.message}`);
+    return readFolderDirectly(doneDir);
+  } finally {
+    if (handle) handle.close();
+  }
+}
 
 const STATE_FILE = 'fix-signature-state.json';
 const COORDINATION_FIELDS = ['stacked', 'dependsOn', 'prerequisiteHubs', 'softDependsOn', 'atomic', 'noDecompose', 'parentHub', 'premiumPriority', 'hubPriority', 'humanQueued'];
+// Friction and feature/premium provenance a requeue must keep. Used only by freshShape; COORDINATION_FIELDS is unchanged.
+const CARRY_FIELDS = ['kind', 'blocks', 'severity', 'featureSlug', 'premiumSetBy', 'premiumSetAt'];
 const VERDICTS_STORE = 'branch-verdicts.json';
 const VERDICT_SOURCE = 'deterministic';
 
@@ -62,6 +92,7 @@ function freshShape(task, entry, from, nowIso) {
     history: Array.isArray(task.history) ? [...task.history] : [],
   };
   for (const k of COORDINATION_FIELDS) if (k in task) fresh[k] = task[k];
+  for (const k of CARRY_FIELDS) if (k in task) fresh[k] = task[k];
   appendHistoryEvent(fresh, 'requeued', `auto-requeued from ${from}/: the fix for "${entry.id}" landed (${entry.fixedIn}) after this task failed on it`);
   return fresh;
 }
@@ -133,7 +164,7 @@ function emitDiscardVerdictForBranch(queueDir, repoRoot, branch, headSha, reason
   return true;
 }
 
-async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new Date(), dryRun = false } = {}) {
+async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new Date(), dryRun = false, indexDir = null, runId = null } = {}) {
   const summary = { checked: 0, emitted: [], skipped: 0 };
   if (!pipelineDir) return summary;
   const queueDir = path.join(pipelineDir, 'queue');
@@ -142,17 +173,13 @@ async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new
   state.mergedDiscardsSeen = state.mergedDiscardsSeen || {};
   const nowIso = now.toISOString();
   const doneDir = path.join(queueDir, 'done');
-  let doneNames;
-  try { doneNames = (await fs.promises.readdir(doneDir)).filter((f) => f.endsWith('.json')); } catch { return summary; }
-  for (const name of doneNames) {
-    const filePath = path.join(doneDir, name);
-    const task = readJson(filePath);
-    if (!task || typeof task !== 'object') continue;
-    if (!task.supersededBy || typeof task.supersededBy !== 'object') continue;
-    const oldId = task.id;
+  try { fs.statSync(doneDir); } catch { return summary; }
+  for (const fact of doneFacts(doneDir, { indexDir, runId })) {
+    if (!fact.supersededBy) continue;
+    const oldId = fact.id;
     if (state.mergedDiscardsSeen[oldId]) { summary.skipped += 1; continue; }
     summary.checked += 1;
-    const branch = extractOldBranch(task);
+    const branch = fact.appliedBranch;
     if (!branch) { summary.skipped += 1; continue; }
     const headSha = branchHeadSha(pipelineDir, branch);
     if (!headSha) { summary.skipped += 1; continue; }
@@ -160,11 +187,9 @@ async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new
     const mainBranch = process.env.AGENT_MANAGER_MAIN_BRANCH || 'main';
     if (!isBranchMerged(pipelineDir, branch, mainBranch)) { summary.skipped += 1; continue; }
     // Build the rule-2 evidence line: hub label (if any), function/symbol, merge commit.
-    const hubLabel = task.hubLabel || task.promptContext && task.promptContext.hubLabel || '';
+    const hubLabel = fact.hubLabel || '';
     const mergeCommit = headSha.slice(0, 10);
-    const functionOrSymbol = (task.promptContext && task.promptContext.rawText)
-      ? String(task.promptContext.rawText).slice(0, 80).replace(/\s+/g, ' ').trim()
-      : '';
+    const functionOrSymbol = fact.rawTextHead ? String(fact.rawTextHead).replace(/\s+/g, ' ').trim() : '';
     const reasons = [
       `superseded by merged rival: ${hubLabel || '(no hub)'} (merge commit ${mergeCommit})`,
       functionOrSymbol ? `original scope: ${functionOrSymbol}` : '',
@@ -185,8 +210,8 @@ async function emitDiscardVerdictsForMergedReplacements({ pipelineDir, now = new
   return summary;
 }
 
-async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now = new Date(), dryRun = false } = {}) {
-  const summary = { checked: 0, requeued: [], skipped: 0, newEntries: [], mergedDiscards: await emitDiscardVerdictsForMergedReplacements({ pipelineDir, now, dryRun }) };
+async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now = new Date(), dryRun = false, indexDir = null, runId = `fix-signature-sweep-${now.getTime()}-${process.pid}` } = {}) {
+  const summary = { checked: 0, requeued: [], skipped: 0, newEntries: [], mergedDiscards: await emitDiscardVerdictsForMergedReplacements({ pipelineDir, now, dryRun, indexDir, runId }) };
   if (!enabled() || !pipelineDir) return summary;
   const queueDir = path.join(pipelineDir, 'queue');
   const statePath = path.join(queueDir, STATE_FILE);
@@ -238,14 +263,16 @@ async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now
     const appliesScope = entry.appliesScope || 'parked';
     if (appliesScope !== 'done-unmerged-branch' && appliesScope !== 'both') continue;
     const doneDir = path.join(queueDir, 'done');
-    let doneNames;
-    try { doneNames = (await fs.promises.readdir(doneDir)).filter((f) => f.endsWith('.json')); } catch { continue; }
+    let doneFactList;
+    try { fs.statSync(doneDir); doneFactList = doneFacts(doneDir, { indexDir, runId }); } catch { continue; }
     // Bounded: limit to 50 candidates per entry per sweep to prevent runaway behavior.
     let doneCount = 0;
     const MAX_DONE_CANDIDATES = 50;
-    for (const name of doneNames) {
+    for (const fact of doneFactList) {
       if (doneCount >= MAX_DONE_CANDIDATES) break;
-      const doneFilePath = path.join(doneDir, name);
+      // Only a record the facts show as needs-work on an applied branch is read in full.
+      if (!fact.priorVerdict || fact.priorVerdict.verdict !== 'needs-work' || !fact.appliedBranch) continue;
+      const doneFilePath = path.join(doneDir, fact.file);
       const task = readJson(doneFilePath);
       if (!task || typeof task !== 'object') continue;
       // Check for needs-work verdict on the branch.
@@ -303,7 +330,7 @@ if (require.main === module) {
   const { pipelineDir } = getConfig();
   const dryRun = process.argv.includes('--dry-run');
   (async () => {
-    const s = await sweepKnownFixedFailures({ pipelineDir, dryRun });
+    const s = await sweepKnownFixedFailures({ pipelineDir, dryRun, indexDir: getConfig().doneRecordIndexDir });
     process.stdout.write(`checked=${s.checked} requeued=${s.requeued.length}${s.requeued.length ? ` [${s.requeued.map((r) => `${r.id}<-${r.entry}`).join(', ')}]` : ''} skipped=${s.skipped}${s.newEntries.length ? ` newEntries=[${s.newEntries.join(',')}]` : ''}${dryRun ? ' (dry run)' : ''}\n`);
   })().catch((e) => { console.error(e); process.exit(1); });
 }

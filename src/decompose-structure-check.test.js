@@ -4,6 +4,17 @@ const { test, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { runDecomposeStructureCheck, checkDecompositionCoverage, REQUIRED_PREFIX, HUB_PIECE_PREFIX } = require('./decompose-structure-check.js');
 
+const LANG_PROFILE = { language: { extensions: ['js'], folders: ['src/'] } };
+test('runLanguageCheck: a mid-sentence decompose quote does not beat a final anchored implemented verdict', () => {
+  const text = 'I will avoid writing If RESOLUTION: decompose here.\nRESOLUTION: implemented';
+  assert.equal(runDecomposeStructureCheck({}, text, { repoProfile: LANG_PROFILE }), null);
+});
+test('runLanguageCheck: a decompose pieces array after the verdict line is validated from the tail', () => {
+  const text = 'RESOLUTION: decompose\n[{"title":"p1","rawText":"Files:\\n- src/a.py"}]';
+  const v = runDecomposeStructureCheck({}, text, { repoProfile: LANG_PROFILE });
+  assert.ok(v && v.verdict === 'blocked' && v.reason.includes('Extension ".py"'), JSON.stringify(v));
+});
+
 const KEY = 'AGENT_MANAGER_DECOMPOSE_STRUCTURE_CHECK';
 const saved = process.env[KEY];
 afterEach(() => {
@@ -39,6 +50,21 @@ test('an element missing rawText blocks', () => {
   const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"a"}]');
   assert.equal(v.verdict, 'blocked');
   assert.ok(v.reason.includes('rawText'));
+});
+
+test('an element with a missing or blank-string title blocks, and the reason names title', () => {
+  const missing = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"rawText":"first piece"}]');
+  assert.equal(missing.verdict, 'blocked');
+  assert.ok(missing.reason.includes('title'), missing.reason);
+  const blank = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"   ","rawText":"first piece"}]');
+  assert.equal(blank.verdict, 'blocked');
+  assert.ok(blank.reason.includes('title'), blank.reason);
+});
+
+test('an element with an empty-string rawText (non-empty title) blocks, distinct from a missing rawText', () => {
+  const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"a","rawText":""}]');
+  assert.equal(v.verdict, 'blocked');
+  assert.ok(v.reason.includes('rawText'), v.reason);
 });
 
 test('an empty array blocks', () => {
@@ -89,6 +115,11 @@ test('the kill switches: the hub rule alone, and the whole structure check', () 
   delete process.env[HUB_KEY];
   process.env[KEY] = 'false';
   assert.equal(runDecomposeStructureCheck(piece, VALID), null);
+});
+
+test('the hub kill switch AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false lets a hub piece answering decompose with a valid array through (null)', () => {
+  process.env[HUB_KEY] = 'false';
+  assert.equal(runDecomposeStructureCheck({ id: 'p', parentHub: 'adhoc-hub-1796000000009' }, VALID), null);
 });
 
 // --- piece contract check wired in (HUB1091-03): report by default, refuse and off on request ---
@@ -144,6 +175,34 @@ test('coverage: a numbered item no piece covers is refused and named in the reas
   assert.equal(r.verdict, 'blocked');
   assert.match(r.reason, /numbered item 3/);
   assert.ok(r.reason.includes('third want here'));
+});
+
+test('coverage rule 3: a failure state named by no piece blocks, and the reason names it', () => {
+  const taskText = 'Build it.\nFailure states:\n- disk full\n- network down';
+  const r = checkDecompositionCoverage(taskText, [{ title: 'a', rawText: 'Handle disk full by stopping.' }]);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('"network down"'));
+  assert.ok(!r.reason.includes('"disk full"'));
+});
+
+test('coverage rule 3: pieces that hold every failure state pass', () => {
+  const taskText = 'Build it.\nFailure states:\n- disk full\n- network down';
+  const pieces = [{ title: 'a', rawText: 'Handle disk full.' }, { title: 'b', rawText: 'Handle network down.' }];
+  assert.equal(checkDecompositionCoverage(taskText, pieces), null);
+});
+
+test('coverage rule 3: "Failure states: none (pure function)" passes', () => {
+  assert.equal(checkDecompositionCoverage('Build it.\nFailure states: none (pure function)', [{ title: 'a', rawText: 'Do it.' }]), null);
+});
+
+test('coverage rule 3: a live-check line no piece holds blocks and is named', () => {
+  const r = checkDecompositionCoverage('Build it.\nLive check: run the importer against a sample feed', [{ title: 'a', rawText: 'Build the importer.' }]);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('"run the importer against a sample feed"'));
+});
+
+test('coverage rule 3: a request with neither line is unchanged', () => {
+  assert.equal(checkDecompositionCoverage('Build it.', [{ title: 'a', rawText: 'Do it.' }]), null);
 });
 
 test('coverage: pieces that all say "do not edit any file" are refused', () => {

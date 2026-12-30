@@ -1,265 +1,131 @@
 'use strict';
 
-// RX 580 failover automation: when the Haiku cloud lanes are plan-limited,
-// enable the local worker-rx580 lane; when the limit clears, disable it —
-// but only if the automation itself turned it on. Manual overrides are
-// respected. Hysteresis prevents toggling on brief blips.
+// RX 580 failover: when a Claude weekly plan limit is in force on a gateway, switch the worker-rx580 lane on. When the limit ends, switch it off again,
+// but only if this automation switched it on. Run `node src/rx580-automation.js check` once per event: the systemd path unit
+// scripts/systemd/rx580-on-limit.path fires on a change to a gateway plan-limit.json. There is no timer and no loop here.
 //
-// Design: event-driven. The module exposes `onLimitStatusChange(newStatus)`
-// which the caller invokes whenever the cloud plan-limit state flips.
-// No setInterval, no sleep loops, no cron. Hysteresis is enforced via a
-// timestamp comparison inside the event handler.
+// Limited = a gw<N>/plan-limit.json under the gateway state folder whose window is 'weekly' and whose resetsAt is in the future.
+// A five-hour window, a past reset, or a missing, unreadable or malformed file = not limited. If several gateways are limited, the latest resetsAt counts.
 //
-// The hysteresis state machine is extracted into the pure function
-// `computeRx580State(prevState, candidateStatus, now, options)` which
-// takes a previous-state object, a candidate new status ('limited' |
-// 'clear'), an injected clock, and options (defaulting `holdMs` to
-// HYSTERESIS_MS). It returns `{ state, action }` with no side effects.
-// The wrapper `onLimitStatusChange` retains file I/O and registry updates.
+// Settings:
+//   RX580_GATEWAY_STATE_DIR   gateway state folder (default $HOME/.local/state/cloud-providers)
+//   RX580_STATE_FILE          the automation's own record (default <gateway state folder>/rx580-on-limit.json)
 //
-// Lane I/O reads/writes the lanes registry (lanes.json) directly. The rx580
-// lane is identified by `gpu: 'rx580'`; its id auto-derives as `worker-rx580`.
+// The lane switch goes only through src/worker-switch.js, the same marker the Workers tab and scripts/local-worker.sh use.
+// The record is written only after a successful switch on, and removed only after a successful switch off. A failing switch throws: the CLI exits 1,
+// the record is not changed, and the next run tries again.
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { writeJsonAtomicSync } = require('./atomic-write.js');
+const { isSwitchedOff, setDisabled } = require('./worker-switch.js');
 
-const HYSTERESIS_MS = 5 * 60 * 1000; // 5 minutes
-const RX580_GPU = 'rx580';
+const LANE_ID = 'worker-rx580';
+const LIMIT_WINDOW = 'weekly';
+const GW_DIR_RE = /^gw\d+$/;
 
-// Module-level state (single instance per require). Tests can reset by
-// re-requiring or by calling the internal reset exposed for testing.
-let state = {
-  lastStatus: null,           // 'limited' | 'clear' | null
-  statusSince: null,          // timestamp when current status began holding
-  rx580Enabled: false,        // current effective enabled state
-  lastChangeWasByAutomation: false, // did automation last toggle the switch?
-  manualOverride: false,      // owner manually flipped the switch
-  actedForStatus: null,       // status we've already acted on (to avoid repeated actions)
-};
-
-function getRegistryPath(env) {
-  return (env && env.AGENT_MANAGER_LANES_PATH) || path.join(__dirname, '..', 'lanes.json');
+function gatewayRoot(env) {
+  return env.RX580_GATEWAY_STATE_DIR || path.join(env.HOME || os.homedir(), '.local', 'state', 'cloud-providers');
 }
 
-function readRegistry(env) {
-  const file = getRegistryPath(env);
+function stateFile(env) {
+  return env.RX580_STATE_FILE || path.join(gatewayRoot(env), 'rx580-on-limit.json');
+}
+
+// The latest resetsAt (ms) among weekly limits still in force, as an ISO string, or null when none is in force.
+function findWeeklyLimit(env, now) {
+  let names;
   try {
-    const text = fs.readFileSync(file, 'utf8');
-    const parsed = JSON.parse(text);
-    const entries = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.lanes) ? parsed.lanes : []);
-    return entries || [];
-  } catch {
-    return [];
+    names = fs.readdirSync(gatewayRoot(env)).filter((n) => GW_DIR_RE.test(n)).sort();
+  } catch (e) {
+    return null;
   }
-}
-
-function writeRegistry(entries, env) {
-  const file = getRegistryPath(env);
-  const dir = path.dirname(file);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  fs.writeFileSync(file, JSON.stringify(entries, null, 2));
-}
-
-function findRx580Entry(entries) {
-  return entries.findIndex(e => e && e.gpu === RX580_GPU);
-}
-
-function isRx580Enabled(env) {
-  const entries = readRegistry(env);
-  const idx = findRx580Entry(entries);
-  if (idx === -1) return false;
-  // enabled === false means disabled; undefined or true means enabled.
-  return entries[idx].enabled !== false;
-}
-
-function enableRx580(env) {
-  const entries = readRegistry(env);
-  const idx = findRx580Entry(entries);
-  if (idx === -1) {
-    // Create a new rx580 entry with sensible defaults.
-    entries.push({
-      gpu: RX580_GPU,
-      ollamaUrl: 'http://localhost:11434',
-      model: 'qwen3-vl:8b-instruct',
-      enabled: true,
-    });
-  } else {
-    entries[idx].enabled = true;
-  }
-  writeRegistry(entries, env);
-  return true;
-}
-
-function disableRx580(env) {
-  const entries = readRegistry(env);
-  const idx = findRx580Entry(entries);
-  if (idx !== -1) {
-    entries[idx].enabled = false;
-    writeRegistry(entries, env);
-    return true;
-  }
-  return false;
-}
-
-/**
- * Pure hysteresis state machine. Given the previous hysteresis state,
- * a candidate new status ('limited' | 'clear'), an injected clock,
- * and options (with default holdMs = HYSTERESIS_MS), returns the
- * updated state and the action to take ('none' | 'enable' | 'disable').
- *
- * Asymmetric accept rules:
- *   - ENABLE: only when cloud is limited AND rx580 is currently off
- *     AND there is no manualOverride.
- *   - DISABLE: only when cloud recovered AND lastChangeWasByAutomation
- *     is set (automation must have turned it on to be allowed to turn it off).
- *
- * Hysteresis: the current status must have held for `holdMs` before
- * the automation acts. The first call with a new status starts the
- * timer; subsequent calls (with the same status) check if hysteresis
- * has passed.
- *
- * @param {object} prevState      - Previous hysteresis state.
- *   Fields: lastStatus, statusSince, lastChangeWasByAutomation,
- *           manualOverride, actedForStatus, rx580Enabled.
- * @param {string} candidateStatus - 'limited' | 'clear'.
- * @param {number} now            - Injected timestamp (ms since epoch).
- * @param {object} [options]      - { holdMs } (defaults to HYSTERESIS_MS).
- * @returns {{ state: object, action: 'none' | 'enable' | 'disable' }}
- */
-function computeRx580State(prevState, candidateStatus, now, options) {
-  const holdMs = (options && options.holdMs != null) ? options.holdMs : HYSTERESIS_MS;
-
-  // Validate candidate status; invalid input returns no action.
-  if (candidateStatus !== 'limited' && candidateStatus !== 'clear') {
-    return { state: prevState, action: 'none' };
-  }
-
-  // Copy state to avoid mutating the caller's input.
-  const newState = {
-    lastStatus: prevState.lastStatus,
-    statusSince: prevState.statusSince,
-    lastChangeWasByAutomation: prevState.lastChangeWasByAutomation,
-    manualOverride: prevState.manualOverride,
-    actedForStatus: prevState.actedForStatus,
-    rx580Enabled: prevState.rx580Enabled,
-  };
-
-  // Update status if changed, and reset the hysteresis timer.
-  if (candidateStatus !== newState.lastStatus) {
-    newState.lastStatus = candidateStatus;
-    newState.statusSince = now;
-    newState.actedForStatus = null; // reset acted flag for new status
-  }
-
-  // Hysteresis: require the status to hold for holdMs.
-  if (now - newState.statusSince < holdMs) {
-    return { state: newState, action: 'none' };
-  }
-
-  // Hysteresis passed — but only act once per status (avoid repeated actions).
-  if (newState.actedForStatus === candidateStatus) {
-    return { state: newState, action: 'none' };
-  }
-
-  // Asymmetric decision.
-  let action = 'none';
-  if (candidateStatus === 'limited') {
-    // Cloud is limited — enable rx580 as failover, but only if:
-    // 1. rx580 is currently disabled, AND
-    // 2. there's no manual override (owner flipped it off intentionally).
-    if (!newState.rx580Enabled && !newState.manualOverride) {
-      newState.lastChangeWasByAutomation = true;
-      newState.manualOverride = false;
-      action = 'enable';
+  let latest = null;
+  for (const name of names) {
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(path.join(gatewayRoot(env), name, 'plan-limit.json'), 'utf8'));
+    } catch (e) {
+      continue; // missing, unreadable or malformed = not limited
     }
-  } else {
-    // Cloud recovered — disable rx580, but ONLY if automation turned it on
-    // AND rx580 is currently enabled (otherwise it was already off).
-    // If the owner manually left it on, respect their choice.
-    if (newState.rx580Enabled && newState.lastChangeWasByAutomation) {
-      newState.lastChangeWasByAutomation = false;
-      action = 'disable';
+    if (!data || typeof data !== 'object' || data.window !== LIMIT_WINDOW || typeof data.resetsAt !== 'string') continue;
+    const reset = Date.parse(data.resetsAt);
+    if (!Number.isFinite(reset) || reset <= now) continue;
+    if (latest === null || reset > latest) latest = reset;
+  }
+  return latest === null ? null : new Date(latest).toISOString();
+}
+
+// The automation's record, or null when there is none. A file that exists but cannot be read or parsed throws: the caller must not guess.
+function readState(env) {
+  const file = stateFile(env);
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw new Error(`cannot read ${file}: ${e.message}`);
+  }
+  let rec;
+  try {
+    rec = JSON.parse(text);
+  } catch (e) {
+    throw new Error(`malformed ${file}`);
+  }
+  if (!rec || typeof rec !== 'object' || rec.switchedOn !== true || typeof rec.resetsAt !== 'string') throw new Error(`malformed ${file}`);
+  return rec;
+}
+
+function writeState(env, rec) {
+  writeJsonAtomicSync(stateFile(env), rec);
+}
+
+function clearState(env) {
+  try {
+    fs.unlinkSync(stateFile(env));
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+}
+
+// One pass. Returns { action, resetsAt }. Throws when a switch or the record cannot be written.
+function check(env = process.env, now = Date.now()) {
+  const limit = findWeeklyLimit(env, now);
+  const record = readState(env);
+  const laneOn = !isSwitchedOff(LANE_ID, env, now);
+
+  if (limit) {
+    if (record && record.resetsAt === limit) return { action: 'none', resetsAt: limit }; // this limit is already handled
+    if (!laneOn) {
+      setDisabled(LANE_ID, false, env); // throws on failure: nothing is recorded
+      writeState(env, { switchedOn: true, resetsAt: limit, setAt: new Date(now).toISOString() });
+      return { action: 'switched-on', resetsAt: limit };
     }
+    if (record) writeState(env, { ...record, resetsAt: limit }); // the automation owns the on-state; follow the new reset time
+    return { action: 'none', resetsAt: limit };
   }
 
-  return { state: newState, action };
-}
-
-// Core state machine. Called whenever the cloud plan-limit status changes
-// (or on a heartbeat). Returns true if the automation acted (toggled rx580),
-// false otherwise.
-function onLimitStatusChange(newStatus, env, now) {
-  if (typeof newStatus !== 'string' || (newStatus !== 'limited' && newStatus !== 'clear')) {
-    return false;
+  if (record) {
+    setDisabled(LANE_ID, true, env); // throws on failure: the record stays, so the next run retries
+    clearState(env);
+    return { action: 'switched-off', resetsAt: null };
   }
-  env = env || process.env;
-  now = typeof now === 'number' ? now : Date.now();
+  return { action: 'none', resetsAt: null };
+}
 
-  // Read current rx580 enabled state from the registry (file I/O).
-  const rx580Enabled = isRx580Enabled(env);
+module.exports = { check, findWeeklyLimit, readState, LANE_ID, LIMIT_WINDOW };
 
-  // Build the previous-state object to hand to the pure function.
-  const prevState = {
-    lastStatus: state.lastStatus,
-    statusSince: state.statusSince,
-    lastChangeWasByAutomation: state.lastChangeWasByAutomation,
-    manualOverride: state.manualOverride,
-    actedForStatus: state.actedForStatus,
-    rx580Enabled,
-  };
-
-  // Delegate to the pure function.
-  const { state: newState, action } = computeRx580State(prevState, newStatus, now);
-
-  // Apply the requested action (file I/O happens here, in the wrapper).
-  let acted = false;
-  if (action === 'enable') {
-    enableRx580(env);
-    acted = true;
-  } else if (action === 'disable') {
-    disableRx580(env);
-    acted = true;
+if (require.main === module) {
+  const [cmd] = process.argv.slice(2);
+  if (cmd !== 'check') {
+    console.error('usage: node src/rx580-automation.js check');
+    process.exit(2);
   }
-
-  // Update module-level state from the pure function's output.
-  state.lastStatus = newState.lastStatus;
-  state.statusSince = newState.statusSince;
-  state.lastChangeWasByAutomation = newState.lastChangeWasByAutomation;
-  state.manualOverride = newState.manualOverride;
-  state.actedForStatus = newState.actedForStatus;
-  state.rx580Enabled = newState.rx580Enabled;
-
-  return acted;
+  try {
+    console.log(JSON.stringify(check()));
+  } catch (e) {
+    console.error(`rx580-automation: ${e.message}`);
+    process.exit(1);
+  }
 }
-
-// Call when the owner manually toggles the rx580 switch. This tells the
-// automation to respect the manual choice and not override it.
-function setManualOverride(flag) {
-  state.manualOverride = !!flag;
-}
-
-// Exposed for testing: reset all state to initial values.
-function resetState() {
-  state = {
-    lastStatus: null,
-    statusSince: null,
-    rx580Enabled: false,
-    lastChangeWasByAutomation: false,
-    manualOverride: false,
-    actedForStatus: null,
-  };
-}
-
-module.exports = {
-  computeRx580State,
-  onLimitStatusChange,
-  enableRx580,
-  disableRx580,
-  isRx580Enabled,
-  setManualOverride,
-  resetState,
-  HYSTERESIS_MS,
-  RX580_GPU,
-};

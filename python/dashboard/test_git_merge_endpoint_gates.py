@@ -61,6 +61,10 @@ class TestMergeEndpointGates(unittest.TestCase):
     def _setup(self, branches, repo_root="/tmp/gate-probe-repo", lock=None):
         self._patch("get_active_repo_root", return_value=repo_root)
         self._patch("list_unmerged_branches", return_value=branches)
+        import merge_gate_rows  # the gate reads its rows here, not from the whole list
+        p = mock.patch.object(merge_gate_rows, "merge_gate_rows", return_value=(branches, 0.0))
+        self._patches.append(p)
+        p.start()
         if lock is not None:
             self._patch("_acquire_apply_lock", **lock)
 
@@ -130,6 +134,60 @@ class TestMergeEndpointGates(unittest.TestCase):
         self.assertEqual(missing, [], f"expected these merge helpers to exist: {missing}")
         too_long = {name: lengths[name] for name in MERGE_FUNCTIONS if lengths[name] > MAX_FUNCTION_LINES}
         self.assertEqual(too_long, {}, f"each must be {MAX_FUNCTION_LINES} lines or fewer")
+
+
+class TestMergeEndpointResponses(unittest.TestCase):
+    """Pins the success and git-error responses of the merge route, with git and the task log stubbed."""
+
+    def setUp(self):
+        self.client = __import__("gate_test_support").client(self)
+        self._patches = []
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+
+    def _patch(self, target, name, **kw):
+        p = mock.patch.object(target, name, **kw)
+        self._patches.append(p)
+        return p.start()
+
+    def _setup(self, execute=None):
+        import routes.pipeline_1_more as route
+        self._patch(app, "get_active_repo_root", return_value="/tmp/gate-probe-repo")
+        self._patch(route, "_validate_and_authorize_merge", return_value={"main_branch": "main"})
+        self._patch(route, "_apply_lock_busy", return_value=False)
+        self._patch(route, "_reviewer_touched_by_merge", return_value=False)
+        self._patch(route, "_execute_git_merge", **({"side_effect": execute} if execute else {}))
+        self._patch(route, "_post_merge_steps", return_value=[
+            ("liveSync", lambda: {"synced": True}),
+            ("stamp", lambda: None),
+            ("taskLog", lambda: None),
+        ])
+        self._patch(route, "_plugins_behind_after_merge", return_value=([], 0.0, 0))
+        self._patch(route, "_log_merge_timings", return_value=None)
+
+    def _post(self):
+        return self.client.post(f"/api/git/branches/{BRANCH.replace('/', '%2F')}/merge")
+
+    def test_successful_merge_returns_200_with_the_documented_keys(self):
+        self._setup()
+        res = self._post()
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["succeeded"])
+        self.assertEqual(body["branch"], BRANCH)
+        self.assertEqual(body["mainBranch"], "main")
+        self.assertEqual(body["warnings"], [])
+        self.assertEqual(body["restartNeeded"], [])
+        self.assertEqual(body["restartAvailable"], [])
+        self.assertEqual(set(body["timings"]), {"validateS", "mergeS", "liveSyncS", "stampS", "taskLogS", "pluginsBehindS", "pluginsChecked", "totalS"})
+
+    def test_git_error_during_merge_returns_500_with_git_text(self):
+        self._setup(execute=RuntimeError("fetch refused by remote"))
+        res = self._post()
+        self.assertEqual(res.status_code, 500)
+        self.assertEqual(res.get_json(), {"succeeded": False, "reason": "fetch refused by remote"})
 
 
 if __name__ == "__main__":

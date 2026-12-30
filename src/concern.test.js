@@ -197,8 +197,20 @@ test('every role in the list accepts a hand-off', () => {
     const box = sandbox();
     const r = make(box);
     concerns.act(box.dir, r.id, { action: 'hand', role: id, reason: 'x' }, 'owner', box.opts);
-    assert.deepStrictEqual(box.where(r.id), ['concerns'], id);
+    assert.deepStrictEqual(box.where(r.id), [id === 'dev-manager' ? 'pending' : 'concerns'], id);
   }
+});
+
+test('a concern handed to the dev manager waits in pending/ with a dispatch entry, and the dev manager has its own colour', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'hand', role: 'dev-manager', reason: 'task stalled' }, 'owner', box.opts);
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+  assert.deepStrictEqual(box.queued, [r.id]);
+  assert.strictEqual(concerns.list(box.dir)[0].role, 'dev-manager');
+  const dm = concerns.professions({}).find((p) => p.id === 'dev-manager');
+  assert.strictEqual(dm.label, 'Dev Manager');
+  assert.strictEqual(dm.colour, '#C0392B');
 });
 
 // ---- profession registry (src/concern-roles.json) ----
@@ -210,9 +222,9 @@ function rolesFileEnv(content) {
   return { file, env: { CEO_ROLES_PATH: file } };
 }
 
-test('the shipped registry has fifteen professions, each with a label, and every declared colour is hex and not reserved', () => {
+test('the shipped registry has seventeen professions, each with a label, and every declared colour is hex and not reserved', () => {
   const all = concerns.professions({});
-  assert.strictEqual(all.length, 15);
+  assert.strictEqual(all.length, 17);
   const reserved = ['#F28C28', '#E5383B', '#808080']; // critical orange, edits-on red, disconnected grey (chat plugin static/professions.json)
   for (const p of all) assert.ok(p.label, p.id);
   // student and teacher ship with no colour yet (the profession-registry entry sets colours later), so only the declared colours are checked
@@ -228,7 +240,7 @@ test('Conversational is the last entry, marked chats-only, and no list of roles 
   const all = concerns.professions({});
   const last = all[all.length - 1];
   assert.deepStrictEqual([last.id, last.label, last.chatsOnly], ['conversational', 'Conversational', true]);
-  assert.strictEqual(concerns.roles({}).length, 14);
+  assert.strictEqual(concerns.roles({}).length, 16);
   assert.ok(!concerns.roles({}).some((r) => r.id === 'conversational'));
   assert.ok(concerns.roles({}).every((r) => r.colour && r.chatsOnly === false));
 });
@@ -243,6 +255,17 @@ test('the escalation handler and the Cletus handler are listed, and no id repeat
   assert.strictEqual(byId.size, all.length);
   assert.ok(concerns.roles({}).some((r) => r.id === 'escalation-handler'));
   assert.ok(concerns.roles({}).some((r) => r.id === 'cletus-handler'));
+});
+
+test('the feature request handler is listed with its label and a colour no other profession uses', () => {
+  const all = concerns.professions({});
+  const frh = all.find((p) => p.id === 'feature-request-handler');
+  assert.ok(frh, 'feature-request-handler is listed');
+  assert.strictEqual(frh.label, 'Feature Request Handler');
+  assert.strictEqual(frh.colour, '#FF7B39');
+  const others = all.filter((p) => p.id !== 'feature-request-handler' && p.colour);
+  assert.ok(others.every((p) => p.colour.toUpperCase() !== '#FF7B39'), 'colour is not shared');
+  assert.ok(concerns.roles({}).some((r) => r.id === 'feature-request-handler'));
 });
 
 test('a concern cannot be handed to Conversational', () => {
@@ -277,4 +300,79 @@ test('a list that was never readable throws, and a list that is not an array is 
   assert.throws(() => concerns.professions({ CEO_ROLES_PATH: path.join(os.tmpdir(), 'no-such-roles-file.json') }));
   const { env } = rolesFileEnv({ id: 'alpha' });
   assert.throws(() => concerns.professions(env), /not an array/);
+});
+
+// ---- daily check flag ----
+
+test('daily on and off sets checkDaily, keeps the role, state and place, and logs each change', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts);
+  let v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.checkDaily, true);
+  assert.strictEqual(v.role, 'ceo');
+  assert.strictEqual(v.state, 'waiting');
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+  assert.deepStrictEqual(box.queued, [r.id]);
+  assert.strictEqual(v.log.length, 1);
+  assert.strictEqual(v.log[0].action, 'daily');
+  concerns.act(box.dir, r.id, { action: 'daily', on: false }, 'owner', box.opts);
+  v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.checkDaily, false);
+  assert.strictEqual(v.log.length, 2);
+});
+
+test('daily on a closed concern is refused and changes nothing', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'drop', reason: 'not needed' }, 'owner', box.opts);
+  assert.throws(() => concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts), /not open to change/);
+  assert.deepStrictEqual(box.where(r.id), ['done']);
+  const v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.checkDaily, false);
+  assert.strictEqual(v.log.length, 1);
+});
+
+test('daily needs a literal true or false, and a bad value changes nothing', () => {
+  const box = sandbox();
+  const r = make(box);
+  for (const on of ['true', 1, undefined, null]) {
+    assert.throws(() => concerns.act(box.dir, r.id, { action: 'daily', on }, 'owner', box.opts), /daily must be true or false/);
+  }
+  const v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.checkDaily, false);
+  assert.strictEqual(v.log.length, 0);
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+});
+
+test('daily keeps a handed-off concern with its role, state and place', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'hand', role: 'developer', reason: 'code work' }, 'owner', box.opts);
+  concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts);
+  const v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.role, 'developer');
+  assert.strictEqual(v.state, 'waiting');
+  assert.deepStrictEqual(box.where(r.id), ['concerns']);
+  assert.strictEqual(v.checkDaily, true);
+});
+
+test('a daily action between two refiles is not a change, so the second refile flags it', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, refile, 'ceo', box.opts);
+  concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts);
+  concerns.act(box.dir, r.id, refile, 'ceo', box.opts);
+  assert.strictEqual(concerns.list(box.dir)[0].state, 'flagged');
+  assert.deepStrictEqual(box.where(r.id), ['concerns']);
+});
+
+test('list gives the time of the newest note, or null when there is none', () => {
+  const box = sandbox();
+  const r = make(box);
+  assert.strictEqual(concerns.list(box.dir)[0].lastNoteAt, null);
+  concerns.act(box.dir, r.id, { action: 'note', note: 'first' }, 'owner', box.opts);
+  concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts);
+  const v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.lastNoteAt, v.log[0].at);
 });

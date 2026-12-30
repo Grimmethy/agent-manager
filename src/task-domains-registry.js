@@ -61,6 +61,11 @@ const DOMAIN_SHAPES = {
  * @returns {object} Map of domain name -> shape config
  */
 function getStandardDomains() {
+  // Load the task sources first: they register themselves (registerTaskSource) at module load,
+  // so a fresh process that reads the registry before this require would see only default and adhoc.
+  // Required here, not at module top, so this module creates no load cycle. A load failure
+  // throws; it is never swallowed into a short list.
+  require('./task-sources.js');
   const domains = {};
 
   // Always-present domains first (deterministic ordering).

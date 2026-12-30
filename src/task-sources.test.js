@@ -1600,7 +1600,8 @@ test('nextAdhocTask keeps a dependent blocked when the archived predecessor has 
 // review pass. This is a coarser safety net alongside dependsOn: it uses the hub's own
 // subTasks ORDER, so it catches an undeclared or wrongly-satisfied dependency the same
 // way, without requiring a human to get every dependsOn edge right by hand.
-test('nextAdhocTask skips a hub child while an EARLIER-ordered sibling in the same hub is not yet merged, even with no dependsOn declared', () => {
+// Changed contract (HUB0409, e1be5cc53, 2026-11-15): a hub child is held only by the siblings it depends on, no longer by its place in the list.
+test('nextAdhocTask skips a hub child while an earlier sibling it depends on is not yet merged, and claims it when it names none', () => {
   const dir = makeAdhocFixtureRepo();
   writeHubFile(dir, {
     id: 'hub-fact-checker',
@@ -1617,11 +1618,17 @@ test('nextAdhocTask skips a hub child while an EARLIER-ordered sibling in the sa
     id: 'adhoc-update-fact-checker-tests-2',
     title: 'Update and add fact-checker tests',
     parentHub: 'hub-fact-checker',
-    // No dependsOn at all -- the hub-order check must still hold this candidate.
+    dependsOn: ['adhoc-guard-review-gate-1'],
   });
+  assert.equal(freshTaskSources(dir).nextAdhocTask(), null);
 
-  const { nextAdhocTask } = freshTaskSources(dir);
-  assert.equal(nextAdhocTask(), null);
+  writeAdhocFile(dir, 'update-tests.json', {
+    id: 'adhoc-update-fact-checker-tests-2',
+    title: 'Update and add fact-checker tests',
+    parentHub: 'hub-fact-checker',
+  });
+  const task = freshTaskSources(dir).nextAdhocTask();
+  assert.equal(task && task.id, 'adhoc-update-fact-checker-tests-2');
 });
 
 test('nextAdhocTask claims a hub child once every EARLIER-ordered sibling has actually merged', () => {
@@ -1710,7 +1717,7 @@ test('nextAdhocTask skips past a hub-sequence-blocked candidate to claim a later
     ],
   });
   // Older mtime -- would be picked first if not for the sequencing hold.
-  writeAdhocFile(dir, 'a-blocked.json', { id: 'adhoc-sequence-blocked', title: 'blocked by hub order', parentHub: 'hub-1' });
+  writeAdhocFile(dir, 'a-blocked.json', { id: 'adhoc-sequence-blocked', title: 'blocked by an earlier sibling', parentHub: 'hub-1', dependsOn: ['adhoc-earlier-unmerged'] });
   writeAdhocFile(dir, 'b-ready.json', { id: 'adhoc-unrelated-ready', title: 'no hub link, ready to go' });
 
   const { nextAdhocTask } = freshTaskSources(dir);
@@ -3984,10 +3991,10 @@ test('nextAdhocTask: the critical task or feature goes before premium; with noth
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
     critical.setCritical({ type: 'task', id: 'plain-critical', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'plain-critical');
-    critical.clearCritical(dir);
+    for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id);
     critical.setCritical({ type: 'feature', id: 'feature-a', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'feature-piece');
-    critical.clearCritical(dir);
+    for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
   });
 });
@@ -4003,7 +4010,7 @@ test('nextAdhocTask: a task covered only by the second critical item goes before
     assert.equal(critical.readCriticalList(dir).length, 2);
     try {
       assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'second-critical');
-    } finally { critical.clearCritical(dir); }
+    } finally { for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id); }
   });
 });
 
@@ -4016,7 +4023,7 @@ test('nextAdhocTask: a task covered by the first critical item goes before one c
     assert.equal(critical.setCritical({ type: 'task', id: 'x-second', setBy: 'operator-ui' }, dir).ok, true);
     try {
       assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'y-first');
-    } finally { critical.clearCritical(dir); }
+    } finally { for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id); }
   });
 });
 

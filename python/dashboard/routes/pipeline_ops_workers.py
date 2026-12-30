@@ -15,6 +15,7 @@ State directory: $HOME/.local/state/pipeline-ops (each repo pins the same defaul
 each tick, once per Workers-tab refresh. Fails soft everywhere; a worker with no trace at all has {configured: False} and its card stays hidden. GET never writes.
 """
 import json
+import logging
 import os
 import time
 from datetime import datetime, timezone
@@ -29,6 +30,7 @@ from routes.worker_trigger import read_trigger
 from routes.yield_report_card import read_investigation, read_report
 
 pipeline_ops_workers_bp = Blueprint("pipeline-ops-workers-bp", __name__)
+logger = logging.getLogger(__name__)
 
 WORKERS = ("scout", "checker", "merger", "steward", "hub", "atomizer", "featuremanager", "yield", "shepherd", "hubsplit", "deadend")
 RECENT_COUNT = 8
@@ -104,6 +106,34 @@ def _failed(row):
     return str(row.get("result") or "").startswith(FAILED)
 
 
+def batch_path(env=None):
+    """The merge-batch ledger: one row per batch. MERGE_BATCH_LEDGER_PATH overrides the default under the state dir."""
+    env = _env(env)
+    return str(env.get("MERGE_BATCH_LEDGER_PATH") or "").strip() or os.path.join(_state_dir(env), "merge-batch-ledger.jsonl")
+
+
+def read_batch(env=None):
+    """The merger card's last batch, read from the end of the batch ledger: {state: none|error|ok, ...}. Never raises."""
+    env = _env(env)
+    try:
+        rows = read_ledger_tail(batch_path(env))
+        if not rows:
+            return {"state": "none"}
+        last = rows[-1]
+        ins = last.get("in") or []
+        takes = last.get("takenOut") or []
+        clean = 0
+        for r in reversed(rows):
+            if r.get("mode") != "paper" or r.get("fallback") is not None:
+                break
+            clean += 1
+        return {"state": "ok", "mode": last.get("mode"), "time": last.get("at"), "inCount": len(ins), "titles": [i.get("branch") for i in ins],
+                "outs": [{"branch": o.get("branch"), "reason": o.get("reason")} for o in takes], "cleanRuns": clean}
+    except Exception:   # noqa: BLE001 -- the merger card must never fail because of this panel
+        logger.warning("merger batch: ledger unreadable")
+        return {"state": "error"}
+
+
 def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=None, read_sw=read_switch):
     """The card payload for worker `name`. See the module docstring. Never raises."""
     env = _env(env)
@@ -163,6 +193,7 @@ def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=N
         **({"investigation": investigation} if investigation is not None else {}),
         **({"register": register} if register is not None else {}),
         **({"ownerBatch": owner_batch} if owner_batch is not None else {}),
+        **({"batch": read_batch(env)} if name == "merger" else {}),
         "configured": True,
         "name": name,
         "mode": last_mode,
@@ -182,6 +213,57 @@ def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=N
     }
 
 
+CLOUD_WINDOW_S = 7 * 86400
+CLOUD_ROW_KEYS = ("what_it_is", "model", "uses_this_week", "size_reduction_task", "size_reduction_stage", "local_trials_passed", "local_capable")
+
+
+def cloud_ledger_path(env=None):
+    """The cloud-use ledger: one row per call site. CLOUD_USE_LEDGER_PATH overrides the default under the state dir."""
+    env = _env(env)
+    return str(env.get("CLOUD_USE_LEDGER_PATH") or "").strip() or os.path.join(_state_dir(env), "cloud-use-ledger.jsonl")
+
+
+def cloud_promotion_path(env=None):
+    """The promotion state. CLOUD_PROMOTION_PATH overrides the default under the state dir. Field names assumed, not verified against the design doc."""
+    env = _env(env)
+    return str(env.get("CLOUD_PROMOTION_PATH") or "").strip() or os.path.join(_state_dir(env), "cloud-promotions.json")
+
+
+def _promoted_within(promotions, cutoff_epoch):
+    """How many promotions have a timestamp at or after cutoff_epoch. Entries without a readable 'at' are not counted."""
+    count = 0
+    for p in promotions:
+        t = _parse_ts(p.get("at")) if isinstance(p, dict) else None
+        if t is not None and t >= cutoff_epoch:
+            count += 1
+    return count
+
+
+def cloud_dependency_summary(ledger_path, promotion_path):
+    """Read-only summary of cloud-dependent call sites. {unknown: True} if the ledger cannot be read (one log line). A missing or unreadable promotion file counts as zero promoted (judgement call, flagged for review)."""
+    try:
+        with open(ledger_path, encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+        if not all(isinstance(r, dict) for r in rows):
+            raise TypeError("ledger row is not an object")
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning("cloud-dependency: ledger unreadable: %s", type(exc).__name__)
+        return {"unknown": True}
+    promotions = []
+    try:
+        with open(promotion_path, encoding="utf-8") as f:
+            data = json.load(f)
+        promotions = data.get("promotions", []) if isinstance(data, dict) else data
+        if not isinstance(promotions, list):
+            promotions = []
+    except (OSError, ValueError):
+        promotions = []
+    out_rows = [{k: r.get(k) for k in CLOUD_ROW_KEYS} for r in rows]
+    promoted = _promoted_within(promotions, time.time() - CLOUD_WINDOW_S)
+    line = f"cloud-dependent: {len(out_rows)} call sites · {promoted} promoted this week"
+    return {"unknown": False, "call_sites": len(out_rows), "promoted_this_week": promoted, "line": line, "rows": out_rows}
+
+
 @pipeline_ops_workers_bp.route("/api/pipeline-ops-workers")
 def api_pipeline_ops_workers():
     """The card payloads of every pipeline-ops worker for the Workers tab: {workers: {<name>: payload}}. See build_worker."""
@@ -190,7 +272,8 @@ def api_pipeline_ops_workers():
     card = overseer_card()
     if card["configured"]:
         workers["overseer"] = card
-    return jsonify({"workers": workers})
+    summary = cloud_dependency_summary(cloud_ledger_path(), cloud_promotion_path())
+    return jsonify({"workers": workers, "cloud_dependency": summary})
 
 
 @pipeline_ops_workers_bp.route("/api/pipeline-ops-workers/deadend/batch")

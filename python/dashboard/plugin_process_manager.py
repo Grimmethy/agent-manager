@@ -390,7 +390,24 @@ def stop_entry(entry: dict, wait_s: float = 5.0) -> dict:
     if serving is not None:
         pids.append(serving)
         ok = _terminate(serving, wait_s) and ok
+    if pids:
+        _wait_port_free(entry, wait_s)
     return {"stopped": ok, "pids": pids}
+
+
+def _wait_port_free(entry: dict, wait_s: float) -> bool:
+    """Wait until nothing answers on the entry's port. A server with threads shows as a zombie (so is_running() says it is
+    gone) while its other threads still hold the socket; start() then found the port answering, refused, and the restart left
+    the plugin down (2026-12-30, chat plugin, busy machine). When the port stays taken, start() refuses and says so."""
+    port = _port_from_url(entry.get("url") or "")
+    if port is None:
+        return True
+    deadline = time.time() + wait_s
+    while _port_in_use(port):
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def current_pid(entry: dict) -> int | None:

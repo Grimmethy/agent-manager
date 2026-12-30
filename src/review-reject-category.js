@@ -28,10 +28,12 @@ const REVIEW_VOTE_FORMAT = {
 };
 
 // The prompt lines that ask for the category and say what each one means.
-function promptLines() {
+// words: optional list of category names to offer (default: all of them).
+function promptLines(words) {
+  const offered = Array.isArray(words) ? CATEGORIES.filter((c) => words.includes(c.name)) : CATEGORIES;
   return [
     'When you REJECT, also answer "category" with exactly one of these words (an APPROVE answers "other"):',
-    ...CATEGORIES.map((c) => `  ${c.name}: ${c.meaning}`),
+    ...offered.map((c) => `  ${c.name}: ${c.meaning}`),
   ];
 }
 

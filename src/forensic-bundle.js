@@ -22,7 +22,7 @@
 // column is pragma-guarded and a missing/unreadable DB degrades to "no cost data", exactly
 // as system-report.js's computeTimeAccounting already does.
 
-const { summarizeDiffStat } = require('./first-build.js');
+const { summarizeDiffStat, binaryDiffPaths } = require('./first-build.js');
 const fs = require('fs');
 const path = require('path');
 const { signatureForTask } = require('./blocked-task-classifiers.js');
@@ -346,7 +346,9 @@ function renderWinnerDigest(winnerRecords) {
     const more = stat.length > DIGEST_MAX_FILES ? ` ... and ${stat.length - DIGEST_MAX_FILES} more file(s)` : '';
     lines.push(`  winner ${i + 1}: ${task.id} [${state}] source=${task.source || 'unknown'} resolution=${task.adhocResolution || 'n/a'} merged=${task.mergedAt || 'no'}`);
     if (task.title) lines.push(`    title: ${String(task.title).slice(0, 160)}`);
-    lines.push(`    touched: ${shown.length ? shown.join(', ') + more : '(no diff retained for this task)'}`);
+    const binary = binaryDiffPaths(task.rawDiff).map((p) => `${p} (binary, stats omitted)`);
+    const touched = [...shown, ...binary];
+    lines.push(`    touched: ${touched.length ? touched.join(', ') + more : '(no diff retained for this task)'}`);
   });
   return lines.join('\n');
 }

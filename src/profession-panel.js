@@ -4,9 +4,16 @@
 // build. mountProfessionRows renders one row per registry entry, wires switch and count events
 // to profession-state.js, and re-renders only on user action or on fs.watch events for the state
 // file and the heartbeat directory. There are no timers of any kind.
-const fs = require('fs');
-const path = require('path');
-const state = require('./profession-state.js');
+// Browser-safe: in a plain <script> there is no require, so the Node modules are loaded only under Node.
+let fs;
+let path;
+let state;
+if (typeof require === 'function') {
+  fs = require('fs');
+  path = require('path');
+  state = require('./profession-state.js');
+}
+const st = state || {};
 
 const COST_CONFIRM_ABOVE = 3;
 
@@ -65,11 +72,11 @@ function mountProfessionRows(container, deps) {
   const registry = (Array.isArray(d.registry) ? d.registry : [])
     .filter((e) => e && typeof e.profession === 'string' && e.profession.trim());
   const getState = d.getState || (() => ({}));
-  const setSwitch = d.setProfessionSwitch || state.setProfessionSwitch;
-  const setCount = d.setProfessionCount || state.setProfessionCount;
-  const isLaneStill = d.laneStillOn || state.laneStillOn;
+  const setSwitch = d.setProfessionSwitch || st.setProfessionSwitch || (() => ({ ok: false }));
+  const setCount = d.setProfessionCount || st.setProfessionCount || (() => ({ ok: false }));
+  const isLaneStill = d.laneStillOn || st.laneStillOn || (() => false);
   const fsImpl = d.fsImpl || fs;
-  const heartbeatPathFor = d.heartbeatPathFor || ((p) => path.join(d.heartbeatDir || '', p));
+  const heartbeatPathFor = d.heartbeatPathFor || ((p) => (path ? path.join(d.heartbeatDir || '', p) : `${d.heartbeatDir || ''}/${p}`));
   const watch = d.watch || ((target, listener) => fsImpl.watch(target, listener));
   const log = d.log || ((msg) => console.warn(msg));
   const pending = new Map();
@@ -166,4 +173,8 @@ function mountProfessionRows(container, deps) {
   };
 }
 
-module.exports = { renderProfessionRow, mountProfessionRows, COST_CONFIRM_ABOVE };
+if (typeof module === 'undefined') {
+  globalThis.mountProfessionRows = mountProfessionRows;
+} else {
+  module.exports = { renderProfessionRow, mountProfessionRows, COST_CONFIRM_ABOVE };
+}

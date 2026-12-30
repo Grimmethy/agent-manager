@@ -1,0 +1,270 @@
+TAP version 13
+# Subtest: checkFabricatedSymbols flags a class-shaped symbol absent from every real file
+ok 1 - checkFabricatedSymbols flags a class-shaped symbol absent from every real file
+  ---
+  duration_ms: 1.78203
+  ...
+# Subtest: checkFabricatedSymbols flags EACH distinct fabricated symbol, not just the first
+ok 2 - checkFabricatedSymbols flags EACH distinct fabricated symbol, not just the first
+  ---
+  duration_ms: 0.322393
+  ...
+# Subtest: checkFabricatedSymbols does not flag a real symbol that genuinely appears in the file content
+ok 3 - checkFabricatedSymbols does not flag a real symbol that genuinely appears in the file content
+  ---
+  duration_ms: 0.579943
+  ...
+# Subtest: checkFabricatedSymbols ignores lowercase/generic backtick terms (not class-shaped)
+ok 4 - checkFabricatedSymbols ignores lowercase/generic backtick terms (not class-shaped)
+  ---
+  duration_ms: 0.153192
+  ...
+# Subtest: checkFabricatedSymbols returns nothing when the task has no real files to check against
+ok 5 - checkFabricatedSymbols returns nothing when the task has no real files to check against
+  ---
+  duration_ms: 0.158599
+  ...
+# Subtest: checkFabricatedSymbols reports only the first occurrence of a repeated fabricated symbol, not once per mention
+ok 6 - checkFabricatedSymbols reports only the first occurrence of a repeated fabricated symbol, not once per mention
+  ---
+  duration_ms: 0.174681
+  ...
+# Subtest: checkFabricatedSymbols flags a dotted module path whose final segment is absent from every real file
+ok 7 - checkFabricatedSymbols flags a dotted module path whose final segment is absent from every real file
+  ---
+  duration_ms: 0.713536
+  ...
+# Subtest: checkFabricatedSymbols returns regroundable when the final segment exists in the repo
+ok 8 - checkFabricatedSymbols returns regroundable when the final segment exists in the repo
+  ---
+  duration_ms: 0.372598
+  ...
+# Subtest: checkFabricatedSymbols stays ungrounded when the repo grep finds nothing
+ok 9 - checkFabricatedSymbols stays ungrounded when the repo grep finds nothing
+  ---
+  duration_ms: 0.374287
+  ...
+# Subtest: checkFabricatedSymbols stays ungrounded when the repo grep throws
+ok 10 - checkFabricatedSymbols stays ungrounded when the repo grep throws
+  ---
+  duration_ms: 0.312176
+  ...
+# Subtest: checkFabricatedSymbols flags a slash-separated file path absent from every real file
+ok 11 - checkFabricatedSymbols flags a slash-separated file path absent from every real file
+  ---
+  duration_ms: 0.205645
+  ...
+# Subtest: checkFabricatedSymbols does not flag a dotted path whose final segment genuinely appears in the file content
+ok 12 - checkFabricatedSymbols does not flag a dotted path whose final segment genuinely appears in the file content
+  ---
+  duration_ms: 0.281624
+  ...
+# Subtest: checkFabricatedSymbols does not flag a path whose WHOLE string appears verbatim even if the final segment alone would not resolve
+ok 13 - checkFabricatedSymbols does not flag a path whose WHOLE string appears verbatim even if the final segment alone would not resolve
+  ---
+  duration_ms: 0.270629
+  ...
+# Subtest: checkFabricatedSymbols does not run the path-shaped check on a bare class-shaped symbol (no separator)
+ok 14 - checkFabricatedSymbols does not run the path-shaped check on a bare class-shaped symbol (no separator)
+  ---
+  duration_ms: 0.215637
+  ...
+# Subtest: checkFabricatedSymbols flags an identifier inside a literal __all__ list absent from every real file
+ok 15 - checkFabricatedSymbols flags an identifier inside a literal __all__ list absent from every real file
+  ---
+  duration_ms: 0.236876
+  ...
+# Subtest: checkFabricatedSymbols does not flag an __all__ entry that genuinely appears in the file content
+ok 16 - checkFabricatedSymbols does not flag an __all__ entry that genuinely appears in the file content
+  ---
+  duration_ms: 0.247012
+  ...
+# Subtest: checkFabricatedSymbols with no __all__ list at all reports nothing from that check
+ok 17 - checkFabricatedSymbols with no __all__ list at all reports nothing from that check
+  ---
+  duration_ms: 0.159069
+  ...
+# Subtest: parseGroundingVerdict parses GROUNDED and NOT_GROUNDED, treats noise as ok
+ok 18 - parseGroundingVerdict parses GROUNDED and NOT_GROUNDED, treats noise as ok
+  ---
+  duration_ms: 0.56139
+  ...
+# Subtest: runGroundingCheck catches a fabricated class name deterministically, no model call
+ok 19 - runGroundingCheck catches a fabricated class name deterministically, no model call
+  ---
+  duration_ms: 0.429332
+  ...
+# Subtest: runGroundingCheck ungrounded verdict includes the full ungrounded[] findings array
+ok 20 - runGroundingCheck ungrounded verdict includes the full ungrounded[] findings array
+  ---
+  duration_ms: 0.286004
+  ...
+# Subtest: runGroundingCheck is callable with just (task) -- defaults implementResponse to task.implementResponse
+ok 21 - runGroundingCheck is callable with just (task) -- defaults implementResponse to task.implementResponse
+  ---
+  duration_ms: 0.181537
+  ...
+# Subtest: runGroundingCheck is callable with just (task) -- falls back to task.draft when implementResponse is absent
+ok 22 - runGroundingCheck is callable with just (task) -- falls back to task.draft when implementResponse is absent
+  ---
+  duration_ms: 0.166622
+  ...
+# Subtest: runGroundingCheck falls back to the cheap model for a contradiction the deterministic check cannot catch
+ok 23 - runGroundingCheck falls back to the cheap model for a contradiction the deterministic check cannot catch
+  ---
+  duration_ms: 0.961882
+  ...
+# Subtest: runGroundingCheck passes through a genuinely well-grounded write-up
+ok 24 - runGroundingCheck passes through a genuinely well-grounded write-up
+  ---
+  duration_ms: 0.444261
+  ...
+# Subtest: runGroundingCheck is advisory: a throwing/failing model call never blocks the draft
+ok 25 - runGroundingCheck is advisory: a throwing/failing model call never blocks the draft
+  ---
+  duration_ms: 0.474992
+  ...
+# Subtest: runGroundingCheck treats a legitimate empty ("found nothing") draft as ok with no model call
+ok 26 - runGroundingCheck treats a legitimate empty ("found nothing") draft as ok with no model call
+  ---
+  duration_ms: 0.164833
+  ...
+# Subtest: runGroundingCheck is a no-op when AGENT_MANAGER_DEEP_DIVE_GROUNDING_CHECK=false
+ok 27 - runGroundingCheck is a no-op when AGENT_MANAGER_DEEP_DIVE_GROUNDING_CHECK=false
+  ---
+  duration_ms: 0.180133
+  ...
+# Subtest: runGroundingCheck skips the model call when the task has no real files fetched at all
+ok 28 - runGroundingCheck skips the model call when the task has no real files fetched at all
+  ---
+  duration_ms: 0.182008
+  ...
+# Subtest: checkFabricatedSymbols does not flag the project name / slug / community name
+ok 29 - checkFabricatedSymbols does not flag the project name / slug / community name
+  ---
+  duration_ms: 0.136222
+  ...
+# Subtest: checkFabricatedSymbols does not flag a Node builtin API path
+ok 30 - checkFabricatedSymbols does not flag a Node builtin API path
+  ---
+  duration_ms: 0.132196
+  ...
+# Subtest: checkFabricatedSymbols checks a cited file name by its stem, not its extension
+ok 31 - checkFabricatedSymbols checks a cited file name by its stem, not its extension
+  ---
+  duration_ms: 0.32728
+  ...
+# Subtest: checkFabricatedSymbols still flags a fabricated non-builtin dotted path and an unrelated slug
+ok 32 - checkFabricatedSymbols still flags a fabricated non-builtin dotted path and an unrelated slug
+  ---
+  duration_ms: 0.401747
+  ...
+# Subtest: checkFabricatedSymbols still flags a fabricated file name that merely starts like a Node builtin (AC-75)
+ok 33 - checkFabricatedSymbols still flags a fabricated file name that merely starts like a Node builtin (AC-75)
+  ---
+  duration_ms: 0.41534
+  ...
+# Subtest: checkTypeFidelity flags a TypedDict described as a "class"
+ok 34 - checkTypeFidelity flags a TypedDict described as a "class"
+  ---
+  duration_ms: 0.255747
+  ...
+# Subtest: checkTypeFidelity flags a TypedDict assigned via MyConfig = TypedDict(...)
+ok 35 - checkTypeFidelity flags a TypedDict assigned via MyConfig = TypedDict(...)
+  ---
+  duration_ms: 0.228124
+  ...
+# Subtest: checkTypeFidelity excuses a real Enum described as a class and records the excusal
+ok 36 - checkTypeFidelity excuses a real Enum described as a class and records the excusal
+  ---
+  duration_ms: 0.31377
+  ...
+# Subtest: checkTypeFidelity still flags a function described as a class
+ok 37 - checkTypeFidelity still flags a function described as a class
+  ---
+  duration_ms: 0.340338
+  ...
+# Subtest: checkTypeFidelity still flags an Enum described as a function
+ok 38 - checkTypeFidelity still flags an Enum described as a function
+  ---
+  duration_ms: 0.228957
+  ...
+# Subtest: checkTypeFidelity does not flag a real class correctly described as a class
+ok 39 - checkTypeFidelity does not flag a real class correctly described as a class
+  ---
+  duration_ms: 0.346673
+  ...
+# Subtest: checkTypeFidelity does not flag a symbol absent from the source (that is checkFabricatedSymbols' job)
+ok 40 - checkTypeFidelity does not flag a symbol absent from the source (that is checkFabricatedSymbols' job)
+  ---
+  duration_ms: 0.358881
+  ...
+# Subtest: checkTypeFidelity flags a function (def helper) described as a "class"
+ok 41 - checkTypeFidelity flags a function (def helper) described as a "class"
+  ---
+  duration_ms: 0.43776
+  ...
+# Subtest: checkTypeFidelity does not flag a function correctly described as a function
+ok 42 - checkTypeFidelity does not flag a function correctly described as a function
+  ---
+  duration_ms: 0.317449
+  ...
+# Subtest: checkTypeFidelity does not flag a symbol whose window contains BOTH words (draft is accurate)
+ok 43 - checkTypeFidelity does not flag a symbol whose window contains BOTH words (draft is accurate)
+  ---
+  duration_ms: 0.221146
+  ...
+# Subtest: detectClaimedKind: class-like before function resolves to function
+ok 44 - detectClaimedKind: class-like before function resolves to function
+  ---
+  duration_ms: 0.137854
+  ...
+# Subtest: detectClaimedKind: class-like with no other kind word still resolves to class
+ok 45 - detectClaimedKind: class-like with no other kind word still resolves to class
+  ---
+  duration_ms: 0.12302
+  ...
+# Subtest: detectClaimedKind: TypedDict still wins over class
+ok 46 - detectClaimedKind: TypedDict still wins over class
+  ---
+  duration_ms: 0.11618
+  ...
+# Subtest: detectClaimedKind: plain class and plain function are unchanged
+ok 47 - detectClaimedKind: plain class and plain function are unchanged
+  ---
+  duration_ms: 0.119436
+  ...
+# Subtest: checkTypeFidelity does not flag a bare citation with no kind word nearby
+ok 48 - checkTypeFidelity does not flag a bare citation with no kind word nearby
+  ---
+  duration_ms: 0.123248
+  ...
+# Subtest: checkTypeFidelity returns nothing when the task has no real files
+ok 49 - checkTypeFidelity returns nothing when the task has no real files
+  ---
+  duration_ms: 0.131556
+  ...
+# Subtest: runGroundingCheck catches a TypedDict-as-class mislabel deterministically, no model call
+ok 50 - runGroundingCheck catches a TypedDict-as-class mislabel deterministically, no model call
+  ---
+  duration_ms: 0.256165
+  ...
+# Subtest: checkTypeFidelity does not flag `parse` (a real function) in "the `parse` function is called by the `Foo` class"
+ok 51 - checkTypeFidelity does not flag `parse` (a real function) in "the `parse` function is called by the `Foo` class"
+  ---
+  duration_ms: 0.492431
+  ...
+# Subtest: checkTypeFidelity still flags a real function TRULY called a class in the same sentence shape
+ok 52 - checkTypeFidelity still flags a real function TRULY called a class in the same sentence shape
+  ---
+  duration_ms: 1.373399
+  ...
+1..52
+# tests 52
+# suites 0
+# pass 52
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 46.582493

@@ -58,6 +58,16 @@ const rows = [
 const ok = (url) => ({ status: 200, body: url.includes('counts') ? { counts } : { rows, counts, note: { withoutFields: 1, noRecord: 0, unreadable: 0, malformed: 0 } } });
 
 test.beforeEach(() => { globalThis.ListView = require('./work-queue/list-view.js'); });
+
+test('the shared .wq-bar rule keeps its column-gap and row-gap on the 4px grid', () => {
+  const pageSource = fs.readFileSync(path.join(__dirname, 'work-queue-page.js'), 'utf8');
+  const barRule = pageSource.match(/\.wq-bar\{[^}]*\}/);
+  assert.ok(barRule, 'the .wq-bar rule is in the page stylesheet');
+  const gap = barRule[0].match(/(?:^|[;{])gap:(\d+)px/);
+  assert.ok(gap, 'the .wq-bar rule sets gap in px');
+  assert.equal(Number(gap[1]) % 4, 0, `.wq-bar gap ${gap[1]}px is not a multiple of 4px`);
+  assert.equal(Number(gap[1]), 8, `.wq-bar gap is ${gap[1]}px; the shared rule is 8px`);
+});
 test.afterEach(() => { delete globalThis.ListView; });
 
 test('the page draws features and fixes with number, title, colour and chip, and says what was shown with less', async () => {
@@ -139,7 +149,9 @@ test('the note names each kind of shortfall', () => {
 test('the page is in the Queue group, is drawn by renderMain and redraws on queue events; the old tab names have no button', () => {
   const queue = ns.buildNavSections([{ group: 'Job Status', children: [{ key: 'workqueue' }, { key: 'pending' }, { key: 'done' }] }]).find((s) => s.key === 'queue');
   assert.deepEqual(queue.items.map((t) => t.key), ['workqueue']);
-  for (const tab of pageApi.OLD_TABS) assert.ok(ns.NAV_SECTIONS.find((s) => s.key === 'queue').linkKeys.includes(tab), tab);
+  // FF-2: Adhoc Tasks has its own Work button; every other old tab name stays link-only under Queue.
+  for (const tab of pageApi.OLD_TABS.filter((k) => k !== 'adhoc')) assert.ok(ns.NAV_SECTIONS.find((s) => s.key === 'queue').linkKeys.includes(tab), tab);
+  assert.ok(ns.NAV_SECTIONS.find((s) => s.key === 'work').items.includes('adhoc'));
   assert.equal(live.planForEvent('counts-changed', 'workqueue', () => false).main, true);
   assert.equal(live.planForEvent('workers-changed', 'workqueue', () => false).main, false);
   const read = (p) => fs.readFileSync(path.join(__dirname, p), 'utf8');

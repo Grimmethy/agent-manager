@@ -44,3 +44,15 @@ test('invalid input throws TypeError', () => {
   assert.throws(() => withToolTimeout({ tool: 't', limitMs: 0, handler: () => {} }), TypeError);
   assert.throws(() => withToolTimeout({ tool: 't', limitMs: 50, handler: 'nope' }), TypeError);
 });
+
+test('runToolHandler: the tool time limit applies to a plain handler and not to one that ends only when stuck', async () => {
+  const { runToolHandler } = require('./tool-timeout-log.js');
+  const slow = () => new Promise((resolve) => setTimeout(() => resolve({ ok: true }), 60));
+  const lines = [];
+  const limited = await runToolHandler({ tool: 'grep_codebase', limitMs: 10, handler: slow, args: {}, log: (l) => lines.push(l) });
+  assert.equal(limited.timedOut, true);
+  const own = () => slow();
+  own.endsOnlyWhenStuck = true;
+  assert.deepEqual(await runToolHandler({ tool: 'run_bash', limitMs: 10, handler: own, args: {}, log: (l) => lines.push(l) }), { ok: true });
+  assert.equal(lines.length, 1);
+});

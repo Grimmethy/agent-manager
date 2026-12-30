@@ -214,6 +214,7 @@ function childEnv(sandboxRoot) {
     if (LIVE_PATH_ENV.includes(k) || /^AGENT_MANAGER_.*_(CANDIDATES|COVERAGE|CURSOR)_PATH$/.test(k)) continue;
     env[k] = v;
   }
+  env.OLLAMA_URL = 'http://127.0.0.1:9';   // nothing listens: a test without its stub fails instead of using the card
   if (sandboxRoot) {
     env.AGENT_MANAGER_REPO_ROOT = sandboxRoot;
     env.AGENT_MANAGER_APPLY_REPO_ROOT = sandboxRoot;
@@ -365,8 +366,151 @@ function runScopedTests(repoRoot, changedFiles, opts = {}) {
   };
 }
 
+// Whole-suite detector for run_bash (the builder's own shell). A builder runs its covering test files by name; the whole suite
+// (npm test, node --test with no file, unittest discover over a tree) belongs to review and the checker, and starting it holds
+// the shared lock and load for 25-50 minutes. Splits on shell separators and substitution boundaries, so `cd x && npm test`,
+// `$(npm test)` and `npm test | tail` are caught. A segment that names a test file is never whole-suite: `npm test -- src/x.test.js` runs.
+const NAMED_TEST_FILE_RE = /\.test\.[cm]?[jt]sx?\b|(?:^|[\s\/"'])test_[^\s\/*]*\.py\b/;
+
+// Splits a shell command into segments on && || ; | & newline ( ) $( and backtick, but only OUTSIDE single and double quotes.
+// A & inside a redirection (2>&1, &>, >&) is not a separator. An unterminated quote makes the rest one segment.
+function splitShellSegments(command) {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    const n = command[i + 1];
+    if (quote) {
+      if (quote === '"' && c === '\\' && n !== undefined) { cur += c + n; i++; continue; }
+      if (c === quote) quote = null;
+      cur += c;
+      continue;
+    }
+    if (c === '\\' && n !== undefined) { cur += c + n; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '$' && n === '(') { out.push(cur); cur = ''; i++; continue; }
+    if (c === '&') {
+      if (n === '>' || command[i - 1] === '>') { cur += c; continue; }
+      out.push(cur); cur = '';
+      if (n === '&') i++;
+      continue;
+    }
+    if (c === '\n' || c === ';' || c === '|' || c === '(' || c === ')' || c === '`') { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+
+// Wrapper prefixes stripped before a segment is judged. Each match consumes at least one character.
+const WRAPPER_PREFIX_RES = [
+  /^[({]\s*/,
+  /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+/,
+  /^timeout\s+(?:(?:-s\s+\S+|-k\s+\S+|-[-\w]+(?:=\S+)?)\s+)*[\d.]+[smhd]?\s+/,
+  /^nice\s+(?:-n\s*-?\d+\s+|-\d+\s+)?/,
+  /^(?:nohup|time)\s+/,
+  /^env\s+(?:-[-\w]+\s+)*/,
+  /^command\s+(?:-[pvV]\s+)*/,
+  /^(?:do|then|else)\s+/,
+  /^xargs\s+(?:-[-\w]+(?:\s+\d+)?\s+)*/,
+];
+
+// Strips wrappers and assignments until the segment stops changing.
+function stripWrappers(raw) {
+  let seg = raw.trim();
+  for (;;) {
+    const before = seg;
+    for (const re of WRAPPER_PREFIX_RES) seg = seg.replace(re, '');
+    if (seg === before) return seg;
+  }
+}
+const WHOLE_SUITE_SEGMENT_RES = [
+  /^npm\s+(?:--prefix\s+\S+\s+)?(?:run\s+)?(?:test|t)(?![\w:-])/,
+  /^yarn\s+(?:run\s+)?test(?![\w:-])/,
+  /^node\s+--test(?=\s|$)/,
+  /\bunittest\s+discover\b/,
+  /-m\s+unittest\s*$/,
+];
+
+// A node --test or unittest argument that is a glob over every file in a directory (src/*.test.js), not a narrow one (src/node-intake*.test.js).
+const WHOLE_GLOB_RE = /(?:^|[\s\/"'])\*[^\s\/"']*\.test\.[cm]?[jt]sx?(?=$|[\s"'])/;
+// A for loop whose glob starts with * in its basename, over test files.
+const FOR_OVER_TESTS_RE = /^for\s+\S+\s+in\s+(?:\S*\/)?\*[^\s\/]*test/;
+// grep/rg and similar only search for text; a quoted whole-suite phrase is not a command.
+const SEARCH_TOOL_RE = /^(?:grep|egrep|fgrep|rg|ag|ack|git\s+grep)\b/;
+
+function isWholeSuiteSegment(raw) {
+  const seg = stripWrappers(raw);
+  if (!seg) return false;
+  // sh/bash -c: the quoted body is judged as its own command.
+  const shell = /^(?:bash|sh)\s+-c\s+(?:"([\s\S]*)"|'([\s\S]*)')\s*$/.exec(seg);
+  if (shell) return isWholeSuiteCommand(shell[1] !== undefined ? shell[1] : shell[2]);
+  if (SEARCH_TOOL_RE.test(seg)) return false;
+  if (FOR_OVER_TESTS_RE.test(seg)) return true;
+  if (!WHOLE_GLOB_RE.test(seg) && NAMED_TEST_FILE_RE.test(seg)) return false;
+  if (/-m\s+pytest\b/.test(seg)) return !/\s\S+\.py\b/.test(seg.replace(/^.*?-m\s+pytest\b/, ''));
+  // unittest discover with -s is the whole suite unless -p names one file with no *.
+  if (/\bunittest\s+discover\b/.test(seg) && /(?:^|\s)-s(?:\s|=|$)/.test(seg)) {
+    const p = /(?:^|\s)-p\s*=?\s*["']?([^"'\s]+)/.exec(seg);
+    if (p && !p[1].includes('*')) return false;
+  }
+  // Quoted text (a grep pattern, a -p glob, a --test-name-pattern) is not part of the command's shape.
+  const unquoted = seg.replace(/"[^"]*"|'[^']*'/g, '""');
+  return WHOLE_SUITE_SEGMENT_RES.some((re) => re.test(unquoted));
+}
+
+// A heredoc body is file content, not a command: keep only its header line.
+const HEREDOC_RE = /<<-?\s*(['"]?)([A-Za-z_][\w-]*)\1[^\n]*\n[\s\S]*?\n\s*\2[ \t]*(?=\n|$)/g;
+function dropHeredocBodies(command) {
+  return command.replace(HEREDOC_RE, (m) => m.slice(0, m.indexOf('\n')));
+}
+
+function isWholeSuiteCommand(command) {
+  if (typeof command !== 'string') return false;
+  return splitShellSegments(dropHeredocBodies(command)).some((raw) => isWholeSuiteSegment(raw));
+}
+
+// The answer a builder gets back instead of a whole-suite run: the covering test files for the files changed so far, by name.
+// Never throws; a failed selection still refuses the command and says so.
+function wholeSuiteAnswer(repoRoot, changedFiles, command) {
+  let affected = { js: [], py: [] };
+  try { affected = findAffectedTestFiles(repoRoot, Array.isArray(changedFiles) ? changedFiles : []); } catch (e) {
+    return `The whole test suite is not run from run_bash (it holds the shared lock and load for 25-50 minutes). Test selection failed (${e && e.message ? e.message : e}); name the test file you need explicitly, e.g. node --test src/<name>.test.js.`;
+  }
+  const files = [...affected.js, ...affected.py];
+  if (!files.length) {
+    return 'The whole test suite is not run from run_bash (it holds the shared lock and load for 25-50 minutes). No changed file has a covering test yet: name the test file explicitly, e.g. `node --test src/<name>.test.js` or `python3 -m unittest <dir>/test_<name>.py`. When the acceptance criterion says all tests pass or the full suite is green, name the covering test files you ran and write that the full run belongs to the merge checker.';
+  }
+  const parts = [];
+  if (affected.js.length) parts.push(`node --test ${affected.js.join(' ')}`);
+  if (affected.py.length) parts.push(affected.py.map((f) => `python3 -m unittest ${f}`).join(' && '));
+  return `The whole test suite is not run from run_bash (it holds the shared lock and load for 25-50 minutes); review and the merge checker run it. Run the covering test files instead: ${parts.join(' ; ')}. To judge a failure against the base, run that same file on the base copy. When the acceptance criterion says all tests pass or the full suite is green, name the covering test files you ran and write that the full run belongs to the merge checker.`;
+}
+
+// Whether the task's own words (rawText or acceptance criteria) ask for the whole suite. A sentence that forbids it ('never the whole suite',
+// 'not the whole suite') wins; otherwise a whole-suite command or a sentence that asks to run the whole or full test suite makes it true.
+const FORBIDS_WHOLE_SUITE_RE = /\b(?:never|not|don'?t)\s+(?:run\s+|execute\s+)?(?:the\s+)?(?:whole|full)\s+(?:test\s+)?suite\b/i;
+// A bare `node --test` (nothing after it) is not a request for the whole suite.
+const BARE_NODE_TEST_RE = /\bnode\s+--test(?=\s*(?:$|[`'".,;:)]))/g;
+const ASKS_WHOLE_SUITE_RE = /\b(?:run|runs|running|execute)\b[^.\n]*\b(?:whole|full)\s+(?:test\s+)?suite\b/i;
+
+function taskAsksWholeSuite(task) {
+  const pc = task && task.promptContext;
+  if (!pc || typeof pc !== 'object') return false;
+  const ac = pc.acceptanceCriteria;
+  const texts = [typeof pc.rawText === 'string' ? pc.rawText : '', ...(Array.isArray(ac) ? ac.map(String) : [typeof ac === 'string' ? ac : ''])];
+  // Sentences and lines only: splitting on bare dots would cut `npm test -- src/x.test.js` apart.
+  const sentences = texts.flatMap((t) => t.split(/\n+|\.\s+/)).map((s) => s.trim()).filter(Boolean);
+  if (sentences.some((s) => FORBIDS_WHOLE_SUITE_RE.test(s))) return false;
+  return sentences.some((s) => ASKS_WHOLE_SUITE_RE.test(s) || isWholeSuiteCommand(s.replace(BARE_NODE_TEST_RE, ' ')));
+}
+
 module.exports = {
   childEnv,
+  taskAsksWholeSuite,
+  isWholeSuiteCommand,
+  wholeSuiteAnswer,
   findAffectedTestFiles,
   reverseDependentsPy,
   runScopedTests,
