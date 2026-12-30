@@ -170,6 +170,23 @@ function pinnedOrder(orderRows, found, env) {
   return { rows: pins.applyPins(orderRows, list, { exists: (id) => open.has(id) }), note: null };
 }
 
+// Marks rows that were unpinned with `movesNextPass` and a label when the order file has not been rewritten since the unpin. The pins file keeps the
+// unpin record; the data route only reads it. A missing order file means the row already moved (no record of when the order was last written). A pins
+// file that cannot be read never costs the list: the rows keep their places.
+function markUnpinMoves(rows, env) {
+  let unpinRecords = {};
+  try { unpinRecords = pins.readUnpinRecords(env); } catch { unpinRecords = {}; }
+  let orderMtime = null;
+  try { orderMtime = fs.statSync(orderFilePath(env)).mtimeMs; } catch { orderMtime = null; }
+  for (const row of rows) {
+    const record = unpinRecords[row.id];
+    if (record && orderMtime !== null && orderMtime <= record.orderMtimeAtUnpin) {
+      row.movesNextPass = true;
+    }
+  }
+  return rows;
+}
+
 // A blocking fix is drawn directly above what it blocks. A pin wins over that: a pinned row, and a row that blocks one, keep the places the pins gave them.
 function withoutBlockMoves(rows) {
   const pinned = new Set(rows.filter((r) => r && r.pinned).map((r) => r.id));
@@ -230,6 +247,8 @@ function joinRow(row, item, ctx, note) {
     out.pinned = item.raw.pinned;
     out.pinNote = item.raw.pinNote || '';
   }
+  out.movesNextPass = Boolean(item.raw && item.raw.movesNextPass);
+  if (out.movesNextPass) out.label = 'moves on next pass';
   if (row.kind === 'feature') {
     const entry = featureEntry(ctx.features, row.id);
     if (!entry) note.noRecord += 1;
@@ -308,6 +327,7 @@ function workQueuePage(args = {}, env = process.env) {
   const sorted = inTriage ? triage(found.filter((r) => SAFE_ID.test(r.id)), ledgerKinds(env)) : null;
   if (asked.triageTasks) return { tasks: sorted.tasks.filter((t) => !asked.group || t.group === asked.group) };
   const owner = pinnedOrder(orderRows, found, env);
+  markUnpinMoves(owner.rows, env);
   const list = wholeList(owner.rows, found, scopedToProject);
 
   const filterCounts = countFilters(list.map((i) => ({ kind: i.input && i.input.kind, status: i.statuses })));

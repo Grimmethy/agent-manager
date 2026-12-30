@@ -482,3 +482,39 @@ test('one id in two projects: a filter shows each project\'s row with that row\'
   const pending = workQueuePage({ filter: 'pending' }, env).rows.map((r) => [r.id, r.project, r.number]);
   assert.deepStrictEqual(pending, whole.filter((r) => r[1] === 'one'));
 });
+
+test('an unpinned row carries movesNextPass true and a "moves on next pass" label while the order file has not been rewritten since unpin', (t) => {
+  const { dir, env } = world(t, [row('a', 'task', 1)]);
+  env.AGENT_MANAGER_WORK_QUEUE_PINS = path.join(dir, 'pins.json');
+  const one = path.join(dir, 'one');
+  fs.mkdirSync(path.join(one, 'queue', 'pending'), { recursive: true });
+  write(path.join(one, 'queue', 'pending', 'a.json'), { id: 'a', title: 'A' });
+  workQueuePins.setPin(env, { id: 'a', number: 5 });
+  workQueuePins.removePin(env, { id: 'a' });
+  const page = workQueuePage({}, env);
+  const shown = page.rows.find((r) => r.id === 'a');
+  assert.strictEqual(shown.movesNextPass, true);
+  assert.strictEqual(shown.label, 'moves on next pass');
+  const entries = JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_PINS, 'utf8'));
+  const record = entries.find((e) => e.id === 'a');
+  assert.strictEqual(record.unpinned, true);
+  assert.strictEqual(record.wasNumber, 5);
+});
+
+test('movesNextPass flips off once the order file is rewritten after the unpin', (t) => {
+  const { dir, env } = world(t, [row('a', 'task', 1)]);
+  env.AGENT_MANAGER_WORK_QUEUE_PINS = path.join(dir, 'pins.json');
+  const one = path.join(dir, 'one');
+  fs.mkdirSync(path.join(one, 'queue', 'pending'), { recursive: true });
+  write(path.join(one, 'queue', 'pending', 'a.json'), { id: 'a', title: 'A' });
+  workQueuePins.setPin(env, { id: 'a', number: 5 });
+  workQueuePins.removePin(env, { id: 'a' });
+  const entries = JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_PINS, 'utf8'));
+  const record = entries.find((e) => e.id === 'a');
+  const future = new Date(Date.now() + 10000);
+  fs.utimesSync(env.AGENT_MANAGER_ORDER_FILE, future, future);
+  const page = workQueuePage({}, env);
+  const shown = page.rows.find((r) => r.id === 'a');
+  assert.strictEqual(shown.movesNextPass, false);
+  assert.strictEqual(shown.label, undefined);
+});
