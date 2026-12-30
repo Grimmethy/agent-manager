@@ -5,7 +5,8 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { on, markerPath } = require('../src/forge-mode.js');
+const { on, markerPath, realIo } = require('../src/forge-mode.js');
+const { spawnSync } = require('node:child_process');
 
 function makeIo({ availKB = 20000000, acquireStatus = 200, marker = null } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-mode-'));
@@ -76,4 +77,26 @@ test('a marker whose owner is still alive makes on() refuse', async () => {
   assert.strictEqual(await on({ vm: 'keep' }, io), 0);
   assert.ok(io.lines.some((l) => l.includes('already in forge mode')));
   assert.ok(!io.calls.some((c) => c.includes('acquire')));
+});
+
+test('unreadable MemAvailable: refused as unreadable, no marker', async () => {
+  const io = makeIo();
+  fs.rmSync(path.join(io.env.FORGE_MODE_PROC, 'meminfo'));
+  assert.strictEqual(await on({ vm: 'keep', drainWaitMs: 50 }, io), 1);
+  assert.ok(io.lines.some((l) => l.includes('MemAvailable is unreadable')), io.lines.join('\n'));
+  assert.strictEqual(io.markerExists(), false);
+});
+
+test('unreadable I/O pressure after the drain wait: reported as unreadable and the run goes on', async () => {
+  const io = makeIo();
+  fs.rmSync(path.join(io.env.FORGE_MODE_PROC, 'pressure', 'io'));
+  assert.strictEqual(await on({ vm: 'keep', drainWaitMs: 50 }, io), 0);
+  assert.ok(io.lines.some((l) => l.includes('I/O pressure after the drain wait: unreadable')), io.lines.join('\n'));
+});
+
+test('the real processAlive: false for an exited child, true for this process', () => {
+  const child = spawnSync(process.execPath, ['-e', '']);
+  const { processAlive } = realIo();
+  assert.strictEqual(processAlive(child.pid), false);
+  assert.strictEqual(processAlive(process.pid), true);
 });
