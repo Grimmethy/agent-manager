@@ -126,7 +126,8 @@ function clearLeasedTo(taskId, nodeId, pipelineDirs) {
 // drafting (queue/drafting/<lane>/). Nothing outside queue is opened. One file is read at a time, so a heartbeat is answered between two reads. Only a file whose
 // text names leasedTo is parsed, and only { id, taskId, leasedTo } of it is kept. A missing queue folder is skipped in silence; an unreadable or unparseable file is
 // logged with its path and skipped.
-async function readPipelineTasks(pipelineDirs, readText = (file) => fs.promises.readFile(file, 'utf8')) {
+// only (optional): the queue folder names to read (the claim path passes ['pending', 'adhoc'], the folders a claim lends from); omitted, every folder above is read.
+async function readPipelineTasks(pipelineDirs, readText = (file) => fs.promises.readFile(file, 'utf8'), only = null) {
   const listDir = async (dir) => {
     try { return await fs.promises.readdir(dir, { withFileTypes: true }); } catch (e) { if (e.code !== 'ENOENT') console.error(`settle: cannot read ${dir}`, e); return []; }
   };
@@ -135,7 +136,7 @@ async function readPipelineTasks(pipelineDirs, readText = (file) => fs.promises.
   for (const pipelineDir of pipelineDirs) {
     const queue = path.join(pipelineDir, 'queue');
     for (const ent of await listDir(queue)) {
-      if (!ent.isDirectory() || ent.name === 'done' || ent.name === 'worklogs') continue;
+      if (!ent.isDirectory() || ent.name === 'done' || ent.name === 'worklogs' || (only && !only.includes(ent.name))) continue;
       const folder = path.join(queue, ent.name);
       if (ent.name !== 'drafting') { files.push(...jsonIn(folder, await listDir(folder))); continue; }
       for (const lane of await listDir(folder)) {
@@ -448,6 +449,8 @@ function createServer({
     }
     const claimIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
     const held = claimIds(payload.held, REGISTRY_MAX_HELD_IDS);
+    // A pending/adhoc task whose record is already leasedTo this node is held too (its task id, never the node id), so it is not lent again and node-pull gets no 'already queued' answer.
+    if (typeof payload.id === 'string' && payload.id) for (const t of await readPipelineTasks(pipelineDirs, undefined, ['pending', 'adhoc'])) { const tid = t.id || t.taskId; if (t.leasedTo === payload.id && typeof tid === 'string' && !held.includes(tid)) held.push(tid); }
     const inflight = claimIds(payload.inflight, MAX_INFLIGHT_IDS); // a stamped task in this list is not lent again (src/node-claim.js)
     // A busy dispatch queue lock is retried inside this request (CLAIM_LOCK_ATTEMPTS tries, CLAIM_LOCK_WAIT_MS apart); still busy, the node gets the idle answer with retryAfterSec 5.
     // Any other error reaches the catch-all (500, one log line).
