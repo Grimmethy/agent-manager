@@ -50,6 +50,7 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { stampTaskShape, shapeBlocksDecompose, preliminaryDecomposeDecision } = require('./task-shape.js');
 const { findAcceptanceFailures, MISSING_ACCEPTANCE_MARKER } = require('./draft-stub-check.js');
 const { requeuePriorWorkNote } = require('./requeue-prior-work-note.js');
+const { checkKnownLeads, knownLeadPromptNote, knownLeadFollowUpNote, knownLeadResultLine } = require('./lib/known-lead-check.js');
 
 // Extract file paths declared in a piece's "Files:" scope lines. Used by the stale-premise
 // gate to determine which files a sub-task (or its siblings) are meant to create, so the
@@ -744,7 +745,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     '1. <short label, under 8 words> :: <one-sentence description of what choosing this means>',
     '2. <short label, under 8 words> :: <one-sentence description of what choosing this means>',
     '(a free-text "Other" answer is always available separately -- do not add an "other" option yourself. If the answer space is open-ended, omit OPTIONS entirely. OPTIONS never applies to budget-exhausted or infra-error.)',
-  ].join('\n');
+  ].join('\n') + (knownLeadPromptNote(task) ? '\n\n' + knownLeadPromptNote(task) : '');
 }
 
 // Copy-failed venv note (HUB1798473603960 follow-up): when this worktree's .venv was not copied and the repo has Python, tell the drafting model the copy
@@ -1164,7 +1165,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     }
     // One more pass for a runnable could-not-check, or a last edit after the last run (checkFollowUpNote). Only with turns left in a capped run; a pass
     // that fails or answers nothing usable keeps the result already made, so review stays the backstop.
-    const followNote = checkFollowUpNote(task, result);
+    const leadCheck = checkKnownLeads(task, worktreeDir);
+    const leadNote = leadCheck && Array.isArray(leadCheck.matches) && leadCheck.matches.length ? knownLeadFollowUpNote(task) : '';
+    const followNote = [checkFollowUpNote(task, result), leadNote].filter(Boolean).join('\n');
     // The first answer and its Acceptance block are kept on the task record (task.followUp, set only when a follow-up runs). result itself is unchanged here.
     const firstAnswerText = String(result.response || result.text || result.summary || '');
     const firstAcceptance = (/Acceptance:[\s\S]*/i.exec(firstAnswerText) || [''])[0];
@@ -1212,6 +1215,14 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     if (task.followUp) {
       if (!task.followUp.outcome) task.followUp.outcome = task.followUp.error ? 'failed' : 'kept-first';
       appendHistoryEvent(task, 'implement-started', `adhoc: follow-up pass ${task.followUp.outcome}`);
+    }
+    const finalRead = readResolution(String(result.response || result.text || result.summary || ''));
+    if (finalRead && finalRead.verdict === 'implemented') {
+      const finalCheck = checkKnownLeads(task, worktreeDir);
+      if (finalCheck) {
+        task.knownLeadCheck = finalCheck;
+        result = { ...result, response: String(result.response || result.text || '') + '\n' + knownLeadResultLine(finalCheck) };
+      }
     }
     task.implementTurns = implementTurnsOf(result, uncapped ? null : LOCAL_AGENTIC_WRITE_MAX_TURNS);
     return result;
