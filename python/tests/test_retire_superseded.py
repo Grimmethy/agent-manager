@@ -1,4 +1,4 @@
-'''Tests for retire_as_superseded (HUB0501 1/4).
+'''Tests for retire_as_superseded over a temporary queue folder (HUB0501 2/4).
 
 Run: .venv/bin/python -m unittest python.tests.test_retire_superseded -v
 '''
@@ -10,10 +10,12 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).parent.parent / 'dashboard'))
 
-from retire_superseded import retire_as_superseded  # noqa: E402
+from retire_superseded import LOCK_NAME, REFUSED_LOG, retire_as_superseded  # noqa: E402
 
 ACTOR = 'tester'
-ACTIVE_STATES = ('needs-clarification', 'blocked', 'done')
+ARCHIVE = 'done/_archived_no_action'
+DATED = 'done/_archived/2026-11'
+MERGED_AT = '2026-12-01T00:00:00+00:00'
 
 
 def _rec(status='blocked', **extra):
@@ -22,138 +24,191 @@ def _rec(status='blocked', **extra):
     return rec
 
 
-def _base_store():
-    return {
-        'needs-clarification': {},
-        'blocked': {'HUB0501': _rec()},
-        'done': {'HUB0400': _rec('done')},
-        'archived': {},
-        'history': [],
-    }
+def _done(branch=None, merged=True):
+    rec = {'title': 'done task', 'status': 'done'}
+    if branch is not None:
+        rec['stacked'] = {'branch': branch}
+    if merged:
+        rec['mergedAt'] = MERGED_AT
+    return rec
 
 
-class RetireBase(unittest.TestCase):
+class QueueCase(unittest.TestCase):
     def setUp(self):
         self._tmp = TemporaryDirectory()
-        self.store = Path(self._tmp.name) / 'tasks.json'
+        self.addCleanup(self._tmp.cleanup)
+        self.q = Path(self._tmp.name) / 'queue'
+        self.q.mkdir()
+        self.put('blocked', 'HUB0501', _rec())
+        self.put('done', 'HUB0400', _done())
 
-    def tearDown(self):
-        self._tmp.cleanup()
+    def put(self, folder, task_id, record):
+        path = self.q / folder / f'{task_id}.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record), encoding='utf-8')
+        return path
 
-    def _write(self, data):
-        self.store.write_text(json.dumps(data), encoding='utf-8')
+    def read(self, folder, task_id):
+        return json.loads((self.q / folder / f'{task_id}.json').read_text(encoding='utf-8'))
 
-    def _read(self):
-        return json.loads(self.store.read_text(encoding='utf-8'))
+    def exists(self, folder, task_id):
+        return (self.q / folder / f'{task_id}.json').is_file()
 
-    def _retire(self, task_id='HUB0501', replacement='HUB0400'):
-        return retire_as_superseded(self.store, task_id, replacement, ACTOR)
+    def snapshot(self):
+        return {str(p.relative_to(self.q)): p.read_bytes()
+                for p in self.q.rglob('*') if p.is_file() and p.name != LOCK_NAME}
+
+    def retire(self, task_id='HUB0501', replacement='HUB0400'):
+        return retire_as_superseded(self.q, task_id, replacement, ACTOR)
+
+    def assert_refused(self, task_id, replacement, reason_part):
+        before = self.snapshot()
+        result = self.retire(task_id, replacement)
+        self.assertFalse(result['ok'])
+        self.assertIn(reason_part, result['error'])
+        after = self.snapshot()
+        log_before = before.pop(REFUSED_LOG, b'')
+        log_after = after.pop(REFUSED_LOG, b'')
+        self.assertEqual(after, before)
+        self.assertTrue(log_after.startswith(log_before))
+        new_lines = log_after[len(log_before):].decode('utf-8').splitlines()
+        self.assertEqual(len(new_lines), 1)
+        line = json.loads(new_lines[0])
+        self.assertEqual(set(line), {'type', 'task_id', 'reason', 'ts'})
+        self.assertEqual(line['type'], 'retire_refused')
+        self.assertEqual(line['task_id'], task_id)
+        self.assertEqual(line['reason'], result['error'])
 
 
-class TestSuccess(RetireBase):
-    def test_exact_record_moves_to_archived(self):
-        self._write(_base_store())
-        result = self._retire()
-        self.assertTrue(result['ok'])
-        after = self._read()
-        self.assertNotIn('HUB0501', after['blocked'])
-        moved = after['archived']['HUB0501']
+class TestSuccess(QueueCase):
+    def test_blocked_task_moves_to_archived_no_action(self):
+        result = self.retire()
+        self.assertEqual(result, {'ok': True, 'task_id': 'HUB0501', 'replacement': 'HUB0400'})
+        self.assertFalse(self.exists('blocked', 'HUB0501'))
+        moved = self.read(ARCHIVE, 'HUB0501')
         self.assertEqual(moved['status'], 'superseded')
         self.assertEqual(moved['superseded_by'], 'HUB0400')
+        self.assertEqual(moved['terminalDisposition'], 'superseded')
         self.assertEqual(moved['title'], 'stuck task')
-        event = after['history'][-1]
+        self.assertEqual(len(moved['history']), 1)
+        event = moved['history'][0]
+        self.assertEqual(set(event), {'stage', 'type', 'actor', 'from_state', 'replacement', 'at', 'ts'})
+        self.assertEqual(event['stage'], 'retired_superseded')
         self.assertEqual(event['type'], 'retired_superseded')
-        self.assertEqual(set(event), {'type', 'actor', 'from_state', 'replacement', 'ts'})
         self.assertEqual(event['actor'], ACTOR)
         self.assertEqual(event['from_state'], 'blocked')
         self.assertEqual(event['replacement'], 'HUB0400')
 
     def test_needs_clarification_task_is_retirable(self):
-        data = _base_store()
-        data['blocked'] = {}
-        data['needs-clarification'] = {'HUB0501': _rec('needs-clarification')}
-        self._write(data)
-        self.assertTrue(self._retire()['ok'])
-        after = self._read()
-        self.assertEqual(after['archived']['HUB0501']['status'], 'superseded')
-        self.assertEqual(after['history'][-1]['from_state'], 'needs-clarification')
+        (self.q / 'blocked' / 'HUB0501.json').unlink()
+        self.put('needs-clarification', 'HUB0501', _rec('needs-clarification'))
+        self.assertTrue(self.retire()['ok'])
+        self.assertFalse(self.exists('needs-clarification', 'HUB0501'))
+        moved = self.read(ARCHIVE, 'HUB0501')
+        self.assertEqual(moved['status'], 'superseded')
+        self.assertEqual(moved['history'][0]['from_state'], 'needs-clarification')
 
-    def test_near_id_record_left_byte_identical(self):
-        data = _base_store()
-        data['blocked']['HUB05011'] = _rec(title='near id')
-        self._write(data)
-        before_near = json.loads(json.dumps(data['blocked']['HUB05011']))
-        self.assertTrue(self._retire()['ok'])
-        after = self._read()
-        self.assertEqual(after['blocked']['HUB05011'], before_near)
-        self.assertNotIn('HUB05011', after['archived'])
+    def test_existing_history_is_kept_and_event_appended(self):
+        (self.q / 'blocked' / 'HUB0501.json').unlink()
+        self.put('blocked', 'HUB0501', _rec(history=[{'stage': 'blocked', 'at': 'x'}]))
+        self.assertTrue(self.retire()['ok'])
+        moved = self.read(ARCHIVE, 'HUB0501')
+        self.assertEqual([e.get('stage') for e in moved['history']], ['blocked', 'retired_superseded'])
+
+    def test_replacement_branch_of_merged_done_task_accepted(self):
+        self.put('done', 'HUB0410', _done(branch='agent/fix-x'))
+        result = self.retire(replacement='agent/fix-x')
+        self.assertTrue(result['ok'])
+        self.assertEqual(self.read(ARCHIVE, 'HUB0501')['superseded_by'], 'agent/fix-x')
+
+    def test_replacement_archived_in_dated_bucket_accepted(self):
+        (self.q / 'done' / 'HUB0400.json').unlink()
+        self.put(DATED, 'HUB0400', _done())
+        self.assertTrue(self.retire()['ok'])
+        self.assertEqual(self.read(ARCHIVE, 'HUB0501')['superseded_by'], 'HUB0400')
+
+    def test_branch_of_merged_task_in_dated_bucket_accepted(self):
+        self.put(DATED, 'HUB0410', _done(branch='agent/old-fix'))
+        result = self.retire(replacement='agent/old-fix')
+        self.assertTrue(result['ok'])
+        self.assertEqual(self.read(ARCHIVE, 'HUB0501')['superseded_by'], 'agent/old-fix')
+
+    def test_replacement_is_stripped_before_use(self):
+        result = self.retire(replacement='  HUB0400  ')
+        self.assertEqual(result['replacement'], 'HUB0400')
+        self.assertEqual(self.read(ARCHIVE, 'HUB0501')['superseded_by'], 'HUB0400')
+
+    def test_near_id_file_left_byte_identical(self):
+        self.put('blocked', 'HUB05011', _rec(title='near id'))
+        before = (self.q / 'blocked' / 'HUB05011.json').read_bytes()
+        self.assertTrue(self.retire()['ok'])
+        self.assertEqual((self.q / 'blocked' / 'HUB05011.json').read_bytes(), before)
+        self.assertFalse(self.exists(ARCHIVE, 'HUB05011'))
 
 
-class TestRefusals(RetireBase):
-    def _assert_refused_once(self, before, result):
-        self.assertFalse(result['ok'])
-        after = self._read()
-        self.assertEqual(after['archived'], before['archived'])
-        for state in ACTIVE_STATES:
-            self.assertEqual(after.get(state, {}), before.get(state, {}))
-        new_events = after['history'][len(before['history']):]
-        self.assertEqual(len(new_events), 1)
-        self.assertEqual(new_events[0]['type'], 'retire_refused')
-        self.assertEqual(set(new_events[0]), {'type', 'reason', 'ts'})
-
-    def _run_refused(self, data, task_id='HUB0501', replacement='HUB0400'):
-        self._write(data)
-        before = self._read()
-        result = retire_as_superseded(self.store, task_id, replacement, ACTOR)
-        self._assert_refused_once(before, result)
-
+class TestRefusals(QueueCase):
     def test_missing_task_refused(self):
-        data = _base_store()
-        data['blocked'] = {}
-        self._run_refused(data)
+        self.assert_refused('HUB0999', 'HUB0400', 'not in needs-clarification or blocked')
 
     def test_prefix_of_existing_id_refused(self):
-        self._run_refused(_base_store(), task_id='HUB050')
+        self.assert_refused('HUB050', 'HUB0400', 'not in needs-clarification or blocked')
 
     def test_task_in_done_refused(self):
-        data = _base_store()
-        data['blocked'] = {}
-        data['done']['HUB0501'] = _rec('done')
-        self._run_refused(data)
+        self.put('done', 'HUB0502', _done())
+        self.assert_refused('HUB0502', 'HUB0400', 'not in needs-clarification or blocked')
 
-    def test_replacement_missing_refused(self):
-        self._run_refused(_base_store(), replacement='HUB9999')
+    def test_task_in_active_state_refused(self):
+        self.put('review', 'HUB0503', _rec('review'))
+        self.assert_refused('HUB0503', 'HUB0400', 'not in needs-clarification or blocked')
 
-    def test_replacement_not_done_refused(self):
-        data = _base_store()
-        data['blocked']['HUB0777'] = _rec()
-        self._run_refused(data, replacement='HUB0777')
+    def test_task_in_both_retirable_states_refused(self):
+        self.put('needs-clarification', 'HUB0501', _rec('needs-clarification'))
+        self.assert_refused('HUB0501', 'HUB0400', 'more than one retirable state')
+
+    def test_replacement_unknown_refused(self):
+        self.assert_refused('HUB0501', 'HUB9999', 'is not a done task id')
+
+    def test_replacement_still_active_refused(self):
+        self.put('blocked', 'HUB0777', _rec())
+        self.assert_refused('HUB0501', 'HUB0777', 'is not a done task id')
+
+    def test_branch_without_merged_at_refused(self):
+        self.put('done', 'HUB0410', _done(branch='agent/unmerged', merged=False))
+        self.assert_refused('HUB0501', 'agent/unmerged', 'merged done task')
 
     def test_empty_replacement_refused(self):
-        for replacement in ('', '   '):
+        for replacement in ('', '   ', None):
             with self.subTest(replacement=replacement):
-                self._run_refused(_base_store(), replacement=replacement)
+                self.assert_refused('HUB0501', replacement, 'non-empty task id or branch')
+
+    def test_destination_already_exists_refused(self):
+        self.put(ARCHIVE, 'HUB0501', _rec('superseded'))
+        self.assert_refused('HUB0501', 'HUB0400', 'already exists')
+
+    def test_invalid_task_id_refused(self):
+        self.assert_refused('HUB0501/../x', 'HUB0400', 'not a valid task id')
+
+    def test_corrupt_source_refused_and_untouched(self):
+        (self.q / 'blocked' / 'HUB0501.json').write_bytes(b'{not json')
+        self.assert_refused('HUB0501', 'HUB0400', 'unreadable or not an object')
+
+    def test_non_object_source_refused_and_untouched(self):
+        (self.q / 'blocked' / 'HUB0501.json').write_bytes(b'[]')
+        self.assert_refused('HUB0501', 'HUB0400', 'unreadable or not an object')
+
+    def test_history_not_list_refused(self):
+        (self.q / 'blocked' / 'HUB0501.json').unlink()
+        self.put('blocked', 'HUB0501', _rec(history='oops'))
+        self.assert_refused('HUB0501', 'HUB0400', 'history that is not a list')
 
 
-class TestUnreadableStore(RetireBase):
-    def test_corrupt_store_refused_and_untouched(self):
-        self.store.write_bytes(b'{not json')
-        before = self.store.read_bytes()
-        result = self._retire()
-        self.assertFalse(result['ok'])
-        self.assertEqual(self.store.read_bytes(), before)
-
-    def test_non_object_store_refused_and_untouched(self):
-        self.store.write_bytes(b'[]')
-        before = self.store.read_bytes()
-        result = self._retire()
-        self.assertFalse(result['ok'])
-        self.assertEqual(self.store.read_bytes(), before)
-
-    def test_missing_store_refused_and_not_created(self):
-        result = self._retire()
-        self.assertFalse(result['ok'])
-        self.assertFalse(self.store.exists())
+class TestMissingQueue(unittest.TestCase):
+    def test_missing_queue_folder_refused_and_not_created(self):
+        with TemporaryDirectory() as tmp:
+            q = Path(tmp) / 'missing'
+            result = retire_as_superseded(q, 'HUB0501', 'HUB0400', ACTOR)
+            self.assertFalse(result['ok'])
+            self.assertFalse(q.exists())
 
 
 if __name__ == '__main__':
