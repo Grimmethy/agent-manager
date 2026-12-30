@@ -213,6 +213,13 @@ function referencesFileAsCode(text, basename) {
   return re.test(String(text));
 }
 
+// A whole-word mention of the basename anywhere in the piece's text (code or prose), e.g. "requires src/dependency-hygiene-review.js".
+// Not preceded by a word char, '-' or '/'-continuation, and not followed by a word char, '-', or a '.' plus a word char (so "foo.js.bak" does not count).
+function mentionsFile(text, basename) {
+  const esc = basename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\w-])${esc}(?![\\w-]|\\.\\w)`).test(String(text));
+}
+
 // The earlier pieces a proposal says it builds on: `after` as one index or a list of indices, read as given (anything else is no link).
 function afterIndices(sub) {
   const raw = sub ? sub.after : undefined;
@@ -232,13 +239,16 @@ function inferMissingAfterLinks(subTasks) {
     if (!createdBy.has(basename)) createdBy.set(basename, i);
   });
   return subTasks.map((sub, i) => {
-    if (afterIndices(sub).length) return sub; // the model already made this call -- leave it
+    // Keep whatever `after` the model set; add each EARLIER sibling that creates a file this piece names.
+    // Only earlier creators link, so every edge points backward and no dependency cycle can form.
+    const existing = afterIndices(sub);
+    const added = [];
     for (const [basename, j] of createdBy) {
-      if (j < i && typeof sub.rawText === 'string' && referencesFileAsCode(sub.rawText, basename)) {
-        return { ...sub, after: j };
-      }
+      if (j < i && !existing.includes(j) && !added.includes(j) && typeof sub.rawText === 'string' && mentionsFile(sub.rawText, basename)) added.push(j);
     }
-    return sub;
+    if (!added.length) return sub;
+    const all = [...existing, ...added];
+    return { ...sub, after: all.length === 1 ? all[0] : all };
   });
 }
 

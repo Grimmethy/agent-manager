@@ -460,6 +460,46 @@ test('inferMissingAfterLinks: only links to an EARLIER index, never a later one'
   assert.equal(linked[0].after, undefined, 'the creator comes AFTER this proposal in the array -- nothing to link to yet');
 });
 
+// --- filing links a piece to the sibling that creates a file it names (prose mention counts) ---
+
+test('inferMissingAfterLinks: a piece that names a file a sibling creates (prose, not code) gets that sibling as its dependency', () => {
+  const subTasks = [
+    { title: 'Create src/dependency-hygiene-review.js', rawText: 'Create src/dependency-hygiene-review.js exporting the review helper.' },
+    { title: 'Wire sources into register.js', rawText: 'Requires src/dependency-hygiene-review.js to be present before register.js runs.' },
+  ];
+  const linked = inferMissingAfterLinks(subTasks);
+  assert.equal(linked[1].after, 0);
+});
+
+test('inferMissingAfterLinks: a piece naming only files already in the repo gets no added dependency', () => {
+  const subTasks = [
+    { title: 'Create src/new-thing.js', rawText: 'Create src/new-thing.js.' },
+    { title: 'Edit existing module', rawText: 'Edit src/existing.js and read src/other-existing.js only.' },
+  ];
+  const linked = inferMissingAfterLinks(subTasks);
+  assert.equal(linked[1].after, undefined, 'neither named file is created by a sibling');
+});
+
+test('inferMissingAfterLinks: two pieces naming each other files create no cycle -- the later-creator edge is skipped', () => {
+  const subTasks = [
+    { title: 'Create src/alpha.js', rawText: 'Create src/alpha.js and use src/beta.js.' },
+    { title: 'Create src/beta.js', rawText: 'Create src/beta.js and use src/alpha.js.' },
+  ];
+  const linked = inferMissingAfterLinks(subTasks);
+  assert.equal(linked[0].after, undefined, 'beta.js is created later, so no edge back from piece 0');
+  assert.equal(linked[1].after, 0, 'piece 1 depends on the earlier creator of alpha.js only');
+});
+
+test('inferMissingAfterLinks: a piece that already names an earlier sibling still gets the link to the creator of a file it names', () => {
+  const subTasks = [
+    { title: 'Create src/core-types.js', rawText: 'Create src/core-types.js with the shape.' },
+    { title: 'Create src/loader.js', rawText: 'Create src/loader.js.' },
+    { title: 'Hook up loader', rawText: 'Requires src/core-types.js and builds on src/loader.js.', after: 1 },
+  ];
+  const linked = inferMissingAfterLinks(subTasks);
+  assert.deepEqual(linked[2].after, [1, 0]);
+});
+
 // --- isVerificationOnlyPiece / fold-into-acceptanceCriteria (2026-09-12, real live
 // incident: "add a comment" + "run the test suite to confirm it" split into two
 // sub-tasks, the second had no diff of its own to offer any implementation tier and got
