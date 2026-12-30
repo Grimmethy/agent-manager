@@ -1,0 +1,10 @@
+{
+  "_note": "Owner-editable ordering rule. Lower priority number is handled first. Within one priority, oldest waitingSince first. Items with no waitingSince are listed last with reason no-waiting-since.",
+  "kinds": {
+    "person-message": 0,
+    "role-question": 1,
+    "answer-awaiting-reply": 1
+  },
+  "within": "waiting-since-ascending",
+  "missing-waiting-since": "last"
+}

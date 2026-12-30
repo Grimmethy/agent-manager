@@ -7,12 +7,13 @@ Status: verified against `origin/master` 1e476f7f on 2026-11-10. Method: token-b
 | Module | Evidence |
 |---|---|
 | `src/secrets.js` (+ `src/secrets.test.js`) | zero importers in core, no reference in any plugin repo, script or Python file; last change 2026-07-25; its own header calls it "speculative credential-handling utilities"; the only other mention is a candidates doc listing its files |
+| `src/stall-cause.js`, `src/escalation-trigger.js`, `src/manager-stalls.js`, `src/escalation-check.js`, `src/lib/stalled-task-worker.js` (+ their tests) | removed 2026-12-28 on the owner's word: no importer in core, no code reference in any plugin repo, script, unit file or Python file. `src/stall-steps.js` names the cause of a stall; the pipeline-ops references to `stalled-task-worker` are a worker's name, not this file |
 
 ## Kept, with the reason
 
 | Module | Reason |
 |---|---|
-| `lib/poll-detector`, `lib/io-churn-detector`, `lib/stalled-task-worker` | used by the pipeline-ops plugin (11, 8 and 6 references) |
+| `lib/poll-detector`, `lib/io-churn-detector` | used by the pipeline-ops plugin (11 and 8 references) |
 | `lib/poll-rules/*.rules.js` | loaded by `lib/poll-detector.js` with `readdirSync` (by directory listing, not by name) |
 | `lib/plan-retry-strategy`, `lib/dismissal-history.ts`, `lib/task-state` | unwired pieces of HUB0316 and HUB0320, merged 2026-11-02 to 2026-11-06; deliberate work waiting for its wiring piece |
 | `diff-extractor` | HUB0184 piece 1, documented as "the single entry point every other" diff reader should use |

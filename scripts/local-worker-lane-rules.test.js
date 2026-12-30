@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // local-worker.sh calls reload_lane_rules (scripts/agent-manager-common.sh) once per tick, so a lanes.json edit to a lane's taskClasses reaches the running worker
 // without a restart, and an unchanged lanes.json costs no re-read. Run for real in a sandbox like local-worker-task-sources-dedupe.test.js: a throwaway project, a private

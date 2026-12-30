@@ -24,4 +24,15 @@ function applyGeneratedLease(task, env = process.env) {
   }
 }
 
-module.exports = { applyGeneratedLease };
+// Candidate-fulfillment sources (pipeline_forensics_fix, change_review_fix, ...) turn an entry of a candidates file into a task. A node that generated one
+// could draft it, but wok has no such task, so the package is refused (HTTP 400) and the next tick generates the same task again (2026-12-05: grimm's
+// pipeline_forensics_fix ac-6 and ac-7 came back two seconds after each refusal). Only the ledger owner generates them. Pure; never throws.
+function nodeMayGenerateFulfillment(env = process.env) {
+  try {
+    return workerNode(env && env.AGENT_MANAGER_NODE_ID) === LEDGER_OWNER;
+  } catch {
+    return true;
+  }
+}
+
+module.exports = { applyGeneratedLease, nodeMayGenerateFulfillment };

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // ADR-0024: a pool project a lane found EMPTY stays skipped while its queue has not changed (a signature of queue/* directory mtimes), instead of being
 // re-ticked every 5 minutes by every lane. Re-admitted at once when the queue changes; revisited after the counted reconcile; premium reach unchanged.

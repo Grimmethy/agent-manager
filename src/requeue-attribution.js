@@ -25,7 +25,7 @@ const { call: callBackend } = require('./local-client.js');
 const { recordRequeueCause, getBurnRate } = require('./requeue-attribution-client.js');
 const { recordLink } = require('./task-links-client.js');
 
-const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
 const OLLAMA_TIMEOUT_RE = /OLLAMA_TIMEOUT|Ollama request timed out/i;
 
 // Fixed vocabulary the fallback model call must choose from -- DSPy Signature style.
@@ -94,7 +94,7 @@ function normalizeReasonText(reasonHint) {
 // Step 1: structured signals already on the task -- no model call, no repo read.
 function structuredSignalCategory(task, reasonText) {
   const blockerMatch = BLOCKER_TYPE_RE.exec((task && task.blockedReason) || '') || BLOCKER_TYPE_RE.exec(reasonText);
-  if (blockerMatch) return blockerMatch[1]; // design-question | budget-exhausted | infra-error
+  if (blockerMatch) return blockerMatch[1]; // design-question | budget-exhausted | infra-error | missing-prerequisite
   if (task && task.stalenessFlag && task.stalenessFlag.reason) return task.stalenessFlag.reason;
   return null;
 }

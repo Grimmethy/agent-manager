@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for review-inert.js (the inert-addition check, brain dump #1665). Run: node --test src/review-inert.test.js
 
@@ -18,6 +19,11 @@ function fileDiff(file, added, { isNew = false, start = 1, deleted = false } = {
 const noGrep = () => [];                                   // nothing on the base mentions the name
 const find = (parts, grep = noGrep) => findInertAdditions({ rawDiff: parts.join(''), repoRoot: '/repo', baseRef: 'origin/master', grep });
 const names = (r) => r.inert.map((i) => i.name);
+
+test(`only JavaScript and Python source files are judged: a new .ts file is not, a .cjs file is`, () => {
+  assert.deepEqual(find([fileDiff('src/types.ts', ['export function ghost() {}'], { isNew: true })]).inert, []);
+  assert.deepEqual(names(find([fileDiff('src/lib.cjs', ['function ghostHelper() {}'])])), ['ghostHelper']);
+});
 
 test('a Python function under a route or hook decorator is registered, so not inert even with no JS caller; click-style and undecorated defs are still judged', () => {
   const routed = fileDiff('python/dashboard/routes/x.py', ['@bp.route("/api/x", methods=["GET"])', 'def api_x():', '    return {}'], { start: 50 });

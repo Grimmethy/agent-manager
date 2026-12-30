@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression test for the brain_dump_sort staleness no-op (HUB0041 2/2).
 //

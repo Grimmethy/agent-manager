@@ -23,6 +23,58 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const gate = require('./derived-gate.js');
 const inertTarget = require('./lib/inert-target.js');
+const finishedRecords = require('./finished-records.js');
+const { getRegisteredSource, resolveSourceName } = require('./task-source-registry.js');
+
+// The facts of every record in one done folder, straight from the files (the same facts the finished-records index holds).
+function readFolderFacts(dir, read) {
+  const facts = [];
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort(); } catch { return facts; }
+  for (const name of names) {
+    const file = path.join(dir, name);
+    let task;
+    try { task = read ? read(file) : JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    if (task && typeof task === 'object') facts.push(finishedRecords.factsOfRecord(task, name));
+  }
+  return facts;
+}
+
+// The facts of one done folder through finished-records.js. No index dir: the folder is read directly (nothing logged). When the index cannot open,
+// one log line names the run and the folder is read directly. Any other error is rethrown unchanged.
+function readDoneFacts(dir, { indexDir = null, runId = null, log = (line) => console.error(line), read = null } = {}) {
+  if (!fs.existsSync(dir)) return [];
+  if (!indexDir) return readFolderFacts(dir, read);
+  let handle = null;
+  try {
+    handle = finishedRecords.openFinishedRecords({ indexDir, projects: { [dir]: dir }, runId, log, readRecord: read || undefined });
+    return handle.readFactsByProject(dir);
+  } catch (err) {
+    if (!err || err.code !== 'FINISHED_RECORDS_OPEN') throw err;
+    log(`derived-premise-sweep: finished-records index unavailable (run ${runId}); reading ${dir} directly: ${err.message}`);
+    return readFolderFacts(dir, read);
+  } finally {
+    if (handle) handle.close();
+  }
+}
+
+// Same key as lib/inert-target.js's norm().
+const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/^\.\//, '');
+
+// The `${symbol}|${definedIn}` set of GENUINE dead-code triage verdicts, built from done-folder facts. Same rule as inertTarget.genuineVerdictIndex:
+// the source's registration (genuineVerdict.idPrefix) decides which records count, the record is not abandoned, and it carries a Strong AC verdict (genuineStrong).
+function genuineVerdictFromFacts(facts) {
+  const index = new Set();
+  try {
+    for (const f of facts) {
+      if (!f.symbol || !f.definedIn || !f.genuineStrong || f.terminalDisposition === 'abandoned') continue;
+      const spec = (getRegisteredSource(resolveSourceName(f)) || {}).genuineVerdict;
+      if (!spec || (spec.idPrefix && !f.file.startsWith(spec.idPrefix))) continue;
+      index.add(`${f.symbol}|${norm(f.definedIn)}`);
+    }
+  } catch { return new Set(); }
+  return index;
+}
 
 const CASCADE_STATES = ['derived', 'pending', 'adhoc', 'needs-clarification', 'blocked'];
 const PREMISE_STATES = ['derived', 'pending', 'adhoc'];
@@ -61,19 +113,22 @@ function retire({ queueDir, task, filePath, rule, detail, nowIso, brainDumpPath,
 }
 
 // Paired re-admission: a task retired by target-unreferenced comes back (once) to derived/ when the scanner now finds a caller for its symbol.
-function readmitInertTargets({ queueDir, flags, nowIso, dryRun }) {
+function readmitInertTargets({ queueDir, flags, nowIso, dryRun, indexDir = null, runId = null, log, read }) {
   const restored = [];
   const archDir = path.join(queueDir, 'done', '_archived_no_action');
-  for (const id of gate.names(archDir)) {
-    const filePath = path.join(archDir, `${id}.json`);
-    const task = gate.readJson(filePath);
-    const ar = task && task.autoRetired;
-    if (!ar || ar.rule !== 'target-unreferenced' || task.inertTargetReadmitted || !ar.symbol || !ar.definedIn) continue;
+  for (const fact of readDoneFacts(archDir, { indexDir, runId, log, read })) {
+    const id = fact.file.slice(0, -5);
+    const filePath = path.join(archDir, fact.file);
+    const ar = fact.autoRetired;
+    if (!ar || ar.rule !== 'target-unreferenced' || fact.inertTargetReadmitted || !ar.symbol || !ar.definedIn) continue;
     if (!inertTarget.nowReferenced(ar.symbol, ar.definedIn, flags)) continue;
     const dest = path.join(queueDir, 'derived', `${id}.json`);
     if (fs.existsSync(dest)) continue;
+    if (dryRun) { restored.push(fact.id || id); continue; }
+    // The index only found this record: re-read it from disk before writing it.
+    const task = gate.readJson(filePath);
+    if (!task || typeof task !== 'object' || !task.autoRetired || task.autoRetired.rule !== 'target-unreferenced' || task.inertTargetReadmitted) continue;
     restored.push(task.id || id);
-    if (dryRun) continue;
     task.history = Array.isArray(task.history) ? task.history : [];
     task.history.push({ stage: 'readmitted', at: nowIso, detail: `restored: the dead-code scanner now finds a caller for ${ar.symbol} (${ar.definedIn}), so the finding is no longer about unreachable code` });
     delete task.autoRetired;
@@ -127,7 +182,7 @@ function supersedeInertLeftovers({ queueDir, nowMs, nowIso, dryRun }) {
   return moved;
 }
 
-function sweepDerivedPremise({ pipelineDir, repoRoot, mainBranch = 'main', extraRoots = [], brainDumpPath = null, now = Date.now(), dryRun = false, existsOnDisk, existsAtRef, fetch = true } = {}) {
+function sweepDerivedPremise({ pipelineDir, repoRoot, mainBranch = 'main', extraRoots = [], brainDumpPath = null, now = Date.now(), dryRun = false, existsOnDisk, existsAtRef, fetch = true, indexDir = null, runId = `derived-premise-${now}`, log = (line) => console.error(line), read } = {}) {
   const summary = { checked: 0, archived: [], held: [], skipped: 0, inertHeld: [], inertReleased: [], inertReadmitted: [], leftoversSuperseded: [] };
   if (!gate.sweepEnabled() || !pipelineDir) return summary;
   const queueDir = path.join(pipelineDir, 'queue');
@@ -138,8 +193,8 @@ function sweepDerivedPremise({ pipelineDir, repoRoot, mainBranch = 'main', extra
   const index = gate.openTaskIndex(pipelineDir);
   const inertMode = inertTarget.inertTargetMode();
   const flags = inertMode === 'off' ? [] : inertTarget.readFlags(pipelineDir);
-  const genuine = inertMode === 'retire' ? inertTarget.genuineVerdictIndex(path.join(queueDir, 'done')) : null;
-  if (inertMode !== 'off' && flags.length) summary.inertReadmitted = readmitInertTargets({ queueDir, flags, nowIso, dryRun });
+  const genuine = inertMode === 'retire' ? genuineVerdictFromFacts(readDoneFacts(path.join(queueDir, 'done'), { indexDir, runId, log, read })) : null;
+  if (inertMode !== 'off' && flags.length) summary.inertReadmitted = readmitInertTargets({ queueDir, flags, nowIso, dryRun, indexDir, runId, log, read });
 
   for (const state of CASCADE_STATES) {
     const dir = path.join(queueDir, state);
@@ -214,7 +269,7 @@ if (require.main === module) {
   const dryRun = process.argv.includes('--dry-run');
   const s = sweepDerivedPremise({
     pipelineDir: cfg.pipelineDir, repoRoot: cfg.repoRoot, mainBranch: detectDefaultBranch(cfg.repoRoot),
-    extraRoots: cfg.grepAllowedDirs || [], brainDumpPath: cfg.brainDumpPath, dryRun,
+    extraRoots: cfg.grepAllowedDirs || [], brainDumpPath: cfg.brainDumpPath, dryRun, indexDir: cfg.doneRecordIndexDir,
   });
   const arch = s.archived.map((a) => `${a.id}<-${a.rule}`).join(', ');
   const inert = `inert(held=${s.inertHeld.length} released=${s.inertReleased.length} readmitted=${s.inertReadmitted.length})`;

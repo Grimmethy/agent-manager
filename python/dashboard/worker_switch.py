@@ -64,6 +64,20 @@ def enabled_until(instance_id: str):
         return None
 
 
+def until_passed(until_value, now=None) -> bool:
+    """True when an on-until value (the string enabled_until() returns) is at or before now. None, an unparsable value, or no value is False: no limit
+    is never a passed limit. A naive time (no offset) is read as local time, the same as the node rule's Date.parse. Pure: no I/O."""
+    if not until_value:
+        return False
+    try:
+        t = datetime.fromisoformat(str(until_value).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return False
+    if t.tzinfo is None:
+        t = t.astimezone()
+    return t <= (now or datetime.now(timezone.utc))
+
+
 def set_worker_enabled(instance_id: str, enabled: bool, hours=None):
     """Switch a worker on (enabled True) or off. When enabled with hours, writes the .until file (now + hours) so the lane switches itself off after that time.
     When enabled without hours, removes any existing .until file (the lane stays on until switched off). When switched off, removes the .until file.

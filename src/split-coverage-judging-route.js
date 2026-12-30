@@ -27,13 +27,69 @@
 // originalAskInjectionLines: lines 372-389's inline logic. isSplitProposal is passed in
 // (already resolved via hub-review-detection.js) rather than re-detected here, so this
 // module stays a pure "given the detection result, build the text" concern.
+const { coverageReportLines, decisionRecorded } = require('./split-covers.js');
+const DECISION_MARK = 'HUMAN DESIGN DECISION';
+const DECISION_KEEP_CHARS = 4000;
+
+// The original request, then (when the steps say which parent acceptance lines they cover) the lines against the steps that cover them.
 function originalAskInjectionLines(task, isSplitProposal) {
-  const originalAsk = task.promptContext && (task.promptContext.rawText || task.promptContext.body);
+  const ask = originalAskLines(task, isSplitProposal);
+  if (!isSplitProposal) return ask;
+  return [...ask, ...coverageReportLines(task, decisionRecorded(task))];
+}
+
+// Some sources keep the request in other fields (an imported item: itemTitle, itemRationale; a digest: items). Without this the
+// reviewer is asked whether the split covers a request it was never shown, and guesses one from the plan (2026-12-29).
+function requestFromFields(pc) {
+  const out = [];
+  if (pc.itemTitle) out.push(`Item: ${pc.itemTitle}`);
+  if (pc.itemRationale) out.push(`Why it was asked for: ${pc.itemRationale}`);
+  if (pc.itemTitle && pc.itemFiles) out.push(`Files of the source project it comes from (not files of this repo): ${[].concat(pc.itemFiles).join(', ')}`);
+  if (Array.isArray(pc.items)) pc.items.forEach((item, i) => out.push(`${i + 1}. ${typeof item === 'string' ? item : JSON.stringify(item)}`));
+  // A discovery task has no request text at all: what it asks is what its prompt template asks (src/prompts.js).
+  if (!out.length && pc.communityName && Array.isArray(pc.files)) {
+    out.push(pc.projectName
+      ? `Read one community of files (${pc.communityName}) of the external project ${pc.projectName} and record what in them is worth using, adapting or ignoring in this project.`
+      : `Find real architectural friction in one community of files (${pc.communityName}) of this project.`);
+    out.push(`Files of that community: ${pc.files.map((f) => (f && f.path) || f).join(', ')}`);
+  }
+  return out.join('\n');
+}
+
+// A requeue note or a clarification answer written into an empty rawText is not the request: body and the item fields come first.
+const NOTES_ONLY = /^\s*(NOTE \(|HUMAN DESIGN DECISION \(|--- REQUEUE FEEDBACK \(|\[Discussed )/;
+function requestText(pc) {
+  const own = pc.rawText || pc.body;
+  if (own && !NOTES_ONLY.test(String(own))) return own;
+  const fields = [own !== pc.body && pc.body, requestFromFields(pc)].filter(Boolean).join('\n');
+  if (!(fields && own)) return fields || own || '';
+  const room = Math.max(2000, 7900 - String(own).length); // the cut at 8000 characters below takes the end: a long request is cut here, so the note stays whole
+  return `${fields.length > room ? `${fields.slice(0, room)}\n...[truncated]` : fields}\n\n${own}`;
+}
+
+function originalAskLines(task, isSplitProposal) {
+  const pc = task.promptContext;
+  const originalAsk = pc && requestText(pc);
   if (!(isSplitProposal && originalAsk)) return [];
+  const text = String(originalAsk);
+  // The answer route appends 'HUMAN DESIGN DECISION (...)' blocks to the END of the text (src/chat-task-requeue.js). A long request cut at 8000 characters would lose
+  // exactly the part that narrows the scope, so the request is cut and the decision blocks are kept whole (up to DECISION_KEEP_CHARS).
+  const at = text.indexOf(DECISION_MARK);
+  if (at < 0) {
+    return [
+      '',
+      '--- ORIGINAL REQUEST (full text -- the sub-tasks below must TOGETHER cover every concrete deliverable named here) ---',
+      text.length > 8000 ? `${text.slice(0, 8000)}\n...[truncated]` : text,
+    ];
+  }
+  const ask = text.slice(0, at);
+  const decisions = text.slice(at, at + DECISION_KEEP_CHARS);
+  const room = Math.max(2000, 8000 - decisions.length);
   return [
     '',
-    '--- ORIGINAL REQUEST (full text -- the sub-tasks below must TOGETHER cover every concrete deliverable named here) ---',
-    String(originalAsk).length > 8000 ? `${String(originalAsk).slice(0, 8000)}\n...[truncated]` : String(originalAsk),
+    '--- ORIGINAL REQUEST (full text -- the sub-tasks below must TOGETHER cover every concrete deliverable named here, as narrowed by the recorded decision at its end) ---',
+    `${ask.length > room ? `${ask.slice(0, room)}\n...[truncated]\n\n` : ask}${decisions}`,
+    'RECORDED DECISION RULE: a HUMAN DESIGN DECISION above that moves a deliverable out of this task (to another repository, task or later piece) REPLACES the original request for that deliverable. That deliverable is NOT required from any sub-task, and a sub-task that builds it is outside the scope of this task. Judge coverage against the original request as narrowed by the decision.',
   ];
 }
 

@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // src/lib/fetch-throttle.js: one full `git fetch origin` per repository per interval, shared by the watchdog scripts (ADR-0024).
 

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Tests for scripts/import-repo-bundle.sh (multi-node plan, piece 8b): bundles are made with plain git here, so this file does not depend on export-repo-bundle.sh.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A machine-raised finding must be routed to the project whose pipeline raised it, not to
 // whatever the sorter's own-project bias guesses (2026-09-19: a PF-Client-Portal finding was

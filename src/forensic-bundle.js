@@ -22,6 +22,7 @@
 // column is pragma-guarded and a missing/unreadable DB degrades to "no cost data", exactly
 // as system-report.js's computeTimeAccounting already does.
 
+const { summarizeDiffStat, binaryDiffPaths } = require('./first-build.js');
 const fs = require('fs');
 const path = require('path');
 const { signatureForTask } = require('./blocked-task-classifiers.js');
@@ -328,21 +329,6 @@ function renderTierMap() {
     ...TIER_SOURCE_MAP.map(([tier, file]) => `  ${tier}  →  ${file}`)].join('\n');
 }
 
-// [{ path, added, removed }] per touched file, parsed from a unified diff. Deterministic, no
-// model. Counts content lines only (the +++/--- file headers are not content).
-function summarizeDiffStat(rawDiff) {
-  const stats = [];
-  let cur = null;
-  for (const line of String(rawDiff || '').split('\n')) {
-    const header = /^diff --git a\/(\S+) b\/(\S+)/.exec(line);
-    if (header) { cur = { path: header[2], added: 0, removed: 0 }; stats.push(cur); continue; }
-    if (!cur || line.startsWith('+++') || line.startsWith('---')) continue;
-    if (line.startsWith('+')) cur.added += 1;
-    else if (line.startsWith('-')) cur.removed += 1;
-  }
-  return stats;
-}
-
 // A compact, never-dropped contrast: what each winner actually SHIPPED (files + line counts +
 // resolution). The bulky per-winner evidence sections are the first things the budget trims, and
 // once they are gone the bundle carried only stage NAMES for the winners -- while the ranked-
@@ -360,7 +346,9 @@ function renderWinnerDigest(winnerRecords) {
     const more = stat.length > DIGEST_MAX_FILES ? ` ... and ${stat.length - DIGEST_MAX_FILES} more file(s)` : '';
     lines.push(`  winner ${i + 1}: ${task.id} [${state}] source=${task.source || 'unknown'} resolution=${task.adhocResolution || 'n/a'} merged=${task.mergedAt || 'no'}`);
     if (task.title) lines.push(`    title: ${String(task.title).slice(0, 160)}`);
-    lines.push(`    touched: ${shown.length ? shown.join(', ') + more : '(no diff retained for this task)'}`);
+    const binary = binaryDiffPaths(task.rawDiff).map((p) => `${p} (binary, stats omitted)`);
+    const touched = [...shown, ...binary];
+    lines.push(`    touched: ${touched.length ? touched.join(', ') + more : '(no diff retained for this task)'}`);
   });
   return lines.join('\n');
 }

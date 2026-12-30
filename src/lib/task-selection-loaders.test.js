@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // task-selection.js no longer requires task-sources.js (roadmap P3): the adhoc and derived generators are registered with setPreemptLoaders. This test
 // loads ONLY task-selection.js, so the generators are fakes and the registration contract is what is under test.

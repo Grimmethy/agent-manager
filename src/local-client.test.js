@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for local-client.js's detectDegenerate() -- pure and easy to test in
 // isolation, unlike call()/callOnce() which need real (or heavily mocked) HTTP/GPU-
@@ -359,4 +360,55 @@ test('postGenerate: other errors and think:false requests are untouched, and a d
   const timeout = Object.assign(new Error('Ollama HTTP 500: does not support thinking'), { statusCode: 500 });
   await assert.rejects(postGenerate({ url: 'http://g:11434', body: { model: 'z', think: true }, post: async () => { throw timeout; }, unsupported }), /500/);
   assert.equal(unsupported.has('http://g:11434|z'), false, 'only a 400 teaches the cache');
+});
+
+test('postGenerate: the throughput-derived timeoutMs is also the whole-call deadline, so a silent or closed connection cannot hold the call', async () => {
+  const { postGenerate } = require('./local-client.js');
+  const seen = [];
+  const post = async (url, body, timeoutMs, headers, opts) => { seen.push({ timeoutMs, opts }); return {}; };
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 123456, headers: {}, post, gpuClass: 'review' });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 7000, headers: {}, post });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, headers: {}, post });
+  assert.deepEqual(seen, [
+    { timeoutMs: 123456, opts: { cls: 'review', deadlineMs: 123456 } },
+    { timeoutMs: 7000, opts: { deadlineMs: 7000 } },
+    { timeoutMs: undefined, opts: undefined },
+  ]);
+});
+
+test('postGenerate: a positive timeoutMs is sent as the whole-call deadlineMs, and a non-positive one is not', async () => {
+  const { postGenerate } = require('./local-client.js');
+  const seen = [];
+  const post = async (url, body, timeoutMs, headers, opts) => { seen.push(opts); return {}; };
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 45000, headers: {}, post });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 0, headers: {}, post });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: -1, headers: {}, post });
+  assert.deepEqual(seen, [
+    { deadlineMs: 45000 },
+    undefined,
+    undefined,
+  ]);
+});
+
+test('postGenerate over real postJson: a server that accepts and stays silent is ended by the deadline, with a tagged error', async () => {
+  const http = require('node:http');
+  const { postGenerate } = require('./local-client.js');
+  const { postJson, OLLAMA_ERROR_CODES } = require('./ollama-http.js');
+  const sockets = new Set();
+  const server = http.createServer(() => { /* never answers */ });
+  server.on('connection', (s) => { sockets.add(s); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const saved = process.env.AGENT_MANAGER_PIPELINE_DIR;
+  delete process.env.AGENT_MANAGER_PIPELINE_DIR;
+  try {
+    const started = Date.now();
+    // The socket idle timer is not what ends it: the deadline is the same 300 ms, and a trickle would keep an idle timer alive.
+    await assert.rejects(postGenerate({ url: `http://127.0.0.1:${server.address().port}`, body: { model: 'm' }, timeoutMs: 300, headers: {}, post: postJson }),
+      (e) => e.code === OLLAMA_ERROR_CODES.TIMEOUT);
+    assert.ok(Date.now() - started < 5000);
+  } finally {
+    if (saved !== undefined) process.env.AGENT_MANAGER_PIPELINE_DIR = saved;
+    for (const s of sockets) s.destroy();
+    server.close();
+  }
 });

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for requeue-attribution-client.js -- mirrors task-links-client.test.js's own
 // exact fixture pattern (real throwaway sqlite db, env override, require.cache reset).

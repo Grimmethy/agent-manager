@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Covers local-client.js's Part 3 wiring of side-finding.js (injection into the outgoing
 // prompt, extraction from the response before degenerate-detection, inbox filing) --

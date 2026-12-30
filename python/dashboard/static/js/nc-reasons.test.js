@@ -31,7 +31,8 @@ test('the page loads nc-reasons.js before every script that reads the global', (
 });
 
 test('with the list loaded, the two readers get past their first lines (the 2026-11-30 failure was a ReferenceError there)', () => {
-  for (const rel of ['js/queue-tab.js', 'js/task-detail-modal.js']) {
+  // task-detail-modal.js has its own guarded alias (see task-detail-modal-load.test.js), so only queue-tab.js keeps the bare alias.
+  for (const rel of ['js/queue-tab.js']) {
     const head = fs.readFileSync(path.join(STATIC, rel), 'utf8').split('\n').filter((l) => /^var \w*DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;/.test(l));
     assert.equal(head.length, 1, `${rel} has its alias line`);
     assert.throws(() => vm.runInNewContext(head[0], {}), /DESIGN_DECISION_REASONS is not defined/, 'without the list the alias line throws');

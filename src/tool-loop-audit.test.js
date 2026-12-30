@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for tool-loop-audit.js (brain-dump 1889): the turn-end / tool-outcome classifiers,
 // the best-effort writer and its off switch, the no-paths-no-text privacy rule, and the
@@ -29,6 +30,41 @@ function withAuditEnv(value, fn) {
 }
 
 // --- classifyTurnEnd -------------------------------------------------------------------
+
+test('buildEmptyAttemptEntry: a cut-off tool call in content maps to tool-loop-exhausted (case a)', () => {
+  const e = audit.buildEmptyAttemptEntry({ source: 't' }, { attempt: 1, message: { content: '<tool_call>{"name":"edit_file"' }, usage: {}, doneReason: 'length' });
+  assert.equal(e.endClass, 'length-tool-call-suspected');
+  assert.equal(e.stopReason, 'tool-loop-exhausted');
+});
+
+test('buildEmptyAttemptEntry: a tool name in prose is not a cut-off tool call (case b)', () => {
+  const e = audit.buildEmptyAttemptEntry({ source: 't' }, { attempt: 1, message: { content: 'I will call edit_file next' }, usage: {}, doneReason: 'length' });
+  assert.equal(e.stopReason, 'length');
+});
+
+test('buildEmptyAttemptEntry: a name/arguments pair in content alone maps to tool-loop-exhausted (case c)', () => {
+  const e = audit.buildEmptyAttemptEntry({ source: 't' }, { attempt: 1, message: { content: '"name": "edit_file", "arguments": {}' }, usage: {}, doneReason: 'length' });
+  assert.equal(e.stopReason, 'tool-loop-exhausted');
+});
+
+test('buildEmptyAttemptEntry: a clean stop maps to done-reason-stop (case d)', () => {
+  const e = audit.buildEmptyAttemptEntry({ source: 't' }, { attempt: 1, message: { content: 'done' }, usage: {}, doneReason: 'stop' });
+  assert.equal(e.stopReason, 'done-reason-stop');
+});
+
+test('buildEmptyAttemptEntry: a throwing mapper records stopReason unknown and still writes the entry (case e)', () => {
+  const mod = require('./attempt-stop-reason.js');
+  const orig = mod.mapAttemptStopReason;
+  mod.mapAttemptStopReason = () => { throw new Error('boom'); };
+  try {
+    const e = audit.buildEmptyAttemptEntry({ source: 't' }, { attempt: 2, message: { content: '' }, usage: {}, doneReason: 'stop' });
+    assert.equal(e.stopReason, 'unknown');
+    assert.equal(e.attempt, 2);
+    assert.equal(e.endClass, 'stop');
+  } finally {
+    mod.mapAttemptStopReason = orig;
+  }
+});
 
 test('classifyTurnEnd: tool calls win regardless of done_reason', () => {
   assert.deepEqual(audit.classifyTurnEnd({ doneReason: 'length', toolCallCount: 1, content: '' }), { endClass: 'tool-calls', heuristic: false });

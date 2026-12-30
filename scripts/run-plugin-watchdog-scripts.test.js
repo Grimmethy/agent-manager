@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Shell-level test of the watchdog helper with REAL fake plugin scripts. Everything lives in a temp dir: HOME, HOME_LOGS and the plugins manifest are
 // all redirected there, so even a broken rule can only write inside it.
 const test = require('node:test');

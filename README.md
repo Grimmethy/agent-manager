@@ -42,6 +42,8 @@ Plugins and companion apps (extra task sources, dashboard tabs) are listed under
 
 ## Architecture
 
+How the pipeline handles context, and what stops two workers taking one task: [docs/agents/context-handling.md](docs/agents/context-handling.md).
+
 Four always-on loops, started as background processes by `scripts/launch.sh`:
 
 - **`scripts/local-worker.sh`** — claims a pending task and runs `src/local-draft.js`: a Plan
@@ -93,6 +95,27 @@ convention the underlying model client already used. Set these before launching 
 | `AGENT_MANAGER_MODEL_STATS_DB_PATH` | no (default `<pipelineDir>/model-stats.db`) | SQLite DB tracking per-model-call outcome/performance/stability stats (see the dashboard's Models tab). The one deliberate exception to this package's no-database-required design -- per-model comparisons need to survive past individual tasks leaving the queue. |
 | `REVIEW_PROVIDER` | no (default `ornith`) | Set to `claude` to use `claude -p` for a combined review+apply call instead. |
 | `DRAFT_MAX_TURNS` | no (default `20`) | hard ceiling on agentic turns for a single `claude -p` draft call. Prevents runaway cost (brain-dump bd-1788707820332). |
+
+## Transcript marker hook
+
+Claude Code's `SessionEnd` and `Stop` hooks can run `scripts/transcript-session-end.js`. It reads the hook JSON on stdin and writes one marker file, `queue/transcript-index-inbox/<sessionId>.json`, containing `{ sessionId, transcriptPath, endedAt }`. Repeated events for one session overwrite the same file, so the latest `endedAt` wins. The script always exits 0, so a failure never blocks the hook.
+
+The install step is manual. Add these entries to `~/.claude/settings.json` yourself, replacing `<repo>` with this checkout's absolute path:
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "node <repo>/scripts/transcript-session-end.js" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "node <repo>/scripts/transcript-session-end.js" } ] }
+    ]
+  }
+}
+```
+
+The watcher that reads the inbox and indexes transcripts is a later item. This hook only drops markers.
 
 ## Domains
 

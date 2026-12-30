@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -7,7 +8,7 @@ const os = require('node:os');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const { createRealGitRunner } = require('./git-runner.js');
-const { keptCommitShas } = require('./lib/stacked-rebuild.js');
+const { keptCommitShas } = require('./lib/rebuildStaleStackedBranch.js');
 
 // Helper: run git in a directory, returning stdout.
 function git(args, cwd) {
@@ -65,7 +66,7 @@ test('keptCommitShas: ignores ? lines', () => {
 });
 
 test('rebuildStaleStackedBranch: publish uses --force-with-lease, never plain --force', () => {
-  const src = fs.readFileSync(path.join(__dirname, 'lib', 'stacked-rebuild.js'), 'utf8');
+  const src = fs.readFileSync(path.join(__dirname, 'lib', 'rebuildStaleStackedBranch.js'), 'utf8');
   assert.ok(src.includes('--force-with-lease='), 'the rebuild module uses --force-with-lease=');
   // Strip comments and template literals to avoid false positives from docs.
   const code = src.replace(/\/\/.*$/gm, '').replace(/`[^`]*`/g, '');

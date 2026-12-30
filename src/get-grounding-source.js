@@ -56,6 +56,7 @@ const LIVE_FETCH_MAX_CHARS_PER_FILE = 4000;
 // tier -- can reuse it without pulling in this file's own heavy require chain
 // (task-sources.js + ensureRegistered()).
 const { extractRequestObjectTokens } = require('./request-object-tokens.js');
+const { recordedToolOutputText } = require('./recorded-tool-output.js');
 const MAX_HITS_PER_OBJECT = 4;
 
 // 2026-11-04 (HUB0XXX): adhoc draft cites a field (e.g. `TEST_EXIT`) that lives in the
@@ -88,15 +89,19 @@ function extractPromptContextValues(promptContext) {
   return values;
 }
 
-// The worklog tiers that belong to the task's current draft attempt: those whose `at` is not before the latest 'draft-started' history event. Pure.
+// What marks a new draft attempt: a lane here starts one, or a node hands one in. A node keeps its own worklog, so every tier here that is older than
+// its 'node-draft-received' is another attempt's (2026-12-26, ...1798238417521: a correct node draft was rejected on failing test output of older attempts).
+const ATTEMPT_START_STAGES = new Set(['draft-started', 'node-draft-received']);
+
+// The worklog tiers that belong to the task's current draft attempt: those whose `receivedAt` (a node's tier, set when it arrived) or else `at` is not before the latest attempt start in the history. Pure.
 function tiersOfCurrentAttempt(tiers, history) {
   const list = Array.isArray(tiers) ? tiers : [];
   let started = NaN;
   for (const h of Array.isArray(history) ? history : []) {
-    if (h && h.stage === 'draft-started') { const t = Date.parse(h.at); if (Number.isFinite(t) && !(t < started)) started = t; }
+    if (h && ATTEMPT_START_STAGES.has(h.stage)) { const t = Date.parse(h.at); if (Number.isFinite(t) && !(t < started)) started = t; }
   }
   if (!Number.isFinite(started)) return list;
-  return list.filter((tier) => { const t = Date.parse(tier && tier.at); return !Number.isFinite(t) || t >= started - 1000; });
+  return list.filter((tier) => { const t = Date.parse(tier && (tier.receivedAt || tier.at)); return !Number.isFinite(t) || t >= started - 1000; });
 }
 
 function buildRequestObjectGrounding(rawText) {
@@ -148,7 +153,7 @@ function buildRequestObjectGrounding(rawText) {
 // 2026-09-20: the JS/TS family is [cm]?[jt]sx? (js/jsx/ts/tsx/mjs/cjs/...) -- a prose citation of a .tsx file was never live-grounded on PF's
 // TypeScript projects. The trailing \b is load-bearing, not cosmetic: with no boundary the shorter `js` alternative matched first and a
 // cited `src/config.json` was silently truncated to `src/config.js` (a file that does not exist), so it was never fetched either.
-const REPO_FILE_PATH_RE = /\b((?:src|python|scripts|docs)\/[\w./-]+\.(?:[cm]?[jt]sx?|py|sh|md|html|json))\b(?::(\d+)(?:-(\d+))?)?/g;
+const REPO_FILE_PATH_RE = /\b((?:src|python|scripts|docs)\/[\w./-]+\.(?:[cm]?[jt]sx?|rs|py|sh|md|html|json))\b(?::(\d+)(?:-(\d+))?)?/g;
 // Same incident, second half of the bug: the OTHER file the draft cited (app.py) DID
 // match, but flat-truncating from the start of a 4600-line/231KB file never reached line
 // 399 where the actually-relevant route lived -- the "grounding" was still functionally
@@ -510,36 +515,12 @@ function main() {
 //   task.draftAttempts[].tiers[].toolCallLog: [{ tool, args, result: { exitCode, stdout, stderr } }]
 // We extract stdout, stderr, and exit codes from each tool call, tagged with the tool name
 // and stage for traceability.
+//
+// 2026-11-04 (HUB0939-4/4): delegated to src/recorded-tool-output.js so the logic can be
+// tested independently. Kept as a thin wrapper for backward compatibility with existing
+// test files that import this name directly.
 function extractRecordedToolOutput(draftAttempts) {
-  if (!Array.isArray(draftAttempts)) return [];
-  const outputs = [];
-  for (const attempt of draftAttempts) {
-    if (!attempt || !Array.isArray(attempt.tiers)) continue;
-    for (const tier of attempt.tiers) {
-      if (!tier || !Array.isArray(tier.toolCallLog)) continue;
-      const stage = tier.stage || 'unknown';
-      for (const call of tier.toolCallLog) {
-        if (!call || typeof call !== 'object') continue;
-        const tool = call.tool || 'unknown';
-        const result = call.result;
-        if (!result || typeof result !== 'object') continue;
-        const lines = [];
-        if (result.exitCode !== undefined && result.exitCode !== null) {
-          lines.push(`  tool=${tool} exit_code=${result.exitCode}`);
-        }
-        if (result.stdout && typeof result.stdout === 'string' && result.stdout.trim()) {
-          lines.push(`  tool=${tool} stdout:\n${result.stdout}`);
-        }
-        if (result.stderr && typeof result.stderr === 'string' && result.stderr.trim()) {
-          lines.push(`  tool=${tool} stderr:\n${result.stderr}`);
-        }
-        if (lines.length > 0) {
-          outputs.push(`[stage=${stage}] ${lines.join('\n')}`);
-        }
-      }
-    }
-  }
-  return outputs;
+  return recordedToolOutputText(draftAttempts);
 }
 
 module.exports = { tiersOfCurrentAttempt, extractLiveRepoGrounding, refreshFetchedFileContent, extractRequestObjectTokens, buildRequestObjectGrounding, extractRecordedToolOutput, main };

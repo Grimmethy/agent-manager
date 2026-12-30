@@ -1,0 +1,12 @@
+{
+  "models": {
+    "claude-haiku-5-5": {
+      "inPerMTok": 0.10,
+      "outPerMTok": 0.50,
+      "cacheReadPerMTok": 0.01,
+      "longPromptMultiplier": 5,
+      "longPromptThreshold": 100000,
+      "source": "third-party list price 2026-11-14; check platform.claude.com/docs/en/about-claude/pricing"
+    }
+  }
+}

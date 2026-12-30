@@ -43,6 +43,24 @@ function logPipelineEvent(pipelineDir, type, entry) {
   }
 }
 
+// The lines of the log that can hold an entry of one of `types`, in file order. Every writer here uses JSON.stringify, so an entry of a type holds that type
+// as a JSON string; only those lines are decoded and parsed. The claim check reads the scorecard on every tick and the log is about 100 MB (2026-12-13).
+function linesHolding(buf, types) {
+  const found = new Map(); // line start -> line end
+  for (const t of types) {
+    const needle = JSON.stringify(t);
+    let at = buf.indexOf(needle);
+    while (at !== -1) {
+      const start = buf.lastIndexOf(10, at) + 1;
+      let end = buf.indexOf(10, at);
+      if (end === -1) end = buf.length;
+      found.set(start, end);
+      at = buf.indexOf(needle, end);
+    }
+  }
+  return [...found.keys()].sort((a, b) => a - b).map((start) => buf.toString('utf8', start, found.get(start)));
+}
+
 // Reads the unified log back, optionally filtered. `type` accepts a single string or an
 // array (a caller investigating "everything that touched this task" across failure
 // classes doesn't have to run this once per type and merge results by hand). `taskId`
@@ -54,15 +72,16 @@ function readPipelineHistory(pipelineDir, { type, taskId, since } = {}) {
   const p = path.join(pipelineDir, 'instances', LOG_FILENAME);
   let raw;
   try {
-    raw = fs.readFileSync(p, 'utf8');
+    raw = fs.readFileSync(p);
   } catch {
     return [];
   }
   const types = type == null ? null : (Array.isArray(type) ? type : [type]);
   const sinceMs = since ? new Date(since).getTime() : null;
+  const lines = types && types.every((t) => typeof t === 'string') ? linesHolding(raw, types) : raw.toString('utf8').split('\n');
 
   const out = [];
-  for (const line of raw.split('\n')) {
+  for (const line of lines) {
     if (!line.trim()) continue;
     let entry;
     try { entry = JSON.parse(line); } catch { continue; }

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A git NETWORK failure at apply (the four messages below) is infrastructure like a git timeout: the approved result is released to approved/ to
 // re-apply (bounded by APPLY_TIMEOUT_MAX_RELEASES), no redraft and no applyRetryCount burned. A non-network apply failure is unchanged.

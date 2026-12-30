@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression for the deterministic pre-flight check (search-preflight.js) that verifies the
 // side-findings inbox holds at least one parseable record with real content before the sweep

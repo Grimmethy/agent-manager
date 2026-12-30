@@ -1,0 +1,83 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { classifySession } = require('../src/infra-fault-detector.js');
+const { tagWorkerInfraFault } = require('../src/tool-loop-audit.js');
+
+function rec(overrides = {}) {
+  return {
+    toolSessionTelemetry: {
+      toolsEnabled: true,
+      toolClientInitialized: true,
+      toolCallCount: 3,
+      toolResultCount: 3,
+      toolFailureReason: null,
+      ...overrides,
+    },
+  };
+}
+
+test('worker-infra-fault: tools on, client up, zero results', () => {
+  const r = rec({ toolCallCount: 2, toolResultCount: 0, toolFailureReason: 'no-tool-results' });
+  assert.equal(classifySession(r), 'worker-infra-fault');
+});
+
+test('normal: tools on, client up, results returned', () => {
+  assert.equal(classifySession(rec()), 'normal');
+});
+
+test('tools-disabled-intentional: toolsEnabled false', () => {
+  const r = rec({ toolsEnabled: false, toolClientInitialized: false, toolCallCount: 0, toolResultCount: 0 });
+  assert.equal(classifySession(r), 'tools-disabled-intentional');
+});
+
+test('tagWorkerInfraFault: worker-infra-fault tags the record and keeps it off the retry budget', () => {
+  const r = rec({ toolCallCount: 0, toolResultCount: 0, toolFailureReason: 'no-tool-results' });
+  assert.equal(tagWorkerInfraFault(r, classifySession), 'worker-infra-fault');
+  assert.equal(r.blockerType, 'worker-infra-fault');
+  assert.equal(r.blockerTag, 'BLOCKER-TYPE=worker-infra-fault');
+  assert.equal(r.countsAgainstRetryBudget, false);
+  assert.equal(r.workerHealthAlert.kind, 'worker-infra-fault');
+});
+
+test('tagWorkerInfraFault: normal and tools-disabled records are left untagged', () => {
+  const normal = rec();
+  assert.equal(tagWorkerInfraFault(normal, classifySession), 'normal');
+  assert.equal(normal.blockerType, undefined);
+  const off = rec({ toolsEnabled: false, toolClientInitialized: false, toolCallCount: 0, toolResultCount: 0 });
+  assert.equal(tagWorkerInfraFault(off, classifySession), 'tools-disabled-intentional');
+  assert.equal(off.blockerType, undefined);
+});
+
+test('continuation/retry: a pass that expected tools and got no results does not spend the retry budget', () => {
+  let budgetSpent = 0;
+  const charge = (r) => {
+    if (tagWorkerInfraFault(r, classifySession) === 'worker-infra-fault') return;
+    budgetSpent += 1;
+  };
+  charge(rec({ toolCallCount: 0, toolResultCount: 0, toolFailureReason: 'no-tool-results' }));
+  assert.equal(budgetSpent, 0);
+  charge(rec());
+  assert.equal(budgetSpent, 1);
+});
+
+test('TypeError: record is null', () => {
+  assert.throws(() => classifySession(null), TypeError);
+});
+
+test('TypeError: toolSessionTelemetry missing', () => {
+  assert.throws(() => classifySession({}), TypeError);
+});
+
+test('TypeError: toolsEnabled is a string', () => {
+  assert.throws(() => classifySession(rec({ toolsEnabled: 'true' })), /toolsEnabled/);
+});
+
+test('TypeError: toolCallCount is a string', () => {
+  assert.throws(() => classifySession(rec({ toolCallCount: '3' })), /toolCallCount/);
+});
+
+test('TypeError: toolFailureReason is a number', () => {
+  assert.throws(() => classifySession(rec({ toolFailureReason: 5 })), /toolFailureReason/);
+});

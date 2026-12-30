@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for staleness-auto-archive.js -- the mechanism that removed the human
 // archive-click staleness_audit used to require (2026-08-23, Grimmethy: "We need to

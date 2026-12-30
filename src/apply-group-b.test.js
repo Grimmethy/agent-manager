@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for apply-group-b.js -- in particular the computed-inverse rollback added
 // alongside the fix for a real gap (found live 2026-08-16): a partial multi-item batch

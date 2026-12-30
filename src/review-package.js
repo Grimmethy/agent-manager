@@ -35,11 +35,17 @@ function isStopRecord(record) {
   return !!nc && typeof nc === 'object' && !Array.isArray(nc) && typeof nc.reason === 'string' && nc.reason !== '';
 }
 
+// A recorded result: terminalDisposition 'recorded' and no rawDiff (no diff to review, the outcome was recorded).
+function isRecordedResult(record) {
+  if (!record || typeof record !== 'object') return false;
+  return record.terminalDisposition === 'recorded' && (record.rawDiff === undefined || record.rawDiff === null || record.rawDiff === '');
+}
+
 // True when the record carries a draft: an implementResponse, a non-empty rawDiff, an adhocResolution, or it is a stop record or decompose parent.
 function hasDraft(record) {
   if (!record || typeof record !== 'object') return false;
   return !!record.implementResponse || (typeof record.rawDiff === 'string' && record.rawDiff !== '') || !!record.adhocResolution ||
-    isStopRecord(record) || isDecomposeParent(record);
+    isStopRecord(record) || isDecomposeParent(record) || isRecordedResult(record);
 }
 
 // Deep copy of value without the secret-looking keys (at every depth, inside arrays too).
@@ -62,10 +68,95 @@ function buildPackage({ record, nodeId, branch, sha, now = Date.now() }) {
 }
 
 // Version 2: the drafted record as the package. Same scrubbing as buildPackage, and the lease stamp goes too (the record leaves the node's lease behind).
-function buildRecordPackage({ record, nodeId, now = Date.now() }) {
+function buildRecordPackage({ record, nodeId, now = Date.now(), workLog }) {
   const copy = scrub(record && typeof record === 'object' ? record : {});
   for (const key of RECORD_PACKAGE_STRIP) delete copy[key];
-  return { version: RECORD_PACKAGE_VERSION, kind: 'record', taskId: record ? record.id : undefined, nodeId, record: copy, builtAt: new Date(now).toISOString() };
+  const pkg = { version: RECORD_PACKAGE_VERSION, kind: 'record', taskId: record ? record.id : undefined, nodeId, record: copy, builtAt: new Date(now).toISOString() };
+  const handlerDetail = lastHandlerDetail(record);
+  if (handlerDetail !== undefined) pkg.handlerDetail = handlerDetail;
+  if (workLog !== undefined) attachWorkLog(pkg, record, workLog);
+  return pkg;
+}
+
+// The time of the record's latest 'draft-started' history event (epoch ms), or null when there is none.
+function draftStartedMs(record) {
+  const history = record && Array.isArray(record.history) ? record.history : [];
+  let latest = null;
+  for (const h of history) {
+    if (!h || typeof h !== 'object' || h.stage !== 'draft-started' || typeof h.at !== 'string') continue;
+    const t = Date.parse(h.at);
+    if (!Number.isNaN(t) && (latest === null || t > latest)) latest = t;
+  }
+  return latest;
+}
+
+// Adds pkg.workLog: the tiers at or after the latest draft-started (compared as parsed times), scrubbed, then size-fitted. Tiers left out are listed in
+// pkg.workLogSkipped, a non-enumerable property so the package's JSON and shape are unchanged. The input workLog is never modified.
+function attachWorkLog(pkg, record, workLog) {
+  const log = workLog && typeof workLog === 'object' ? workLog : {};
+  const tiers = Array.isArray(log.tiers) ? log.tiers : [];
+  const cutoff = draftStartedMs(record);
+  const skipped = [];
+  const kept = [];
+  for (const tier of tiers) {
+    if (!tier || typeof tier !== 'object') { skipped.push({ at: undefined, reason: 'not a tier' }); continue; }
+    if (!Array.isArray(tier.calls)) { skipped.push({ at: tier.at, reason: 'calls not a list' }); continue; }
+    const t = typeof tier.at === 'string' ? Date.parse(tier.at) : NaN;
+    if (Number.isNaN(t)) { skipped.push({ at: tier.at, reason: 'bad at' }); continue; }
+    if (cutoff !== null && t < cutoff) { skipped.push({ at: tier.at, reason: 'older attempt' }); continue; }
+    kept.push(tier);
+  }
+  Object.defineProperty(pkg, 'workLogSkipped', { value: skipped, enumerable: false });
+  pkg.workLog = { taskId: log.taskId, tiers: scrub(kept).map((tier) => ({ ...tier, calls: tier.calls.map((c) => redactCallPreview(c)) })) };
+  fitWorkLogToLimit(pkg, bodyLimit());
+}
+
+// Value-level redaction for the free text a tool result carries (resultPreview is a string, so key-based scrub() cannot see a secret in it): a
+// 'token: value' / 'password=value' style pair keeps its key and loses its value, and a Bearer credential is replaced whole.
+const SECRET_PAIR_RE = /((?:token|secret|password|passwd|api[_-]?key|authorization)["']?\s*[:=]\s*["']?)(?!Bearer\s)[^\s"',;}]+/gi;
+const BEARER_RE = /Bearer\s+[A-Za-z0-9._~+\/-]+=*/gi;
+
+function redactSecretText(text) {
+  return text.replace(BEARER_RE, 'Bearer [redacted]').replace(SECRET_PAIR_RE, '$1[redacted]');
+}
+
+function redactCallPreview(call) {
+  if (!call || typeof call !== 'object' || typeof call.resultPreview !== 'string') return call;
+  return { ...call, resultPreview: redactSecretText(call.resultPreview) };
+}
+
+// MAX_BODY_BYTES lives in package-intake-server.js, which requires this module at load time, so it is read on use rather than at require.
+function bodyLimit() {
+  return require('./package-intake-server.js').MAX_BODY_BYTES;
+}
+
+// Size fit: while the package is over limit, drop the oldest call (by its tier's at, then its position) from the package copy. Each drop is listed in
+// pkg.workLogSkipped with reason 'size'. pkg.workLog is removed only when no calls remain. The record itself is never shortened.
+function fitWorkLogToLimit(pkg, limit) {
+  if (!pkg || !pkg.workLog) return pkg;
+  const size = () => Buffer.byteLength(JSON.stringify(pkg));
+  if (size() <= limit) return pkg;
+  const order = [];
+  pkg.workLog.tiers.forEach((tier, ti) => {
+    tier.calls.forEach((call, ci) => order.push({ tier, call, at: Date.parse(tier.at), ti, ci }));
+  });
+  order.sort((a, b) => a.at - b.at || a.ti - b.ti || a.ci - b.ci);
+  let next = 0;
+  while (size() > limit && next < order.length) {
+    const { tier, call } = order[next];
+    next += 1;
+    tier.calls.splice(tier.calls.indexOf(call), 1);
+    if (Array.isArray(pkg.workLogSkipped)) pkg.workLogSkipped.push({ at: tier.at, reason: 'size' });
+  }
+  if (pkg.workLog.tiers.every((t) => t.calls.length === 0)) delete pkg.workLog;
+  return pkg;
+}
+
+// The handler's last history detail (a string), read before the history is stripped; undefined when there is none.
+function lastHandlerDetail(record) {
+  const history = record && Array.isArray(record.history) ? record.history : [];
+  const last = history[history.length - 1];
+  return last && typeof last === 'object' && typeof last.detail === 'string' ? scrub(last.detail) : undefined;
 }
 
 function validatePackage(pkg) {
@@ -80,7 +171,8 @@ function validatePackage(pkg) {
     const rawDiff = pkg.record.rawDiff;
     const stopOk = isStopRecord(pkg.record) && (rawDiff === undefined || rawDiff === '');
     const noChanges = pkg.record.adhocResolution === 'no-changes-needed' && (rawDiff === undefined || rawDiff === '');
-    if (!stopOk && !noChanges && (typeof rawDiff !== 'string' || (rawDiff === '' && !isDecomposeParent(pkg.record)))) return { ok: false, reason: 'record.rawDiff must be a non-empty string' };
+    const recorded = isRecordedResult(pkg.record);
+    if (!stopOk && !noChanges && !recorded && (typeof rawDiff !== 'string' || (rawDiff === '' && !isDecomposeParent(pkg.record)))) return { ok: false, reason: 'record.rawDiff must be a non-empty string' };
     return { ok: true, reason: '' };
   }
   if (typeof pkg.sha !== 'string' || !SHA_RE.test(pkg.sha)) return { ok: false, reason: 'sha must be 40 hex characters' };
@@ -120,4 +212,4 @@ async function sendPackage(pkg, { url, tokenFile, post = httpPost } = {}) {
   }
 }
 
-module.exports = { PACKAGE_VERSION, RECORD_PACKAGE_VERSION, PACKAGE_STRIP, RECORD_PACKAGE_STRIP, SECRET_KEY_RE, SEND_TIMEOUT_MS, scrub, buildPackage, buildRecordPackage, isStopRecord, hasDraft, validatePackage, sendPackage, httpPost };
+module.exports = { PACKAGE_VERSION, RECORD_PACKAGE_VERSION, PACKAGE_STRIP, RECORD_PACKAGE_STRIP, SECRET_KEY_RE, SEND_TIMEOUT_MS, scrub, buildPackage, buildRecordPackage, fitWorkLogToLimit, isStopRecord, isRecordedResult, hasDraft, validatePackage, sendPackage, httpPost };

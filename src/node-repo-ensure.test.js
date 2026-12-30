@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-repo-ensure.js ensureRepo(): clone on first use, fetch at every call, fast-forward only when safe.
 // Real git against temp repos (a local bare origin); the url validator is replaced by an injected one, in tests only. No network, no timers.
@@ -9,7 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { ensureRepo, defaultValidate, validName } = require('./node-repo-ensure.js');
+const { ensureRepo, defaultGit, defaultValidate, validName, GIT_TIMEOUT_MS } = require('./node-repo-ensure.js');
 
 const allowAny = () => true;
 
@@ -162,6 +163,74 @@ test('only https://github.com/<owner>/<name>(.git) urls pass the default validat
   assert.equal(calls.length, 0);
 });
 
+test('a first clone that runs past GIT_TIMEOUT_MS still succeeds', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ensure-slow-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let clock = 1000000;
+  const fakeGit = (args, cwd, timeoutMs) => {
+    if (args[0] === 'clone') {
+      clock += GIT_TIMEOUT_MS + 30000;
+      if (timeoutMs !== null) return { ok: false, out: 'killed by timeout' };
+      fs.mkdirSync(args[args.length - 1], { recursive: true });
+    }
+    return { ok: true, out: 'abc' };
+  };
+  const out = ensureRepo({ name: 'r', remoteUrl: 'https://github.com/o/r.git' }, { reposDir: path.join(root, 'repos'), git: fakeGit, now: () => clock, sleep: () => {} });
+  assert.equal(out.ok, true);
+  assert.equal(out.reason, 'cloned');
+});
+
+test('a fetch keeps the GIT_TIMEOUT_MS limit', (t) => {
+  const o = makeOrigin(t);
+  const calls = [];
+  const recordingGit = (args, cwd, timeoutMs) => { calls.push({ args, timeoutMs }); return defaultGit(args, cwd, timeoutMs); };
+  const first = ensureRepo(spec(o), opts(o, { git: recordingGit }));
+  assert.equal(first.ok, true);
+  const again = ensureRepo(spec(o), opts(o, { git: recordingGit }));
+  assert.equal(again.ok, true);
+  const fetched = calls.find((c) => c.args[0] === 'fetch');
+  assert.ok(fetched);
+  assert.equal(fetched.timeoutMs, GIT_TIMEOUT_MS);
+});
+
+test('two calls for one repo at once make one clone call', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ensure-lock-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const reposDir = path.join(root, 'repos');
+  const clones = [];
+  let inner = null;
+  const fakeGit = (args) => {
+    if (args[0] === 'clone') {
+      clones.push(args);
+      if (!inner) inner = ensureRepo({ name: 'r', remoteUrl: 'https://github.com/o/r.git' }, { reposDir, git: fakeGit, sleep: () => {} });
+      fs.mkdirSync(args[args.length - 1], { recursive: true });
+    }
+    return { ok: true, out: 'abc' };
+  };
+  const outer = ensureRepo({ name: 'r', remoteUrl: 'https://github.com/o/r.git' }, { reposDir, git: fakeGit, sleep: () => {} });
+  assert.equal(outer.ok, true);
+  assert.equal(clones.length, 1);
+  assert.equal(inner.ok, false);
+  assert.match(inner.reason, /another clone of this repo is still running/);
+});
+
+test('a failed first clone leaves no folder under the final name and reports the git text', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ensure-fail-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const reposDir = path.join(root, 'repos');
+  let clock = 0;
+  const fakeGit = (args) => {
+    if (args[0] === 'clone') { clock += 5000; return { ok: false, out: 'fatal: injected transport failure' }; }
+    return { ok: true, out: '' };
+  };
+  const out = ensureRepo({ name: 'r', remoteUrl: 'https://github.com/o/r.git' }, { reposDir, git: fakeGit, now: () => clock, sleep: () => {} });
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, 'clone failed: r after 5s: fatal: injected transport failure');
+  assert.equal(fs.existsSync(path.join(reposDir, 'r')), false);
+  assert.equal(fs.existsSync(path.join(reposDir, 'r.cloning')), false);
+  assert.equal(fs.existsSync(path.join(reposDir, 'r.lock')), false);
+});
+
 test('validName accepts ordinary repository names', () => {
   for (const ok of ['agent-manager', 'a_b', 'v1.2', 'X']) assert.equal(validName(ok), true, ok);
 });
@@ -170,10 +239,12 @@ test('clone passes -- before the url and runs in the repos directory', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ensure-args-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const calls = [];
-  const fakeGit = (args, cwd) => { calls.push({ args, cwd }); return { ok: true, out: 'abc' }; };
+  const fakeGit = (args, cwd, timeoutMs) => { calls.push({ args, cwd, timeoutMs }); if (args[0] === 'clone') fs.mkdirSync(args[args.length - 1], { recursive: true }); return { ok: true, out: 'abc' }; };
   const out = ensureRepo({ name: 'r', remoteUrl: 'https://github.com/o/r.git' }, { reposDir: path.join(root, 'repos'), git: fakeGit });
   assert.equal(out.ok, true);
-  assert.deepEqual(calls[0].args, ['clone', '--', 'https://github.com/o/r.git', path.join(root, 'repos', 'r')]);
+  assert.deepEqual(calls[0].args, ['clone', '-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=60', '--', 'https://github.com/o/r.git', path.join(root, 'repos', 'r.cloning')]);
+  assert.equal(calls[0].timeoutMs, null);
+  assert.equal(fs.existsSync(path.join(root, 'repos', 'r')), true);
   assert.equal(calls[0].cwd, path.join(root, 'repos'));
 });
 
@@ -181,7 +252,7 @@ test('a failed clone and a failed fetch return ok:false with a reason', (t) => {
   const o = makeOrigin(t);
   const bad = ensureRepo({ name: 'project', remoteUrl: path.join(o.root, 'nope.git') }, opts(o));
   assert.equal(bad.ok, false);
-  assert.equal(bad.reason, 'clone failed');
+  assert.match(bad.reason, /^clone failed: project after [0-9]+s: /);
   const first = ensureRepo(spec(o), opts(o));
   assert.equal(first.ok, true);
   fs.rmSync(o.origin, { recursive: true, force: true });

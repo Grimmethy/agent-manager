@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -25,6 +26,8 @@ function makeIo({ availKB = 20000000, acquireStatus = 200, marker = null } = {})
     sleep: async () => {},
     log: (l) => lines.push(l),
     exec: () => ({ status: 0, stdout: '', stderr: '' }),
+    processAlive: () => false,
+    watchDir: () => () => {},
     modelsMB: async () => 0,
     pf: async (method, p) => {
       calls.push(`${method} ${p}`);

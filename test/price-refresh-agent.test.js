@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Test for price-refresh-agent: validates fake bridge behavior for pace, cap,
 // challenge, not_connected, and result shape.

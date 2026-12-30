@@ -53,8 +53,9 @@ const fs = require('fs');
 const path = require('path');
 const local = require('./local-client.js');
 const { NEVER_EXPIRE: KEEP_ALIVE } = require('./keep-alive.js');
-const { postJson } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const { CASES } = require('./reasoning-bench-cases.js');
+const { PINNED_NUM_CTX } = require('./gpu-capacity.js');
 
 // No hardcoded model tags -- see local-client.js's own comment (2026-08-22, Grimmethy:
 // "models should be fully interchangeable and their names should not be hardcoded
@@ -195,7 +196,8 @@ function extractMetrics(callResult) {
 async function measureLoad(model) {
   const t0 = Date.now();
   try {
-    const result = await postJson(`${OLLAMA_URL}/api/generate`, { model, prompt: 'hi', think: false, stream: false, keep_alive: KEEP_ALIVE, options: { num_predict: 1 } }, 120_000);
+    // io-ok: the warm-up pins num_ctx to the same PINNED_NUM_CTX the cases use, so a model already resident is not reloaded; the request itself goes through local-client.js postGenerate.
+    const result = await local.postGenerate({ url: OLLAMA_URL, body: { model, prompt: 'hi', think: false, stream: false, keep_alive: KEEP_ALIVE, options: { num_predict: 1, num_ctx: PINNED_NUM_CTX } }, timeoutMs: 120_000, headers: usageHeaders({ consumer: 'loop:reasoning-bench' }) });
     return { loadDurationMs: result.load_duration != null ? result.load_duration / 1e6 : null, wallClockMs: Date.now() - t0, error: null };
   } catch (e) {
     return { loadDurationMs: null, wallClockMs: Date.now() - t0, error: e.message };
@@ -478,4 +480,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { extractFinalAnswer, gradeExact, gradeNumeric, gradeRegex, extractMetrics, summarize, runCase, slugify };
+module.exports = { extractFinalAnswer, gradeExact, gradeNumeric, gradeRegex, extractMetrics, summarize, runCase, slugify, measureLoad };

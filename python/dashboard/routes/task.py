@@ -18,8 +18,21 @@ import tempfile
 task_bp = Blueprint("task-bp", __name__)
 
 # Optional operator feedback on a manual requeue (api_task_requeue's "feedback" body key): one more entry of the array-of-strings priorRejectionFeedback.
+# Valid reasonCode values for a manual archive (api_task_archive's optional body key). Omitted -> stamped 'MANUAL'.
+VALID_ARCHIVE_REASONS = ['STALLED', 'MODEL_FAILURE', 'INFRA_ERROR', 'BUDGET_EXHAUSTED', 'MANUAL']
 REQUEUE_FEEDBACK_MAX_CHARS = 2000
+# Requester identity recorded on a priorCorrections mark (same literal the acceptance override uses).
+REQUEUE_CORRECTION_BY = "operator terminal"
 _REQUEUE_FEEDBACK_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _caller_name(body):
+    # Who asked for this change: the body's optional "caller" key (a person, session, overseer, hub worker or carry).
+    # A missing, empty or non-string value is stored as "unknown"; the request is never refused over it (P-4).
+    raw = body.get("caller") if isinstance(body, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "unknown"
 
 
 def _clean_requeue_feedback(raw):
@@ -28,13 +41,81 @@ def _clean_requeue_feedback(raw):
     return cleaned[:REQUEUE_FEEDBACK_MAX_CHARS] or None
 
 
-def _qdir_for_request(body=None, queue_only=False):
+def _is_apply_only_failure(task):
+    """Check if task failed only at apply and has a rawDiff to preserve.
+    
+    A carried task whose apply failed keeps its rawDiff across requeue only when:
+    - The failure was at apply stage (blockedStage == 'apply')
+    - The record carried a reviewed diff (localVerdict 'approved' with 2+ votes, or the review's
+      'Confident majority APPROVE ...' text with 2+ votes whose verdict is APPROVE)
+    - The task has a rawDiff field
+    
+    Otherwise the rawDiff was cleared and the task went to pending/drafting, losing
+    the approved result and forcing a full redraft from title.
+    """
+    if not task.get('rawDiff'):
+        return False
+    if task.get('blockedStage') != 'apply':
+        return False
+    local_votes = task.get('localVotes', [])
+    if not isinstance(local_votes, list):
+        return False
+    verdict = task.get('localVerdict')
+    # Legacy exact shape: localVerdict 'approved' with two or more votes.
+    if verdict == 'approved':
+        return len(local_votes) >= 2
+    # The shape the review really writes: 'Confident majority APPROVE (votes: N/M real) ...'
+    # with at least two votes whose verdict is APPROVE. Any other verdict text is not approved.
+    if not isinstance(verdict, str) or not verdict.startswith('Confident majority APPROVE'):
+        return False
+    approve_votes = [v for v in local_votes if isinstance(v, dict) and v.get('verdict') == 'APPROVE']
+    return len(approve_votes) >= 2
+
+
+def _registered_project_entry(value, registry):
+    """The registry entry a project value names, or None: matches the label, the repoRoot as written, or the SAME directory spelled another way (a symlinked path,
+    a trailing slash): the registry holds one spelling and callers use others (2026-12-02: the answer route answered 400 'unknown project' for a path that named
+    a registered project through a symlink, and 404 for its label). Pure: reads only the registry list it is given and resolves paths."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    entries = [p for p in registry if isinstance(p, dict)]
+    for p in entries:
+        if p.get("label") == text:
+            return p
+    real = os.path.realpath(text)
+    for p in entries:
+        root = p.get("repoRoot")
+        if root and (root == text or os.path.realpath(root) == real):
+            return p
+    return None
+
+
+def _project_root_for(project):
+    """A queue row's project as the list route gives it (dashboard-across-all-repos FF-1/1c, HUB0677-01): /api/queue/<state> items carry the project LABEL
+    (routes/queue_page_index.py: the sentinel "active" for the active project, else the registry label), while resolve_scope needs a repoRoot. "active"
+    -> None (the active project's queue); a registered label -> that entry's repoRoot; anything else (a path, an unknown label) is returned unchanged, so
+    an unknown label still answers 404 and never falls back to the active project."""
+    if not project or not isinstance(project, str):
+        return project
+    if project == "active":
+        return None
+    if "/" in project:
+        return project
+    from app import read_project_registry
+    for e in read_project_registry():
+        if isinstance(e, dict) and e.get("label") == project and e.get("repoRoot"):
+            return e["repoRoot"]
+    return project
+
+
+def _qdir_for_request(body=None, queue_only=False, project=None):
     """(queue dir, scope) for the project a request names (2026-10-30). `?project=<repoRoot>` (or "project" in a JSON body) selects another registered
     project's queue exactly like the branch and premium routes do (branch_projects.resolve_scope); absent or equal to the active project = the active
     project's queue as before, scope None. An unregistered project is a 404 and never falls back to the active one. `queue_only=True` (the archive route) also accepts a registered project that is not its own git repo, via
     queue_projects.resolve_queue_dir; every other caller keeps the git-repo requirement."""
     from app import get_active_repo_root, queue_dir
-    project = request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
+    project = _project_root_for(project or request.args.get("project") or (body.get("project") if isinstance(body, dict) else None))
     if not project:
         return queue_dir(), None
     import branch_projects
@@ -50,6 +131,31 @@ def _qdir_for_request(body=None, queue_only=False):
             abort(404, description=str(e2))
         return (qdir, None) if qdir else (queue_dir(), None)
     return (scope["qdir"], scope) if scope else (queue_dir(), None)
+
+
+def _hub_project_for_request(body=None):
+    """(pipeline_dir, repo_root, error_response) for hub routes (2026-11-10, HUB1112).
+
+    Mirrors _qdir_for_request's project lookup but answers 409 with a reason for an
+    unregistered project instead of aborting 404. Returns (None, None, (jsonify, 409))
+    when the project is not registered, so the caller can return the error response
+    directly. Returns (pipeline_dir, repo_root, None) when the project is registered
+    (or absent, in which case pipeline_dir is the active project's pipeline dir and
+    repo_root is the active repo root).
+    """
+    from app import get_active_repo_root, queue_dir
+    project = request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
+    if not project:
+        return queue_dir().parent, get_active_repo_root(), None
+    import branch_projects
+    try:
+        scope = branch_projects.resolve_scope(project, get_active_repo_root())
+    except LookupError as e:
+        return None, None, (jsonify({"ok": False, "reason": str(e)}), 409)
+    if scope is None:
+        return queue_dir().parent, get_active_repo_root(), None
+    return scope["qdir"].parent, scope["repoRoot"], None
+
 
 # 2026-09-17, root-caused live: /resolve and /answer below both move a held task from
 # queue/needs-clarification/ into queue/adhoc/ for "a fresh draft pass", but neither ever
@@ -151,6 +257,44 @@ def _requeue_adhoc_cause_fixed(task_id, src, data, cause, qdir, scope, requeue_f
     return jsonify({"id": task_id, "requeued": True, "to": "adhoc"})
 
 
+_PARTIAL_WORK_FIELDS = ("priorPartialDiff", "agenticContinuationNote", "agenticContinuationCount", "isAgenticContinuation")
+
+
+def _partial_work_decision(data, limit, drop):
+    """Pure: what a manual requeue does with a continuation's partial work. 'none' for a non-continuation; otherwise
+    'dismiss_no_limit' (no limit supplied), 'dismiss_limit' (count at or above the limit), 'drop' (dropPartial true) or 'keep'."""
+    if data.get("isAgenticContinuation") is not True:
+        return "none"
+    if limit is None:
+        return "dismiss_no_limit"
+    count = data.get("agenticContinuationCount")
+    if not isinstance(count, int) or isinstance(count, bool):
+        count = 0
+    if count >= limit:
+        return "dismiss_limit"
+    return "drop" if drop else "keep"
+
+
+def _partial_work_events(task_id, qdir, data, decision, now_iso):
+    """History events for a partial-work decision. A drop writes the dropped fields to the archive FIRST; a write error propagates,
+    so the caller writes no new record."""
+    if decision == "none":
+        return []
+    if decision == "keep":
+        n = len(str(data.get("priorPartialDiff") or ""))
+        return [{"stage": "partial-work", "at": now_iso, "detail": f"partial work kept ({n} characters)"}]
+    if decision == "drop":
+        archive_dir = qdir / "done" / "_archived_no_action"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        kept = {f: data[f] for f in _PARTIAL_WORK_FIELDS if f in data}
+        kept["id"] = task_id
+        kept["droppedAt"] = now_iso
+        (archive_dir / f"{task_id}.dropped-partial.json").write_text(json.dumps(kept, indent=2), encoding="utf-8")
+        return [{"stage": "partial-work", "at": now_iso, "detail": "partial work dropped on request"}]
+    reason = "continuation limit reached" if decision == "dismiss_limit" else "no limit supplied"
+    return [{"stage": "partial-work", "at": now_iso, "detail": f"partial work not kept: {reason}"}]
+
+
 _PREMIUM_FIELDS = ("premiumPriority", "premiumSetBy", "premiumSetAt")
 
 
@@ -168,6 +312,8 @@ def _carry_premium_fields(src_path, data):
 @task_bp.route("/api/task/<state>/<task_id>")
 def api_task_detail(state, task_id):
     from app import QUEUE_STATES, _files_touched_for, _incoming_task_links, _outgoing_task_links, _task_cost_summary, _task_input_summary, _work_log_for, queue_dir, read_json_safe
+    from repeat_hold import STATES as HOLD_STATES, repeat_hold_for
+    from task_replaced_by import replaced_by_for
     qdir, _scope = _qdir_for_request()   # ?project=<repoRoot> reads that registered project's queue; absent = the active project (same as before)
     if not qdir:
         abort(404)
@@ -178,7 +324,7 @@ def api_task_detail(state, task_id):
             for candidate in drafting_root.rglob(f"{task_id}.json"):
                 data = read_json_safe(candidate)
                 if data:
-                    return jsonify({**data, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
+                    return jsonify({**data, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id), "_replacedBy": replaced_by_for(qdir, task_id)})
         abort(404)
 
     if state not in QUEUE_STATES:
@@ -187,7 +333,136 @@ def api_task_detail(state, task_id):
     data = read_json_safe(f)
     if not data:
         abort(404)
-    return jsonify({**data, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
+    return jsonify({**data, "_repeatHold": repeat_hold_for(task_id, data) if state in HOLD_STATES else None, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id), "_replacedBy": replaced_by_for(qdir, task_id)})
+
+
+_HOLD_STATES = ('pending', 'adhoc')
+
+
+def _read_task_json(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_task_json_atomic(path, data):
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix='.hold-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _hold_cas_update(qdir, state, task_id, expected_hold, new_hold, event):
+    # Compare-and-set: rewrite the task only if its hold still equals the value the caller read.
+    path = qdir / state / f'{task_id}.json'
+    current = _read_task_json(path)
+    if current is None:
+        abort(404)
+    if current.get('hold') != expected_hold:
+        abort(409, description=f'{task_id} hold changed while this request ran; retry')
+    current['hold'] = new_hold
+    current.setdefault('history', []).append(event)
+    _write_task_json_atomic(path, current)
+    return current
+
+
+@task_bp.route("/api/task/<state>/<task_id>/hold", methods=["POST"])
+def api_task_hold(state, task_id):
+    # Places a hold on a pending or adhoc task. Body: {"reason": str, "owner": str}, both required.
+    # Writes hold = {id, active, reason, owner, setAt, skipCount: 0} and appends one history event of type 'hold'.
+    body = request.get_json(silent=True) or {}
+    if state not in _HOLD_STATES:
+        abort(409, description=f'holds apply only to pending or adhoc tasks, not {state}')
+    reason = str(body.get('reason') or '').strip()
+    owner = str(body.get('owner') or '').strip()
+    if not reason or not owner:
+        abort(400, description='reason and owner are required')
+    qdir, _scope = _qdir_for_request(body)
+    if not qdir:
+        abort(404)
+    current = _read_task_json(qdir / state / f'{task_id}.json')
+    if current is None:
+        abort(404)
+    prior = current.get('hold')
+    if isinstance(prior, dict) and prior.get('active'):
+        abort(409, description=f'{task_id} already has an active hold')
+    now = datetime.now(timezone.utc).isoformat()
+    new_hold = {'id': task_id, 'active': True, 'reason': reason, 'owner': owner, 'setAt': now, 'skipCount': 0}
+    event = {'type': 'hold', 'stage': 'hold', 'at': now, 'detail': f'held by {owner}: {reason}'}
+    _hold_cas_update(qdir, state, task_id, prior, new_hold, event)
+    return jsonify({'id': task_id, 'hold': new_hold})
+
+
+@task_bp.route("/api/task/<state>/<task_id>/release", methods=["POST"])
+def api_task_release(state, task_id):
+    # Sets hold.active to false and appends one history event of type 'release'. 409 when no active hold exists.
+    body = request.get_json(silent=True) or {}
+    if state not in _HOLD_STATES:
+        abort(409, description=f'holds apply only to pending or adhoc tasks, not {state}')
+    qdir, _scope = _qdir_for_request(body)
+    if not qdir:
+        abort(404)
+    current = _read_task_json(qdir / state / f'{task_id}.json')
+    if current is None:
+        abort(404)
+    prior = current.get('hold')
+    if not (isinstance(prior, dict) and prior.get('active')):
+        abort(409, description=f'{task_id} has no active hold to release')
+    now = datetime.now(timezone.utc).isoformat()
+    new_hold = {**prior, 'active': False}
+    event = {'type': 'release', 'stage': 'release', 'at': now, 'detail': 'hold released'}
+    _hold_cas_update(qdir, state, task_id, prior, new_hold, event)
+    return jsonify({'id': task_id, 'hold': new_hold})
+
+
+def _find_drafting_lane_file(drafting, task_id):
+    # The record file for task_id inside queue/drafting/<lane>/, or None. A lane counts only when <task_id>.json is a FILE in it;
+    # an empty lane (or a lane that merely exists) is skipped, so the write can never land in a lane that does not hold the record.
+    if not drafting.is_dir():
+        return None
+    for lane in sorted(drafting.iterdir()):
+        candidate = lane / f"{task_id}.json"
+        if lane.is_dir() and candidate.is_file():
+            return candidate
+    return None
+
+
+@task_bp.route("/api/task/drafting/<task_id>/stop", methods=["POST"])
+def api_task_drafting_stop(task_id):
+    """Asks the drafting worker to stop after the current pass: sets stopAfterPass true on the task record and appends one history event
+    of type 'stop'. Repeated stops keep the flag true and append another event. 404 for an unknown id or when no lane holds the record;
+    500 when the record cannot be read (nothing written); 409 when the record leaves its lane between the lookup and the write.
+    Known limit: the re-check and the atomic replace are not one locked step, so a lane move in that narrow gap can still race;
+    the response is the record as written, not a proof that the stop reached the worker."""
+    body = request.get_json(silent=True) or {}
+    qdir, _scope = _qdir_for_request(body)
+    if not qdir:
+        abort(404)
+    path = _find_drafting_lane_file(qdir / "drafting", task_id)
+    if path is None:
+        abort(404, description=f"'{task_id}' not found in any drafting lane")
+    current = _read_task_json(path)
+    if current is None:
+        abort(500, description=f"'{task_id}' record could not be read; nothing changed")
+    now = datetime.now(timezone.utc).isoformat()
+    current["stopAfterPass"] = True
+    current.setdefault("history", []).append({
+        "type": "stop", "stage": "stop", "at": now,
+        "detail": "stop requested: halt after the current drafting pass",
+    })
+    # Re-check just before the write: if the lane moved the file meanwhile, do not recreate it in the old lane.
+    if not path.is_file():
+        abort(409, description=f"'{task_id}' left its drafting lane while this request ran; retry")
+    _write_task_json_atomic(path, current)
+    return jsonify(current)
 
 
 @task_bp.route("/api/task/<state>/<task_id>/archive", methods=["POST"])
@@ -204,28 +479,132 @@ def api_task_archive(state, task_id):
     job.md) is exactly this action for a held task the user decides isn't worth chasing
     down an anchor for. 'awaiting-confirm' included the same day, same reasoning -- DENYING
     a delete-containing batch (the awaiting-confirm gate's own opposite of /confirm below)
-    is exactly this action too: give up on it rather than let it apply."""
-    from app import _archive_task_file, _stamp_manual_archive
-    if state not in ("blocked", "done", "needs-clarification", "awaiting-confirm", "adhoc", "pending"):
-        abort(400, description="only a blocked, done, needs-clarification, awaiting-confirm, adhoc or pending task can be archived")
+    is exactly this action too: give up on it rather than let it apply.
+    
+    Queue-owner resolution (HUB1128): resolve the task's actual folder via _find_task_record_anywhere
+    rather than trusting the request path, so a task moved between folders between request formation
+    and execution is archived from its real location. Refuse with 409 if the task is already in
+    queue/done/ or queue/_archived_/*. For queue/review/ and queue/drafting/, refuse with 409 only
+    if an instance in instances/*.json has a live (non-stale) currentTaskId claim on this task --
+    a stale claim (older than WORKING_STALE_SECONDS / OTHER_STALE_SECONDS) is treated as dead and
+    does not block the archive."""
+    from app import (
+        _archive_task_file, _find_task_record_anywhere, _stamp_manual_archive, TaskLookupConflict,
+        OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, instances_dir, parse_hb_timestamp,
+        read_json_safe,
+    )
     body = request.get_json(silent=True) or {}
-    qdir, _scope = _qdir_for_request(body, queue_only=True)   # ?project=<repoRoot> archives in that registered project's queue (2026-11-02, cross-project workers; a non-git project too, 2026-11-13)
+    qdir, _scope = _qdir_for_request(body, queue_only=True)
     if not qdir:
-        abort(404)
-    src = qdir / state / f"{task_id}.json"
+        project_value = request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
+        return jsonify({"error": "no queue dir for project", "project": project_value, "holdingLane": None}), 404
+    
+    # Resolve the task's ACTUAL folder, not the one the request path claims.
+    try:
+        data, resolved_state = _find_task_record_anywhere(qdir, task_id)
+    except TaskLookupConflict as exc:
+        return jsonify({"error": str(exc), "holdingLane": None}), 409
+    if not data:
+        if task_id.startswith("question-") and (qdir / "questions" / f"{task_id}.json").is_file():
+            from routes.concerns import close_held_question   # queue/questions/ holds what waits on the owner: it is closed, not archived
+            return close_held_question(task_id, body.get("reason"), qdir.parent)
+        from app import QUEUE_STATES
+        return jsonify({"error": f"task '{task_id}' not found", "taskId": task_id, "searchedFolders": ["drafting"] + list(QUEUE_STATES) + ["questions"], "holdingLane": None}), 404
+    
+    # Refuse terminal folders: done/ and _archived_/* are not movable.
+    if resolved_state in ("done", "archived", "superseded"):
+        if resolved_state == "archived":
+            archived_file = qdir / "done" / "_archived_no_action" / f"{task_id}.json"
+            if archived_file.is_file():
+                folder = "queue/done/_archived_no_action"
+            else:
+                folder = "queue/done/_archived/<YYYY-MM>/"
+        elif resolved_state == "superseded":
+            folder = "queue/done/_superseded"
+        else:
+            folder = "queue/done"
+        return jsonify({"error": f"'{task_id}' is already in {folder}", "folder": folder, "holdingLane": None}), 409
+    
+    # Resolve the source path based on the actual folder.
+    src = None
+    if resolved_state == "review":
+        src = qdir / "review" / f"{task_id}.json"
+    elif resolved_state == "drafting":
+        drafting = qdir / "drafting"
+        if drafting.is_dir():
+            for lane in drafting.iterdir():
+                candidate = lane / f"{task_id}.json"
+                if lane.is_dir() and candidate.is_file():
+                    src = candidate
+                    break
+    elif resolved_state in ("blocked", "needs-clarification", "awaiting-confirm", "adhoc", "pending", "coordinating"):
+        src = qdir / resolved_state / f"{task_id}.json"
+    
+    if not src:
+        return jsonify({"error": f"'{task_id}' is in queue/{resolved_state} but has no archivable file there", "folder": f"queue/{resolved_state}", "holdingLane": None}), 404
+    
+    # For review/ and drafting/: check for live instance claims.
+    if resolved_state in ("review", "drafting", "coordinating"):
+        inst_dir = instances_dir()
+        if inst_dir and inst_dir.is_dir():
+            now = datetime.now(timezone.utc)
+            for f in inst_dir.glob("*.json"):
+                inst = read_json_safe(f)
+                if not inst or not isinstance(inst, dict):
+                    continue
+                if inst.get("currentTaskId") != task_id:
+                    continue
+                last_hb = parse_hb_timestamp(inst.get("lastHeartbeat"))
+                if not last_hb:
+                    continue
+                age = (now - last_hb).total_seconds()
+                threshold = WORKING_STALE_SECONDS if inst.get("status") == "working" else OTHER_STALE_SECONDS
+                if age <= threshold:
+                    # Live claim: refuse.
+                    holding_lane = inst.get("instanceId")
+                    folder = f"queue/{resolved_state}"
+                    from app import logger
+                    logger.info("archive-refused taskId=%s state=%s reason=live-claim holdingLane=%s", task_id, resolved_state, holding_lane)
+                    return jsonify({"error": f"'{task_id}' is currently held by '{holding_lane}' in {folder}", "folder": folder, "holdingLane": holding_lane}), 409
+    
     if not src.is_file():
-        abort(404)
+        return jsonify({"error": f"'{task_id}' is recorded in queue/{resolved_state} but its file is missing there", "folder": f"queue/{resolved_state}", "holdingLane": None}), 404
+    
     dest = qdir / "done" / "_archived_no_action" / src.name
     if dest.exists():
-        abort(409, description=f"an archived copy of '{src.stem}' already exists")
+        return jsonify({"error": f"an archived copy of '{src.stem}' already exists", "folder": "queue/done/_archived_no_action", "holdingLane": None}), 409
     # Record what this archive MEANS before moving it (see _stamp_manual_archive): without a disposition the task is
     # "unclassified" forever and silently blocks anything that dependsOn it.
-    stamped = _stamp_manual_archive(src, state, body.get("reason"))
+    # reasonCode is optional (absent or null -> 'MANUAL'); when supplied it must be a known code. Checked before any mutation.
+    reason_code = body.get("reasonCode")
+    if reason_code is not None and reason_code not in VALID_ARCHIVE_REASONS:
+        return jsonify({"error": "reasonCode must be one of: " + ", ".join(VALID_ARCHIVE_REASONS), "validReasonCodes": VALID_ARCHIVE_REASONS}), 400
+    # Tasks that wait on this one: archiving stamps 'abandoned', which RELEASES them (src/dependency-release.js). A caller that does not say so (body `dependents`: 'release')
+    # does not release them: the record is archived without the stamp and the answer names them. A reason that re-files the work moves them to the re-file instead (below), as before.
+    from dependency_move import open_dependents, refiled_ids
+    choice = body.get("dependents")
+    if choice is not None and choice not in ("release", "keep"):
+        return jsonify({"error": "dependents must be 'release' or 'keep'"}), 400
+    from app_task_helpers import _GIVE_UP_ARCHIVE_STATES   # only these archives stamp a disposition, so only they release anyone
+    waiting = [] if (resolved_state not in _GIVE_UP_ARCHIVE_STATES or refiled_ids(body.get("reason"), [task_id])) else open_dependents(qdir, task_id)
+    keep_waiting = bool(waiting) and choice != "release"
+    stamped = False if keep_waiting else _stamp_manual_archive(src, resolved_state, body.get("reason"), reason_code)
     try:
         _archive_task_file(qdir, src)
     except FileExistsError as e:
-        abort(409, description=str(e))
-    return jsonify({"id": task_id, "archived": True, "disposition": "abandoned" if stamped else None})
+        return jsonify({"error": str(e), "folder": "queue/done/_archived_no_action", "holdingLane": None}), 409
+    # A reason that says the work was re-filed ('replaced by <id>', 'goal re-filed as <id>') moves this task's dependents onto the re-file, so they
+    # keep waiting for real work instead of treating the 'abandoned' stamp as satisfied (dependency_move.py).
+    from dependency_move import move_dependents
+    moved = move_dependents(qdir, [task_id], body.get("reason"))
+    out = {"id": task_id, "archived": True, "disposition": "abandoned" if stamped else None}
+    if waiting:                                       # only an archive that has dependents adds these keys
+        out["dependents"] = waiting
+        out["dependentsReleased"] = not keep_waiting
+    if moved["to"]:                                   # only a re-file adds the key: a plain archive answers exactly as before
+        out["dependentsMoved"] = moved
+        out["held"] = moved["held"]
+    return jsonify(out)
 
 
 # Where a hub's not-yet-finished child can be sitting and safely retired (nothing is working on it), vs. where it is IN FLIGHT (a worker,
@@ -330,7 +709,15 @@ def api_hub_retire(hub_id):
         archived.append(child_id)
     _stamp_and_archive(hub_file, "coordinating", "hub retired by a human via the dashboard" + (f" -- {reason}" if reason else "")
                        + (f"; retired {len(archived)} unfinished sub-task(s)" if archived else ""))
-    return jsonify({"hub": hub_id, "archived": archived, "left": left})
+    # The hub worker retires a stuck hub with 'goal re-filed as <id>': dependents of the hub (and of the pieces retired with it) move onto the re-file
+    # (dependency_move.py). A reason with no re-file keeps 'abandoned = satisfied'.
+    from dependency_move import move_dependents
+    moved = move_dependents(qdir, [hub_id] + archived, reason)
+    out = {"hub": hub_id, "archived": archived, "left": left}
+    if moved["to"]:                                   # only a re-file adds the key: a plain retire answers exactly as before
+        out["dependentsMoved"] = moved
+        out["held"] = moved["held"]
+    return jsonify(out)
 
 
 @task_bp.route("/api/hub/<hub_id>/waive-abandoned", methods=["POST"])
@@ -389,9 +776,9 @@ def api_hub_add_piece(hub_id):
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         abort(400, description="body must be a JSON object")
-    qdir, _scope = _qdir_for_request(body)
-    if not qdir:
-        abort(404)
+    pipeline_dir, repo_root, err = _hub_project_for_request(body)
+    if err is not None:
+        return err
     adopt = body.get("adopt")
     title = body.get("title")
     raw_text = body.get("rawText")
@@ -400,11 +787,14 @@ def api_hub_add_piece(hub_id):
     if not adopt and not (isinstance(title, str) and title.strip() and isinstance(raw_text, str) and raw_text.strip()):
         abort(400, description="give a title and a rawText for a new piece, or adopt: <child id>")
     script = PACKAGE_ROOT / "src" / "hub-add-piece.js"
-    args = ["node", str(script), hub_id, "--pipeline-dir", str(qdir.parent), "--who", "dashboard"]
+    args = ["node", str(script), hub_id, "--pipeline-dir", str(pipeline_dir), "--who", "dashboard"]
     reason = body.get("reason")
     if isinstance(reason, str) and reason.strip():
         args += ["--reason", reason.strip()]
     tmp_path = None
+    env = {**os.environ, **read_env_file(ENV_FILE_PATH)}
+    if repo_root:
+        env["HUB_REPO_ROOT"] = str(repo_root)
     try:
         if adopt:
             args += ["--adopt", adopt.strip()]
@@ -420,7 +810,7 @@ def api_hub_add_piece(hub_id):
             args += ["--title", title.strip(), "--prompt-context-file", tmp_path]
             if isinstance(body.get("dependsOn"), list) and body["dependsOn"]:
                 args += ["--depends-on", ",".join(str(d) for d in body["dependsOn"])]
-        cp = subprocess.run(args, capture_output=True, text=True, timeout=60, env={**os.environ, **read_env_file(ENV_FILE_PATH)})
+        cp = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
         result = json.loads((cp.stdout or "{}").strip().splitlines()[-1])
     except Exception as e:  # noqa: BLE001 -- surface a clean error, never a stack trace
         abort(500, description=f"add-piece failed: {e}")
@@ -608,6 +998,55 @@ def _shared_branch_siblings(qdir, branch, task_id):
         return {"siblings": [], "error": str(e)[:120]}
 
 
+# Manual requeue sites in this module that say "manually requeued from" (decisions recorded 2026-12-26, HUB redo-split piece):
+#   - api_task_requeue, the 'requeued' history note on the fresh pending record: CHANGED. The redo fields are set on the fresh record here,
+#     by _rejected_split_reasons below (the same rule as isRejectedSplit in src/chat-task-requeue.js).
+#   - api_task_requeue, the _is_apply_only_failure branch (approved/ return): UNCHANGED. It keeps the diff and returns to approved/, so it is not a
+#     fresh-record build and must not gain redoSplit.
+#   - _record_manual_requeue telemetry calls: UNCHANGED. They record the event and build no record.
+# The 'via Chat' requeue in src/chat-task-requeue.js gets the same rule in its own file.
+def _rejected_split_reasons(record, state):
+    """The reviewers' REJECT reasons for a rejected split that should be split again, or None when the record does not qualify.
+    Python port of isRejectedSplit (src/chat-task-requeue.js) with isReviewRejection (src/lib/reject-retry-check.js) and isLeafTask (src/lib/task-leaf.js). Keep them in step.
+    Qualifies: blocked/ or needs-clarification/, adhocResolution 'decompose', blockedStage 'review' with no reviewInconclusive, no drafted diff,
+    not a leaf (promptContext.decomposedFrom or rescopedFromDecompose), and not a one-file-fix shape. The shape is read from the record's own
+    stamped `shape` (the pipeline stamps it in the size gate), not re-classified here, so this port does not carry task-shape.js's regexes.
+    Reasons are untruncated and de-duplicated, in the order blockedReason then priorRejectionFeedback."""
+    if state not in ("blocked", "needs-clarification") or not isinstance(record, dict):
+        return None
+    if record.get("adhocResolution") != "decompose":
+        return None
+    if record.get("blockedStage") != "review" or record.get("reviewInconclusive"):
+        return None
+    raw_diff = record.get("rawDiff")
+    if isinstance(raw_diff, str) and raw_diff.strip():
+        return None
+    ctx = record.get("promptContext") or {}
+    if ctx.get("decomposedFrom") or record.get("rescopedFromDecompose"):
+        return None
+    shape = record.get("shape") or {}
+    if isinstance(shape, dict) and shape.get("class") == "one-file-fix":
+        return None
+    prior = record.get("priorRejectionFeedback")
+    candidates = [record.get("blockedReason")] + (list(prior) if isinstance(prior, list) else [])
+    reasons = []
+    for r in candidates:
+        if isinstance(r, str) and r and r not in reasons:
+            reasons.append(r)
+    return reasons or None
+
+
+def _enqueue_dispatch(task_id, qdir, record, event):
+    """FF-11: the task just became claimable in qdir's project; give it its dispatch entry (dispatch_enqueue.py, started in the background).
+    Never fails the route: the task file is already written."""
+    try:
+        from dispatch_enqueue import enqueue_task
+        enqueue_task(task_id, Path(qdir).parent, premium=bool(isinstance(record, dict) and record.get("premiumPriority") is True), event=event)
+    except Exception as exc:  # noqa: BLE001
+        from app import logger
+        logger.warning("dispatch enqueue (%s) skipped for %s: %s", event, task_id, exc)
+
+
 @task_bp.route("/api/task/<state>/<task_id>/requeue", methods=["POST"])
 def api_task_requeue(state, task_id):
     """Manual requeue (Job Status > Blocked/Needs Clarification/Done tabs, per-row button; also the Brain Dump
@@ -661,8 +1100,14 @@ def api_task_requeue(state, task_id):
         if not isinstance(_requeue_body["feedback"], str):
             abort(400, description="feedback must be a string")
         requeue_feedback = _clean_requeue_feedback(_requeue_body["feedback"])
-    if state not in ("blocked", "needs-clarification", "done", "archived"):
-        abort(400, description="only a blocked, needs-clarification, done, or archived task can be requeued")
+    drop_partial = _requeue_body.get("dropPartial", False)
+    if not isinstance(drop_partial, bool):
+        abort(400, description="dropPartial must be true or false")
+    partial_limit = _requeue_body.get("agenticContinuationLimit")
+    if partial_limit is not None and (not isinstance(partial_limit, int) or isinstance(partial_limit, bool)):
+        abort(400, description="agenticContinuationLimit must be an integer")
+    if state not in ("blocked", "needs-clarification", "done", "archived", "adhoc", "pending"):
+        abort(400, description="only a blocked, needs-clarification, done, archived, adhoc, or pending task can be requeued")
     qdir, scope = _qdir_for_request(request.get_json(silent=True) or {})   # ?project=<repoRoot>: that registered project's queue, repo and pipeline
     if not qdir:
         abort(404)
@@ -683,6 +1128,16 @@ def api_task_requeue(state, task_id):
     data = read_json_safe(src)
     if not data:
         abort(404)
+
+    # Optional acceptance-criteria override from the operator (blocked requeue route)
+    if "acceptanceCriteria" in _requeue_body:
+        from acceptance_override import apply_acceptance_override
+        status, msg = apply_acceptance_override(
+            data, _requeue_body["acceptanceCriteria"], by="operator terminal",
+            why=_requeue_body.get("acceptanceReason") or _requeue_body.get("reason"), append_history=lambda t, s, d: t.setdefault("history", []).append({"stage": s, "detail": d, "at": datetime.now(timezone.utc).isoformat()}),
+        )
+        if status != 200:
+            abort(400, description=msg)
 
     # A needs-clarification task can be sent straight back for a fresh draft -- but only a NON-adhoc one. An adhoc-shaped task lives in
     # queue/adhoc/ (nextAdhocTask only scans there), and this route writes to pending/, which would silently orphan it; those have their
@@ -718,6 +1173,55 @@ def api_task_requeue(state, task_id):
     if data.get("circuitBreaker") is True:
         return jsonify({"error": "circuit_breaker"}), 409
 
+    # 2026-11-30 (SAW three times in one day): a carried task whose apply failed kept its rawDiff
+    # across requeue only when the failure was at apply AND the record carried a reviewed diff
+    # (localVerdict 'approved' with two real votes). Otherwise the rawDiff was cleared and the task
+    # went to pending/drafting, losing the approved result and forcing a full redraft from title.
+    # Rule: if blockedStage == 'apply' AND the record has rawDiff AND isApprovedRecord, keep rawDiff
+    # and go back to approved/ so apply is tried again (not pending/drafting).
+    partial_decision = _partial_work_decision(data, partial_limit, drop_partial) if state == "blocked" else "none"
+    # A correction sent with an apply-failed record: the stored diff is not re-approved. It is archived into the draft-started history detail and
+    # cleared from the record, and the task takes the normal redraft path below (pending/), which writes the correction. No requeued_with_diff
+    # event and no approved/ write happens for this case. Clearing rawDiff makes _is_apply_only_failure false for the block after this one.
+    if _is_apply_only_failure(data) and requeue_feedback is not None:
+        _archived_diff = data.pop("rawDiff", "")
+        _redraft_history = list(data.get("history") or [])
+        _redraft_history.append({
+            "stage": "draft-started",
+            "at": datetime.now(timezone.utc).isoformat(),
+            "detail": (
+                f"correction-redraft: apply failed ({data.get('blockedReason') or 'no reason recorded'}); "
+                "the stored diff was not re-applied and is archived here. Archived rawDiff:\n"
+                + str(_archived_diff)
+            ),
+        })
+        data["history"] = _redraft_history
+    if _is_apply_only_failure(data):
+        _now = datetime.now(timezone.utc).isoformat()
+        _history = list(data.get("history") or [])
+        _history.append({
+            "stage": "requeued_with_diff",
+            "at": _now,
+            "detail": "Apply failed on an approved record with rawDiff -- keeping diff and returning to approved/ for re-apply.",
+        })
+        # Strip the apply-failure state so the next apply pass does not re-detect it as blocked.
+        for _k in ("blockedReason", "blockedStage"):
+            data.pop(_k, None)
+        dest = qdir / "approved" / f"{task_id}.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            abort(409, description=f"'{task_id}' already has a task in approved/")
+        _history.extend(_partial_work_events(task_id, qdir, data, partial_decision, _now))
+        if partial_decision in ("drop", "dismiss_limit", "dismiss_no_limit"):
+            for _f in _PARTIAL_WORK_FIELDS:
+                data.pop(_f, None)
+        _carry_premium_fields(src, data)
+        data["history"] = _history
+        dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        src.unlink()
+        _record_manual_requeue(data, reason_hint="apply-failed approved record, diff carried", requeue_writer="manual", pipeline_dir=scope["pipelineDir"] if scope else None)
+        return jsonify({"id": task_id, "requeued": True, "to": "approved", "diffCarried": True})
+
     # If this task was already applied to a branch that never merged (task-disposition.js's
     # 'pending-merge' -- an agent/<id> branch exists, ahead of main, unmerged), a requeue is
     # about to redo the same work from scratch on a FRESH branch, so the old one is now
@@ -737,7 +1241,15 @@ def api_task_requeue(state, task_id):
         # A branch other live work sits on (a hub's shared branch) is KEPT: deleting it destroyed the siblings' approved, unmerged commits (HUB0018-01,
         # 2026-10-07; src/lib/shared-branch.js is the single implementation, reached through its CLI). A failing check also keeps the branch -- a stale
         # pushed branch is the cheap mistake, a deleted shared one the expensive one. The redraft stacks on top of the kept branch.
-        shared = _shared_branch_siblings(qdir, applied_branch, task_id) if applied_branch else {"siblings": []}
+        shared = {"siblings": []}
+        if applied_branch:
+            shared = _shared_branch_siblings(qdir, applied_branch, task_id)
+            if shared.get("error"):
+                # One retry: a single timed-out or failed check (a busy disk) must not decide the requeue on its own.
+                shared = _shared_branch_siblings(qdir, applied_branch, task_id)
+            if shared.get("error"):
+                # Refused before any write or branch removal: the record stays where it is and the caller can send the task back again.
+                return jsonify({"ok": False, "id": task_id, "reason": f"sibling check failed twice for {applied_branch}: {shared['error']}; nothing was changed, try again"}), 503
         if applied_branch and (shared.get("error") or shared.get("siblings")):
             why = (f"sibling check failed ({shared['error']})" if shared.get("error")
                    else "shared with " + ", ".join(s["id"] for s in shared["siblings"]))
@@ -782,6 +1294,29 @@ def api_task_requeue(state, task_id):
             # scope: it marks the queue/ record, it does not retroactively rescue a
             # never-merged branch's task-log onto main.
 
+    if state == "pending" and data.get("pinnedWorker"):
+        abort(409, description=f"'{task_id}' is pinned to {data.get('pinnedWorker')}; unpin it before requeueing")
+    if state == "adhoc":
+        # An adhoc piece moves to pending/ only when every dependsOn is finished by the lanes' own rule (src/dependency-release.js). Otherwise the
+        # feedback is stored in place and the task stays in adhoc/ with a requeue-held history event naming the unmet dependencies.
+        import dependency_rule
+        deps = [str(d) for d in (data.get("dependsOn") or [])]
+        try:
+            answers = dependency_rule.released(qdir.parent, deps, scope["repoRoot"] if scope else get_active_repo_root())
+        except RuntimeError as e:
+            logger.warning("requeue of %r: cannot check dependencies: %s", task_id, e)
+            abort(503, description=f"cannot check dependencies, nothing was changed: {e}")
+        unmet = [d for d in deps if not answers.get(d)]
+        if unmet:
+            if requeue_feedback is not None:
+                prior = data.get("priorRejectionFeedback")
+                prior_list = list(prior) if isinstance(prior, list) else ([prior] if isinstance(prior, str) and prior else [])
+                data["priorRejectionFeedback"] = prior_list + [requeue_feedback]
+            hist = list(data.get("history") or [])
+            hist.append({"stage": "requeue-held", "at": datetime.now(timezone.utc).isoformat(), "detail": "dependsOn not merged yet: " + ", ".join(str(d) for d in unmet)})
+            data["history"] = hist
+            src.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            return jsonify({"id": task_id, "requeued": False, "status": "held-in-adhoc", "unmet": unmet})
     pending_dir = qdir / "pending"
     pending_dir.mkdir(parents=True, exist_ok=True)
     dest = pending_dir / f"{task_id}.json"
@@ -804,12 +1339,15 @@ def api_task_requeue(state, task_id):
         "stage": "requeued",
         "at": now_iso,
         "note": f"manually requeued from {state}/",
+        "caller": _caller_name(_requeue_body),
         # The exact fields a fresh rebuild used to drop silently -- carried into the log
         # entry itself so they're never lost even though the rebuilt task below won't
         # carry them forward as live working state.
         "blockedReasonAtRequeue": data.get("blockedReason"),
         "priorRejectionFeedbackAtRequeue": data.get("priorRejectionFeedback"),
     })
+    for _ev in _partial_work_events(task_id, qdir, data, partial_decision, now_iso):
+        history.append(_ev)
     fresh = {
         "id": data.get("id", task_id),
         "domain": data.get("domain"),
@@ -846,6 +1384,25 @@ def api_task_requeue(state, task_id):
         fresh["premiumSetBy"] = data["premiumSetBy"]
     if "premiumSetAt" in data:
         fresh["premiumSetAt"] = data["premiumSetAt"]
+    # Feature Forge link (FF-1/1e): without it a requeued task loses its feature and ranks as unranked.
+    if "featureSlug" in data:
+        fresh["featureSlug"] = data["featureSlug"]
+    if "kind" in data:
+        fresh["kind"] = data["kind"]
+    if "blocks" in data:
+        fresh["blocks"] = data["blocks"]
+    if "severity" in data:
+        fresh["severity"] = data["severity"]
+    # Acceptance-criteria replacement record (acceptance_override.py): top-level, never in promptContext,
+    # so the old list is kept on the record without reaching the reviewer or the planner.
+    if "acceptanceCriteriaReplaced" in data:
+        fresh["acceptanceCriteriaReplaced"] = data["acceptanceCriteriaReplaced"]
+    if "setAside" in data:
+        fresh["setAside"] = data["setAside"]
+    if partial_decision == "keep":
+        for _f in _PARTIAL_WORK_FIELDS:
+            if _f in data:
+                fresh[_f] = data[_f]
     # Fresh read of the source file to ensure premium fields are preserved even if
     # something between the initial read and this write modified the in-memory copy.
     # This is the defensive pattern: re-read the file to get the canonical current
@@ -858,23 +1415,40 @@ def api_task_requeue(state, task_id):
     if "premiumSetAt" in current_src:
         fresh["premiumSetAt"] = current_src["premiumSetAt"]
     if requeue_feedback is not None:
-        # Array of strings: absent -> [feedback]; list -> appended; legacy non-empty string -> wrapped first. Readers are unchanged.
-        prior = data.get("priorRejectionFeedback")
-        if isinstance(prior, list):
-            prior_list = list(prior)
-        elif isinstance(prior, str) and prior:
-            prior_list = [prior]
+        if state == "blocked":
+            # A person's correction on a blocked requeue is a mark, not a rejection reason the lane must not repeat.
+            # `by`: the route has no per-request identity (no session user, no body field); the only identity it
+            # uses is the literal "operator terminal" passed to the acceptance override, so reuse that.
+            # The lane reader of priorCorrections arrives in a later step; the text also stays in the requeued history event.
+            corrections = data.get("priorCorrections")
+            corrections = list(corrections) if isinstance(corrections, list) else []
+            corrections.append({"text": requeue_feedback, "by": REQUEUE_CORRECTION_BY, "at": now_iso})
+            fresh["priorCorrections"] = corrections
         else:
-            prior_list = []
-        fresh["priorRejectionFeedback"] = prior_list + [requeue_feedback]
+            # Array of strings: absent -> [feedback]; list -> appended; legacy non-empty string -> wrapped first. Readers are unchanged.
+            prior = data.get("priorRejectionFeedback")
+            if isinstance(prior, list):
+                prior_list = list(prior)
+            elif isinstance(prior, str) and prior:
+                prior_list = [prior]
+            else:
+                prior_list = []
+            fresh["priorRejectionFeedback"] = prior_list + [requeue_feedback]
         for ev in reversed(fresh.get("history") or []):
             if isinstance(ev, dict) and ev.get("stage") == "requeued":
                 ev["requeueFeedback"] = requeue_feedback
                 break
+    # A rejected split is redone with the reviewers' reasons (src/lib/draft-context.js reads redoSplit), not built whole. The typed feedback was
+    # already cleaned and capped (2000 chars) by _clean_requeue_feedback at the top of this route, so it is appended as-is after the reasons.
+    redo_reasons = _rejected_split_reasons(data, state)
+    if redo_reasons:
+        fresh["redoSplit"] = True
+        fresh["priorRejectionFeedback"] = redo_reasons + ([requeue_feedback] if requeue_feedback else [])
     dest.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"manually requeued from {state}/", requeue_writer="operator-manual",
                            pipeline_dir=scope["pipelineDir"] if scope else None)
+    _enqueue_dispatch(task_id, qdir, fresh, "requeue")
     return jsonify({"id": task_id, "requeued": True})
 
 
@@ -912,6 +1486,7 @@ def api_task_resolve_clarification(task_id):
     dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint="needs-clarification resolved via the file-path picker", requeue_writer="operator-manual", pipeline_dir=scope["pipelineDir"] if scope else None)
+    _enqueue_dispatch(task_id, qdir, data, "needs-clarification resolved")
     return jsonify({"id": task_id, "resolved": True, "prefetchedPaths": data.get("promptContext", {}).get("prefetchedPaths")})
 
 
@@ -937,6 +1512,21 @@ def replace_files_line(raw_text, answer):
     return text[:earlier.start()] + f"Files: {new}" + text[earlier.end():], {"old": old, "new": new}
 
 
+DELIVERABLE_MOVED_STAGE = "deliverable-moved"
+_MOVED_DELIVERABLE_RE = re.compile(r"queue\s+(?P<what>.+?)\s+separately\s+in\s+(?P<repo>[\w.\-/]+)", re.IGNORECASE)
+
+
+def find_moved_deliverables(answer, registry):
+    """List of {"what", "repo", "resolved"} for each 'queue <what> separately in <repo>' phrase in the answer.
+    resolved is True only when the repo matches a registered project (_registered_project_entry); unknown repos are kept with resolved False."""
+    moved = []
+    for line in (answer or "").splitlines():
+        for m in _MOVED_DELIVERABLE_RE.finditer(line):
+            repo = m.group("repo")
+            moved.append({"what": m.group("what").strip(), "repo": repo, "resolved": _registered_project_entry(repo, registry) is not None})
+    return moved
+
+
 @task_bp.route("/api/task/needs-clarification/<task_id>/answer", methods=["POST"])
 def api_task_answer_clarification(task_id):
     """Multiple-choice / free-text answer for a 'design-decision' held task -- Grimmethy,
@@ -958,17 +1548,17 @@ def api_task_answer_clarification(task_id):
     else:
         project_name = request.args.get("project")
     
-    # Validate project name against registered projects
+    # Validate project name against registered projects (label, repoRoot, or the same directory spelled another way) and look the queue up by the REGISTERED root
+    registered_root = None
     if project_name:
         registered_projects = read_project_registry()
-        valid_labels = [p.get("label", "") for p in registered_projects if isinstance(p, dict)]
-        # Also check against repoRoot for backward compatibility
-        valid_roots = [p.get("repoRoot", "") for p in registered_projects if isinstance(p, dict)]
-        
-        if project_name not in valid_labels and project_name not in valid_roots:
+        entry = _registered_project_entry(project_name, registered_projects)
+        if entry is None:
+            valid_labels = [p.get("label", "") for p in registered_projects if isinstance(p, dict)]
             abort(400, description=f"unknown project '{project_name}' -- valid projects: {', '.join(valid_labels) or '(none registered)'}")
-    
-    qdir, scope = _qdir_for_request(body)
+        registered_root = entry.get("repoRoot")
+
+    qdir, scope = _qdir_for_request(body, project=registered_root)
     if not qdir:
         abort(404)
     src = qdir / "needs-clarification" / f"{task_id}.json"
@@ -979,6 +1569,16 @@ def api_task_answer_clarification(task_id):
     answer = (body.get("answer") or "").strip()
     if not answer:
         abort(400, description="answer is required")
+
+    # Optional acceptance-criteria override from the operator (answer route)
+    if "acceptanceCriteria" in body:
+        from acceptance_override import apply_acceptance_override
+        status, msg = apply_acceptance_override(
+            data, body["acceptanceCriteria"], by="operator terminal",
+            why=body.get("acceptanceReason"), append_history=lambda t, s, d: t.setdefault("history", []).append({"stage": s, "detail": d, "at": datetime.now(timezone.utc).isoformat()}),
+        )
+        if status != 200:
+            abort(400, description=msg)
 
     # Persist the answer on the task record (needsClarification.answer field)
     if "needsClarification" not in data:
@@ -1003,8 +1603,18 @@ def api_task_answer_clarification(task_id):
         })
     data.setdefault("history", []).append({
         "stage": "needs-clarification-resolved", "at": datetime.now(timezone.utc).isoformat(),
+        "caller": _caller_name(body),
         "detail": "Answered directly from the dashboard's multiple-choice/Other picker -- requeued to adhoc/ for a fresh draft pass.",
     })
+    # Work the answer moved to another repo: record each one on the history (append-only) so it is filed or named as unfiled.
+    moved = find_moved_deliverables(answer, read_project_registry())
+    for m in moved:
+        suffix = " (not filed: follow-up needed)" if m["resolved"] else " (repo not registered: nobody has filed it)"
+        data["history"].append({
+            "stage": DELIVERABLE_MOVED_STAGE, "at": datetime.now(timezone.utc).isoformat(),
+            "detail": f"{m['what']} -> {m['repo']}" + suffix,
+        })
+    data["promptContext"]["movedDeliverables"] = moved
 
     adhoc_dir = qdir / "adhoc"
     adhoc_dir.mkdir(parents=True, exist_ok=True)
@@ -1015,7 +1625,8 @@ def api_task_answer_clarification(task_id):
     dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"needs-clarification answered from the picker: {answer[:200]}", requeue_writer="operator-manual", pipeline_dir=scope["pipelineDir"] if scope else None)
-    return jsonify({"id": task_id, "answered": True})
+    _enqueue_dispatch(task_id, qdir, data, "needs-clarification answered")
+    return jsonify({"id": task_id, "answered": True, "movedDeliverables": moved})
 
 
 @task_bp.route("/api/task/needs-clarification/<task_id>/done", methods=["POST"])

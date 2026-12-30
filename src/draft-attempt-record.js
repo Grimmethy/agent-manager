@@ -43,6 +43,9 @@
 // plan-reuse seed reads task.lastGoodPlan (a top-level field it maintains itself,
 // never collapsed) as its durable source, not these records.
 
+const { startAttempt, noteAttemptDiff, stampFirstBuild } = require('./first-build.js');
+const { extractRecordedPrintMarkers } = require('./fact-checker.js');
+
 const PLAN_TEXT_CAP = 6000;
 const RESPONSE_TEXT_CAP = 4000;
 const DIFF_TEXT_CAP = 8000;
@@ -100,10 +103,24 @@ function recordPlanGrounding(attempt, text) {
   } catch { /* never throws */ }
 }
 
+// What the 'needs-clarification' history event carries for a model-raised question: the text the model asked, credential-scrubbed and cut like a stored response.
+// task.needsClarification is cleared by every answer or requeue path (chat answer, dashboard answer, readmission), so without this the question is gone from the
+// record once it is answered (yield loop 2026-12-17: 40 of 58 parked first builds had no stored first answer, 33 of them answered).
+function clarificationHistoryDetail(text) {
+  const s = typeof text === 'string' ? text : '';
+  if (!s.trim()) return undefined;
+  return cap(scrubPreview(s), RESPONSE_TEXT_CAP);
+}
+
 function cap(text, max) {
   const s = typeof text === 'string' ? text : String(text == null ? '' : text);
   if (s.length <= max) return s;
   return `${s.slice(0, max)}\n... [truncated ${s.length - max} more chars]`;
+}
+
+// True when cap() cut this text. A cut plan has lost its tail (the '## Principles' section, the CRITERIA: block), so it is not a plan to reuse.
+function isCappedText(text) {
+  return /\n\.\.\. \[truncated \d+ more chars\]\s*$/.test(String(text || ''));
 }
 
 // Replaces the value part of anything that looks like a credential with [redacted]: Authorization / Bearer headers, token= password= passwd= secret= api_key=
@@ -115,7 +132,10 @@ function scrubPreview(text) {
   s = s.replace(/(bearer\s+)[^\s'"]+/gi, `$1${REDACTED}`);
   s = s.replace(/((?:token|password|passwd|secret|api[_-]?key)\s*[=:]\s*)[^\s'"&]+/gi, `$1${REDACTED}`);
   s = s.replace(/(--(?:password|token)(?:\s+|=))[^\s'"]+/gi, `$1${REDACTED}`);
-  s = s.replace(/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED);
+  s = s.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED);
+  s = s.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g, REDACTED);
+  s = s.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, REDACTED);
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, REDACTED);
   return s.replace(/[A-Za-z0-9_-]{40,}/g, REDACTED);
 }
 
@@ -166,6 +186,10 @@ function summariseToolCalls(toolCallLog) {
       const call = { n, tool, argKeys: entry && entry.args ? Object.keys(entry.args) : [], bytes };
       const preview = previewFor(tool, entry && entry.args);
       if (preview) call.preview = preview;
+      if (tool === 'run_bash' && entry && entry.args && typeof entry.args.command === 'string') {
+        const prints = [...extractRecordedPrintMarkers(entry.args.command)];
+        call.prints = prints;
+      }
       if (isError) {
         call.error = true;
         const errorText = boundedText(result.error, ERROR_TEXT_CAP);
@@ -188,7 +212,7 @@ function summariseToolCalls(toolCallLog) {
 // counting up across the task's whole life, exactly like priorRejectionFeedback.
 function beginDraftAttempt(task) {
   const prior = Array.isArray(task && task.draftAttempts) ? task.draftAttempts : [];
-  return {
+  const attempt = {
     at: new Date().toISOString(),
     attemptNo: prior.length + 1,
     // The lane (worker instance) that ran this attempt -- lets reject-retry-check.js steer a task away from a lane it degenerated on.
@@ -198,6 +222,8 @@ function beginDraftAttempt(task) {
     tiers: [],
     factCheckWarnings: [],
   };
+  startAttempt(task, attempt);
+  return attempt;
 }
 
 // The plan pass produced (or failed to produce) a plan. `info` is one of
@@ -322,6 +348,7 @@ function recordTier(attempt, info = {}) {
     const diff = String(info.rawDiff);
     rec.rawDiffChars = diff.length;
     rec.rawDiff = cap(diff, DIFF_TEXT_CAP);
+    noteAttemptDiff(attempt, diff);
   }
   if (info.turnsUsed != null) rec.turnsUsed = info.turnsUsed;
   const tools = summariseToolCalls(info.toolCallLog);
@@ -392,6 +419,8 @@ function finalizeDraftAttempt(task, attempt, result, { emitHistory } = {}) {
   attempt.finishedAt = new Date().toISOString();
 
   if (!task) return;
+  // Before the persist hook below, so the first build's facts reach disk with the attempt record.
+  stampFirstBuild(task, attempt);
   task.draftAttempts = Array.isArray(task.draftAttempts) ? task.draftAttempts : [];
   task.draftAttempts.push(attempt);
   collapseOldAttempts(task.draftAttempts);
@@ -422,9 +451,11 @@ module.exports = {
   collapseOldAttempts,
   summariseToolCalls,
   scrubPreview,
+  clarificationHistoryDetail,
   PREVIEW_CAP,
   ERROR_TEXT_CAP,
   PLAN_TEXT_CAP,
+  isCappedText,
   RESPONSE_TEXT_CAP,
   DIFF_TEXT_CAP,
   MAX_FULL_ATTEMPTS,

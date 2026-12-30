@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Pre-flight in git-runner.js: warn when .gitattributes names a merge driver whose merge.<name>.driver is unset in this clone.
 

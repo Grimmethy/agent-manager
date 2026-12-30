@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/feature-rank.js -- the shared rank map helper.
 //
@@ -418,7 +419,7 @@ test('cli write takes the whole map on stdin and replaces the old one; a refused
     featureRank._resetCache();
     assert.deepEqual(featureRank.readRankMap().ranks, { c: 1 }, 'a refused push left the old map');
     const [sc, st] = run(['status']);
-    assert.deepEqual([sc, JSON.parse(st)], [0, { ranks: { c: 1 }, receivedAt: '2026-11-30T12:00:00.000Z', count: 1, synced: true, reason: null }]);
+    assert.deepEqual([sc, JSON.parse(st)], [0, { ranks: { c: 1 }, meta: {}, receivedAt: '2026-11-30T12:00:00.000Z', count: 1, synced: true, reason: null }]);
     assert.equal(run(['other'])[0], 2);
   });
 });
@@ -429,8 +430,80 @@ test('cli status with no map: synced false, reason missing, empty ranks, exit 0'
     featureRank._resetCache();
     const out = [];
     assert.equal(featureRank.cli(['status'], { out: (s) => out.push(s), env: {} }), 0);
-    assert.deepEqual(JSON.parse(out.join('')), { ranks: {}, receivedAt: null, count: 0, synced: false, reason: 'missing' });
+    assert.deepEqual(JSON.parse(out.join('')), { ranks: {}, meta: {}, receivedAt: null, count: 0, synced: false, reason: 'missing' });
   });
+});
+
+test('object-form slugs: accepted, ranks and meta split on write and read back', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank.writeRankMap({ a: { rank: 1, repo: 'x', done: true }, b: 2, c: { rank: 3 } }, new Date('2026-02-01T00:00:00.000Z'));
+      const onDisk = JSON.parse(fs.readFileSync(featureRank._getRankMapPath(null), 'utf8'));
+      assert.deepEqual(onDisk.ranks, { a: 1, b: 2, c: 3 });
+      assert.deepEqual(onDisk.meta, { a: { repo: 'x', done: true }, c: {} });
+      featureRank._resetCache();
+      const state = featureRank.readRankMap();
+      assert.equal(state.ok, true);
+      assert.deepEqual(state.meta, { a: { repo: 'x', done: true }, c: {} });
+      assert.equal(featureRank.rankForSlug('a'), 1);
+      assert.equal(featureRank.rankForSlug('b'), 2);
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('bad repo or bad done is rejected and the previous map file stays byte-identical', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank.writeRankMap({ x: 10 }, new Date('2026-03-01T00:00:00.000Z'));
+      const file = featureRank._getRankMapPath(null);
+      const before = fs.readFileSync(file);
+      for (const bad of [{ rank: 1, repo: '' }, { rank: 1, repo: 5 }, { rank: 1, done: 'yes' }, { rank: 'x' }]) {
+        assert.throws(() => featureRank.writeRankMap({ a: bad }, new Date()));
+        assert.deepEqual(fs.readFileSync(file), before);
+      }
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('a file without meta still reads, with meta defaulting to {}', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      fs.writeFileSync(featureRank._getRankMapPath(null), JSON.stringify({ ranks: { a: 1 }, receivedAt: '2026-04-01T00:00:00.000Z', count: 1 }));
+      const state = featureRank.readRankMap();
+      assert.equal(state.ok, true);
+      assert.deepEqual(state.meta, {});
+      assert.equal(state.ranks.a, 1);
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('a cache hit returns meta', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank.writeRankMap({ a: { rank: 1, repo: 'r' } }, new Date('2026-05-01T00:00:00.000Z'));
+      let state = featureRank.readRankMap();
+      assert.equal(state.reason, 'read');
+      state = featureRank.readRankMap();
+      assert.equal(state.reason, 'cached');
+      assert.deepEqual(state.meta, { a: { repo: 'r' } });
+    });
+  } finally {
+    cleanupDir(dir);
+  }
 });
 
 // --- the claim order's band rule (FF-1/1d): one function for both claim paths ---
@@ -502,4 +575,126 @@ test('rankForTask with the queue given ranks a hub piece by its hub\'s slug; wit
     assert.equal(featureRank.rankForTask(piece), null);
     assert.equal(featureRank.rankForTask({ parentHub: 'hub-gone' }, undefined, { pipelineDir: dir }), null);
   });
+});
+
+// --- focusRepo(): the repo the pipeline works on, plus one audit line per focus change (HUB1170 1/2) ---
+function focusLines(dir) {
+  return readAuditLines(dir).filter((l) => 'focusRepo' in l);
+}
+
+test('focusRepo: returns the repo of the lowest-rank non-Done slug', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      featureRank.writeRankMap({
+        b: { rank: 2, repo: 'repo-b' },
+        a: { rank: 1, repo: 'repo-a' },
+        c: { rank: 3, repo: 'repo-c' },
+      }, new Date());
+      assert.equal(featureRank.focusRepo(), 'repo-a');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('focusRepo: done features are skipped', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      featureRank.writeRankMap({
+        a: { rank: 1, repo: 'repo-a', done: true },
+        b: { rank: 2, repo: 'repo-b' },
+      }, new Date());
+      assert.equal(featureRank.focusRepo(), 'repo-b');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('focusRepo: entries without a repo are skipped', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      featureRank.writeRankMap({
+        a: 1,
+        b: { rank: 2, repo: 'repo-b' },
+      }, new Date());
+      assert.equal(featureRank.focusRepo(), 'repo-b');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('focusRepo: missing, broken, empty and done-only maps return null and do not throw', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      assert.doesNotThrow(() => assert.equal(featureRank.focusRepo(), null), 'missing');
+
+      fs.writeFileSync(featureRank._getRankMapPath(null), '{bad');
+      featureRank._resetCache();
+      assert.doesNotThrow(() => assert.equal(featureRank.focusRepo(), null), 'broken');
+
+      fs.writeFileSync(featureRank._getRankMapPath(null), JSON.stringify({ ranks: {}, receivedAt: '2026-07-01T00:00:00.000Z', count: 0 }));
+      featureRank._resetCache();
+      assert.doesNotThrow(() => assert.equal(featureRank.focusRepo(), null), 'empty');
+
+      featureRank.writeRankMap({ a: { rank: 1, repo: 'repo-a', done: true } }, new Date());
+      featureRank._resetCache();
+      assert.doesNotThrow(() => assert.equal(featureRank.focusRepo(), null), 'done-only');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('focusRepo: one audit line per focus change, none for identical consecutive focus', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      featureRank.writeRankMap({
+        a: { rank: 1, repo: 'repo-a' },
+        b: { rank: 2, repo: 'repo-b' },
+      }, new Date());
+
+      assert.equal(featureRank.focusRepo(), 'repo-a');
+      let lines = focusLines(dir);
+      assert.equal(lines.length, 1);
+      assert.equal(lines[0].focusRepo, 'repo-a');
+      assert.equal(lines[0].slug, 'a');
+      assert.equal(lines[0].reason, 'top-ranked');
+      assert.ok(lines[0].ts, 'line has ts');
+
+      assert.equal(featureRank.focusRepo(), 'repo-a');
+      assert.equal(focusLines(dir).length, 1, 'same focus again adds no line');
+
+      featureRank.writeRankMap({
+        a: { rank: 1, repo: 'repo-a', done: true },
+        b: { rank: 2, repo: 'repo-b' },
+      }, new Date());
+      assert.equal(featureRank.focusRepo(), 'repo-b');
+      lines = focusLines(dir);
+      assert.equal(lines.length, 2);
+      assert.equal(lines[1].focusRepo, 'repo-b');
+      assert.equal(lines[1].slug, 'b');
+
+      assert.equal(featureRank.focusRepo(), 'repo-b');
+      assert.equal(focusLines(dir).length, 2, 'repeat adds no line');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
 });

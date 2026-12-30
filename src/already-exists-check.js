@@ -24,9 +24,13 @@ const PATH_RE = /(?<![\w./-])((?:[\w.-]+\/)+[\w.-]+\.(?:js|mjs|cjs|ts|py|json|md
 const CREATE_RE = /\b(create|creates|add|adds|new file|write|writes|build|builds)\b/i;
 const OTHER_RE = /\b(modify|modifies|edit|edits|update|updates|change|changes|extend|extends|wire|wires|call|calls|rename|renames|remove|removes|delete|deletes|replace|replaces|fix|fixes|read|reads|import|imports|require|requires|register|registers)\b/i;
 
+// Unset or empty -> 'dry-run' (the documented default). Any other value that is not off/on/dry-run throws: a misspelt mode must not silently become dry-run.
 function mode(env = process.env) {
-  const m = String(env.AGENT_MANAGER_CLOSE_EXISTING || '').trim().toLowerCase();
-  return m === 'off' || m === 'on' ? m : 'dry-run';
+  const raw = String(env.AGENT_MANAGER_CLOSE_EXISTING || '').trim();
+  if (raw === '') return 'dry-run';
+  const m = raw.toLowerCase();
+  if (m === 'off' || m === 'on' || m === 'dry-run') return m;
+  throw new Error(`AGENT_MANAGER_CLOSE_EXISTING has unrecognised value '${raw}' (expected off, on or dry-run)`);
 }
 
 // -> { create: [paths], other: [paths] } from the lines of a task's text. A path counts as a create target when a create word precedes it on its line and
@@ -61,6 +65,12 @@ function decide(text, exists) {
 
 function git(repoRoot, args) {
   const r = spawnSync('git', ['-C', repoRoot, ...args], { encoding: 'utf8', timeout: 30000 });
+  if (r.error) {
+    // A spawn failure or timeout is not the same as a missing ref (a non-zero exit): callers must not read it as absent.
+    const e = new Error(`git ${args.join(' ')} failed: ${r.error.code || r.error.message}`);
+    e.gitError = true;
+    throw e;
+  }
   return r.status === 0 ? r.stdout : null;
 }
 
@@ -79,11 +89,12 @@ function ledgerPath(env = process.env) {
   return path.join(dir, LEDGER);
 }
 
-// The whole check for one task. Never throws. -> null when nothing applies (mode off, not an adhoc task, a rule says no, git unreadable), else
+// The whole check for one task. Throws only on an unrecognised AGENT_MANAGER_CLOSE_EXISTING (see mode()); every other failure is swallowed. -> null when nothing applies (mode off, not an adhoc task, a rule says no, git unreadable), else
 // { mode, close, files, base, reason, text } for the caller to act on. The row is written here (dry-run and on alike).
 function checkTask(task, { repoRoot, env = process.env, gitFn = git, now = () => new Date() } = {}) {
+  // Outside the try below on purpose: an unrecognised AGENT_MANAGER_CLOSE_EXISTING must surface to the caller, not be swallowed as null.
+  const m = mode(env);
   try {
-    const m = mode(env);
     if (m === 'off' || !task || (task.source && task.source !== 'adhoc')) return null;
     const text = (task.promptContext && task.promptContext.rawText) || '';
     const reader = baseReader(repoRoot, gitFn);
@@ -97,9 +108,22 @@ function checkTask(task, { repoRoot, env = process.env, gitFn = git, now = () =>
       fs.appendFileSync(file, `${JSON.stringify({ at: now().toISOString(), taskId: task.id || null, mode: m, action: m === 'on' ? 'parked' : 'would-park', files: d.files, base: reader.base, reason: result.reason })}\n`);
     } catch (_) { /* the ledger is best-effort */ }
     return result;
-  } catch (_) {
+  } catch (err) {
+    // Only git failures are recorded here, so a skipped check can be found afterwards in the ledger. Every other failure still returns null silently.
+    if (err && err.gitError && task) {
+      try {
+        const file = ledgerPath(env);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.appendFileSync(file, `${JSON.stringify({ at: now().toISOString(), taskId: task.id || null, mode: m, action: 'skipped-git-error', reason: err.message })}\n`);
+      } catch (_) { /* the ledger is best-effort */ }
+    }
     return null;
   }
 }
 
-module.exports = { checkTask, decide, targetsOf, baseReader, mode, ledgerPath, LEDGER };
+// Pure. Returns a close payload for a given record identifier.
+function closeRecord(recordId) {
+  return { status: 'closed', recordId };
+}
+
+module.exports = { checkTask, decide, targetsOf, baseReader, mode, ledgerPath, LEDGER, closeRecord };

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // End-to-end: the real generation CLI (`node task-sources.js`, run by every worker lane each tick) with two live
 // lanes and lower-priority work already queued. 2026-09-19, PF-Client-Portal: pending held two derived tasks

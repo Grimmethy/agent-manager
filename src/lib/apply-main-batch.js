@@ -10,7 +10,7 @@ const { createRealGitRunner } = require('../git-runner.js');
 const { writeTaskLogFile, taskLogRelPath, taskComputeForLog } = require('../task-log-store.js');
 require('../task-sources.js');
 const { TRIAGE_BRANCH, ungatedMainPushAllowed } = require('./main-push-policy.js');
-const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./apply-core.js');
+const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles, emptyDigestSkip } = require('./apply-core.js');
 const { checkRemoteExists } = require('./git-remote-check.js');
 
 // Single source of truth for the direct-to-main eligibility check. Both the batch loop and
@@ -98,7 +98,11 @@ function applyDirectToMainBatch(tasks, { repoRoot, pipelineDir, secondBrainDir, 
   }
   const state = { enteredTriageBranch: false };
   try {
-    return applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner, state });
+    const out = applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner, state });
+    // A failed return to the start branch is reported on the result (and was logged by the wrapper), so it lands in the task history.
+    const stuck = typeof gitRunner.checkoutStuck === 'function' ? gitRunner.checkoutStuck() : null;
+    if (stuck && out && typeof out === 'object') out.checkoutStuck = stuck;
+    return out;
   } finally {
     if (state.enteredTriageBranch) {
       try { gitRunner.checkoutMain(); } catch { /* the next apply resets anyway */ }
@@ -126,14 +130,64 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   // and skip the fetch (and downstream push) when origin is missing, marking the commit
   // as local-only so downstream task-disposition does not treat it as shipped.
   const hasOrigin = checkRemoteExists('origin', { cwd: repoRoot });
-  if (hasOrigin) gitRunner.fetchMain();
+  if (hasOrigin) {
+    // Preflight: resolve the origin host before fetching, so an unreachable host fails early with
+    // a diagnostic naming it. The batch is synchronous, so this uses getent rather than dns.promises.
+    {
+      const { execFileSync } = require('child_process');
+      const { TransientRemoteError } = require('./transient-remote-error');
+      const originUrl = String(execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: repoRoot, encoding: 'utf8' })).trim();
+      const preHost = (originUrl.match(/^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?([^/:\s]+)/i) || [])[1];
+      if (preHost) {
+        try {
+          execFileSync('getent', ['hosts', preHost], { stdio: 'pipe', encoding: 'utf8' });
+        } catch (lookupErr) {
+          const detail = String((lookupErr && (lookupErr.stderr || lookupErr.message)) || '').trim();
+          throw new TransientRemoteError('remote host ' + preHost + ' did not resolve before batch apply: ' + detail, { host: preHost, gitError: detail, taskIds: tasks.map((t) => t.id) });
+        }
+      }
+    }
+    try {
+      gitRunner.fetchMain();
+    } catch (fetchErr) {
+      const { TransientRemoteError, isNetworkSignature, hostFromGitError } = require('./transient-remote-error');
+      const gitError = String(fetchErr && fetchErr.message);
+      // Network signatures include "Could not resolve host", ETIMEDOUT, and connection failures.
+      // These are classified as TransientRemoteError so the task can be retried.
+      if (!isNetworkSignature(gitError)) throw fetchErr;
+      const host = hostFromGitError(gitError);
+      throw new TransientRemoteError('remote unreachable during batch apply' + (host ? ': ' + host : '') + ': ' + gitError, { host, gitError, taskIds: tasks.map((t) => t.id) });
+    }
+  }
   if (gated) {
     // Pre-flight BEFORE entering the branch: a dirty apply clone aborts prepareStackedBranch's `checkout -B` / `rebase`
     // (2026-09-23: ~266 change_review tasks blocked one-by-one on it). Self-heal a dedicated clone, else fail once, loudly.
     gitRunner.quarantineDirtyTree();
     gitRunner.assertCleanTree();
     state.enteredTriageBranch = true;
-    gitRunner.prepareStackedBranch(TRIAGE_BRANCH);
+    try {
+      gitRunner.prepareStackedBranch(TRIAGE_BRANCH);
+    } catch (prepErr) {
+      // 2026-11-03: prepareStackedBranch can fail with a stale-master conflict (e.g. two tasks
+      // edit the same Docs/ARCH_IMPORT_CANDIDATES.md). The old branch tip is rescued to
+      // ${TRIAGE_BRANCH}-rescued-<ts> by git-runner.js, so nothing is lost, but the batch must
+      // not crash: mark every task as failed with the conflict info so task-disposition can
+      // report it cleanly instead of leaving them in needs-clarification with a raw crash message.
+      const conflictMatch = String(prepErr && prepErr.message).match(/conflicting paths: ([\s\S]+?)(?: \(old tip| $)/);
+      const conflictingPaths = conflictMatch ? conflictMatch[1].trim() : 'unknown';
+      const rescuedMatch = String(prepErr && prepErr.message).match(/old tip kept on ([^\s)]+)/);
+      const rescuedRef = rescuedMatch ? rescuedMatch[1] : null;
+      for (const task of eligible) {
+        results[task.id] = {
+          succeeded: false,
+          reason: `stacked branch rebuild failed: ${conflictingPaths} (rescued to ${rescuedRef || 'unknown ref'})`,
+          conflictPaths: conflictingPaths,
+          rescuedRef: rescuedRef,
+        };
+      }
+      console.error(`[apply-main-batch] prepareStackedBranch failed for ${eligible.length} task(s): ${prepErr.message}`);
+      return { results, committed: false, conflict: true };
+    }
     // Drop candidate blocks main already retracted that this branch still carries (the merge driver used to keep them; see
     // src/lib/prune-retracted-candidates.js). Best-effort and never fatal: a failure here must not block the batch.
     try {
@@ -145,7 +199,8 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   const staged = [];
   for (const task of eligible) {
     try {
-      const artifact = writeArtifact(task, repoRoot, pipelineDir);
+      const written = writeArtifact(task, repoRoot, pipelineDir);
+      const artifact = emptyDigestSkip(task, written) || written;
       if (handleArtifactOutcome(task, artifact, results, brainDumpPath)) {
         continue;
       }
@@ -201,14 +256,21 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   if (!hasOrigin) {
     // Local-only path: commit exists, but no remote to push to. Mark as local so
     // downstream task-disposition does not treat it as shipped.
+    // Gated: the commit sits on TRIAGE_BRANCH (prepareStackedBranch built it there), never on main.
+    // Report that truthfully so the brain-dump entry does not close as "Applied locally".
+    const localBranch = gated ? TRIAGE_BRANCH : gitRunner.mainBranch;
     for (const s of staged) {
       results[s.task.id] = {
         succeeded: true,
-        doneMarker: `applied to local main (no remote) in ${projectName} -- origin not configured`,
+        doneMarker: gated
+          ? `committed locally to ${TRIAGE_BRANCH} (no remote) in ${projectName} -- not on main until merged`
+          : `applied to local main (no remote) in ${projectName} -- origin not configured`,
       };
-      recordApplyOutcome(s.task, brainDumpPath, `Applied locally in ${projectName} (no origin remote) -- Task: ${s.task.id}`);
+      recordApplyOutcome(s.task, brainDumpPath, gated
+        ? `Committed locally to ${TRIAGE_BRANCH} in ${projectName} (no origin remote), not on main -- Task: ${s.task.id}`
+        : `Applied locally in ${projectName} (no origin remote) -- Task: ${s.task.id}`);
     }
-    return { results, committed: true, pushed: false, branch: gitRunner.mainBranch, localOnly: true };
+    return { results, committed: true, pushed: false, branch: localBranch, localOnly: true };
   }
 
   if (gated) {

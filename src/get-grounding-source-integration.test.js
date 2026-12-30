@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Integration test: verify get-grounding-source.js includes recorded tool output
 // when given a task with draftAttempts containing toolCallLog.

@@ -8,7 +8,9 @@ Question (HUB0156, first raised 2026-09-29): can an approved manual/adhoc task w
 |---|---|---|
 | (a) | agent-manager's own `queue/approved/` | FAILS. `applyTask` uses `AGENT_MANAGER_APPLY_REPO_ROOT` (agent-manager's apply clone); `git apply` cannot find the plugin's files. The clone is left untouched. |
 | (b) | the plugin project's own `queue/approved/` | WORKS. The apply loop runs that project's pass with `AGENT_MANAGER_REPO_ROOT` = the plugin repo and `AGENT_MANAGER_APPLY_REPO_ROOT` unset. |
-| (c) | a premium record in any registered project's `queue/approved/` | Applied by the premium pass (`scripts/apply-loop.sh`, `node src/pool-projects.js --premium-projects apply`), again with that project's own env. Read from the code; not re-run here (nothing premium was waiting in another project). |
+| (c) | a premium record in any registered project's `queue/approved/` | Applied by the premium pass (`scripts/apply-loop.sh`, `node src/pool-projects.js --premium-projects apply`), again with that project's own env. Read from the code: a read-only trace, not run live (no premium pass was run and no queue was touched; see Evidence). |
+
+**Status, 2026-12-05:** case (a) still fails to apply: `git apply` still runs against agent-manager's apply clone, and the clone is still left untouched. It is now a known limitation with a mitigation, not an open failure mode: when the apply fails, the error names the owning project and the `queue/approved/` directory the record belongs in, through `src/apply-target-hint.js` (covered by `src/apply-target-hint.test.js`). Whether to build a cross-project router remains an open decision; see HUB0156.
 
 ## Evidence
 
@@ -16,6 +18,11 @@ Question (HUB0156, first raised 2026-09-29): can an approved manual/adhoc task w
   - against the core repo: `git apply failed: error: content-pipeline/prompts.js: No such file or directory`, `git status` clean afterwards;
   - against the plugin repo: applies, returns `{ files: ['content-pipeline/prompts.js'] }`, file content changed.
 - (b), live: `node src/pool-projects.js --env-args <chat plugin pipeline dir> <instances dir>` prints `-u AGENT_MANAGER_APPLY_REPO_ROOT` and `AGENT_MANAGER_REPO_ROOT=<plugin repo>`: the plugin pass never uses agent-manager's apply clone.
+- (c), read-only trace of the premium path (2026-12-26; not run live, no premium pass run, no queue touched):
+  - `scripts/apply-loop.sh` `tick()`, premium block (line 40): pipes come from `node src/pool-projects.js --premium-projects apply`; each pipe's env comes from `node src/pool-projects.js --env-args <pipe> <instances dir>`; the pass is `env <those tokens> AGENT_MANAGER_APPLY_PREMIUM_ONLY=true bash scripts/apply-task.sh`.
+  - `src/pool-projects.js` `--env-args` handler (line 637) calls `poolEnvArgs` -> `poolEnvFor`: `AGENT_MANAGER_APPLY_REPO_ROOT` is set to the project's `applyRepoRoot` only when that exists; otherwise it is emitted as `-u AGENT_MANAGER_APPLY_REPO_ROOT`. So the premium pass does not inherit agent-manager's value.
+  - `scripts/apply-task.sh` lines 1-60: a borrowed pass sets `AGENT_MANAGER_BORROWING_FROM`, so the script saves the project-scoped keys (including the apply-clone key, or 'unset'), re-sources `agent-manager.env`, then restores them. Line 60: `APPLY_REPO=${AGENT_MANAGER_APPLY_REPO_ROOT:-$AGENT_MANAGER_REPO_ROOT}`, so with no apply clone set it falls back to the project's own repo.
+  - Result: `AGENT_MANAGER_APPLY_REPO_ROOT` from the home env does not reach the premium pass. Not covered by this trace: the premium-only filter past line 90 of `apply-task.sh`, and any live run.
 
 ## What was built, and what was not
 

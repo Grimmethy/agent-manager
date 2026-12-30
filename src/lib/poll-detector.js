@@ -15,6 +15,7 @@
 //   scanDiff(unifiedDiff, { includeTests, tables })            -> Finding[] for ADDED lines only (new-file line numbers)
 //   signatureOf(finding)                                       -> sha1 hex of path|kind|snippet (comments stripped, whitespace collapsed): survives a line move
 //   loadRules(fs, { dir, load })                               -> { tables, loadErrors }
+//   registryPolls(entries)                                     -> Finding[] (+ id, interval) for the interval entries of a schedule registry: the "Polls remaining" list
 // Finding = { path, line, language, kind, severity ('poll' | 'info'), snippet, annotated, reason, signature }
 
 const crypto = require('crypto');
@@ -29,7 +30,7 @@ const EXT_LANGUAGE = {
   '.py': 'py', '.sh': 'sh', '.bash': 'sh', '.ps1': 'ps1', '.bat': 'bat', '.cmd': 'bat',
   '.service': 'systemd', '.timer': 'systemd', '.yml': 'yaml', '.yaml': 'yaml', '.sql': 'sql', '.toml': 'config',
 };
-const CONFIG_NAMES = new Set(['plugins.json', 'task-domains.json', 'package.json']);
+const CONFIG_NAMES = new Set(['plugins.json', 'task-domains.json', 'package.json', 'schedule.json']);
 const TEST_PATH_RE = /(^|\/)test_[^/]*\.py$|_test\.py$|\.(?:test|spec)\.[cm]?[jt]sx?$|(^|\/)(?:tests?|__tests__)\//;
 
 function languageOf(file) {
@@ -78,6 +79,16 @@ function stripComments(text, language) {
 function signatureOf(finding) {
   const snippet = stripComments(finding.snippet, finding.language).replace(/\s+/g, ' ').trim();
   return crypto.createHash('sha1').update(`${finding.path}|${finding.kind}|${snippet}`).digest('hex');
+}
+
+// The registry is the list of scheduled polls: every entry with an interval cadence is one, whether or not any code line looks like a loop.
+// The caller loads and validates the registry; `replaceWith` (the trigger that should replace the poll) counts as the reason it is still there.
+function registryPolls(entries, file = 'schedule.json') {
+  return entries.filter((e) => e.cadence && e.cadence.every).map((e) => {
+    const reason = e.replaceWith || null;
+    const finding = { path: file, line: 0, language: 'config', kind: 'scheduled-interval', severity: 'info', snippet: `${e.id}: every ${e.cadence.every.interval}`, annotated: reason !== null, reason };
+    return { ...finding, signature: signatureOf(finding), id: e.id, interval: e.cadence.every.interval };
+  });
 }
 
 function validTable(mod) {
@@ -229,4 +240,4 @@ function scanDiff(unifiedDiff, opts = {}) {
   return out;
 }
 
-module.exports = { languageOf, shebangLanguage, isTestPath, parseAnnotation, scanText, scanDiff, signatureOf, loadRules, RULES_DIR };
+module.exports = { languageOf, shebangLanguage, isTestPath, parseAnnotation, scanText, scanDiff, signatureOf, loadRules, registryPolls, RULES_DIR };

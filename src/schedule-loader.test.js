@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -278,6 +279,19 @@ test('rejects invalid job kind', () => {
     assert.equal(result.ok, false);
     assert.match(result.error, /exactly one kind/);
   });
+});
+
+test('live schedule.json contains no placeholder entries', () => {
+  const placeholders = ['morning-standup', 'weekend-check', 'daily-backup', 'midday-break'];
+  const livePath = path.join(__dirname, '..', 'schedule.json');
+
+  const result = loadSchedule(livePath);
+  assert.equal(result.ok, true, result.error);
+
+  const ids = result.entries.map((e) => e.id);
+  for (const name of placeholders) {
+    assert.ok(!ids.includes(name), `placeholder ${name} must not be in schedule.json`);
+  }
 });
 
 test('rejects empty entries array', () => {

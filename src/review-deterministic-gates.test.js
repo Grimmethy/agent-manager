@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-deterministic-gates.js: the deterministic gates of runReview that run after the fact-check (P6.4b). Each gate directly, the runner's order and
 // outputs, and end-to-end calls through reviewTask() that pin what the call site hands the runner.
@@ -141,6 +142,41 @@ test('emptyOutcomeGate: approve, block and block-no-context for an empty-approva
   clearRegistry();
 });
 
+test('emptyOutcomeGate: a first zero-hit empty response sets needs-regrounding and a record; a second one blocks with an empty-grounding reason', () => {
+  clearRegistry();
+  registerTaskSource('dg_empty3', { priority: 5, next: () => null, emptyApproval: true });
+  const mk = () => { const task = Fx.task({ source: 'dg_empty3', implementResponse: '', promptContext: { harnessHits: 0 } }); return Fx.ctx({ task, trimmedImplResponse: '', effectivelyEmpty: true }); };
+  const first = mk();
+  const r1 = gates.emptyOutcomeGate(first);
+  assert.equal(r1.verdict, 'blocked');
+  assert.equal(first.task.nextState, 'needs-regrounding');
+  assert.equal(first.task.emptyGrounding.attemptCount, 1);
+  assert.equal(first.task.emptyGrounding.strategy, 'initial');
+  const second = mk();
+  second.task.emptyGrounding = first.task.emptyGrounding;
+  const r2 = gates.emptyOutcomeGate(second);
+  assert.equal(r2.verdict, 'blocked');
+  assert.match(r2.blockedReason, /^empty-grounding:/);
+  assert.equal(second.task.nextState, undefined);
+  clearRegistry();
+});
+
+test('emptyOutcomeGate: the needs-regrounding record keeps the zero-hit query, and only the second block carries the empty-grounding prefix', () => {
+  clearRegistry();
+  registerTaskSource('dg_empty4', { priority: 5, next: () => null, emptyApproval: true });
+  const mk = () => { const task = Fx.task({ source: 'dg_empty4', implementResponse: '', promptContext: { harnessHits: 0, harnessQuery: 'zero-q-xyz' } }); return Fx.ctx({ task, trimmedImplResponse: '', effectivelyEmpty: true }); };
+  const first = mk();
+  const r1 = gates.emptyOutcomeGate(first);
+  assert.equal(first.task.emptyGrounding.zeroHitQuery, 'zero-q-xyz');
+  assert.doesNotMatch(r1.blockedReason, /^empty-grounding:/);
+  assert.match(r1.blockedReason, /zero hits/);
+  const second = mk();
+  second.task.emptyGrounding = first.task.emptyGrounding;
+  const r2 = gates.emptyOutcomeGate(second);
+  assert.equal(r2.blockedReason, 'empty-grounding:' + r1.blockedReason);
+  clearRegistry();
+});
+
 test('premiseRecheckGate approves a FALSE POSITIVE refusal when the re-scan finds nothing, using the fact-check root and extra roots', () => {
   const f = Fx.fixture();
   fs.writeFileSync(path.join(f.repoRoot, 'cited.js'), 'const fine = 1;\n');
@@ -198,7 +234,7 @@ test('unaddressedCritiqueGate blocks only when the critique flagged issues and n
   assert.equal(gates.unaddressedCritiqueGate(mk({ critiqueOutcome: 'clean', revisionApplied: false })), null);
 });
 
-test('missingAcceptanceGate blocks an implemented adhoc task with criteria but no results, and honours the kill switch', () => {
+test('missingAcceptanceGate blocks an implemented adhoc task with criteria but no results, and honours the kill switch', () => withDefaultGates(() => {
   clearRegistry();
   registerTaskSource('adhoc', { priority: 5, next: () => null });
   const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['c1', 'c2'], ...over }) });
@@ -211,7 +247,7 @@ test('missingAcceptanceGate blocks an implemented adhoc task with criteria but n
   process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE = 'false';
   try { assert.equal(gates.missingAcceptanceGate(mk({})), null); } finally { delete process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE; }
   clearRegistry();
-});
+}));
 
 test('missingCodeShapeGate blocks a prose-only candidate from a source that requires code, and passes one with a fence, a diff line or named pieces', () => {
   clearRegistry();
@@ -224,6 +260,33 @@ test('missingCodeShapeGate blocks a prose-only candidate from a source that requ
   assert.equal(gates.missingCodeShapeGate(mk('### AC-1\nSolution: extract parse_header and buildFooter pieces')), null);
   assert.equal(gates.missingCodeShapeGate(mk('Prose without a candidate header.')), null);
   clearRegistry();
+});
+
+test('splitCoversGate sends back a decompose that leaves a parent acceptance line covered by no step, and only that', () => {
+  const split = (covers, over = {}) => Fx.task({ adhocResolution: 'decompose', planResponse: 'CRITERIA:\n- chips show\n- rows named\n',
+    subTaskProposals: [{ title: 'a', rawText: 'a', covers: covers[0] }, { title: 'b', rawText: 'b', covers: covers[1] }], ...over });
+  const gap = Fx.ctx({ task: split([[1], []]) });
+  const out = gates.splitCoversGate(gap);
+  assert.equal(out.verdict, 'blocked');
+  assert.equal(out.blockedStage, 'review');
+  assert.match(out.blockedReason, /split-covers.*2\. rows named/);
+  assert.equal(gap.task.reviewProvider, 'deterministic-split-covers-reject');
+  assert.equal(gap.outcomes.length, 1);
+  assert.equal(gap.outcomes[0].outcome, 'rejected');
+  assert.equal(gap.task.history.length, 1);
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], [2]]) })), null, 'every line covered');
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([undefined, undefined]) })), null, 'an older plan: no covers');
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], []], { promptContext: { rawText: 'r\nHUMAN DESIGN DECISION (d): rows moved' } }) })), null, 'a recorded decision');
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], []], { adhocResolution: undefined }) })), null, 'not a decompose');
+});
+
+test('runDeterministicGates runs the split-covers gate after the one-pass-decompose gate and before the second stage', () => {
+  const task = Fx.task({ adhocResolution: 'decompose', planResponse: 'CRITERIA:\n- one\n- two\n', implementResponse: 'Let me read the file first and then decide what to do about it all, long enough for length',
+    subTaskProposals: [{ title: 'a', rawText: 'a', covers: [1] }, { title: 'b', rawText: 'b', covers: [] }] });
+  const c = Fx.ctx({ task });
+  const out = gates.runDeterministicGates({ task, factCheck: c.factCheck, factCheckVerdict: 'pass', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: () => {} });
+  assert.equal(out.early.verdict, 'blocked');
+  assert.equal(task.reviewProvider, 'deterministic-split-covers-reject', 'before the non-implementation gate that the same draft would trip');
 });
 
 test('runDeterministicGates keeps the original gate order, returns the trimmed draft when nothing fires, and passes its context to the gates', () => {
@@ -302,6 +365,35 @@ test('the gates module does not require review-task.js (no import cycle)', () =>
   assert.equal(graph.all['src/review-deterministic-gates.js'].includes('src/review-task.js'), false);
 });
 
+test('testCoverageGate FF-3: enforce honours the override line and a diff that brings a test, and report never rejects', () => {
+  const savedEnv = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+  try {
+    const f = Fx.fixture();
+    const srcDir = path.join(f.repoRoot, 'src');
+    fs.mkdirSync(srcDir);
+    fs.writeFileSync(path.join(srcDir, 'x.js'), 'const a = 1;\n');
+    fs.writeFileSync(path.join(srcDir, 'x.test.js'), 'test("x", () => {});\n');
+    const diffV = 'diff --git a/src/v.js b/src/v.js\n--- a/src/v.js\n+++ b/src/v.js\n@@ -1 +1 @@\n-a\n+b\n';
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'enforce';
+    const override = Fx.task({ rawDiff: diffV, rawText: 'Rename a variable.\nTests: none needed because it is a pure rename' });
+    assert.equal(gates.testCoverageGate(Fx.ctx({ task: override, repoRootForCheck: f.repoRoot })), null, 'the override line is not rejected');
+    assert.equal(override.testCoverageGate.rejected, false);
+    assert.match(override.testCoverageGate.reason, /pure rename/, 'the reason is on the record');
+    const brings = Fx.task({ rawDiff: 'diff --git a/src/z.test.js b/src/z.test.js\n--- /dev/null\n+++ b/src/z.test.js\n@@ -0,0 +1 @@\n+test("z", () => {});\n' });
+    assert.equal(gates.testCoverageGate(Fx.ctx({ task: brings, repoRootForCheck: f.repoRoot })), null, 'a diff that brings a test is not rejected');
+    assert.equal(brings.testCoverageGate.rejected, false);
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'report';
+    const rep = Fx.task({ rawDiff: diffV });
+    assert.equal(gates.testCoverageGate(Fx.ctx({ task: rep, repoRootForCheck: f.repoRoot })), null, 'report mode never rejects');
+    assert.equal(rep.testCoverageGate.wouldReject, true);
+    assert.equal(rep.testCoverageGate.rejected, false);
+  } finally {
+    if (savedEnv === undefined) delete process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+    else process.env.AGENT_MANAGER_REVIEW_TEST_GATE = savedEnv;
+    delete process.env.AGENT_MANAGER_REPO_ROOT;
+  }
+});
+
 test('testCoverageGate: off does nothing, report writes field without rejecting, unknown env behaves as report, no-diff skipped', () => {
   const savedEnv = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
   try {
@@ -357,17 +449,140 @@ test('testCoverageGate: off does nothing, report writes field without rejecting,
     assert.ok(task5.testCoverageGate);
     assert.equal(task5.testCoverageGate.mode, 'report', 'unknown env value treated as report');
 
-    // Test 6: enforce mode treated as report (FF-3 adds rejection)
+    // Test 6: enforce mode with a needed test rejects, and the note names the file and the example test
     process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'enforce';
     const task6 = Fx.task({ rawDiff: 'diff --git a/src/v.js b/src/v.js\n--- a/src/v.js\n+++ b/src/v.js\n@@ -1 +1 @@\n-a\n+b\n' });
     const ctx6 = Fx.ctx({ task: task6, repoRootForCheck: f.repoRoot });
     const r6 = gates.testCoverageGate(ctx6);
-    assert.equal(r6, null, 'enforce mode returns null (does not reject yet)');
-    assert.ok(task6.testCoverageGate);
-    assert.equal(task6.testCoverageGate.mode, 'report', 'enforce mode writes mode as report');
+    Fx.blockedBy(r6, 'deterministic-test-coverage', ctx6);
+    assert.match(r6.blockedReason, /^Deterministic gate: /);
+    assert.match(r6.blockedReason, /src\/v\.js/);
+    assert.match(r6.blockedReason, /src\/x\.test\.js/);
+    assert.equal(task6.testCoverageGate.mode, 'enforce');
+    assert.equal(task6.testCoverageGate.rejected, true);
+    assert.equal(task6.testCoverageGate.reason, r6.blockedReason);
   } finally {
     if (savedEnv === undefined) delete process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
     else process.env.AGENT_MANAGER_REVIEW_TEST_GATE = savedEnv;
     delete process.env.AGENT_MANAGER_REPO_ROOT;
   }
 });
+
+// Deferred-work gate (2026-12-09, agent-manager task ...1796786426662). The fixture is the real agent-manager-skills-plugin FF-1 "Rename repo" record
+// that merged as a one-line README change (its criteria, its acceptance results and its diff).
+const FF1_RENAME = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'deferred-work-ff1-rename.json'), 'utf8'));
+
+// The pipeline workers run with gate switches set (the NW and verifier workers have AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE=false), so these tests pin both switches
+// they depend on to their default (unset) and restore them, instead of inheriting the caller's environment.
+function withDefaultGates(fn) {
+  const names = ['AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE', 'AGENT_MANAGER_DEFERRED_WORK_GATE'];
+  const saved = names.map((n) => process.env[n]);
+  for (const n of names) delete process.env[n];
+  try { return fn(); } finally { names.forEach((n, i) => { if (saved[i] === undefined) delete process.env[n]; else process.env[n] = saved[i]; }); }
+}
+
+test('deferredWorkGate blocks the real FF-1 rename draft (README-only diff, the remote left as "human follow-ups") before the vote, naming the deferred lines', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const ctx = Fx.ctx({ task: Fx.task({ source: 'adhoc', title: FF1_RENAME.title, adhocResolution: FF1_RENAME.adhocResolution, acceptanceCriteria: FF1_RENAME.acceptanceCriteria,
+    acceptanceResults: FF1_RENAME.acceptanceResults, rawDiff: FF1_RENAME.rawDiff }) });
+  const r = gates.deferredWorkGate(ctx);
+  Fx.blockedBy(r, 'deterministic-deferred-work', ctx);
+  assert.match(r.blockedReason, /^Deterministic gate: deferred-work -- /);
+  assert.match(r.blockedReason, /criterion: The report lists the git remote URL .* as human follow-ups/);
+  assert.match(r.blockedReason, /result: PASS\. Follow-ups: the git remote still points at the `claude-skills` repo/);
+  clearRegistry();
+}));
+
+test('deferredWorkGate: each deferral phrase fires alone; ordinary criteria, other sources, non-implemented drafts and the kill switch do not', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['node --test src/x.test.js passes'], acceptanceResults: [], ...over }) });
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['The report names the remote as a manual follow-up'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: [{ result: 'PASS. Follow-ups: projects.json still names the old repo' }] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: ['PASS -- the folder rename is left for the owner'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: [{ check: 'PASS. Owner follow-up: restart' }] })).verdict, 'blocked', 'check is read when result is absent');
+  assert.equal(gates.deferredWorkGate(mk({})), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['In a scratch copy outside the repo, the test still fails', '`src/a.js` does not import from a path outside the repo'] })), null);
+  const deferred = { acceptanceCriteria: ['lists X as human follow-ups'] };
+  assert.equal(gates.deferredWorkGate(mk({ ...deferred, adhocResolution: 'decompose' })), null);
+  assert.equal(gates.deferredWorkGate(mk({ ...deferred, source: 'trouble_log' })), null);
+  process.env.AGENT_MANAGER_DEFERRED_WORK_GATE = 'off';
+  try { assert.equal(gates.deferredWorkGate(mk(deferred)), null); } finally { delete process.env.AGENT_MANAGER_DEFERRED_WORK_GATE; }
+  clearRegistry();
+}));
+
+test('deferredWorkGate: a criterion that states what the program does with a case it leaves for the owner is not deferred work; handing the task\'s own work over still blocks', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['node --test src/x.test.js passes'], acceptanceResults: [], ...over }) });
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a question with no task text is left for the owner'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: ['PASS -- a hard-stop answer is left to the owner, node --test src/grill-bot.test.js'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a held branch stays left for the human until a verdict is recorded'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['the folder rename is left for the owner'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['the case is handled; the git remote is left for the owner'] })).verdict, 'blocked', 'a deferral in another clause still blocks');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a question is left for the owner. Follow-ups: change the remote'] })).verdict, 'blocked', 'the other phrases still fire beside it');
+  clearRegistry();
+}));
+
+test('runDeterministicGates runs the deferred-work gate after the missing-acceptance gate and before the code-shape gate', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const base = (c) => ({ task: c.task, factCheck: c.factCheck, factCheckVerdict: 'pass', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: c.recordModelOutcome });
+  const both = Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['lists the remote as human follow-ups'] }) });
+  gates.runDeterministicGates(base(both));
+  assert.equal(both.task.reviewProvider, 'deterministic-missing-acceptance', 'no acceptance results: the missing-acceptance gate fires first');
+  const deferred = Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['lists the remote as human follow-ups'], acceptanceResults: [{ result: 'PASS' }] }) });
+  const out = gates.runDeterministicGates(base(deferred));
+  assert.equal(out.early.verdict, 'blocked');
+  assert.equal(deferred.task.reviewProvider, 'deterministic-deferred-work');
+  clearRegistry();
+}));
+
+// HUB1328 3/3: the grounding check in ungroundedValueGate. HOME points at a fresh temp dir for each test; the gate calls no model.
+function withTempHome(fn) {
+  const saved = process.env.HOME;
+  process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hub1328-home-'));
+  try { return fn(); } finally { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; }
+}
+
+test('ungroundedValueGate grounding: a draft whose cited paths are all in the harness results passes', () => withTempHome(() => {
+  const task = Fx.task({ implementResponse: 'Edit src/a.js to add the check.', promptContext: { searchResults: ['src/a.js'] } });
+  const ctx = Fx.ctx({ task, factCheck: { flags: [] } });
+  assert.equal(gates.ungroundedValueGate(ctx), null);
+  assert.equal(ctx.outcomes.length, 0);
+  assert.equal(task.groundingUnverified, undefined);
+}));
+
+test('ungroundedValueGate grounding: a missing cited path with harness hits is unverified, not blocked, and the note carries the paths and results', () => withTempHome(() => {
+  const task = Fx.task({ implementResponse: 'Edit src/a.js and src/missing.js.', promptContext: { searchResults: ['src/a.js', 'src/other.js'] } });
+  const ctx = Fx.ctx({ task, factCheck: { flags: [] } });
+  const r = gates.ungroundedValueGate(ctx);
+  assert.equal(r, null, 'unverified falls through instead of blocking');
+  assert.equal(ctx.outcomes.length, 0);
+  assert.deepEqual(task.groundingUnverified.paths, ['src/missing.js']);
+  const note = task.groundingWarnings.join('\n');
+  assert.match(note, /src\/missing\.js/);
+  assert.match(note, /src\/a\.js, src\/other\.js/);
+  assert.equal(task.history.some((h) => h.stage === 'unverified'), true);
+}));
+
+test('ungroundedValueGate grounding: a design description skips grounding entirely', () => withTempHome(() => {
+  const task = Fx.task({ implementResponse: 'Refactor the retry loop into a helper that returns early when the budget is spent.', promptContext: { searchResults: ['src/a.js'] } });
+  const ctx = Fx.ctx({ task, factCheck: { flags: [] } });
+  assert.equal(gates.ungroundedValueGate(ctx), null);
+  assert.equal(ctx.outcomes.length, 0);
+  assert.equal(task.groundingUnverified, undefined);
+  assert.equal(task.history.some((h) => h.stage === 'grounding-skipped'), true);
+}));
+
+test('ungroundedValueGate grounding: zero harness hits with an unfound cited path stays blocked, and a real flag still blocks with its existing reason', () => withTempHome(() => {
+  const zero = Fx.ctx({ task: Fx.task({ implementResponse: 'Edit src/missing.js to add the check.', promptContext: { searchResults: [] } }), factCheck: { flags: [] } });
+  const r = gates.ungroundedValueGate(zero);
+  Fx.blockedBy(r, 'deterministic-ungrounded-paths', zero);
+  assert.match(r.blockedReason, /src\/missing\.js/);
+  const flagged = Fx.ctx({ task: Fx.task({ implementResponse: 'Edit src/a.js.', promptContext: { searchResults: [] } }), factCheck: { flags: [{ type: 'ungrounded-url', detail: 'http://nowhere.example/x' }] }, factCheckVerdict: 'flagged' });
+  const r2 = gates.ungroundedValueGate(flagged);
+  Fx.blockedBy(r2, 'deterministic-ungrounded-value', flagged);
+  assert.match(r2.blockedReason, /ungrounded-url: http:\/\/nowhere\.example\/x/);
+}));

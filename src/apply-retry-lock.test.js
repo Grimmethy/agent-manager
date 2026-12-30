@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression tests for git ref-lock apply failures on approved records. A lock failure is transient
 // infrastructure: the approved draft must be re-applied (returned to approved/, draft fields kept,

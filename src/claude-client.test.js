@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for claude-client.js. Mocks child_process.execFileSync (mutated on the
 // real core module, restored after each test) rather than the local destructured
@@ -41,8 +42,12 @@ function requireFreshClaudeClient() {
 // Installs the mock, THEN requires claude-client.js fresh (so the module's own
 // `const { execFileSync } = require('child_process')` captures the mock), runs `fn`
 // with the fresh module, and always restores the real execFileSync afterward.
+let lastStdinInput;
 async function withMockedClient(mockFn, fn) {
-  child_process.execFileSync = mockFn;
+  child_process.execFileSync = (bin, args, opts) => {
+    lastStdinInput = opts && opts.input;
+    return mockFn(bin, args, opts);
+  };
   try {
     const claudeClient = requireFreshClaudeClient();
     return await fn(claudeClient);
@@ -85,6 +90,356 @@ test('assertSubscriptionAuthAvailable does not throw when CLAUDE_CODE_OAUTH_TOKE
   withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, () => {
     const { assertSubscriptionAuthAvailable } = requireFreshClaudeClient();
     assert.doesNotThrow(() => assertSubscriptionAuthAvailable());
+  });
+});
+
+const NON_LOGIN_VARS = ['ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+const unsetNonLogin = Object.fromEntries(NON_LOGIN_VARS.map((k) => [k, undefined]));
+
+test('callOnce with subscriptionLogin: true runs the status in the cwd of the call', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-login-cwd-'));
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin }, async () => {
+    let authCwd = null;
+    await withMockedClient(
+      (bin, args, opts) => {
+        if (args[0] === 'auth') {
+          authCwd = opts.cwd;
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => { await callOnce({ prompt: 'hi', subscriptionLogin: true, cwd: dir }); },
+    );
+    assert.equal(authCwd, dir);
+  });
+});
+
+for (const name of NON_LOGIN_VARS) {
+  test(`callOnce with subscriptionLogin: true refuses when ${name} is set, by name and not value, and starts nothing`, async () => {
+    await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin, [name]: 'SECRET-VALUE-XYZ' }, async () => {
+      const calls = [];
+      await withMockedClient(
+        (bin, args) => { calls.push(args); return JSON.stringify({ result: 'ok' }); },
+        async ({ callOnce }) => {
+          await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), (e) => e.message.includes(`no subscription login: ${name} is set`) && !e.message.includes('SECRET-VALUE-XYZ'));
+        },
+      );
+      assert.equal(calls.length, 0, 'nothing started');
+    });
+  });
+}
+
+for (const badType of ['free', 'none', ' ']) {
+  test(`callOnce with subscriptionLogin: true refuses subscriptionType ${JSON.stringify(badType)}`, async () => {
+    await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin }, async () => {
+      await withMockedClient(
+        (bin, args) => {
+          if (args[0] === 'auth') return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: badType });
+          return JSON.stringify({ result: 'ok' });
+        },
+        async ({ callOnce }) => {
+          await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: subscriptionType is not one of/);
+        },
+      );
+    });
+  });
+}
+
+test('callOnce with subscriptionLogin: true refuses status text null with status is not JSON', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin }, async () => {
+    await withMockedClient(
+      (bin, args) => (args[0] === 'auth' ? 'null' : JSON.stringify({ result: 'ok' })),
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: status is not JSON/);
+      },
+    );
+  });
+});
+
+// Subscription login guard: when CLAUDE_CODE_OAUTH_TOKEN is missing and subscriptionLogin
+// is true, assertSubscriptionLogin() runs `claude auth status` and only proceeds on a
+// firstParty subscription login. Every failure mode throws with the 'no subscription login'
+// prefix and the call list holds only the 'auth' call (or is empty for the no-option case).
+test('callOnce with subscriptionLogin: true runs auth status and proceeds on a good subscription login', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ANTHROPIC_API_KEY: 'sk-parent', ANTHROPIC_AUTH_TOKEN: 'bearer-parent' }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args, opts) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args], envKeys: Object.keys(opts.env || {}) });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro', email: 'dev@example.com', organisation: 'acme' });
+        }
+        return JSON.stringify({ result: 'ok', session_id: 's1' });
+      },
+      async ({ callOnce }) => {
+        const result = await callOnce({ prompt: 'hi', subscriptionLogin: true });
+        assert.equal(result.response, 'ok');
+      },
+    );
+    assert.equal(calls.length, 2, 'one auth call, one other call');
+    assert.equal(calls[0].args[0], 'auth', 'first call is auth status');
+    assert.notEqual(calls[1].args[0], 'auth', 'second call is the real claude -p call');
+    assert.ok(!calls[0].envKeys.includes('ANTHROPIC_API_KEY'), 'ANTHROPIC_API_KEY stripped from auth status env');
+    assert.ok(!calls[0].envKeys.includes('ANTHROPIC_AUTH_TOKEN'), 'ANTHROPIC_AUTH_TOKEN stripped from auth status env');
+    assert.ok(!calls[1].envKeys.includes('ANTHROPIC_API_KEY'), 'ANTHROPIC_API_KEY stripped from child env');
+    assert.ok(!calls[1].envKeys.includes('ANTHROPIC_AUTH_TOKEN'), 'ANTHROPIC_AUTH_TOKEN stripped from child env');
+    assert.ok(!JSON.stringify(calls).includes('dev@example.com'), 'email not in call records');
+  });
+});
+
+test('callOnce with subscriptionLogin: true asks again on every call, nothing is remembered', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await callOnce({ prompt: 'first', subscriptionLogin: true });
+        await callOnce({ prompt: 'second', subscriptionLogin: true });
+      },
+    );
+    const authCalls = calls.filter((c) => c.args[0] === 'auth');
+    assert.equal(authCalls.length, 2, 'one auth call per callOnce invocation, none remembered');
+  });
+});
+
+test('callOnce with subscriptionLogin: true passes --setting-sources user to claude -p when the token is unset', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin }, async () => {
+    let runArgs = null;
+    await withMockedClient(
+      (bin, args) => {
+        if (args[0] === 'auth') return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        runArgs = [...args];
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => { await callOnce({ prompt: 'hi', subscriptionLogin: true }); },
+    );
+    const i = runArgs.indexOf('--setting-sources');
+    assert.notEqual(i, -1, 'the login-path -p call must carry --setting-sources');
+    assert.equal(runArgs[i + 1], 'user');
+  });
+});
+
+test('callOnce with subscriptionLogin: true and CLAUDE_CODE_OAUTH_TOKEN set passes no --setting-sources and runs no status call', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => { calls.push([...args]); return JSON.stringify({ result: 'ok' }); },
+      async ({ callOnce }) => { await callOnce({ prompt: 'hi', subscriptionLogin: true }); },
+    );
+    assert.equal(calls.length, 1, 'only the claude -p call, no auth status');
+    assert.notEqual(calls[0][0], 'auth');
+    assert.ok(!calls[0].includes('--setting-sources'));
+  });
+});
+
+test('callOnce without subscriptionLogin passes no --setting-sources and, with no token, throws the old token error before starting anything', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => { calls.push([...args]); return JSON.stringify({ result: 'ok' }); },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), /CLAUDE_CODE_OAUTH_TOKEN is not set/);
+      },
+    );
+    assert.equal(calls.length, 0, 'nothing started');
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when loggedIn is false', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: false, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: loggedIn=false/);
+      },
+    );
+    const authCalls = calls.filter((c) => c.args[0] === 'auth');
+    assert.equal(authCalls.length, 1);
+    const nonAuthCalls = calls.filter((c) => c.args[0] !== 'auth');
+    assert.equal(nonAuthCalls.length, 0, 'no other claude call made on failure');
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when authMethod is api_key', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'api_key', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: authMethod=api_key/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when apiProvider is bedrock', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'bedrock', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: apiProvider=bedrock/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when subscriptionType is null', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: null });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: subscriptionType is not one of/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when status text is not JSON', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return 'not json at all';
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: status is not JSON/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when auth status command throws', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          const e = new Error('claude: command not found');
+          throw e;
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: status command failed/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true does not leak email into error messages', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    await withMockedClient(
+      (bin, args) => {
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: false, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro', email: 'secret-person@example.com' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        let caught = null;
+        try {
+          await callOnce({ prompt: 'hi', subscriptionLogin: true });
+        } catch (e) {
+          caught = e;
+        }
+        assert.ok(caught);
+        assert.ok(!caught.message.includes('secret-person@example.com'), `email should not appear in error, got: ${caught.message}`);
+        assert.ok(!caught.message.includes('secret-person'), 'partial email should not appear');
+      },
+    );
+  });
+});
+
+test('callOnce without subscriptionLogin option throws the old token error when CLAUDE_CODE_OAUTH_TOKEN is unset', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), /CLAUDE_CODE_OAUTH_TOKEN is not set/);
+      },
+    );
+    assert.equal(calls.length, 0, 'no execFileSync call made when option absent and token unset');
+  });
+});
+
+test('callOnce with subscriptionLogin: true does not run auth status when CLAUDE_CODE_OAUTH_TOKEN is set', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await callOnce({ prompt: 'hi', subscriptionLogin: true });
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 0, 'no auth status call when token is set');
+    assert.equal(calls.length, 1, 'only the real claude -p call');
   });
 });
 
@@ -131,7 +486,7 @@ test('callOnce builds the expected non-interactive invocation shape', async () =
     // rather than the whole arg being exactly the caller's string. Not end-anchored:
     // 2026-09-05, callOnce also appends the SIDE-FINDING: instruction blurb after the
     // caller's own prompt (see side-finding.test.js for that behavior's own coverage).
-    assert.match(capturedArgs[1], /summarize this/);
+    assert.match(lastStdinInput, /summarize this/);
     assert.ok(capturedArgs.includes('--output-format'));
     assert.ok(capturedArgs.includes('json'));
     assert.ok(capturedArgs.includes('--max-turns'));
@@ -149,7 +504,7 @@ test('callOnce prepends a real-date anchor line to the prompt', async () => {
       async ({ callOnce }) => { await callOnce({ prompt: 'summarize this' }); },
     );
     const today = new Date().toISOString().slice(0, 10);
-    assert.match(capturedArgs[1], new RegExp(`Real current date: ${today}`));
+    assert.match(lastStdinInput, new RegExp(`Real current date: ${today}`));
   });
 });
 
@@ -163,6 +518,7 @@ test('callOnce passes --tools \'\' when no allowedTools given, so the model can 
     const idx = capturedArgs.indexOf('--tools');
     assert.ok(idx !== -1, '--tools should be passed when allowedTools is omitted');
     assert.equal(capturedArgs[idx + 1], '');
+    assert.equal(capturedArgs[idx + 2], '--restricted', 'a path in the prompt must not be attached');
   });
 });
 
@@ -201,6 +557,7 @@ test('callOnce passes --allowedTools instead of --tools when a caller explicitly
     );
     assert.ok(capturedArgs.includes('--allowedTools'));
     assert.ok(!capturedArgs.includes('--tools'));
+    assert.ok(!capturedArgs.includes('--restricted'), 'a call with tools keeps its own access');
   });
 });
 
@@ -214,7 +571,7 @@ const { currentDateLine: currentDateLineForArgsTests } = require('./current-date
 
 function expectedArgs({ prompt, model, maxTurns = 1, permissionMode = 'dontAsk', effort, allowedTools, resume, addDirs }) {
   const args = [
-    '-p', `${currentDateLineForArgsTests()}\n\n${prompt}`,
+    '-p',
     '--output-format', 'json',
     '--model', model || process.env.CLAUDE_MODEL || 'sonnet',
     '--max-turns', String(Math.min(maxTurns, 20)),
@@ -225,7 +582,7 @@ function expectedArgs({ prompt, model, maxTurns = 1, permissionMode = 'dontAsk',
   if (allowedTools) {
     args.push('--allowedTools', allowedTools);
   } else {
-    args.push('--tools', '');
+    args.push('--tools', '', '--restricted');
   }
   if (process.env.CLAUDE_MAX_BUDGET_USD) args.push('--max-budget-usd', process.env.CLAUDE_MAX_BUDGET_USD);
   if (resume) args.push('--resume', resume);
@@ -307,8 +664,11 @@ function withFakeBwrapOnPath(bwrapCapture, fn) {
   // Records its own invocation to bwrapCapture.args and exits 0 with nothing on stdout --
   // callOnce()'s own JSON.parse would fail on empty output, so this script hands back a
   // minimal valid result JSON, same shape execFileSync's mock returns elsewhere in this file.
-  fs.writeFileSync(fakeBwrap, `#!/bin/sh\necho "$@" > "${path.join(dir, 'captured-args.txt')}"\necho '{"result":"ok"}'\n`);
+  // It drains stdin first, as the real bwrap-wrapped claude reads its prompt, so the parent's
+  // stdin write never meets a closed pipe (EPIPE) when this fake exits early.
+  fs.writeFileSync(fakeBwrap, `#!/bin/sh\ncat >/dev/null\necho "$@" > "${path.join(dir, 'captured-args.txt')}"\necho '{"result":"ok"}'\n`);
   fs.chmodSync(fakeBwrap, 0o755);
+  // sandbox.js finds bwrap by scanning PATH folders, so the fake bwrap above on PATH is enough.
   const priorPath = process.env.PATH;
   process.env.PATH = `${dir}:${priorPath}`;
   try {
@@ -348,7 +708,8 @@ test('callOnce without a sandbox param never touches bwrap -- every existing cal
 });
 
 test('callOnce({ sandbox }) falls open (still runs, unsandboxed) and flags sandboxUnavailable when bwrap is not on PATH', async () => {
-  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+  const noBwrapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-client-no-bwrap-'));
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token', PATH: noBwrapDir }, async () => {
     let capturedBin = null;
     // execFileSync is fully replaced here (same as every other withMockedClient test), so
     // a real PATH change alone can't simulate "bwrap missing" -- the mock never actually
@@ -546,7 +907,7 @@ test('callOnce injects the SIDE-FINDING instruction into the prompt by default',
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task' }); },
     );
-    assert.match(capturedArgs[1], /SIDE-FINDING:/);
+    assert.match(lastStdinInput, /SIDE-FINDING:/);
   });
 });
 
@@ -557,7 +918,7 @@ test('callOnce does not inject when allowSideFindings is false', async () => {
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'classify this', allowSideFindings: false }); },
     );
-    assert.doesNotMatch(capturedArgs[1], /SIDE-FINDING/);
+    assert.doesNotMatch(lastStdinInput, /SIDE-FINDING/);
   });
 });
 
@@ -588,7 +949,7 @@ test('callOnce does not inject AMPLIFY by default (allowAmplification defaults f
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task' }); },
     );
-    assert.doesNotMatch(capturedArgs[1], /AMPLIFY:/);
+    assert.doesNotMatch(lastStdinInput, /AMPLIFY:/);
   });
 });
 
@@ -599,7 +960,7 @@ test('callOnce injects AMPLIFY when allowAmplification is true', async () => {
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task', allowAmplification: true }); },
     );
-    assert.match(capturedArgs[1], /AMPLIFY:/);
+    assert.match(lastStdinInput, /AMPLIFY:/);
   });
 });
 
@@ -649,7 +1010,7 @@ test('callOnce does NOT inject CONCEPT-BUILD when no conceptId is given', async 
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task' }); },
     );
-    assert.doesNotMatch(capturedArgs[1], /CONCEPT-BUILD/);
+    assert.doesNotMatch(lastStdinInput, /CONCEPT-BUILD/);
   });
 });
 
@@ -660,7 +1021,7 @@ test('callOnce injects the CONCEPT-BUILD instruction when conceptId is set', asy
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task', conceptId: 'concept-foo-abc' }); },
     );
-    assert.match(capturedArgs[1], /CONCEPT-BUILD:/);
+    assert.match(lastStdinInput, /CONCEPT-BUILD:/);
   });
 });
 
@@ -757,6 +1118,45 @@ test('call() returns a normal stop_reason end_turn response through the success 
   });
 });
 
+// 2026-12-07: the prompt travels on stdin, not argv. A 500 KB prompt must arrive intact and no
+// argv element may approach the kernel's per-argument limit (the E2BIG failure in the Grill).
+test('callOnce delivers a 500 KB prompt on stdin intact, with no argv element over 4 KB', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-client-stdin-test-'));
+  const script = path.join(dir, 'fake-claude.js');
+  fs.writeFileSync(script, `#!${process.execPath}
+let d = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => { d += c; });
+process.stdin.on('end', () => {
+  const argvMax = Math.max(...process.argv.map((a) => Buffer.byteLength(a)));
+  process.stdout.write(JSON.stringify({ result: JSON.stringify({ bytes: Buffer.byteLength(d), argvMax }), stop_reason: 'end_turn', num_turns: 1, session_id: 's' }));
+});
+`, { mode: 0o755 });
+  try {
+    const prompt = 'x'.repeat(500 * 1024);
+    await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token', CLAUDE_CLI_BIN: script }, async () => {
+      const { callOnce } = requireFreshClaudeClient();
+      const result = await callOnce({ prompt, allowSideFindings: false });
+      const seen = JSON.parse(result.response);
+      assert.equal(seen.bytes, Buffer.byteLength(`${currentDateLineForArgsTests()}\n\n${prompt}`));
+      assert.ok(seen.argvMax <= 4096, `largest argv element was ${seen.argvMax} bytes`);
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('describeSpawnFailure leads with the prompt-too-large cause for E2BIG', () => {
+  const { describeSpawnFailure } = requireFreshClaudeClient();
+  const e = new Error('spawnSync claude E2BIG');
+  e.code = 'E2BIG';
+  e.status = null;
+  e.signal = null;
+  e.stderr = 'lanes.js warning: unrelated';
+  const text = describeSpawnFailure(e);
+  assert.match(text, /^prompt too large for the command line/);
+});
+
 // 2026-11-02: describeSpawnFailure -- a killed `claude -p` used to surface as ~2000 characters of
 // the prompt (execFileSync's 'Command failed: <bin> <argv>' message) with no exit status or signal.
 test('describeSpawnFailure reports the signal for a killed CLI and never the prompt', () => {
@@ -830,6 +1230,58 @@ test('callOnce still maps a stdout turn-limit message to DRAFT_TURN_LIMIT_EXCEED
       async ({ callOnce }) => {
         await assert.rejects(() => callOnce({ prompt: 'hi' }), (err) => err.code === 'DRAFT_TURN_LIMIT_EXCEEDED');
       },
+    );
+  });
+});
+
+// A failure that names only the output token limit (no turn wording) still reaches the token branch.
+test('callOnce still reports a failure that names only the output token limit as the output token limit', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    await withMockedClient(
+      () => {
+        const e = new Error('Command failed: claude -p x');
+        e.status = 1;
+        e.stdout = '{"modelUsage":{"m":{"maxOutputTokens":128000}},"is_error":true,"stop_reason":"max_tokens"}';
+        throw e;
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), (err) => err.kind === 'max_tokens' && err.code === undefined);
+      },
+    );
+  });
+});
+
+// Seen live 2026-12-28 in a chat: the envelope of a call that ran out of turns also names maxOutputTokens, and was reported as an output token limit.
+test('callOnce reads the JSON envelope of a call that ran out of turns as the turn limit, not the output token limit', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    for (const said of ['"terminal_reason":"max_turns"', '"errors":["Reached maximum number of turns (20)"]']) {
+      await withMockedClient(
+        () => {
+          const e = new Error('Command failed: claude -p x');
+          e.status = 1;
+          e.stdout = `{"modelUsage":{"m":{"maxOutputTokens":128000}},"is_error":true,${said}}`;
+          throw e;
+        },
+        async ({ callOnce }) => {
+          await assert.rejects(() => callOnce({ prompt: 'hi' }), (err) => err.code === 'DRAFT_TURN_LIMIT_EXCEEDED' && err.kind === 'turn_limit');
+        },
+      );
+    }
+  });
+});
+
+// A run can end with exit code 0 and still say it failed; its error text was returned as the answer.
+test('callOnce throws the error text of a run that says is_error, also with exit code 0', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    await withMockedClient(
+      () => '{"is_error":true,"result":"You have hit your limit, resets 3pm"}',
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), /reported an error: You have hit your limit/);
+      },
+    );
+    await withMockedClient(
+      () => '{"is_error":false,"result":"fine"}',
+      async ({ callOnce }) => assert.equal((await callOnce({ prompt: 'hi' })).response, 'fine'),
     );
   });
 });

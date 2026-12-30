@@ -29,12 +29,21 @@ def _worktree_add_timeout():
 
 
 def _detect_main_branch(repo_root):
-    """Same candidate order as src/git-runner.js's detectDefaultBranch() -- kept in sync
+    """Same candidate order as src/git-runner.js's detectDefaultBranch() (override, origin/HEAD, main, master) -- kept in sync
     by hand (same convention as the task-source-catalog duplication elsewhere in this
     file), since a Python dashboard route and a Node apply step both need to agree on
     which branch 'main' means for the same repo."""
     override = os.environ.get("AGENT_MANAGER_MAIN_BRANCH")
-    candidates = [c for c in [override, "main", "master"] if c]
+    # origin/HEAD (the remote's own default) before the main-then-master guess: a repo whose real default is master can carry a stray unrelated `main`.
+    head_branch = None
+    try:
+        head = subprocess.run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd=str(repo_root), capture_output=True, text=True, timeout=10)
+        ref = head.stdout.strip() if head.returncode == 0 else ""
+        if ref.startswith("origin/"):
+            head_branch = ref[len("origin/"):]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    candidates = [c for c in [override, head_branch, "main", "master"] if c]
     for candidate in candidates:
         check = subprocess.run(
             ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{candidate}"],
@@ -562,6 +571,20 @@ def _summarize_hub(data, state):
     from hub_card import build_hub_card
 
     piece_verdicts = build_hub_card(data)
+
+    # Piece-based hub (FF-3): when pieceBranches is non-empty, report done using
+    # hub_all_pieces_merged from hub_pieces (a read-only predicate that checks each
+    # piece's branch is merged). This supersedes the phase-based done count for hubs
+    # that use pieceBranches, since the phase field alone does not capture whether the
+    # branch has actually been merged into base.
+    piece_branches = data.get("pieceBranches") or {}
+    if isinstance(piece_branches, dict) and piece_branches:
+        from hub_pieces import _piece_for_branch, hub_all_pieces_merged
+        # hub_all_pieces_merged expects a callable(piece_for_branch) that takes only a
+        # branch string; bind the current hub dict to the two-arg _piece_for_branch.
+        piece_for_branch = lambda branch: _piece_for_branch(data, branch)
+        if hub_all_pieces_merged(data, piece_for_branch):
+            done_n = len(subs)
 
     return {
         "id": data.get("id"),

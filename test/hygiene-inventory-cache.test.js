@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression: a task that moves from queue/pending to queue/done must be counted under its done disposition on the next
 // rebuild, not under a stale pending-era cache entry.

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for scripts/ensure-task-domains.sh and config/task-domains.template.json (2026-10-26).
 // Everything runs in temp directories; no live pipeline is touched.
@@ -16,6 +17,9 @@ const TEMPLATE = JSON.parse(fs.readFileSync(path.join(ROOT, 'config', 'task-doma
 const REQUIRED = ['deep_dive', 'project_search', 'brain_dump_sort', 'path_prefetch_resolve', 'secondbrain',
   'default', 'adhoc', 'research', 'wiki_content', 'character_content'];
 
+const { getStandardDomains } = require('../src/task-domains-registry.js');
+const STANDARD = getStandardDomains();
+
 function tmpDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'ensure-domains-')); }
 function run(dir) { return spawnSync('bash', [SCRIPT, dir], { encoding: 'utf8' }); }
 function read(dir) { return JSON.parse(fs.readFileSync(path.join(dir, 'task-domains.json'), 'utf8')); }
@@ -31,7 +35,7 @@ test('a missing file is written from the template, with no backup', () => {
   const d = tmpDir();
   const r = run(d);
   assert.strictEqual(r.status, 0, r.stderr);
-  assert.deepStrictEqual(read(d), TEMPLATE);
+  assert.deepStrictEqual(read(d), STANDARD);
   assert.deepStrictEqual(backups(d), []);
 });
 
@@ -42,9 +46,9 @@ test('a default-only file gains the other domains and keeps its own default; the
   const r = run(d);
   assert.strictEqual(r.status, 0, r.stderr);
   const after = read(d);
-  assert.deepStrictEqual(Object.keys(after).sort(), REQUIRED.slice().sort());
+  assert.deepStrictEqual(Object.keys(after).sort(), Object.keys(STANDARD).sort());
   assert.deepStrictEqual(after.default, original.default);
-  assert.deepStrictEqual(after.adhoc, TEMPLATE.adhoc);
+  assert.deepStrictEqual(after.adhoc, STANDARD.adhoc);
   const b = backups(d);
   assert.strictEqual(b.length, 1);
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(d, b[0]), 'utf8')), original);
@@ -63,7 +67,7 @@ test('an existing domain and a custom domain are never changed or removed', () =
   const after = read(d);
   assert.deepStrictEqual(after.adhoc, original.adhoc);
   assert.deepStrictEqual(after.mine, original.mine);
-  assert.ok('research' in after && 'deep_dive' in after);
+  assert.ok(Object.keys(STANDARD).every((k) => k in after));
 });
 
 test('a second run changes nothing and makes no second backup', () => {
@@ -89,7 +93,7 @@ test('a file that is not valid JSON is left untouched and the script fails', () 
 
 test('script runs successfully on a fully-populated file (regression guard against node -e syntax error)', () => {
   const d = tmpDir();
-  fs.writeFileSync(path.join(d, 'task-domains.json'), JSON.stringify(TEMPLATE));
+  fs.writeFileSync(path.join(d, 'task-domains.json'), JSON.stringify(STANDARD));
   const r = run(d);
   assert.strictEqual(r.status, 0, r.stderr);
   assert.match(r.stdout, /already lists all/);

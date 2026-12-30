@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0274-01: src/evidence-pack.js runs git without a shell, inside the repo being checked, and separates cited paths from cited identifiers.
 // Every test builds its own temp git repo; nothing touches the live repo or queue.

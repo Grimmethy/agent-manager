@@ -51,7 +51,7 @@ def not_ready_reason(store, branch, head_sha, now, diff_facts_loader=None):
     if record.get("source") not in branch_verdicts.HUMAN_SOURCES:
         not_human = f"the merge verdict for {branch} at {head_sha} comes from '{record.get('source')}', not a human source (chat or manual)"
         if main_push_safe_class.worker_class_applies(record, diff_facts_loader):
-            unsafe, _facts = main_push_safe_class.unsafe_reason(diff_facts_loader)
+            unsafe, _facts = main_push_safe_class.unsafe_reason(diff_facts_loader, allow_other=main_push_safe_class.code_checked_applies(record))
             if unsafe:
                 return f"{not_human}; {unsafe}"
         elif record.get("source") != "worker":

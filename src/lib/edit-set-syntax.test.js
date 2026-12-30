@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // edit-set-syntax.js: every file a Group B edit set creates or edits must still parse after the set is applied in order.
 // Run: node --test src/lib/edit-set-syntax.test.js

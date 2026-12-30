@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Fixture tests for the differential gate: verify that covering-test failures are correctly
 // classified as blocking (new on branch) vs advisory (pre-existing on base).

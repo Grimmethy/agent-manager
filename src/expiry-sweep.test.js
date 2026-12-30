@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for expiry-sweep.js -- source-agnostic retirement of queued tasks whose subject aged out while they waited
 // (2026-09-24, change_review flood). Real temp queue dirs; the source's `expiry` hook is a plain fake.
@@ -163,7 +164,7 @@ test('an unreadable/garbage task file is skipped, not fatal', () => {
 });
 
 test('the aged-out disposition is a recognised terminal / no-code-coming state', () => {
-  const src = fs.readFileSync(path.join(__dirname, 'task-sources.js'), 'utf8');
+  const src = fs.readFileSync(path.join(__dirname, 'dependency-release.js'), 'utf8');
   assert.match(src, /NO_CODE_COMING_DISPOSITIONS = new Set\([^)]*'aged-out'/);
   assert.match(fs.readFileSync(path.join(__dirname, 'task-disposition.js'), 'utf8'), /TERMINAL_STAGES = new Set\(\[[^\]]*'aged-out'/);
   assert.match(fs.readFileSync(path.join(__dirname, 'hub-priority.js'), 'utf8'), /SIBLING_RESOLVED_STATUSES = new Set\(\[[^\]]*'aged-out'/);

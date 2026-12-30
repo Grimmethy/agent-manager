@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Retraction-note gate at candidate apply (src/candidate-docs.js retractionGateReason).
 // Run: node --test test/candidate-docs-retraction-gate.test.js

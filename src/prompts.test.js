@@ -397,6 +397,16 @@ test('buildImplementPrompt only flags the files that actually failed to fetch, n
   assert.doesNotMatch(prompt, /NOTE: src\/apply-group-a\.js/);
 });
 
+// arch_discovery's implement prompt: the verbatim Snippet block (candidate contract) --
+// pinned here because no other test covers it.
+test('archDiscoveryImplementPrompt requires a verbatim, fenced Snippet block in every candidate', () => {
+  const { archDiscoveryImplementPrompt } = require('./prompts.js');
+  const prompt = archDiscoveryImplementPrompt({ promptContext: {} }, 'PLAN: ...');
+  assert.match(prompt, /Snippet:\n```\n\(REQUIRED: 8-20 lines copied VERBATIM from the file content you were shown/);
+  assert.match(prompt, /the exact code the friction is about, character for character, not paraphrased/);
+  assert.match(prompt, /```\n\nProblem:/);
+});
+
 // research_task's plan prompt: grounding fix, 2026-08-25 -----------------------------
 // Root-caused live on a real blocked research_task (Toregem BioPharma): the plan pass
 // used to have no tool access and no instruction against guessing, so it fabricated a
@@ -440,6 +450,30 @@ test('stalenessAuditImplementPrompt: recommending archive requires a cited commi
   assert.match(prompt, /EVERY concrete thing the original task names/i);
   assert.match(prompt, /repeated fabrication or exhausted retries means the PIPELINE could not build it -- that alone is never grounds to archive/);
   assert.match(prompt, /similar NAME that acts on a DIFFERENT object/);
+});
+
+test('exactPrincipleLines returns only P-n lines verbatim, in order', () => {
+  const { exactPrincipleLines } = require('./prompts.js');
+  const got = exactPrincipleLines(['intro\nP-2: JavaScript, because x\n  P-5: not at start\nP-10: second\n', 'P-4: from second string']);
+  assert.deepEqual(got, ['P-2: JavaScript, because x', 'P-10: second', 'P-4: from second string']);
+});
+
+test('exactPrincipleLines returns [] for non-array input', () => {
+  const { exactPrincipleLines } = require('./prompts.js');
+  assert.deepEqual(exactPrincipleLines('P-1: x'), []);
+  assert.deepEqual(exactPrincipleLines(undefined), []);
+});
+
+test('seedPlanBlock appends exactLines verbatim after the seed block', () => {
+  const { exactPrincipleLines, seedPlanBlock: sb } = require('./prompts.js');
+  const lines = ['P-4: a -> caught by x, goes to y'];
+  const withSeed = sb({ _seedPlan: '1. step one' }, lines);
+  assert.deepEqual(withSeed.slice(-lines.length), lines);
+  assert.ok(withSeed.includes('1. step one'));
+  const noSeed = sb({ promptContext: {} }, lines);
+  assert.ok(noSeed.includes(lines[0]));
+  assert.deepEqual(sb({ promptContext: {} }), []);
+  assert.deepEqual(exactPrincipleLines(['P-4: a']), ['P-4: a']);
 });
 
 test('adhocPlanPrompt: no seed block when task has no _seedPlan', () => {
@@ -521,6 +555,12 @@ test('adhocPlanPrompt asks for a trailing CRITERIA: block; echoes stated criteri
   const stated = buildPlanPrompt({ domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do a thing', acceptanceCriteria: ['GET /x returns 200', 'pytest test_x passes'] } });
   assert.match(stated, /THE TASK STATES THESE ACCEPTANCE CRITERIA/);
   assert.match(stated, /1\. GET \/x returns 200/);
+});
+
+test('adhocPlanPrompt carries the draft-sandbox rule and the literal AFTER MERGE: form', () => {
+  const out = buildPlanPrompt({ domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do a thing' } });
+  assert.match(out, /no browser, no running dashboard or other live service, and no network/);
+  assert.ok(out.includes('AFTER MERGE:'), 'expected the literal AFTER MERGE: form in the adhoc plan prompt');
 });
 
 test('buildWriteAgenticPrompt: acceptanceCriteriaBlock + Acceptance: contract only when criteria present', async () => {

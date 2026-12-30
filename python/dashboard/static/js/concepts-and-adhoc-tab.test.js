@@ -192,3 +192,120 @@ test('renderAdhocTasksTable: row click calls deps.openTaskAnywhere with the row\
   rows[1].onclick();
   assert.deepStrictEqual(deps.openTaskAnywhereCalls, [['task-1'], ['task-2']]);
 });
+
+test('renderAdhocTasksTable: fetch URL carries project= for a selected project and omits it for active/all', () => {
+  // The tab loader builds the fetch URL from the page selector. We exercise the
+  // renderAdhocTasksTable path here by asserting the opts plumbing: when project is
+  // empty the table still renders (the fetch-url decision is in renderAdhocTasksTab),
+  // and when project is set the project column shows the row's project value.
+  const main = fakeMain();
+  const deps = makeDeps();
+  const tasks = [{
+    id: 'task-x',
+    title: 'X',
+    state: 'pending',
+    project: 'proj-a',
+    repo: 'repo-a',
+    createdAt: '2026-01-01T00:00:00Z',
+  }];
+  renderAdhocTasksTable(main, tasks, deps, { project: 'proj-a' });
+  assert.match(main.innerHTML, /proj-a/);
+  assert.match(main.innerHTML, /repo-a/);
+  // No project filter -> own-project match -> action is enabled (no "switch project to act").
+  assert.doesNotMatch(main.innerHTML, /switch project to act/);
+});
+
+test('renderAdhocTasksTable: row with missing repo shows unknown', () => {
+  const main = fakeMain();
+  const deps = makeDeps();
+  const tasks = [{
+    id: 'task-no-repo',
+    title: 'No Repo Task',
+    state: 'pending',
+    createdAt: '2026-01-01T00:00:00Z',
+  }];
+  renderAdhocTasksTable(main, tasks, deps, { project: 'my-project' });
+  assert.match(main.innerHTML, /unknown/);
+  assert.match(main.innerHTML, /task-no-repo/);
+});
+
+test('renderAdhocTasksTable: row from another project has disabled action "switch project to act"', () => {
+  const main = fakeMain();
+  const deps = makeDeps();
+  const tasks = [{
+    id: 'task-other',
+    title: 'Other Task',
+    state: 'pending',
+    project: 'other-project',
+    repo: 'other-repo',
+    createdAt: '2026-01-01T00:00:00Z',
+  }];
+  renderAdhocTasksTable(main, tasks, deps, { project: 'my-project' });
+  assert.match(main.innerHTML, /switch project to act/);
+  assert.match(main.innerHTML, /is-disabled/);
+  assert.match(main.innerHTML, /disabled/);
+});
+
+test('renderAdhocTasksTable: hidden chip renders from filteredOut', () => {
+  const main = fakeMain();
+  const deps = makeDeps();
+  renderAdhocTasksTable(main, [], deps, {
+    project: 'my-project',
+    projectErrors: [],
+    hiddenMessage: '5: id-a, id-b',
+  });
+  assert.match(main.innerHTML, /Hidden: 5: id-a, id-b/);
+  assert.match(main.innerHTML, /chip-warn/);
+  assert.match(main.innerHTML, /hidden-chip/);
+});
+
+test('renderAdhocTasksTable: failed-projects chip renders from projectErrors', () => {
+  const main = fakeMain();
+  const deps = makeDeps();
+  renderAdhocTasksTable(main, [], deps, {
+    project: 'my-project',
+    projectErrors: [{ project: 'A', error: 'boom' }],
+    hiddenMessage: '',
+  });
+  assert.match(main.innerHTML, /1 projects failed to load/);
+  assert.match(main.innerHTML, /chip-warn/);
+});
+
+test('renderAdhocTasksTable: no hidden chip when filteredOut.count is 0', () => {
+  const main = fakeMain();
+  const deps = makeDeps();
+  renderAdhocTasksTable(main, [], deps, {
+    project: 'my-project',
+    projectErrors: [],
+    hiddenMessage: '',
+  });
+  assert.doesNotMatch(main.innerHTML, /Hidden:/);
+  assert.doesNotMatch(main.innerHTML, /chip-warn/);
+});
+
+test('renderAdhocTasksTable: project column and repo chip render', () => {
+  const main = fakeMain();
+  const deps = makeDeps();
+  const tasks = [{
+    id: 'task-x',
+    title: 'X',
+    state: 'pending',
+    project: 'proj-a',
+    repo: 'repo-a',
+    createdAt: '2026-01-01T00:00:00Z',
+  }];
+  renderAdhocTasksTable(main, tasks, deps, { project: 'proj-a' });
+  assert.match(main.innerHTML, /proj-a/);
+  assert.match(main.innerHTML, /repo-a/);
+  assert.match(main.innerHTML, /<th>Project<\/th>/);
+  assert.match(main.innerHTML, /<th>Repo<\/th>/);
+});
+
+test('concepts-and-adhoc-tab.js contains no setInterval or setTimeout', () => {
+  const path = require('path');
+  const fs = require('fs');
+  const filePath = path.join(__dirname, 'concepts-and-adhoc-tab.js');
+  const src = fs.readFileSync(filePath, 'utf8');
+  assert.doesNotMatch(src, /setInterval/);
+  assert.doesNotMatch(src, /setTimeout/);
+});

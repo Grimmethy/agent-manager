@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // invalidPremiseSignal decides on a task's own `Files:` line when it has one (2026-11-01, pf-backend HUB0001 piece 1).
 //

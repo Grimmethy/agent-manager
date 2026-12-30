@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // project_search duplicate cleanup (the source's expiry hook). Pure tests of findDuplicateProjectSearch plus a run through the real sweepExpiry over a
 // temp pipeline.

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for branch-check-runner.js. Every repository here is a real temporary git repository built in the test, so the worktree lifecycle, the diff
 // parsing and the static scans run against real git, and only the test harness (which would run a project's suite) is faked.
@@ -217,13 +218,14 @@ test('the first harness whose detect returns true is used, and one whose detect 
   assert.ok(calls.includes('second-runner') && !calls.includes('third-runner'));
 });
 
-test('child processes get exactly PATH, LANG, TMPDIR and HOME, HOME and TMPDIR being the scratch directory the command runs in', async (t) => {
+test('child processes get exactly PATH, LANG, TMPDIR, HOME and a closed model address, HOME and TMPDIR being the scratch directory the command runs in', async (t) => {
   const root = makeRepo(t, { 'src/a.js': 'module.exports = 1;\n' });
   const sha = branchWith(root, { 'src/a.js': 'module.exports = 2;\n' });
   const spy = spyExec((file) => (file === 'fake-test-runner' ? { code: 0, stdout: '', stderr: '', timedOut: false } : null));
   await check(root, sha, { exec: spy.exec, harnesses: [fakeHarness(oneCommand)] });
   const run = spy.calls.find((c) => c.file === 'fake-test-runner');
-  assert.deepEqual(Object.keys(run.env).sort(), ['HOME', 'LANG', 'PATH', 'TMPDIR']);
+  assert.deepEqual(Object.keys(run.env).sort(), ['HOME', 'LANG', 'OLLAMA_URL', 'PATH', 'TMPDIR']);
+  assert.equal(run.env.OLLAMA_URL, 'http://127.0.0.1:9');
   assert.equal(run.env.HOME, spy.scratchDir());
   assert.equal(run.env.TMPDIR, spy.scratchDir());
   assert.equal(run.cwd, spy.scratchDir());

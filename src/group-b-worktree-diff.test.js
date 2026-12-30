@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Same real-throwaway-git-repo fixture pattern as adhoc-agentic-draft.test.js (see its own
 // header) -- the worktree lifecycle (create, apply, capture diff, clean up) runs against
@@ -11,6 +12,28 @@ const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { captureGroupBDiffInWorktree, normalizeDiffOutput } = require('./group-b-worktree-diff.js');
+
+test('normalizeDiffOutput keeps a whitespace-only last context line (git apply --check accepts it)', () => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'groupb-ws-repo-'));
+  try {
+    git(['init', '-q'], repoDir);
+    git(['config', 'user.email', 'test@example.com'], repoDir);
+    git(['config', 'user.name', 'Test'], repoDir);
+    fs.writeFileSync(path.join(repoDir, 'f.txt'), 'a\nb\n' + ' '.repeat(12) + '\n');
+    git(['add', 'f.txt'], repoDir);
+    git(['commit', '-q', '-m', 'init'], repoDir);
+    fs.writeFileSync(path.join(repoDir, 'f.txt'), 'a\nB\n' + ' '.repeat(12) + '\n');
+    const normalized = normalizeDiffOutput(git(['diff', '--', 'f.txt'], repoDir));
+    assert.ok(normalized.endsWith(' '.repeat(13) + '\n'), 'whitespace-only context line must survive');
+    const patchFile = path.join(os.tmpdir(), `groupb-ws-${process.pid}-${Date.now()}.patch`);
+    fs.writeFileSync(patchFile, normalized);
+    // Check against the clean base, not the already-modified working tree.
+    git(['checkout', '--', 'f.txt'], repoDir);
+    try { git(['apply', '--check', patchFile], repoDir); } finally { fs.rmSync(patchFile, { force: true }); }
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
 
 function git(args, cwd) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' });

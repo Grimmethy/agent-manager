@@ -183,3 +183,107 @@ function successBySourceModel(taskRows) {
 }
 
 module.exports.successBySourceModel = successBySourceModel;
+
+// --- healthHandler(pipelineDir) ---
+//
+// Build the health JSON response for the /api/health route. Includes a `shmSweep` key
+// reporting the last sweep run (from the ledger) and current /dev/shm inode stats.
+//
+// shmSweep shape:
+//   { lastRun: ISO string | null, removed: number | null, inodesFree: number, inodesTotal: number }
+//
+// Ledger location: ~/.local/state/agent-manager/shm-sweep-ledger.jsonl (or AGENT_MANAGER_SHM_LEDGER)
+// Ledger format: one JSON object per line, last line is the most recent run.
+//
+// - Missing ledger: lastRun null, removed 0, inode numbers from current statfs.
+// - Corrupt ledger (parse error on last line): removed null, lastRun from previous valid line if any, inode numbers.
+// - Valid ledger: lastRun from last line's timestamp, removed from last line's removed count.
+//
+// Pure-ish: takes pipelineDir for ledger path derivation, env for override, fs for reads.
+// Never throws: a broken health endpoint must never break the dashboard.
+
+function defaultLedgerPath() {
+  const os = require('os');
+  const path = require('path');
+  return path.join(os.homedir(), '.local', 'state', 'agent-manager', 'shm-sweep-ledger.jsonl');
+}
+
+function readInodes(root) {
+  const fs = require('fs');
+  const s = fs.statfsSync(root);
+  return { free: s.ffree, total: s.files };
+}
+
+function healthHandler({ pipelineDir, env = process.env, fsImpl = require('fs'), osImpl = require('os'), pathImpl = require('path') } = {}) {
+  const result = {
+    shmSweep: {
+      lastRun: null,
+      removed: 0,
+      inodesFree: 0,
+      inodesTotal: 0,
+    },
+  };
+
+  try {
+    const root = env.AGENT_MANAGER_SHM_ROOT || '/dev/shm';
+    const inodes = readInodes(root);
+    result.shmSweep.inodesFree = inodes.free;
+    result.shmSweep.inodesTotal = inodes.total;
+  } catch (e) {
+    // statfs failed -- leave inode counts as 0, but don't break the response
+  }
+
+  try {
+    const ledgerPath = env.AGENT_MANAGER_SHM_LEDGER || defaultLedgerPath();
+    if (!fsImpl.existsSync(ledgerPath)) {
+      // Missing ledger: lastRun null, removed 0 (already set)
+      return result;
+    }
+
+    const content = fsImpl.readFileSync(ledgerPath, 'utf8');
+    const lines = content.trim().split('\n').filter((l) => l.trim());
+
+    if (lines.length === 0) {
+      // Empty file: treat as missing
+      return result;
+    }
+
+    // Read from the last line (most recent)
+    const lastLine = lines[lines.length - 1];
+    let parsed;
+    try {
+      parsed = JSON.parse(lastLine);
+    } catch (parseErr) {
+      // Corrupt ledger: removed null, log error
+      console.error(`[health] shm-sweep ledger corrupt (last line): ${parseErr.message}`);
+      result.shmSweep.removed = null;
+      // Try to get lastRun from previous valid line if any
+      if (lines.length > 1) {
+        for (let i = lines.length - 2; i >= 0; i--) {
+          try {
+            const prev = JSON.parse(lines[i]);
+            if (prev && prev.timestamp) {
+              result.shmSweep.lastRun = prev.timestamp;
+              break;
+            }
+          } catch {
+            continue;
+          }
+        }
+      }
+      return result;
+    }
+
+    if (parsed && typeof parsed === 'object') {
+      result.shmSweep.lastRun = parsed.timestamp || null;
+      result.shmSweep.removed = parsed.removed != null ? Number(parsed.removed) || 0 : 0;
+    }
+  } catch (e) {
+    // Unexpected error (IO, etc): log and leave defaults
+    console.error(`[health] shm-sweep ledger read failed: ${e.message}`);
+  }
+
+  return result;
+}
+
+module.exports.healthHandler = healthHandler;

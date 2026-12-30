@@ -41,6 +41,29 @@ function readProjectRegistry() {
   }
 }
 
+// Strict variant: a missing file is the legitimate "no projects" state and returns [];
+// a malformed, non-array, or unreadable registry throws with the path in the message.
+function readProjectRegistryStrict() {
+  const registryPath = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || path.join(__dirname, '..', 'projects.json');
+  let raw;
+  try {
+    raw = fs.readFileSync(registryPath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return [];
+    throw new Error(`projects registry unreadable at ${registryPath}: ${err.message}`);
+  }
+  let list;
+  try {
+    list = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`projects registry malformed JSON at ${registryPath}: ${err.message}`);
+  }
+  if (!Array.isArray(list)) {
+    throw new Error(`projects registry at ${registryPath} must be a JSON array`);
+  }
+  return list;
+}
+
 function sameDir(a, b) {
   const real = (x) => { try { return fs.realpathSync(x); } catch { return path.resolve(x); } };
   return !!a && !!b && real(a) === real(b);
@@ -157,6 +180,15 @@ function loadBrainDump(filePath) {
   }
   if (!Array.isArray(data.entries)) data.entries = [];
   return data;
+}
+
+// Postcondition read-back (HUB1207 1/2): after a success-path status write, re-read the
+// brain-dump store synchronously, locate the entry by id, and confirm its status equals the
+// value just written. Read and parse errors are NOT caught here -- they propagate to the caller.
+function entryStatusPersisted(brainDumpPath, brainDumpEntryId, expectedStatus) {
+  const data = JSON.parse(fs.readFileSync(brainDumpPath, 'utf8'));
+  const entry = Array.isArray(data.entries) ? data.entries.find((e) => e && e.id === brainDumpEntryId) : null;
+  return !!entry && entry.status === expectedStatus;
 }
 
 function findEntry(data, entryId) {
@@ -390,6 +422,9 @@ function queueResearchTask(ctx) {
   fs.mkdirSync(path.dirname(brainDumpPath), { recursive: true });
   writeJsonAtomicSync(brainDumpPath, data);
 
+  if (!entryStatusPersisted(brainDumpPath, brainDumpEntryId, 'actioned')) {
+    return { success: false, reason: 'postcondition-failed', brainDumpEntryId };
+  }
   return { file: fullPath, queuedTaskId: queuedId, researchQueued: true };
 }
 
@@ -587,6 +622,9 @@ function writeAdhocTask(ctx, matchedProject, built, adhocDir) {
   fs.mkdirSync(path.dirname(brainDumpPath), { recursive: true });
   writeJsonAtomicSync(brainDumpPath, data);
 
+  if (!entryStatusPersisted(brainDumpPath, ctx.brainDumpEntryId, 'actioned')) {
+    return { success: false, reason: 'postcondition-failed', brainDumpEntryId: ctx.brainDumpEntryId };
+  }
   return { file: path.join(adhocDir, `${queuedId}.json`), queuedTaskId: queuedId, queuedProject: matchedProject.label };
 }
 
@@ -629,6 +667,9 @@ function filePassiveNote(ctx) {
   fs.mkdirSync(path.dirname(brainDumpPath), { recursive: true });
   writeJsonAtomicSync(brainDumpPath, data);
 
+  if (!entryStatusPersisted(brainDumpPath, ctx.brainDumpEntryId, 'sorted')) {
+    return { success: false, reason: 'postcondition-failed', brainDumpEntryId: ctx.brainDumpEntryId };
+  }
   return { file: fullPath };
 }
 
@@ -739,6 +780,7 @@ function applyBrainDumpSort({ implementResponse, task, brainDumpPath, secondBrai
   }
 
   const filed = filePassiveNote(ctx);
+  if (filed.success === false) return filed;
   // JournalForge keep-and-resurface handoff (journal loop). Runs only AFTER the vault note is
   // filed, and can never change the filing or the sort result: any failure is caught here.
   try {
@@ -772,4 +814,4 @@ function closeBrainDumpEntryResolved({ brainDumpPath, brainDumpEntryId, note }) 
   return { closed: true, entryId: brainDumpEntryId };
 }
 
-module.exports = { allNoteBasenames, resolveNoteLinks, appendMarkdownLineAtomic, loadBrainDump, findEntry, recoverableSortSkip, applyBrainDumpSort, closeBrainDumpEntryResolved, readProjectRegistry, isValidDuplicateMatch, originProjectFor };
+module.exports = { allNoteBasenames, resolveNoteLinks, appendMarkdownLineAtomic, loadBrainDump, findEntry, recoverableSortSkip, applyBrainDumpSort, closeBrainDumpEntryResolved, readProjectRegistry, readProjectRegistryStrict, isValidDuplicateMatch, originProjectFor };

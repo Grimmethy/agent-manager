@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Pins the drafting-folder watchers, the per-worker watchers, watcher error logging and the safety timer of src/node-pull.js startDaemon.
 // Everything is injected (deps.watch, deps.listDirs, deps.setTimeout, deps.fetch): no real timers, no real fs.watch, no network.
@@ -100,7 +101,7 @@ test('workers present at startup are watched before any event fires (mutant 3)',
 
 test('stop() closes every queue watcher and every per-worker watcher exactly once (mutant 4)', async (t) => {
   const s = await start(t, { dirs: ['w1', 'w2'] });
-  assert.equal(s.rec.watched.length, 8, 'six queue dirs and two worker folders');
+  assert.equal(s.rec.watched.length, 9, 'seven queue dirs and two worker folders');
   s.daemon.stop();
   for (const h of s.rec.watched) assert.equal(h.closes, 1, h.dir);
 });
@@ -143,9 +144,21 @@ test('every watcher gets an error listener that logs the error (mutant 10)', asy
   assert.ok(s.lines.some((l) => l.includes('watch error') && l.includes('boom') && l.includes('queue/drafting/w1')), s.lines.join('|'));
 });
 
+test('queue/node-review is made and watched, so a record leaving it wakes the daemon', (t) => {
+  const { env, pipelineDir } = setup(t);
+  fs.mkdirSync(path.join(pipelineDir, 'queue'), { recursive: true });
+  const watched = [];
+  const timers = fakeTimers();
+  const daemon = startDaemon({ env, deps: { watch: (dir) => { watched.push(dir); return { close() {}, on() {} }; }, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, fetch: async () => { throw new Error('no network'); }, log: () => {}, wokRecover: null } });
+  t.after(() => daemon.stop());
+  const nr = path.join(pipelineDir, 'queue', 'node-review');
+  assert.ok(fs.existsSync(nr));
+  assert.ok(watched.includes(nr));
+});
+
 test('a directory that cannot be watched is logged and the daemon still starts (mutant 11)', async (t) => {
   const s = await start(t, { throwFor: (dir) => dir.endsWith(path.join('queue', 'review')) });
   assert.ok(s.lines.some((l) => l.includes('cannot watch') && l.includes('queue/review')), s.lines.join('|'));
-  assert.equal(s.rec.watched.length, 5, 'the other five dirs are watched');
+  assert.equal(s.rec.watched.length, 6, 'the other six dirs are watched');
   assert.equal(s.state.claims, 1, 'the daemon still pulled at start');
 });

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // A caller can never make Ollama restart the model runner by sending a different num_ctx (owner rule 2026-11-07: never swap a model).
 const test = require('node:test');
 const assert = require('node:assert/strict');

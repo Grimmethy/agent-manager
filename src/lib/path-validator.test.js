@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // path-validator.js: validateDraftPaths (exists-check on draft paths), findCloseMatch (fuzzy typo match), isDegenerateRevision.
 // Run: node --test src/lib/path-validator.test.js
@@ -9,7 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { validateDraftPaths, findCloseMatch, isDegenerateRevision } = require('./path-validator.js');
+const { validateDraftPaths, findCloseMatch, isDegenerateRevision, missingBacktickPaths } = require('./path-validator.js');
 
 const created = [];
 const tmp = (p) => {
@@ -94,4 +95,63 @@ test('isDegenerateRevision: null, non-object, non-string text, blank text, and u
 test('isDegenerateRevision: a changed non-blank revision is not degenerate', () => {
   assert.equal(isDegenerateRevision({ text: 'changed', original: 'same' }), false);
   assert.equal(isDegenerateRevision({ text: 'changed' }), false);
+});
+
+test('missingBacktickPaths: an existing backtick path is not flagged', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('Edit `src/lib/file-resolver.js`.', root), []);
+});
+
+test('missingBacktickPaths: a missing backtick path is flagged', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('Edit `src/lib/ghost-module.js`.', root), ['src/lib/ghost-module.js']);
+});
+
+test('missingBacktickPaths: a create target named in create-mode text is not flagged', () => {
+  const root = fixtureRepo();
+  const draft = '[{"mode":"create","file":"src/lib/new-thing.js","note":"see `src/lib/new-thing.js`"}]';
+  assert.deepEqual(missingBacktickPaths(draft, root), []);
+});
+
+test('missingBacktickPaths: a bare non-backtick path is ignored', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('Edit src/lib/ghost-module.js only.', root), []);
+});
+
+test('missingBacktickPaths: a ../ path escaping repoRoot is flagged even when a real file sits there', () => {
+  const base = tmp('pv-esc-');
+  put(base, 'outside.js', 'module.exports = {};\n');
+  const root = path.join(base, 'repo');
+  put(root, 'src/lib/file-resolver.js', 'module.exports = {};\n');
+  assert.deepEqual(missingBacktickPaths('Touch `../outside.js`.', root), ['../outside.js']);
+});
+
+test('missingBacktickPaths: a diff-created file is a create target and is not flagged', () => {
+  const root = fixtureRepo();
+  const draft = 'Add `src/lib/new-thing.js`.\ndiff --git a/src/lib/new-thing.js b/src/lib/new-thing.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/lib/new-thing.js\n';
+  assert.deepEqual(missingBacktickPaths(draft, root), []);
+});
+
+test('missingBacktickPaths: a diff-modified missing file is still flagged', () => {
+  const root = fixtureRepo();
+  const draft = 'Edit `src/lib/ghost-module.js`.\ndiff --git a/src/lib/ghost-module.js b/src/lib/ghost-module.js\nindex 1111111..2222222 100644\n--- a/src/lib/ghost-module.js\n+++ b/src/lib/ghost-module.js\n';
+  assert.deepEqual(missingBacktickPaths(draft, root), ['src/lib/ghost-module.js']);
+});
+
+test('missingBacktickPaths: a secondBrainPath destination is a create target and is not flagged', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('{"secondBrainPath":"notes/inbox.md","body":"see `notes/inbox.md`"}', root), []);
+});
+
+test('missingBacktickPaths: each missing path is reported once, in first-seen order, and real paths are skipped', () => {
+  const root = fixtureRepo();
+  const draft = 'Touch `a/x.js`, `src/lib/file-resolver.js`, `b/y.ts`, and `a/x.js` again.';
+  assert.deepEqual(missingBacktickPaths(draft, root), ['a/x.js', 'b/y.ts']);
+});
+
+test('missingBacktickPaths: a non-string or empty draft returns an empty list', () => {
+  const root = fixtureRepo();
+  assert.deepEqual(missingBacktickPaths('', root), []);
+  assert.deepEqual(missingBacktickPaths(null, root), []);
+  assert.deepEqual(missingBacktickPaths(42, root), []);
 });

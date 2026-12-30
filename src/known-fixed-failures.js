@@ -44,10 +44,13 @@ function groundingNowReliable(task) {
     const fs = require('fs');
     const root = path.resolve(require('./config.js').getConfig().repoRoot);
     const { windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
+    const { snippetMissingFrom } = require('./sdk/lib/file-grounding.js');
     return bad.every((f) => {
       const full = path.resolve(root, f.path);
       if (full !== root && !full.startsWith(root + path.sep)) return false;
-      if (windowFetchedFileContent(fs.readFileSync(full, 'utf8'), pc.body || '').confidence === 'strong') return true;
+      const text = fs.readFileSync(full, 'utf8');
+      // A function named in the title places a window, but it is no proof that the quoted code is in the file.
+      if (!snippetMissingFrom(text, pc.body || '') && windowFetchedFileContent(text, pc.body || '').confidence === 'strong') return true;
       // the cited code may have moved to a sibling file (what refreshCandidateFetchedFiles now follows)
       const hit = require('./sdk/lib/file-grounding.js').relocateStaleAnchor(root, f.path, pc.body || '');
       return !!hit && windowFetchedFileContent(hit.content, pc.body || '').confidence === 'strong';
@@ -159,7 +162,46 @@ function parkedOnEndpointOutageAndEndpointBack(task) {
   return !!m && endpointAnswersNow(m[1]);
 }
 
+// A build that a node drafted and that reached this queue before the node sent its work log (the node-package work log, 2026-12-26). It carries a
+// 'node-draft-received' history entry and no 'work log not stored' detail, and no work log file exists for it under queue/worklogs/.
+function arrivedFromNodeWithoutWorkLog(task) {
+  if (!task || typeof task.fromNode !== 'string' || !task.fromNode) return false;
+  const history = Array.isArray(task.history) ? task.history : [];
+  const received = history.filter((h) => h && h.stage === 'node-draft-received');
+  if (!received.length || received.some((h) => typeof h.detail === 'string' && /work log not stored/.test(h.detail))) return false;
+  try {
+    const path = require('path');
+    const fs = require('fs');
+    const { pipelineDir } = require('./config.js').getConfig();
+    return !fs.existsSync(path.join(pipelineDir, 'queue', 'worklogs', `${task.id}.json`));
+  } catch { return false; }
+}
+
+// Every non-empty failure line carries an ungrounded-field token somewhere in it (the block text puts the token mid-line), and there is at least one.
+function ungroundedFailureLinesOnly(task) {
+  const lines = failureText(task).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every((l) => /ungrounded-field: [A-Za-z_][A-Za-z0-9_]*/.test(l));
+}
+
 const KNOWN_FIXED = [
+  {
+    // 2026-12-30: the planner parked plans whose '## Principles' section lacked the P-4 failure-state answer or the P-5 visibility answer. The planner now asks for both
+    // (aab172f7b, 929c6c06d, 5cfd2c0be). Re-admits only the plans whose recorded park reason is one of those two; every other park reason stays parked.
+    id: 'planner-missing-failure-state-answer',
+    fixedIn: 'agent-manager (planner answers the P-4 failure-state and P-5 visibility lines, aab172f7b, 929c6c06d, 5cfd2c0be, 2026-12-30)',
+    description: 'a plan parked because its Principles section lacked the P-4 failure-state answer or the P-5 visibility answer',
+    dirs: ['needs-clarification'],
+    applies: (task) => failureText(task).includes('missing P-4 failure-state answer') || failureText(task).includes('missing P-5 visibility answer'),
+  },
+  {
+    // 2026-12-26: a node-drafted build that arrived before the node sent its work log had no tool output for the gate to ground against, so the gate
+    // flagged names the run had really printed. Re-admits only those builds whose only failure is ungrounded-field; any other reason keeps them parked.
+    id: 'node-draft-ungrounded-field-before-work-log',
+    fixedIn: 'agent-manager (node packages carry the draft work log, 2026-12-26)',
+    description: 'an ungrounded-field block on a build a node drafted before it sent its work log, so the gate had no real printed output to ground the names against',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => ungroundedFailureLinesOnly(task) && arrivedFromNodeWithoutWorkLog(task),
+  },
   {
     id: 'wrong-block-whole-function-snippet',
     fixedIn: 'agent-manager #394',
@@ -388,7 +430,7 @@ const KNOWN_FIXED = [
     applies: (task) => {
       const nc = (task && task.needsClarification) || {};
       const q = String(nc.openQuestions || '').trim();
-      return /^\(the agentic implement pass ran out of turns before reaching a conclusion; see its recorded tool activity/.test(q);
+      return /^\(the agentic implement pass (ran out of turns|stopped) before reaching a conclusion; see its recorded tool activity/.test(q);
     },
   },
   {
@@ -450,6 +492,70 @@ const KNOWN_FIXED = [
         return r === null || r === undefined || r === '' || (Array.isArray(r) && r.length === 0);
       } catch { return false; }
     },
+  },
+  {
+    // 2026-12-20: tasks parked on 'missing Principles section' after a plan pass that was fed an earlier attempt's plan: the copy cut at the
+    // attempt record's cap (its Principles section and CRITERIA: block gone) or the roll the gate had already rejected. Re-admits only those;
+    // a task whose plan was a first-time stub has a different cause and keeps waiting.
+    id: 'missing-principles-reused-plan',
+    fixedIn: 'agent-manager (bestPriorPlan reuses only a whole, accepted plan; a finished plan lacking only the section is asked for the section alone, 2026-12-20)',
+    description: 'a task parked in needs-clarification for a missing Principles section whose last plan was seeded from, or reused, a prior attempt\'s plan',
+    dirs: ['needs-clarification'],
+    applies: (task) => {
+      if (!task || !task.needsClarification || task.needsClarification.reason !== 'missing Principles section') return false;
+      const last = [...(Array.isArray(task.history) ? task.history : [])].reverse().find((h) => h && h.stage === 'plan-done');
+      return !!last && /seeded from a prior plan|reused a prior attempt's plan/.test(String(last.detail));
+    },
+  },
+  {
+    // 2026-12-20: a deep-dive draft citing a dotted name absent from the fetched files (e.g. `mock.timers`) was blocked at once and failed the
+    // same way on every retry. The check stays strict; implement-critique.js now gives the draft ONE correction attempt naming the cited
+    // names before it blocks (src/lib/grounding-correction.js). Re-admits only the block message that check produces for a cited name.
+    id: 'ungrounded-cited-name-correction-attempt',
+    fixedIn: 'agent-manager (one correction attempt before an ungrounded draft is blocked, 2026-12-20)',
+    description: 'a draft blocked for citing a name that is absent from the fetched files, before the draft had a correction attempt',
+    dirs: ['blocked', 'needs-clarification'],
+    // The three stuck deep-dive tasks (openhands-29/36/42) are source 'manual' and sit in needs-clarification as 'design-decision': that label was the
+    // lane's refusal after the ungrounded block (the block text is in priorRejectionFeedback), so the entry opts out of the design-question guard.
+    mislabeledAsDesign: true,
+    applies: (task) => !!task
+      && /Ungrounded draft: the draft cites `[^`\n]+`, but (?:that name does not appear anywhere|neither that path nor its final segment)/.test(failureText(task)),
+  },
+  {
+    // 2026-12-22: script lanes (worker-tuner / worker-uiconf, provider 'script') ran reviews against an OLLAMA_URL that is not a model server (GPU broker,
+    // dashboard): every vote failed 'Ollama HTTP 404' and the task was blocked as 'review call failed N times in a row' although the work was fine. Script
+    // lanes no longer review (lane_take_review / pickClaimableTasks) and such a 404 is held, not counted (src/review-call-failure.js). Re-admits only that
+    // block; a 404 that is Ollama saying the model is not pulled is a real failure and stays parked.
+    id: 'review-404-from-non-model-url',
+    fixedIn: 'agent-manager (script lanes never review; a review 404 from a non-model URL is held in review, 2026-12-22)',
+    description: 'a task blocked after its review calls failed with "Ollama HTTP 404" because the reviewer inherited a script lane OLLAMA_URL that is not a model server',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => {
+      const t = failureText(task);
+      if (!/review call failed \d+ times in a row/.test(t)) return false;
+      try { return require('./review-call-failure.js').classifyReviewFailure(t, '').counts === false; } catch { return false; }
+    },
+  },
+  {
+    // 2026-12-24: a draft call that hit an apparent infra outage and did not clear after its retries was parked in blocked/ or needs-clarification/ and never
+    // retried on its own. The sweep requeues it once to pending/ (the outage is gone), guarded by requeuedForFixes so it is never requeued twice for this entry.
+    id: 'draft-infra-outage-requeue-exhausted',
+    fixedIn: 'agent-manager (infra-outage draft failures are requeued once the lane is healthy again, 2026-12-24)',
+    description: 'a draft call failed on an apparent infra outage that did not clear after its retries, so the task was parked without a real drafting failure',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => !!task && typeof task.blockedReason === 'string'
+      && /^draft call failed on an apparent infra outage that did not clear even after/.test(task.blockedReason),
+  },
+  {
+    // 2026-12-29: a run with no turn limit tagged itself budget-exhausted, was measured against 35 turns, and was parked on the second claim. The fix is
+    // hasNoTurnCap (implement-stop-reason.js); this entry lets each task parked that way back in once. A capped run parked by the same rule stays parked.
+    id: 'uncapped-run-parked-as-early-stop',
+    fixedIn: 'agent-manager (a run with no turn limit is not counted as an early stop, 2026-12-29)',
+    description: 'a run with no turn limit claimed it ran out of turns twice and was parked by the early-stop limit',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => !!task && typeof task.blockedReason === 'string'
+      && /^Agentic implement pass stopped early a second time \(premature-budget-stop:/.test(task.blockedReason)
+      && require('./implement-stop-reason.js').hasNoTurnCap(task),
   },
 ];
 

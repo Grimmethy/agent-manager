@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // End to end, with a real temporary git repository: a covering test that is ALREADY red on the base must not be counted against a diff that does not cause it.
 // (2026-11-21 to 2026-11-28 it was: capFailureMessages turned each failing test name into an object, the comparison with the base's names never matched, and

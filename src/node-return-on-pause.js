@@ -49,4 +49,4 @@ function isNodeExcluded(nodeId) {
   return excludedNodes.has(nodeId);
 }
 
-module.exports = { returnHeldOnPause, isNodeExcluded, excludedNodes };
+module.exports = { returnHeldOnPause, isNodeExcluded };

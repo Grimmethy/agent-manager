@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // ollama_endpoint_reachable (scripts/agent-manager-common.sh) with the gateway budget check (src/gateway-budget.js), run for real in bash against stub
 // HTTP servers. Run: node --test scripts/endpoint-budget.test.js

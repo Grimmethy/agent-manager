@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // One role per cycle per lane: a review and a worker draft on the SAME Ollama endpoint must exclude each other.
 //

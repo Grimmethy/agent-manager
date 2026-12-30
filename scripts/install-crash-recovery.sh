@@ -18,6 +18,30 @@ esac
 DEST_DIR="$1"
 mkdir -p "$DEST_DIR"
 
+# Grimm's forced-command key: GRIMM_PUBKEY, else the first line of GRIMM_PUBKEY_FILE.
+# Only a single-line ed25519 public key that matches KEY_RE is printed; anything else falls back to a placeholder.
+KEY_RE='^ssh-ed25519 [A-Za-z0-9+/=]+( [^"\n]*)?$'
+WRAPPER="$REPO_ROOT/scripts/ssh/crash-recover-wrapper.sh"
+GRIMM_OPTS='no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding'
+key_raw=""
+if [ -n "${GRIMM_PUBKEY:-}" ]; then
+  key_raw="$GRIMM_PUBKEY"
+elif [ -n "${GRIMM_PUBKEY_FILE:-}" ] && [ -r "$GRIMM_PUBKEY_FILE" ]; then
+  key_raw="$(head -n 1 "$GRIMM_PUBKEY_FILE" || true)"
+fi
+key_ok=0
+if [ -n "$key_raw" ] && [[ "$key_raw" =~ $KEY_RE ]]; then
+  case "$key_raw" in
+    *$'\n'*) ;;
+    *) key_ok=1 ;;
+  esac
+fi
+if [ "$key_ok" -eq 1 ]; then
+  grimm_key="$key_raw"
+else
+  grimm_key='ssh-ed25519 <grimm-public-key>'
+fi
+
 copied=0
 unchanged=0
 differs=0
@@ -50,6 +74,17 @@ echo "Run these yourself (dashboard user unit):"
 echo "  systemctl --user daemon-reload"
 echo "  systemctl --user enable $DEST_DIR/agent-manager-dashboard.service"
 echo "  loginctl enable-linger ${USER:-<your-login>}"
+echo ""
+echo "Run these yourself (crash-recover SSH path):"
+echo "  # authorized_keys line for the wok user (you add it; this script writes nothing):"
+echo "  command=\"$WRAPPER\",from=\"192.168.40.0/24\",$GRIMM_OPTS $grimm_key"
+if [ "$key_ok" -ne 1 ]; then
+  echo "  # no valid grimm key given: set GRIMM_PUBKEY or GRIMM_PUBKEY_FILE to grimm's ed25519 .pub line (make one with: ssh-keygen -t ed25519)"
+fi
+echo "Run these yourself (sshd LAN-only drop-in, needs root):"
+echo "  # replace @WOK_LAN_ADDR@ in the drop-in with this host's 192.168.40.x address${WOK_LAN_ADDR:+ (this host: $WOK_LAN_ADDR)} first"
+echo "  sudo install -m 0644 $REPO_ROOT/scripts/systemd/sshd-lan-only.conf /etc/ssh/sshd_config.d/sshd-lan-only.conf"
+echo "  sudo sshd -t && sudo systemctl reload ssh"
 echo ""
 echo "Nothing was enabled or started"
 

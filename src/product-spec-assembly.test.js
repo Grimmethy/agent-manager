@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for product-spec-assembly.js -- the brownfield product_spec skeleton/marker
 // helpers and the product_spec_outline apply. The load-bearing invariant: the section

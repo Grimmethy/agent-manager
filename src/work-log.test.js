@@ -12,7 +12,7 @@ const path = require('path');
 process.env.AGENT_MANAGER_REPO_ROOT = path.join(os.tmpdir(), 'work-log-test');
 process.env.AGENT_MANAGER_PIPELINE_DIR = process.env.AGENT_MANAGER_REPO_ROOT;
 
-const { appendTierWorkLog, readWorkLog, pruneWorkLogs, worklogPath } = require('./work-log.js');
+const { appendTierWorkLog, mergeNodeWorkLog, readWorkLog, pruneWorkLogs, worklogPath } = require('./work-log.js');
 
 const PIPELINE_DIR = process.env.AGENT_MANAGER_PIPELINE_DIR;
 
@@ -105,4 +105,88 @@ test('pruneWorkLogs keeps logs for live + done/ tasks, deletes gone + archived o
   assert.equal(readWorkLog('gone', PIPELINE_DIR), null);
   assert.equal(readWorkLog('archived-task', PIPELINE_DIR), null);
   assert.equal(readWorkLog('no-action-task', PIPELINE_DIR), null);
+});
+
+test('mergeNodeWorkLog appends node tiers tagged with nodeId and receivedAt and keeps existing tiers', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-ok-'));
+  try {
+    appendTierWorkLog({ id: 'm-1' }, { tier: 'local-agentic', toolCallLog: log }, dir);
+    const before = readWorkLog('m-1', dir).tiers[0];
+    const res = mergeNodeWorkLog('m-1', { tiers: [{ tier: 'node-agentic', turnsUsed: 3, calls: [] }] }, 'node-a', '2026-12-01T10:00:00.000Z', dir);
+    assert.deepEqual(res, { ok: true });
+    const doc = readWorkLog('m-1', dir);
+    assert.equal(doc.tiers.length, 2);
+    assert.deepEqual(doc.tiers[0], before, 'the existing tier is unchanged');
+    assert.equal(doc.tiers[1].tier, 'node-agentic');
+    assert.equal(doc.tiers[1].nodeId, 'node-a');
+    assert.equal(doc.tiers[1].receivedAt, '2026-12-01T10:00:00.000Z');
+
+    assert.deepEqual(mergeNodeWorkLog('m-new', { tiers: [{ tier: 'node-agentic' }] }, 'node-a', '2026-12-01T10:00:00.000Z', dir), { ok: true });
+    assert.equal(readWorkLog('m-new', dir).tiers[0].nodeId, 'node-a');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mergeNodeWorkLog rejects bad input with ok:false and leaves the file unchanged', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-bad-'));
+  try {
+    appendTierWorkLog({ id: 'm-2' }, { tier: 'local-agentic', toolCallLog: log }, dir);
+    const file = worklogPath('m-2', dir);
+    const original = fs.readFileSync(file, 'utf8');
+    const good = { tiers: [{ tier: 't' }] };
+    const cases = [
+      mergeNodeWorkLog('../escape', good, 'n', '2026-12-01T10:00:00.000Z', dir),
+      mergeNodeWorkLog('', good, 'n', '2026-12-01T10:00:00.000Z', dir),
+      mergeNodeWorkLog('m-2', null, 'n', '2026-12-01T10:00:00.000Z', dir),
+      mergeNodeWorkLog('m-2', { tiers: 'nope' }, 'n', '2026-12-01T10:00:00.000Z', dir),
+      mergeNodeWorkLog('m-2', { tiers: [null] }, 'n', '2026-12-01T10:00:00.000Z', dir),
+      mergeNodeWorkLog('m-2', good, 42, '2026-12-01T10:00:00.000Z', dir),
+      mergeNodeWorkLog('m-2', good, 'n', undefined, dir),
+    ];
+    for (const r of cases) {
+      assert.equal(r.ok, false);
+      assert.equal(typeof r.reason, 'string');
+      assert.ok(r.reason.length > 0);
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+    assert.equal(fs.existsSync(worklogPath('m-bad-new', dir)), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mergeNodeWorkLog returns ok:false with write failed when the temp path is blocked, keeping the old file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-wf-'));
+  try {
+    appendTierWorkLog({ id: 'm-3' }, { tier: 'local-agentic', toolCallLog: log }, dir);
+    const file = worklogPath('m-3', dir);
+    const original = fs.readFileSync(file, 'utf8');
+    fs.mkdirSync(`${file}.tmp-${process.pid}`);
+    const res = mergeNodeWorkLog('m-3', { tiers: [{ tier: 'node' }] }, 'node-a', '2026-12-01T10:00:00.000Z', dir);
+    assert.equal(res.ok, false);
+    assert.match(res.reason, /write failed/);
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mergeNodeWorkLog slims older tiers so the file stays under the byte cap, leaving no temp files', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-big-'));
+  try {
+    appendTierWorkLog({ id: 'm-4' }, { tier: 'local-agentic', toolCallLog: log }, dir);
+    const bigCalls = Array.from({ length: 400 }, (_, i) => ({ tool: 'run_bash', args: { cmd: 'y'.repeat(3000) + i }, result: 'z' }));
+    const res = mergeNodeWorkLog('m-4', { tiers: [{ tier: 'node-big', calls: bigCalls, callCount: bigCalls.length }] }, 'node-a', '2026-12-01T10:00:00.000Z', dir);
+    assert.deepEqual(res, { ok: true });
+    const file = worklogPath('m-4', dir);
+    assert.ok(fs.statSync(file).size <= 1_000_000, 'the file is at or under the byte cap');
+    const doc = readWorkLog('m-4', dir);
+    assert.equal(doc.tiers.length, 2);
+    assert.equal(doc.tiers[1].truncated, true, 'the oversized node tier was slimmed');
+    assert.equal(doc.tiers[1].nodeId, 'node-a');
+    assert.equal(fs.readdirSync(path.dirname(file)).some((f) => f.includes('.tmp-')), false, 'no temp files remain');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression (2026-08-28): after the hygiene-plugin split, requiring prompts.js ->
 // task-sources.js no longer registers the moved sources -- only ensureRegistered()

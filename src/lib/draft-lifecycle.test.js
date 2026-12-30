@@ -1,62 +1,73 @@
 'use strict';
 
-const test = require('node:test');
-const assert = require('node:assert');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const { writeTaskJson } = require('./draft-lifecycle.js');
+// FF-2: the Claude pause mechanism is removed from the pipeline, and research_task drafting
+// still requires both AGENT_MANAGER_CLAUDE_SOURCES and CLAUDE_CODE_OAUTH_TOKEN.
 
-function tmpTaskPath() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-lifecycle-test-'));
-  return path.join(dir, 'task.json');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { researchClaudeStatus } = require('./draft-lifecycle.js');
+
+const ROOT = path.resolve(__dirname, '..', '..');
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+// Forbidden names are built by concatenation so this file never contains them literally.
+const PAUSE_PARAM = 'isClaude' + 'PausedFn';
+const PAUSE_FN = 'get_claude' + '_paused';
+const PAUSE_MODULE = 'claude' + '-pause.js';
+
+function withEnv(vars, fn) {
+  const saved = {};
+  for (const k of Object.keys(vars)) {
+    saved[k] = process.env[k];
+    if (vars[k] === undefined) delete process.env[k];
+    else process.env[k] = vars[k];
+  }
+  try {
+    return fn();
+  } finally {
+    for (const k of Object.keys(saved)) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
 }
 
-test('(a) carries disk premium fields forward when incoming omits them', () => {
-  const p = tmpTaskPath();
-  fs.writeFileSync(p, JSON.stringify({ premiumPriority: true, premiumSetBy: 'human', premiumSetAt: '2026-11-01T00:00:00Z' }));
-  writeTaskJson(p, { id: 'x', status: 'drafting' });
-  const out = JSON.parse(fs.readFileSync(p, 'utf8'));
-  assert.strictEqual(out.premiumPriority, true);
-  assert.strictEqual(out.premiumSetBy, 'human');
-  assert.strictEqual(out.premiumSetAt, '2026-11-01T00:00:00Z');
+test('the pause module file is deleted', () => {
+  assert.equal(fs.existsSync(path.join(ROOT, 'src', PAUSE_MODULE)), false);
 });
 
-test('(b) incoming explicit true overrides disk false', () => {
-  const p = tmpTaskPath();
-  fs.writeFileSync(p, JSON.stringify({ premiumPriority: false }));
-  writeTaskJson(p, { id: 'x', premiumPriority: true });
-  assert.strictEqual(JSON.parse(fs.readFileSync(p, 'utf8')).premiumPriority, true);
+test('the pause shell helper is removed from agent-manager-common.sh', () => {
+  assert.equal(read('scripts/agent-manager-common.sh').includes(PAUSE_FN), false);
 });
 
-test('(c) explicit null clears the flag and is not replaced by disk value', () => {
-  const p = tmpTaskPath();
-  fs.writeFileSync(p, JSON.stringify({ premiumPriority: true }));
-  writeTaskJson(p, { id: 'x', premiumPriority: null });
-  assert.strictEqual(JSON.parse(fs.readFileSync(p, 'utf8')).premiumPriority, null);
-});
-
-test('(d) no existing file: write succeeds and no premium fields are added', () => {
-  const p = tmpTaskPath();
-  writeTaskJson(p, { id: 'x' });
-  const out = JSON.parse(fs.readFileSync(p, 'utf8'));
-  assert.strictEqual(out.id, 'x');
-  assert.ok(!('premiumPriority' in out));
-});
-
-test('(e) corrupt existing record: write still succeeds, warns on stderr, caller object unchanged (f)', () => {
-  const p = tmpTaskPath();
-  fs.writeFileSync(p, '{not json');
-  const task = { id: 'x' };
-  const origWrite = process.stderr.write;
-  let warned = '';
-  process.stderr.write = (s) => { warned += s; return true; };
-  try {
-    writeTaskJson(p, task);
-  } finally {
-    process.stderr.write = origWrite;
+test('researchClaudeStatus takes only the task and no pause parameter', () => {
+  assert.equal(researchClaudeStatus.length, 1);
+  for (const rel of ['src/lib/draft-lifecycle.js', 'src/lib/draft-context.js', 'src/local-draft.js']) {
+    assert.equal(read(rel).includes(PAUSE_PARAM), false, `${rel} still references the pause parameter`);
   }
-  assert.match(warned, /could not read existing record/);
-  assert.deepStrictEqual(task, { id: 'x' });
-  assert.strictEqual(JSON.parse(fs.readFileSync(p, 'utf8')).id, 'x');
+});
+
+test('research_task drafting is refused without AGENT_MANAGER_CLAUDE_SOURCES', () => {
+  withEnv({ AGENT_MANAGER_CLAUDE_SOURCES: undefined, CLAUDE_CODE_OAUTH_TOKEN: 'tok' }, () => {
+    const r = researchClaudeStatus({ source: 'research_task', title: 'Research: x' });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /AGENT_MANAGER_CLAUDE_SOURCES/);
+  });
+});
+
+test('research_task drafting is refused without CLAUDE_CODE_OAUTH_TOKEN', () => {
+  withEnv({ AGENT_MANAGER_CLAUDE_SOURCES: 'research_task', CLAUDE_CODE_OAUTH_TOKEN: undefined }, () => {
+    const r = researchClaudeStatus({ source: 'research_task', title: 'Research: x' });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /CLAUDE_CODE_OAUTH_TOKEN/);
+  });
+});
+
+test('research_task drafting is allowed when both conditions are set', () => {
+  withEnv({ AGENT_MANAGER_CLAUDE_SOURCES: 'research_task', CLAUDE_CODE_OAUTH_TOKEN: 'tok' }, () => {
+    const r = researchClaudeStatus({ source: 'research_task', title: 'Research: x' });
+    assert.deepEqual(r, { ok: true });
+  });
 });

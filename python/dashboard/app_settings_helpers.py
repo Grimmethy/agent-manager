@@ -24,7 +24,7 @@ _NEEDS_CLARIFICATION_REASON_TEXT = {
 }
 
 
-QUEUE_STATES = ["pending", "review", "approved", "blocked", "done", "needs-clarification", "awaiting-confirm", "coordinating"]
+QUEUE_STATES = ["pending", "review", "approved", "blocked", "done", "needs-clarification", "awaiting-confirm", "coordinating", "adhoc"]
 
 
 # dashboard/ -> python/ -> package root (where agent-manager.env, launch.bat, and src/ live).

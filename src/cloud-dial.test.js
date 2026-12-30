@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Run: node --test src/cloud-dial.test.js
 // Every test uses a private temp state file through AGENT_MANAGER_CLOUD_DIAL_PATH; nothing touches the real dial.
@@ -68,6 +69,15 @@ test('a lane that is not a known cloud lane is never off', () => {
   assert.equal(dial.isLaneOff('worker-3090', env, LANES), false);
   assert.equal(dial.isLaneOff('worker-cloud99', env, LANES), false);
   assert.equal(dial.isLaneOff(undefined, env, LANES), false);
+});
+
+test('pinned exemption: a pinned lane at or above the count is not off; without opts the rank rule still applies', () => {
+  const { env } = sandbox();
+  dial.setCount(1, 't', env);
+  assert.equal(dial.isLaneOff('worker-cloud2', env, LANES), true, 'no opts: rank 1 >= count 1 is off');
+  assert.equal(dial.isLaneOff('worker-cloud2', env, LANES, { pinned: true }), false, 'pinned: exempt');
+  assert.equal(dial.isLaneOff('worker-cloud3', env, LANES, { pinned: true }), false, 'pinned: exempt at a higher rank');
+  assert.equal(dial.isLaneOff('worker-cloud2', env, LANES, {}), true, 'empty opts: not pinned, still off');
 });
 
 test('fail open: missing, unreadable, malformed and wrong-typed state all mean not off', () => {

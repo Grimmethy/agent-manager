@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // queue_reviewed_task with a `project` argument and the wrong-queue guard (2026-10-25). Run: node --test src/chat-queue-project.test.js
 

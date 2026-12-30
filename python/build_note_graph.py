@@ -32,6 +32,7 @@ from graph_communities import (
     merge_coverage,
     name_community_heuristic,
 )
+from wikilink_note_edges import through_wikilink
 
 NOTE_EXTENSIONS = {".md"}
 EXCLUDE_DIRS = {
@@ -145,7 +146,7 @@ def build_note_graph_data(second_brain_root: Path, progress=print, file_cache=No
     """
     progress(f"Scanning Second Brain notes under {second_brain_root} ...")
 
-    graph = build_note_import_graph(second_brain_root)
+    graph = through_wikilink(build_note_import_graph(second_brain_root), second_brain_root.resolve(), progress)
     progress(f"Found {graph.number_of_nodes()} notes, {graph.number_of_edges()} wikilink edges.")
 
     isolated = [n for n in graph.nodes if graph.degree(n) == 0]

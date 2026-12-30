@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for pipeline-health-audit-sweep.js -- see its own header for the real
 // incident this closes (a 22+ hour Ollama hang that pipeline-health-audit.js's own

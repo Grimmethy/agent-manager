@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0122-02: pins the three verdicts of checkFilesHintPremise with real temp directories
 // (no mocks of the module under test). Incident shape: a brain-dump entry named files that

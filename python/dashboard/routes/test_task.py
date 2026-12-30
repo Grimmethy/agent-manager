@@ -145,6 +145,113 @@ class AnswerClarificationTest(unittest.TestCase):
         body = json.loads(resp.get_data(as_text=True))
         self.assertNotIn("answered", body, "must not report answered:true for a rejected answer")
 
+    # --- Moved deliverables: a 'queue X separately in <repo>' answer is recorded on the task ---
+
+    _REGISTRY = [{"label": "agent-manager", "repoRoot": "/tmp/agent-manager"}]
+
+    def _moved_events(self, data):
+        return [h for h in data.get("history") or [] if h.get("stage") == "deliverable-moved"]
+
+    def test_answer_moving_a_deliverable_records_the_follow_up(self):
+        self._write_held_task("t1")
+        with mock.patch.object(app, "read_project_registry", return_value=self._REGISTRY):
+            resp = self.client.post(
+                "/api/task/needs-clarification/t1/answer",
+                json={"answer": "Build the filter here first.\nqueue the dashboard wiring separately in agent-manager"},
+            )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        events = self._moved_events(data)
+        self.assertEqual(len(events), 1)
+        self.assertIn("dashboard wiring", events[0]["detail"])
+        self.assertIn("agent-manager", events[0]["detail"])
+        self.assertIn("not filed: follow-up needed", events[0]["detail"])
+        self.assertEqual(resp.get_json()["movedDeliverables"][0]["repo"], "agent-manager")
+
+    def test_unregistered_repo_is_named_as_nobody_filed_it(self):
+        self._write_held_task("t1")
+        with mock.patch.object(app, "read_project_registry", return_value=self._REGISTRY):
+            resp = self.client.post(
+                "/api/task/needs-clarification/t1/answer",
+                json={"answer": "queue the export job separately in no-such-repo"},
+            )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        events = self._moved_events(data)
+        self.assertEqual(len(events), 1)
+        self.assertIn("nobody has filed it", events[0]["detail"])
+
+    def test_answer_without_a_move_adds_no_deliverable_event(self):
+        self._write_held_task("t1")
+        with mock.patch.object(app, "read_project_registry", return_value=self._REGISTRY):
+            resp = self.client.post(
+                "/api/task/needs-clarification/t1/answer",
+                json={"answer": "use option A"},
+            )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        self.assertEqual(self._moved_events(data), [])
+        self.assertEqual(resp.get_json()["movedDeliverables"], [])
+        self.assertEqual(data["promptContext"]["movedDeliverables"], [])
+
+    def test_find_moved_deliverables_finds_the_move_on_the_second_line_only(self):
+        from routes import task as task_routes
+        answer = "Use the pure filter module.\nqueue the dashboard wiring separately in agent-manager"
+        hits = task_routes.find_moved_deliverables(answer, self._REGISTRY)
+        self.assertEqual(hits, [{"what": "the dashboard wiring", "repo": "agent-manager", "resolved": True}])
+        none = task_routes.find_moved_deliverables("use option A", self._REGISTRY)
+        self.assertEqual(none, [])
+
+
+
+class RequeueFeatureSlugTest(AnswerClarificationTest):
+    """POST /api/task/blocked/<id>/requeue keeps featureSlug on the new pending record (Feature Forge link)."""
+
+    def _blocked(self, task_id, extra=None):
+        (self.queue / "blocked").mkdir(parents=True, exist_ok=True)
+        (self.queue / "pending").mkdir(parents=True, exist_ok=True)
+        task = {
+            "id": task_id,
+            "domain": "adhoc",
+            "source": "manual",
+            "status": "blocked",
+            "blockedReason": "old",
+            "promptContext": {"rawText": "original task text"},
+            **(extra or {}),
+        }
+        (self.queue / "blocked" / f"{task_id}.json").write_text(json.dumps(task))
+
+    def test_blocked_requeue_keeps_feature_slug_on_the_new_pending_record(self):
+        self._blocked("t1", {"featureSlug": "my-feature"})
+        resp = self.client.post("/api/task/blocked/t1/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertFalse((self.queue / "blocked" / "t1.json").exists())
+        pending = json.loads((self.queue / "pending" / "t1.json").read_text())
+        self.assertEqual(pending["featureSlug"], "my-feature")
+
+    def test_blocked_requeue_without_feature_slug_writes_no_featureSlug_key(self):
+        self._blocked("t2")
+        resp = self.client.post("/api/task/blocked/t2/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        pending = json.loads((self.queue / "pending" / "t2.json").read_text())
+        self.assertNotIn("featureSlug", pending)
+
+    def test_blocked_requeue_keeps_kind_blocks_and_severity_on_the_new_pending_record(self):
+        self._blocked("t3", {"kind": "repair", "blocks": ["t9"], "severity": "high"})
+        resp = self.client.post("/api/task/blocked/t3/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        pending = json.loads((self.queue / "pending" / "t3.json").read_text())
+        self.assertEqual(pending["kind"], "repair")
+        self.assertEqual(pending["blocks"], ["t9"])
+        self.assertEqual(pending["severity"], "high")
+
+    def test_blocked_requeue_without_kind_blocks_or_severity_writes_none_of_those_keys(self):
+        self._blocked("t4")
+        resp = self.client.post("/api/task/blocked/t4/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        pending = json.loads((self.queue / "pending" / "t4.json").read_text())
+        for key in ("kind", "blocks", "severity"):
+            self.assertNotIn(key, pending)
 
 
 class RequeueCauseFixedTest(AnswerClarificationTest):
@@ -254,6 +361,260 @@ class RequeueCauseFixedTest(AnswerClarificationTest):
             ["first rejection reason", "second rejection reason", "third feedback"],
             "the two existing entries must be preserved and the new feedback appended",
         )
+
+
+class PendingCriteriaCorrectTest(AnswerClarificationTest):
+    """POST /api/task/pending/<id>/correct-criteria -- in-place operator correction.
+
+    Covers the leaf that fixes HUB1280-02's "no route can correct a pending
+    task's text" gap: the correction appends a dated block to promptContext.rawText
+    (which the lane reads), logs a history row, leaves the record in pending/
+    and its retry count alone, and refuses with 409 while a drafting lane holds
+    the task.
+    """
+
+    def _pending(self, task_id, extra=None):
+        task = {
+            "id": task_id,
+            "status": "pending",
+            "history": [],
+            "promptContext": {"rawText": "original task text"},
+            "retry_count": 2,
+            **(extra or {}),
+        }
+        (self.queue / "pending" / "drafting").mkdir(parents=True, exist_ok=True)
+        (self.queue / "pending").mkdir(parents=True, exist_ok=True)
+        (self.queue / "adhoc").mkdir(parents=True, exist_ok=True)
+        (self.queue / "needs-clarification").mkdir(parents=True, exist_ok=True)
+        (self.queue / "pending" / f"{task_id}.json").write_text(json.dumps(task))
+        return task
+
+    def _drafting_hold(self, task_id, lane="lane-alpha"):
+        """Place a copy of the task in a drafting lane to simulate a hold."""
+        drafting_dir = self.queue / "drafting" / lane
+        drafting_dir.mkdir(parents=True, exist_ok=True)
+        src = (self.queue / "pending" / f"{task_id}.json")
+        drafting_dir.joinpath(f"{task_id}.json").write_text(src.read_text())
+
+    def test_amend_appends_block_and_history_and_stays_in_pending(self):
+        self._pending("t1")
+        resp = self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": "use option B instead of A"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["corrected"])
+
+        data = json.loads((self.queue / "pending" / "t1.json").read_text())
+        self.assertIn(
+            "CORRECTED CRITERIA",
+            data["promptContext"]["rawText"],
+            "the block header must be in the text the lane reads",
+        )
+        self.assertIn(
+            "use option B instead of A",
+            data["promptContext"]["rawText"],
+            "the operator's correction must be in the block body",
+        )
+        self.assertIn(
+            "original task text",
+            data["promptContext"]["rawText"],
+            "the original text must be preserved, not replaced",
+        )
+        stages = [h.get("action") or h.get("stage") for h in data.get("history") or []]
+        self.assertIn(
+            "corrected_criteria",
+            stages,
+            "history must record the correction event",
+        )
+        # Record stayed in pending/ -- the amend must not move it.
+        self.assertTrue(
+            (self.queue / "pending" / "t1.json").is_file(),
+            "the task must remain in pending/",
+        )
+        self.assertFalse(
+            (self.queue / "adhoc" / "t1.json").exists(),
+            "the amend must not move the task to adhoc",
+        )
+
+    def test_amend_does_not_reset_retry_count(self):
+        self._pending("t1", extra={"retry_count": 3})
+        resp = self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": "fix the retention window"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = json.loads((self.queue / "pending" / "t1.json").read_text())
+        self.assertEqual(
+            data.get("retry_count"), 3,
+            "the amend must not touch the retry counter",
+        )
+
+    def test_amend_refuses_when_lane_is_drawing(self):
+        self._pending("t1")
+        self._drafting_hold("t1", lane="lane-alpha")
+        resp = self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": "fix it"},
+        )
+        self.assertEqual(resp.status_code, 409, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIn(
+            "currently being worked on by lane",
+            body.get("error", ""),
+            "the refusal must name the holding lane",
+        )
+        # The pending file is untouched on refusal.
+        txt = (self.queue / "pending" / "t1.json").read_text()
+        self.assertNotIn("CORRECTED CRITERIA", txt)
+
+    def test_prompt_builder_includes_corrected_block(self):
+        """The lane reads promptContext.rawText; a corrected task must surface the block."""
+        self._pending("t1")
+        self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": "use option B instead of A"},
+        )
+        data = json.loads((self.queue / "pending" / "t1.json").read_text())
+        raw = data["promptContext"]["rawText"]
+        self.assertIn("CORRECTED CRITERIA", raw)
+        self.assertIn("use option B instead of A", raw)
+
+    def test_route_refuses_with_empty_correction(self):
+        self._pending("t1")
+        resp = self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": ""},
+        )
+        self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+
+    def test_route_returns_404_for_missing_task(self):
+        resp = self.client.post(
+            "/api/task/pending/does-not-exist/correct-criteria",
+            json={"correction": "fix it"},
+        )
+        self.assertEqual(resp.status_code, 404, resp.get_data(as_text=True))
+
+
+PARTIAL_DIFF = "--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-old\n+new\n"
+PARTIAL_KEYS = ("priorPartialDiff", "agenticContinuationNote", "agenticContinuationCount", "isAgenticContinuation")
+
+
+class PartialWorkRequeueTest(unittest.TestCase):
+    """Keep, drop and Files-change behaviour of partial work on a blocked continuation (routes/task.py, routes/task_amend.py)."""
+
+    def setUp(self):
+        import os
+        self._tmp = TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.queue = root / "queue"
+        for folder in ("blocked", "pending", "adhoc", "done"):
+            (self.queue / folder).mkdir(parents=True)
+        self._patches = [
+            mock.patch.object(app, "queue_dir", return_value=self.queue),
+            mock.patch.object(app, "_record_manual_requeue", return_value=None),
+            mock.patch.dict(os.environ, {"AGENT_MANAGER_NODES_DIR": str(root / "nodes")}),
+        ]
+        for p in self._patches:
+            p.start()
+        self.client = app.app.test_client()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def _write_blocked(self, task_id, continuation=True):
+        task = {
+            "id": task_id,
+            "status": "blocked",
+            "blockedReason": "review rejected",
+            "blockedStage": "review",
+            "localRejectCount": 2,
+            "history": [],
+            "promptContext": {"rawText": "task text\nFiles: src/a.js, src/b.js"},
+        }
+        if continuation:
+            task.update({
+                "isAgenticContinuation": True,
+                "agenticContinuationCount": 1,
+                "agenticContinuationNote": "resumed once",
+                "priorPartialDiff": PARTIAL_DIFF,
+            })
+        (self.queue / "blocked" / f"{task_id}.json").write_text(json.dumps(task))
+
+    def _pending(self, task_id):
+        return json.loads((self.queue / "pending" / f"{task_id}.json").read_text())
+
+    def _details(self, record):
+        return [e.get("detail", "") for e in record.get("history", []) if isinstance(e, dict) and e.get("stage") == "partial-work"]
+
+    def test_requeue_keeps_partial_work_and_says_so(self):
+        self._write_blocked("t1")
+        resp = self.client.post("/api/task/blocked/t1/requeue", json={"agenticContinuationLimit": 3})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertIn(key, record)
+        self.assertIn(f"partial work kept ({len(PARTIAL_DIFF)} characters)", self._details(record))
+
+    def test_requeue_with_drop_partial_true_drops_on_request(self):
+        self._write_blocked("t1")
+        resp = self.client.post("/api/task/blocked/t1/requeue", json={"dropPartial": True, "agenticContinuationLimit": 3})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertNotIn(key, record)
+        self.assertIn("partial work dropped on request", self._details(record))
+        self.assertTrue((self.queue / "done" / "_archived_no_action" / "t1.dropped-partial.json").is_file())
+
+    def test_amend_keeps_partial_work_when_files_still_list_the_diff_file(self):
+        self._write_blocked("t1")
+        resp = self.client.post(
+            "/api/task/blocked/t1/amend",
+            json={"reason": "tidy wording", "files": ["src/a.js", "src/b.js"], "agenticContinuationLimit": 3},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertIn(key, record)
+        self.assertIn(f"partial work kept ({len(PARTIAL_DIFF)} characters)", self._details(record))
+
+    def test_amend_whose_files_omit_a_diff_file_drops_and_names_it(self):
+        self._write_blocked("t1")
+        resp = self.client.post(
+            "/api/task/blocked/t1/amend",
+            json={"reason": "narrow scope", "files": ["src/b.js"], "agenticContinuationLimit": 3},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertNotIn(key, record)
+        details = self._details(record)
+        self.assertTrue(any("src/a.js" in d and d.startswith("partial work dropped") for d in details), details)
+
+    def test_amend_with_unparseable_files_line_keeps_partial_work_and_says_so(self):
+        self._write_blocked("t1")
+        resp = self.client.post(
+            "/api/task/blocked/t1/amend",
+            json={"reason": "reword", "rawText": "rewritten text with no Files line", "files": [], "agenticContinuationLimit": 3},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertIn(key, record)
+        self.assertTrue(any("could not be parsed" in d for d in self._details(record)), self._details(record))
+
+    def test_blocked_non_continuation_gets_no_partial_work_fields_or_events(self):
+        self._write_blocked("t1", continuation=False)
+        resp = self.client.post("/api/task/blocked/t1/requeue", json={"agenticContinuationLimit": 3})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertNotIn(key, record)
+        self.assertEqual(self._details(record), [])
 
 
 if __name__ == "__main__":

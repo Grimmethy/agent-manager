@@ -14,7 +14,7 @@
 
 const path = require('path');
 
-const CODE_EXT = '(?:js|mjs|cjs|ts|tsx|py|sh|ps1|json|css|html|yml|yaml|toml|sql)';
+const CODE_EXT = '(?:js|mjs|cjs|ts|tsx|py|sh|ps1|json|jsonl|css|html|yml|yaml|toml|sql)';
 const FILE_RE = new RegExp(`(?<![\\w:/.-])((?:[\\w@.-]+/)*[\\w@.-]+\\.(?:${CODE_EXT}|md))(?![\\w])`, 'g');
 const ENDPOINT_RE = /\/(?:api|plugins)\/[A-Za-z0-9_\-/]+/g;
 const ABS_PATH_RE = /(?<![\w.:-])(\/(?:[\w.@-]+\/){2,}[\w.@-]*)/g;
@@ -39,11 +39,24 @@ function taskText(task) {
 const isTestFile = (p) => /\.test\.|(?:^|\/)test_[^/]*$|(?:^|\/)tests?\//.test(p);
 const isDocFile = (p) => /\.md$/i.test(p) || /^docs?\//i.test(p);
 
+// Named paths that are pipeline EVIDENCE rather than code: any path under queue/ (queue/<state>/... records), and data files ending in .json or .jsonl that are
+// not package.json, tsconfig.json or a file under src/ or python/. Task texts cite these as proof, so counting them as source files made one-file tasks classify multi-file.
+function isEvidencePath(p) {
+  const norm = p.replace(/^\.\//, '');
+  if (norm.startsWith('queue/')) return true;
+  if (!/\.jsonl?$/i.test(norm)) return false;
+  const base = path.basename(norm);
+  if (base === 'package.json' || base === 'tsconfig.json') return false;
+  if (/^(?:src|python)\//.test(norm)) return false;
+  return true;
+}
+
 function namedFiles(text) {
   const byBase = new Map();
   for (const m of text.matchAll(FILE_RE)) {
     const p = m[1].replace(/^\.\//, '');
     if (/node_modules\//.test(p)) continue;
+    if (isEvidencePath(p)) continue; // evidence records are not source files; filtered before the basename dedupe
     const base = path.basename(p);
     if (!byBase.has(base) || p.length > byBase.get(base).length) byBase.set(base, p);
   }
