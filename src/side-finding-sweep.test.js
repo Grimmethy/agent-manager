@@ -384,3 +384,26 @@ test('a near-verbatim restatement with a shared phrase merges, and mergeDecision
   assertDecisionShape(s.mergeDecisions[0]);
   assert.equal(s.mergeDecisions[0].merged, true);
 });
+
+test('two findings with one title in one batch get two ids', async () => {
+  const dir = tmpPipeline();
+  const bodies = ['The reviewer rejected the draft because a grep criterion was left failing in the notifier.', 'Planner output lacked any answer about the failure state for the merge sweep module.'];
+  for (const [i, body] of bodies.entries()) {
+    writeSideFindingInbox({ title: 'Ghost debt: unclassified failure class has no automated recovery', body }, { source: 'triage', taskId: `t-${i}`, pipelineDir: dir });
+  }
+  process.env.AGENT_MANAGER_SIDE_FINDING_SIMILARITY = '0.99';
+  try { await sweep({ pipelineDir: dir, now: 1798554033194 }); } finally { delete process.env.AGENT_MANAGER_SIDE_FINDING_SIMILARITY; }
+  const ids = readBrainDump(dir).entries.map((e) => e.id);
+  assert.equal(ids.length, 2);
+  assert.equal(new Set(ids).size, 2);
+});
+
+test('a stored repeated id is separated for the entry that still waits, and the first keeps it', async () => {
+  const dir = tmpPipeline();
+  const e = (status, rawText) => ({ id: 'bd-1-same', status, rawText });
+  fs.writeFileSync(path.join(dir, 'brain-dump.json'), JSON.stringify({ entries: [e('actioned', 'first'), e('captured', 'second'), e('actioned', 'third')] }));
+  writeSideFindingInbox({ title: 'Dead code in gpu-arbiter.js', body: 'findTicket() is never called anywhere.' }, { source: 'arch_review', taskId: 'x', pipelineDir: dir });
+  await sweep({ pipelineDir: dir });
+  const ids = readBrainDump(dir).entries.slice(0, 3).map((x) => x.id);
+  assert.deepEqual(ids, ['bd-1-same', 'bd-1-same-2', 'bd-1-same']);
+});
