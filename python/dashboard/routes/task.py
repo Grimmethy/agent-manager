@@ -519,16 +519,27 @@ def api_task_archive(state, task_id):
             result = json.loads(proc.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError) as exc:
             abort(500, description=f"retire of '{task_id}' gave unreadable output: {exc}")
-        if result.get("action") != "retired":
+        if result.get("action") != "retired" and result.get("reason") != "lookup-failed":
+            _skip_path = qdir / str(copy_state) / (str(copy_lane) if copy_lane else "") / f"{task_id}.json"
+            if _skip_path.is_file():
+                _skip_rec = json.loads(_skip_path.read_text(encoding="utf-8"))
+                _skip_rec.setdefault("history", []).append({
+                    "stage": "retire-skipped", "at": datetime.now(timezone.utc).isoformat(),
+                    "detail": f"retire of copy in {copy_state}" + (f" lane {copy_lane}" if copy_lane else "")
+                              + f" skipped: {result.get('reason')}",
+                })
+                _skip_path.write_text(json.dumps(_skip_rec, indent=2), encoding="utf-8")
             return jsonify({"error": f"'{task_id}' copy in {copy_state} not retired: {result.get('reason')}",
                             "reason": result.get("reason"), "holdingLane": None}), 409
-        try:
-            _remaining, remaining_state = _find_task_record_anywhere(qdir, task_id)
-        except _TaskLookupConflict as exc:
-            return jsonify({"error": str(exc), "holdingLane": None}), 409
-        return jsonify({"id": task_id, "archived": True,
-                        "retiredCopy": {"state": copy_state, "lane": copy_lane},
-                        "remaining": {"state": remaining_state}}), 200
+        if result.get("action") == "retired":
+            try:
+                _remaining, remaining_state = _find_task_record_anywhere(qdir, task_id)
+            except _TaskLookupConflict as exc:
+                return jsonify({"error": str(exc), "holdingLane": None}), 409
+            return jsonify({"id": task_id, "archived": True,
+                            "retiredCopy": {"state": copy_state, "lane": copy_lane},
+                            "remaining": {"state": remaining_state}}), 200
+        # 'lookup-failed': no copy under the named state, so fall through to the lookup below (the task may live in another state).
 
     # Resolve the task's ACTUAL folder, not the one the request path claims.
     try:
