@@ -52,6 +52,16 @@ test('requeueBlockedTask: a blocked record without kind, blocks or severity gain
   for (const key of ['kind', 'blocks', 'severity']) assert.equal(key in moved, false, `${key} must not be added`);
 });
 
+test('requeueBlockedTask: a blocked record with an empty blocks array keeps it as an empty array', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'k3', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [], blocks: [] });
+  const result = await requeueBlockedTask(dir, dir, 'k3', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'k3.json'));
+  assert.deepEqual(moved.blocks, []);
+  assert.equal('kind' in moved, false, 'kind must not be added');
+});
+
 test('pickCriticalReview: a review whose blocks names a critical item is selected', () => {
   const home = makePipeline();
   const proj = makePipeline();
