@@ -38,7 +38,7 @@ function order(items, rules = DEFAULT_RULES) {
     out.push(entry);
   }
   for (const u of unstamped) {
-    out.push({ ...u.item, kind: u.item.kind, waitingSince: null, position: out.length + 1, reason: 'no-waiting-since' });
+    out.push({ ...u.item, kind: u.item.kind, waitingSince: null, position: out.length + 1, reason: u.item.reason || 'no-waiting-since' });
   }
   return out;
 }

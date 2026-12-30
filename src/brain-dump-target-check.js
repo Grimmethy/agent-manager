@@ -16,6 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { resolveExistingTargets } = require('./brain-dump-premise-resolver.js');
 
 // Backticked tokens that look like repo paths: a known source/doc extension, optional :line or :line-line suffix.
 const PATH_RE = /`([A-Za-z0-9_][A-Za-z0-9_.\-/]*\.(?:js|mjs|cjs|ts|tsx|jsx|py|md|json|sh|ps1|html|css|ya?ml|toml|txt))(?::\d+(?:-\d+)?)?`/g;
@@ -60,15 +61,21 @@ function checkEntryTargets(entryText, { repoRoot, exists } = {}) {
   const text = String(entryText == null ? '' : entryText);
   const cited = citedPaths(text);
   const reasons = [];
+  let targets = [];
   if (cited.length) {
     const has = exists || (repoRoot ? defaultExists(repoRoot) : () => true);
     const missing = cited.filter((p) => !has(p));
-    if (missing.length === cited.length) reasons.push(`every cited path is missing from the target repo (${missing.slice(0, 4).join(', ')})`);
+    if (missing.length === cited.length) {
+      // Every cited path is missing: the entry may still name a real file in its own intent text. Resolve that before calling the premise invalid.
+      const resolved = resolveExistingTargets({ intent: text, repoRoot, exists: has });
+      targets = resolved.targets;
+      if (targets.length === 0) reasons.push(`invalid-premise: every cited path is missing from the target repo (${missing.slice(0, 4).join(', ')})`);
+    }
     const archived = cited.filter((p) => /(^|\/)archive\//.test(p));
     if (archived.length) reasons.push(`cites retired code under archive/ (${archived.slice(0, 3).join(', ')})`);
   }
   if (HUB_SEQUENCING_RES.some((re) => re.test(text))) reasons.push("describes a stacked hub piece as a dependency-ordering hazard / absent on the shared branch: a sequencing note, not a code defect");
-  return { verdict: reasons.length ? 'suspect' : 'ok', reasons, cited };
+  return { verdict: reasons.length ? 'suspect' : 'ok', reasons, cited, targets };
 }
 
 module.exports = { checkEntryTargets, citedPaths, defaultExists, isEnabled };

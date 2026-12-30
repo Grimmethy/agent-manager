@@ -43,14 +43,16 @@ function sameRepo(repo, projectRoot) {
   return path.resolve(repo) === path.resolve(projectRoot) || path.basename(repo) === path.basename(projectRoot);
 }
 
+// blocked: the critical task behind the fault, or null for a fault that holds nothing up.
 function fixRawText(fix, blockedId) {
   const where = fix.where ? `WHERE: ${fix.where}\n` : '';
   return `Repo: ${fix.repo}.\nSEEN: ${fix.seen}\nCOST: ${fix.cost}\nWANTED: ${fix.wanted}\nCHECK: ${fix.check}\n${where}`
-    + `BLOCKS: ${blockedId}, a critical task stalled behind this fault.`;
+    + (blockedId ? `BLOCKS: ${blockedId}, a critical task stalled behind this fault.` : 'BLOCKS: nothing.');
 }
 
 function defaultProjects() {
-  return require('./pool-projects.js').registeredProjects();
+  // active {}: every project, also the one this lane runs in. By default that one is left out, and a fix for it was refused as 'no registered queue owns repo' (2026-12-28).
+  return require('./pool-projects.js').registeredProjects({ active: {} });
 }
 
 // FF-47: the queue that owns fix.repo. The stalled task's own repo uses its own pipeline; any other repo uses the registered project whose label, repoRoot or folder name is fix.repo. Null when nobody owns it. Looked up before any search.
@@ -134,7 +136,8 @@ function actionRoutes({ text, project, pipelineDir, request = defaultRequest, fi
 
   // FF-47: files one premium, red friction task for a fault behind the stalled task. The gate searches first: a match gets a sighting and no second filing.
   // A search that does not answer (or no owning queue) files nothing and returns the draft, so the question goes up with it. Never throws.
-  const fileFix = async (task, { by } = {}) => {
+  // blocking false: the fault holds nothing up, so the task is filed without premium, red or a blocks link.
+  const fileFix = async (task, { by, blocking = true } = {}) => {
     const problem = fixProblem(fix);
     if (problem) return { ok: false, reason: problem, draft: fix || null };
     // The owner is looked up BEFORE the search, so a repo nobody owns leaves no sighting.
@@ -143,7 +146,7 @@ function actionRoutes({ text, project, pipelineDir, request = defaultRequest, fi
       return { ok: false, reason: `no registered queue owns repo ${fix.repo}; nothing filed`, draft: fix };
     }
     const bin = dedupeBin();
-    const payload = { kind: 'workaround', where: fix.where || '', repo: fix.repo, keys: fix.keys, title: fix.title, whatSeen: fix.seen, by, blocksWork: true };
+    const payload = { kind: 'workaround', where: fix.where || '', repo: fix.repo, keys: fix.keys, title: fix.title, whatSeen: fix.seen, by, blocksWork: blocking };
     const noAnswer = (why) => ({ ok: false, reason: `dedupe search did not answer (${why}); nothing filed`, draft: fix });
     let answer;
     try {
@@ -159,13 +162,10 @@ function actionRoutes({ text, project, pipelineDir, request = defaultRequest, fi
     try {
       ({ record } = fileTask({
         title: fix.title,
-        promptContext: { rawText: fixRawText(fix, task.id) },
+        promptContext: { rawText: fixRawText(fix, blocking ? task.id : null) },
         domain: 'adhoc',
         kind: 'friction',
-        blocks: [task.id],
-        severity: 'red',
-        premiumPriority: true,
-        premiumSetBy: 'source',
+        ...(blocking ? { blocks: [task.id], severity: 'red', premiumPriority: true, premiumSetBy: 'source' } : {}),
       }, queue));
     } catch (err) {
       return { ok: false, reason: `not filed: ${err.message}`, draft: fix };
@@ -196,15 +196,22 @@ function actionRoutes({ text, project, pipelineDir, request = defaultRequest, fi
     'give-to-idle-lane': pin,
     'file-fix': fileFix,
     premium: async (task) => call(request, 'POST', `/api/task-anywhere/${enc(task.id)}/premium-priority`, { project, premium: true }),
+    // Rewrites the task's text and acceptance list through the dashboard amend route. The route refuses a new acceptance list without acceptanceReason, so the reason goes in both fields; the dropped list is never sent.
+    rewrite: async (task, { reason, rawText, acceptanceCriteria } = {}) => {
+      const folder = folderOf(task.id);
+      if (folder === null) return { ok: false, reason: `no record for ${task.id}` };
+      return call(request, 'POST', `/api/task/${folder}/${enc(task.id)}/amend`, { project, reason, rawText, acceptanceCriteria, acceptanceReason: reason, causeFixed: reason });
+    },
     // Adds one entry to the record's history and keeps the old ones. false when the record is gone or cannot be written. Never throws.
     appendHistory(taskId, event, fields = {}) {
       try {
         const loc = findRecord(taskId, { pipelineDir });
         if (!loc) return false;
-        const { by, action, reason, refusal, error } = fields;
+        const { by, action, reason, refusal, error, old } = fields;
         let detail = `${by}: ${action}: ${reason}`;
         const why = refusal || error;
         if (why) detail += `; ${why}`;
+        if (old !== undefined) detail += `; old: ${JSON.stringify(old)}`;
         const entry = { stage: event, at: new Date().toISOString(), detail };
         const history = (Array.isArray(loc.data.history) ? loc.data.history : []).concat(entry);
         const out = updateRecord(taskId, { history }, { pipelineDir });

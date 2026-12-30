@@ -21,7 +21,7 @@ that the thing to remove.)
 2. Add an entry to `lanes.json`:
 
    ```json
-   { "gpu": "rx580", "ollamaUrl": "http://100.96.112.78:11434", "model": "qwen3-vl:8b-instruct",
+   { "gpu": "rx580", "ollamaUrl": "http://192.0.2.10:11434", "model": "qwen3-vl:8b-instruct",
      "taskClasses": ["brain_dump_sort", "change_review"] }
    ```
 3. **Wait one watchdog tick** (`ORC_TICK_SECS`, 60 s). `src/dead-process-check.js` starts every defined lane and `reviewer-<gpu>` that has no heartbeat
@@ -166,7 +166,7 @@ the gpu-arbiter: a reviewer vote takes no arbiter ticket, so an arbiter place ti
 A lease may now be **scoped to some cards**, so a plugin that reserves one card (a KaggleForge eval on the P40) does not pause the lanes on the others:
 
 ```json
-{ "holder": "kaggleforge", "family": "forge", "owner": "KAG-gemma-dev-0009", "endpoints": ["http://192.168.122.29:11434"],
+{ "holder": "kaggleforge", "family": "forge", "owner": "KAG-gemma-dev-0009", "endpoints": ["http://192.0.2.20:11434"],
   "acquiredAt": "2026-10-18T09:00:00Z", "refreshedAt": "2026-10-18T09:00:20Z" }
 ```
 
@@ -193,7 +193,7 @@ logs `answers again`. `AGENT_MANAGER_ENDPOINT_PROBE=off` disables it. Before thi
 fail: 540 failed ticks in 12 h and six tasks parked in `blocked/`. Tasks parked that way earlier are requeued once by the known-fixed entry `lane-endpoint-outage-parked`
 (`src/known-fixed-failures.js`), and only when the endpoint they name answers.
 
-**Finding the cause (the RX 580 on grimm).** `~/.local/state/agent-manager/logs/worker-rx580.log`, then `curl http://100.96.112.78:11434/api/version`, `tailscale ping grimm-linux`,
+**Finding the cause (the RX 580 on grimm).** `~/.local/state/agent-manager/logs/worker-rx580.log`, then `curl http://192.0.2.10:11434/api/version`, `tailscale ping grimm-linux`,
 and over `ssh grimm`: `systemctl status ollama`, `systemctl --failed`, `journalctl -k -b 0 | grep ntfs`. The 2026-10-23 cause: grimm hard-reset, `/workspace` (NTFS, the models'
 disk) came back dirty, `ntfs3` refused to mount it (`volume is dirty and "force" flag is not set`), and `ollama.service` (`RequiresMountsFor=/workspace`) never started.
 

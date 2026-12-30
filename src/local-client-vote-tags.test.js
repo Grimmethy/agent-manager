@@ -94,7 +94,7 @@ test('the existing vote keys keep their names and order, the tally is unchanged,
   await withServer(approving, async (base) => {
     const { majorityVote } = freshLocalClient(base);
     const result = await majorityVote({ prompt: 'x', classify, n: 3, minAgreeing: 2 });
-    assert.deepEqual(Object.keys(result.votes[0]), ['verdict', 'response', 'provider', 'model']);
+    assert.deepEqual(Object.keys(result.votes[0]), ['verdict', 'response', 'provider', 'model', 'determinism', 'contextIsolation']);
     assert.equal(result.verdict, 'approve');
     assert.equal(result.confident, true);
     assert.equal(result.realVoteCount, 2);

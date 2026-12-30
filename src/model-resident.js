@@ -8,7 +8,7 @@
 // own request timeout therefore only ever covers real work, never a load. It never unloads anything. Any trouble degrades to the old behaviour
 // (send the request anyway), except a load the arbiter refuses or the kernel killed: that throws ModelUnavailableError (see below).
 const sfl = require('./single-flight-lock.js');
-const { postJson, isServerKilled } = require('./ollama-http.js');
+const { postJson, isServerKilled, OLLAMA_ERROR_CODES } = require('./ollama-http.js');
 const gpuArbiter = require('./gpu-arbiter.js');
 
 // Load gate + kill hold (2026-12-21, after the 2026-12-17 OOM-kill restart loop on wok). Before a load starts, the GPU arbiter
@@ -74,9 +74,12 @@ async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post 
       try {
         await post(`${String(url).replace(/\/$/, '')}/api/generate`, {
           model, prompt: 'hi', stream: false, keep_alive: NEVER_EXPIRE, options: { num_ctx: numCtx, num_predict: 1 },
-        }, WARM_REQUEST_TIMEOUT_MS, usageHeaders({ consumer: 'loop:model-resident' }));
+        }, WARM_REQUEST_TIMEOUT_MS, usageHeaders({ consumer: 'loop:model-resident' }), { deadlineMs: WARM_REQUEST_TIMEOUT_MS });
       } catch (e) {
         // Killed under the load: ollama said so (HTTP 500 '... signal: killed'), or the connection hung up and the server no longer answers.
+        // The warm-up ran out of its own 30-minute client deadline, so the load did not finish for this client. Throw before any caller request
+        // is sent: the server does not cancel a queued request whose client has gone, and that request would unload the working model later.
+        if (e && e.code === OLLAMA_ERROR_CODES.TIMEOUT) throw new ModelUnavailableError(`warm-up of ${model} timed out after ${WARM_REQUEST_TIMEOUT_MS / 60000} min; the model did not load`);
         let killed = isServerKilled(e);
         if (!killed && /socket hang up|ECONNRESET/i.test(String(e.message || ''))) killed = (await readPs(url, fetchFn)) === null;
         if (!killed) throw e;

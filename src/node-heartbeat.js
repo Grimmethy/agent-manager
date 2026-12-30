@@ -35,6 +35,8 @@ const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
 const { countHeldTasks, inFlightTaskIds, blockedTaskIds } = require('./node-pull-entry.js');
 const { readLoadedSha } = require('./node-loaded-sha.js');
+const { okMarkerFrom, stateFileFrom } = require('./node-pull.js');
+const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const GLOBAL_PAUSE_TTL_MIN = 3;
 
@@ -74,6 +76,22 @@ function readCodeSha(dir, deps = {}) {
     return /^[0-9a-f]{40}$/.test(out) ? out : null;
   } catch (e) {
     return null;
+  }
+}
+
+// The pull state the node-pull daemon wrote to pull.stateFile (src/node-pull.js writePullState): state, since and lastFailureReason, sent as pullState, pullSince and pullReason.
+// Synchronous and never throws: an unset key, a missing file or corrupt JSON gives 'unknown' for all three.
+function pullStateFields(env = process.env) {
+  const unknown = { pullState: 'unknown', pullSince: 'unknown', pullReason: 'unknown' };
+  try {
+    const file = stateFileFrom(env);
+    if (!file) return unknown;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return unknown;
+    const pick = (v) => (v === undefined ? 'unknown' : v);
+    return { pullState: pick(parsed.state), pullSince: pick(parsed.since), pullReason: pick(parsed.lastFailureReason) };
+  } catch (e) {
+    return unknown;
   }
 }
 
@@ -125,7 +143,7 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     state: 'up',
     load: Math.round((deps.loadavg || os.loadavg)()[0] * 100) / 100,
     freeRamGb: freeRamGb(deps.readMeminfo, deps.freemem),
-    paused: readPause('node', env, now) !== null,
+    paused: pausesWholeNode(readPause('node', env, now)),
     at: new Date(now).toISOString(),
     codeSha,
     loadedSha,
@@ -134,14 +152,21 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     duplicates_ignored,
     escalation,
     skillsSha,
+    ...pullStateFields(env),
   };
   // the pause's source (src/worker-switch.js marker.source), only while paused, so wok keeps lending cloud work under a site-traffic pause (src/node-registry.js pauseHoldsNodeWork)
   const nodePause = readPause('node', env, now);
-  if (nodePause && typeof nodePause.source === 'string' && nodePause.source) payload.pauseSource = nodePause.source;
+  if (pausesWholeNode(nodePause) && typeof nodePause.source === 'string' && nodePause.source) payload.pauseSource = nodePause.source;
   if (inFlight !== null) payload.inFlight = inFlight;
   if (blocked !== null) payload.blocked = blocked;
   if (cfg.address) payload.address = cfg.address;
   return payload;
+}
+
+// A node pause whose lanes list is non-empty holds only those lanes, not the whole node, so it is not reported as a node pause.
+function pausesWholeNode(marker) {
+  if (!marker) return false;
+  return !(Array.isArray(marker.lanes) && marker.lanes.length);
 }
 
 function defaultPost(url, token, body, timeoutMs) {
@@ -177,6 +202,18 @@ function applyReply(reply, env = process.env, now = Date.now()) {
   return 'none';
 }
 
+// After a successful POST (a 2xx answer with a JSON reply) writes the heartbeat.okMarker file named in the nodes config (src/node-pull.js okMarkerFrom), atomically, holding
+// the run's timestamp. Nothing is written when the key is unset. A write error is logged and never changes the run's result.
+function writeOkMarker(env, at, log = (s) => process.stderr.write(`${s}\n`)) {
+  try {
+    const markerPath = okMarkerFrom(env);
+    if (!markerPath) return;
+    writeJsonAtomicSync(markerPath, { at: new Date(at).toISOString() });
+  } catch (e) {
+    log(`node-heartbeat: could not write the ok marker: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
+
 async function runOnce({ env = process.env, now = () => Date.now(), post = defaultPost, deps = {} } = {}) {
   const cfg = config(env);
   const missing = [['AGENT_MANAGER_NODE_ID', cfg.id], ['AGENT_MANAGER_NODE_URL', cfg.url], ['AGENT_MANAGER_NODE_TOKEN_FILE', cfg.tokenFile]].filter(([, v]) => !v).map(([k]) => k);
@@ -207,7 +244,9 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   }
   const cap = reply && Number.isInteger(reply.concurrencyCap) && reply.concurrencyCap > 0 ? reply.concurrencyCap : null;
   const skillsSha = reply && typeof reply.skillsSha === 'string' && /^[0-9a-f]{40}$/.test(reply.skillsSha) ? reply.skillsSha : null;
-  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
+  const applied = applyReply(reply, env, at);
+  writeOkMarker(env, at, deps.log);
+  return { sent: true, applied, status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
 }
 
 // Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either

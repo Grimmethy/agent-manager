@@ -44,6 +44,7 @@
 // never collapsed) as its durable source, not these records.
 
 const { startAttempt, noteAttemptDiff, stampFirstBuild } = require('./first-build.js');
+const { extractRecordedPrintMarkers, nodePrintedLabels } = require('./fact-checker.js');
 
 const PLAN_TEXT_CAP = 6000;
 const RESPONSE_TEXT_CAP = 4000;
@@ -159,6 +160,18 @@ function previewFor(tool, args) {
   return boundedText(text, PREVIEW_CAP);
 }
 
+// The trimmed lines of every text in a tool result, but for the command it repeats. A label a node -e program should have printed is saved only when it stands there as a line of its own: a program that failed
+// before its console.log printed nothing, and node's error text repeats the source line, not the bare label.
+function outputLines(result) {
+  const out = new Set();
+  const walk = (v) => {
+    if (typeof v === 'string') for (const line of v.split('\n')) out.add(line.trim());
+    else if (v && typeof v === 'object') for (const [key, x] of Object.entries(v)) if (key !== 'command') walk(x);
+  };
+  walk(result);
+  return out;
+}
+
 // Reduces a runPlanWithTools() toolCallLog ([{ tool, args, result }]) to counts + a
 // per-call skeleton -- tool name, which arg KEYS were passed, a short scrubbed preview of
 // what the call was aimed at (a path, a command, a query, an edit's find-snippet; never
@@ -185,6 +198,12 @@ function summariseToolCalls(toolCallLog) {
       const call = { n, tool, argKeys: entry && entry.args ? Object.keys(entry.args) : [], bytes };
       const preview = previewFor(tool, entry && entry.args);
       if (preview) call.preview = preview;
+      if (tool === 'run_bash' && entry && entry.args && typeof entry.args.command === 'string') {
+        const fromNode = nodePrintedLabels(entry.args.command);
+        const lines = fromNode.length ? outputLines(result) : null;
+        const prints = [...extractRecordedPrintMarkers(entry.args.command)].filter((p) => !fromNode.includes(p) || lines.has(p));
+        call.prints = prints;
+      }
       if (isError) {
         call.error = true;
         const errorText = boundedText(result.error, ERROR_TEXT_CAP);

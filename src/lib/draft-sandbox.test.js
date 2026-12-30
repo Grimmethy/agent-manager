@@ -13,7 +13,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const { planNodeModules, sandboxHasToolchain, copyNodeModules, copyPythonVenv, dropToolchainCriteria, filterCriteriaForSandbox, externalDependencyLinks, codeBindPaths } = require('./draft-sandbox.js');
+const { planNodeModules, sandboxHasToolchain, copyNodeModules, copyPythonVenv, repoHasPython, describeWorktreeVenv, dropToolchainCriteria, filterCriteriaForSandbox, externalDependencyLinks, codeBindPaths } = require('./draft-sandbox.js');
 const { prepareAdhocWorktree, cleanupAdhocWorktree } = require('../agentic-draft-common.js');
 
 const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' });
@@ -146,6 +146,43 @@ test('a repo whose node_modules is itself a symlink still gets a real, private c
   assert.equal(fs.readFileSync(path.join(realTree, 'pkg', 'index.js'), 'utf8'), 'orig');
 });
 
+// --- relative links to a sibling checkout (agent-manager-hygiene -> ../agent-manager), relinked in the copy ---
+
+test('a relative node_modules link to a sibling checkout is relinked in the worktree and readable through it', () => {
+  const repo = makeProject({ installed: false });
+  const sibling = tmp('sbx-sibling-');
+  fs.writeFileSync(path.join(sibling, 'index.js'), 'module.exports = 42;\n');
+  fs.mkdirSync(path.join(repo, 'node_modules'));
+  fs.symlinkSync(path.relative(path.join(repo, 'node_modules'), sibling), path.join(repo, 'node_modules', 'agent-manager'));
+  const wt = path.join(tmp('sbx-wt-parent-'), 'wt');
+  git(['worktree', 'add', wt, '-b', 'sbx-sib-' + Math.random().toString(36).slice(2), 'origin/main'], repo);
+  const r = copyNodeModules(repo, wt);
+  assert.equal(r.copied, true, r.reason);
+  assert.deepEqual(r.relinked, ['agent-manager']);
+  assert.equal(fs.readFileSync(path.join(wt, 'node_modules', 'agent-manager', 'index.js'), 'utf8'), 'module.exports = 42;\n');
+});
+
+test('a relative link inside node_modules/.bin keeps its relative link text in the worktree, and the tool still runs', () => {
+  const repo = makeProject();
+  const wt = path.join(tmp('sbx-wt-parent-'), 'wt');
+  git(['worktree', 'add', wt, '-b', 'sbx-bin-' + Math.random().toString(36).slice(2), 'origin/main'], repo);
+  assert.equal(copyNodeModules(repo, wt).copied, true);
+  assert.equal(fs.readlinkSync(path.join(wt, 'node_modules', '.bin', 'tsc')), '../typescript/bin/tsc');
+  assert.equal(execFileSync(path.join(wt, 'node_modules', '.bin', 'tsc'), { encoding: 'utf8' }).trim(), 'tsc-ok');
+});
+
+test('a repo node_modules link that does not resolve makes copyNodeModules return copied:false naming the link', () => {
+  const repo = makeProject({ installed: false });
+  fs.mkdirSync(path.join(repo, 'node_modules'));
+  fs.symlinkSync('../../sbx-no-such-checkout', path.join(repo, 'node_modules', 'ghost'));
+  const wt = path.join(tmp('sbx-wt-parent-'), 'wt');
+  git(['worktree', 'add', wt, '-b', 'sbx-ghost-' + Math.random().toString(36).slice(2), 'origin/main'], repo);
+  const r = copyNodeModules(repo, wt);
+  assert.equal(r.copied, false);
+  assert.ok(r.reason && /node_modules\/ghost/.test(r.reason), r.reason);
+  assert.equal(fs.existsSync(path.join(wt, 'node_modules')), false, 'no half-relinked copy is left behind');
+});
+
 // STDOUT is local-draft.js's machine channel: one JSON result line the worker JSON.parses. #420 logged here with console.log, so every draft that copied
 // node_modules read as "draft call failed" (2026-09-20: 58 wasted drafts, 4 tasks to needs-clarification).
 test('prepareAdhocWorktree writes NOTHING to stdout, for a copy and for the "no node_modules" note alike; the note goes to stderr', () => {
@@ -204,6 +241,51 @@ test('codeBindPaths: an allowlisted entry that is a symlink OUT of the target is
   fs.symlinkSync(outside, path.join(t, 'src'));
   fs.mkdirSync(path.join(t, 'lib'));
   assert.deepEqual(codeBindPaths(t).map((p) => path.basename(p)), ['lib']);
+});
+
+// --- describeWorktreeVenv / repoHasPython (2026-12-24): fake worktrees and an injected run, so no interpreter is spawned ---
+
+test('describeWorktreeVenv: a present interpreter that imports pytest but not unittest', () => {
+  const wt = tmp('sbx-probe-pytest-');
+  fs.mkdirSync(path.join(wt, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '.venv', 'bin', 'python'), '');
+  const calls = [];
+  const run = (cmd, args) => {
+    calls.push({ cmd, mod: args[1] });
+    if (args[1] === 'import unittest') { const e = new Error('no unittest'); e.status = 1; throw e; }
+    return '';
+  };
+  const r = describeWorktreeVenv(wt, { run });
+  const python = path.join(wt, '.venv', 'bin', 'python');
+  assert.equal(r.present, true);
+  assert.equal(r.python, python);
+  assert.deepEqual(r.runners, { unittest: false, pytest: true });
+  assert.deepEqual(calls, [{ cmd: python, mod: 'import unittest' }, { cmd: python, mod: 'import pytest' }]);
+});
+
+test('describeWorktreeVenv: a missing interpreter is { present:false } and nothing is run', () => {
+  const wt = tmp('sbx-probe-missing-');
+  let ran = 0;
+  const r = describeWorktreeVenv(wt, { run: () => { ran++; return ''; } });
+  assert.deepEqual(r, { present: false });
+  assert.equal(ran, 0);
+});
+
+test('describeWorktreeVenv: a probe that throws is { present:false } and never throws out', () => {
+  const wt = tmp('sbx-probe-throws-');
+  fs.mkdirSync(path.join(wt, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '.venv', 'bin', 'python'), '');
+  const r = describeWorktreeVenv(wt, { run: () => { throw new Error('spawn EACCES'); } });
+  assert.deepEqual(r, { present: false });
+});
+
+test('repoHasPython: true only when <repo>/.venv/bin/python exists', () => {
+  const repo = tmp('sbx-haspy-');
+  assert.equal(repoHasPython(repo), false, 'no .venv at all');
+  fs.mkdirSync(path.join(repo, '.venv', 'bin'), { recursive: true });
+  assert.equal(repoHasPython(repo), false, 'a .venv without a python');
+  fs.writeFileSync(path.join(repo, '.venv', 'bin', 'python'), '');
+  assert.equal(repoHasPython(repo), true);
 });
 
 // --- copyPackageNodeModules (2026-10-08): a NESTED package's node_modules, on demand ---------------------------------------------------------------------------

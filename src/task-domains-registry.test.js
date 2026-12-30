@@ -13,6 +13,52 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { registerTaskSource, clearRegistry } = require('./task-source-registry.js');
 const { getStandardDomains, isStandardDomain, getDomainShape, ALWAYS_PRESENT, DEFAULT_SHAPE } = require('./task-domains-registry.js');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
+
+const SRC_DIR = __dirname;
+
+// Fresh process: nothing is registered until getStandardDomains() loads task-sources.js.
+test('fresh process: getStandardDomains includes every source task-sources.js registers, plus default and adhoc', () => {
+  const code = `
+    const dir = ${JSON.stringify(SRC_DIR)};
+    const { getStandardDomains } = require(dir + '/task-domains-registry.js');
+    const domains = Object.keys(getStandardDomains());
+    require(dir + '/task-sources.js');
+    const sources = require(dir + '/task-source-registry.js').getRegisteredSources().map((s) => s.name);
+    console.log(JSON.stringify({ domains, sources }));
+  `;
+  const r = spawnSync(process.execPath, ['-e', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const { domains, sources } = JSON.parse(r.stdout.trim().split('\n').pop());
+  assert.ok(sources.length > 0, 'task-sources.js must register at least one source');
+  for (const name of sources) assert.ok(domains.includes(name), `source ${name} must be a domain`);
+  assert.ok(domains.includes('default'), 'default must be present');
+  assert.ok(domains.includes('adhoc'), 'adhoc must be present');
+});
+
+// If task-sources.js cannot be loaded, the error must propagate: no short list is returned.
+test('forced task-sources.js load failure: getStandardDomains throws and returns nothing', () => {
+  const code = `
+    const Module = require('module');
+    const orig = Module._load;
+    Module._load = function (request, ...rest) {
+      if (String(request).endsWith('task-sources.js')) throw new Error('forced load failure');
+      return orig.call(this, request, ...rest);
+    };
+    const dir = ${JSON.stringify(SRC_DIR)};
+    try {
+      const list = require(dir + '/task-domains-registry.js').getStandardDomains();
+      console.log('RETURNED:' + Object.keys(list).length);
+    } catch (e) {
+      console.log('THREW:' + e.message);
+    }
+  `;
+  const r = spawnSync(process.execPath, ['-e', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes('THREW:forced load failure'), r.stdout);
+  assert.ok(!r.stdout.includes('RETURNED:'), r.stdout);
+});
 
 test.beforeEach(() => {
   clearRegistry();

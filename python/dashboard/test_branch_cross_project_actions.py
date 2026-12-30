@@ -250,7 +250,7 @@ class CrossProjectActions(unittest.TestCase):
     def test_a_failing_refresh_falls_back_to_the_old_pending_path(self):
         sha = git(["rev-parse", "agent/oth-1"], self.other["repo"]).strip()
         with mock.patch.object(branch_projects, "refresh_branches", side_effect=RuntimeError("boom")):
-            res = self.post("agent/oth-1", "verdict", project=True, body={"verdict": "merge", "reasons": ["x"], "source": "chat", "sha": sha})
+            res = self.post("agent/oth-1", "verdict", project=True, body={"verdict": "merge", "reasons": ["x"], "source": "chat"})
         self.assertEqual(res.status_code, 200)
         self.assertTrue(res.get_json()["pending"])
 

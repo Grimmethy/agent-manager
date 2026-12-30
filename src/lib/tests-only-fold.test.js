@@ -71,3 +71,18 @@ test('planTestsOnlyFolds: a tests piece folds to the one code piece that names i
   const skip = (s) => /^Verify/.test(s.title);
   assert.deepEqual([...f.planTestsOnlyFolds([tests('Add tests for b.js'), code('Verify b.js works'), code('Change a.js')], skip)], [[0, 2]]);
 });
+
+test('filesWithFolded: a code piece gains the declared files of the tests pieces folded into it; with none to add, its own files come back unchanged', () => {
+  const code = { title: 'Make A', files: ['src/a.js'] };
+  // folded tests pieces add their declared files after the code piece's own
+  assert.deepEqual(f.filesWithFolded(code, [{ files: ['src/a.test.js'] }]), ['src/a.js', 'src/a.test.js']);
+  // no folded pieces: the same reference comes back, not a copy
+  assert.strictEqual(f.filesWithFolded(code, []), code.files);
+  assert.strictEqual(f.filesWithFolded(code, undefined), code.files);
+  // extra files but no sub: undefined, and no throw
+  assert.equal(f.filesWithFolded(undefined, [{ files: ['src/a.test.js'] }]), undefined);
+  // extra files but sub.files is not an array: sub.files comes back untouched, not spread
+  assert.strictEqual(f.filesWithFolded({ title: 'x', files: 'notalist' }, [{ files: ['src/a.test.js'] }]), 'notalist');
+  // extra files but the code piece declares no files: undefined, as before
+  assert.equal(f.filesWithFolded({ title: 'x' }, [{ files: ['src/a.test.js'] }]), undefined);
+});

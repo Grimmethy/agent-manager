@@ -31,6 +31,7 @@ endpoint, so this module never needs its own git-mutex logic.
 import json
 import os
 import re
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -383,8 +384,26 @@ def _context_log_block(session: dict) -> str:
         return ""
     second_brain = os.environ.get("SECOND_BRAIN_DIR", "")
     project = Path(session["repoRoot"]).name
-    block_text, _injected = context_log_retrieval.retrieve_context_logs(
-        second_brain, project=project, task_ref=task_ref)
+    # Guard the boundary: the retriever's own cap is the source of truth, so an over-cap,
+    # non-string or raising result drops the block (logged, chat continues) rather than
+    # reaching the system prompt. Only the task ref and error type are logged, never the
+    # context-log text itself.
+    try:
+        block_text, _injected = context_log_retrieval.retrieve_context_logs(
+            second_brain, project=project, task_ref=task_ref)
+    except Exception as exc:
+        print(f"[chat] context-log retrieval failed for {task_ref} (non-fatal, block dropped): "
+              f"{type(exc).__name__}", file=sys.stderr, flush=True)
+        return ""
+    if not isinstance(block_text, str):
+        print(f"[chat] context-log retrieval for {task_ref} returned {type(block_text).__name__}, "
+              "not str (non-fatal, block dropped)", file=sys.stderr, flush=True)
+        return ""
+    cap = context_log_retrieval.CONTEXT_LOG_CHAR_CAP
+    if len(block_text) > cap:
+        print(f"[chat] context-log block for {task_ref} is {len(block_text)} chars, over the "
+              f"{cap}-char cap (non-fatal, block dropped)", file=sys.stderr, flush=True)
+        return ""
     return block_text
 
 

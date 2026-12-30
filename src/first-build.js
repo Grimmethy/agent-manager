@@ -14,17 +14,29 @@ const crypto = require('crypto');
 
 // [{ path, added, removed }] per touched file, parsed from a unified diff. Deterministic, no
 // model. Counts content lines only (the +++/--- file headers are not content).
-function summarizeDiffStat(rawDiff) {
-  const stats = [];
+function parseDiffSections(rawDiff) {
+  const sections = [];
   let cur = null;
   for (const line of String(rawDiff || '').split('\n')) {
     const header = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-    if (header) { cur = { path: header[2], added: 0, removed: 0 }; stats.push(cur); continue; }
-    if (!cur || line.startsWith('+++') || line.startsWith('---')) continue;
+    if (header) { cur = { path: header[2], added: 0, removed: 0, binary: false }; sections.push(cur); continue; }
+    if (!cur) continue;
+    if (/^Binary files .* differ$/.test(line) || line === 'GIT binary patch' || line.includes('\u0000')) { cur.binary = true; continue; }
+    if (cur.binary || line.startsWith('+++') || line.startsWith('---')) continue;
     if (line.startsWith('+')) cur.added += 1;
     else if (line.startsWith('-')) cur.removed += 1;
   }
-  return stats;
+  return sections;
+}
+
+// Text files only: { path, added, removed }. A binary section has no line counts and is left out here (see binaryDiffPaths).
+function summarizeDiffStat(rawDiff) {
+  return parseDiffSections(rawDiff).filter((s) => !s.binary).map(({ path, added, removed }) => ({ path, added, removed }));
+}
+
+// Paths of the binary sections in a unified diff (no counts). Lets a binary file be shown as such, not dropped silently.
+function binaryDiffPaths(rawDiff) {
+  return parseDiffSections(rawDiff).filter((s) => s.binary).map((s) => s.path);
 }
 
 const digest = (text) => crypto.createHash('sha256').update(String(text)).digest('hex');
@@ -79,6 +91,24 @@ function stampFirstBuild(task, attempt, { now = () => new Date().toISOString() }
   task.firstBuild = { built: true, attemptNo: attempt.attemptNo, at: now(), from, baseSha, headSha: null, sourceSha256: digest(source), files, added: total('added'), removed: total('removed') };
 }
 
+// Writes the diff a draft captured, with the commit it was made on (task._draftBaseSha, set with the worktree) in task.draftBase = { sha, diffSha256 }.
+// The digest ties the two together: a diff written later by anything else no longer matches, so a base is never read for the wrong diff.
+function setDraftDiff(task, diff) {
+  task.rawDiff = diff;
+  if (diff && task._draftBaseSha) task.draftBase = { sha: task._draftBaseSha, diffSha256: digest(diff) };
+  else delete task.draftBase;
+}
+
+// The commit the record's rawDiff was made on, or null when the record does not prove it. A record drafted before draftBase existed has it in firstBuild when
+// that build is still the diff on the record.
+function diffBaseOf(task) {
+  if (!task || typeof task.rawDiff !== 'string' || !task.rawDiff) return null;
+  const sha256 = digest(task.rawDiff);
+  const { draftBase, firstBuild } = task;
+  const sha = draftBase && draftBase.diffSha256 === sha256 ? draftBase.sha : firstBuild && firstBuild.sourceSha256 === sha256 ? firstBuild.baseSha : null;
+  return /^[0-9a-f]{40,64}$/.test(String(sha)) ? sha : null;
+}
+
 // The branch head, once, when the diff (or edit set) on the record being pushed is exactly the first build's.
 function recordFirstBuildHead(task, headSha) {
   const fb = task && task.firstBuild;
@@ -87,4 +117,4 @@ function recordFirstBuildHead(task, headSha) {
   if (typeof source === 'string' && source && digest(source) === fb.sourceSha256) fb.headSha = headSha;
 }
 
-module.exports = { summarizeDiffStat, startAttempt, noteAttemptDiff, stampFirstBuild, recordFirstBuildHead };
+module.exports = { summarizeDiffStat, binaryDiffPaths, startAttempt, noteAttemptDiff, stampFirstBuild, recordFirstBuildHead, setDraftDiff, diffBaseOf };

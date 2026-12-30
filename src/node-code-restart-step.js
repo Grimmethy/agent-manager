@@ -21,6 +21,15 @@ function defaultRun(cmd, args) {
   return childProcess.execFileSync(cmd, args, { encoding: 'utf8' });
 }
 
+// True when the pending record on disk says a restart was attempted. A missing or unreadable file counts as no record.
+function pendingRestartAttempted(fs, pipelineDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(pipelineDir, 'instances', PENDING_FILE), 'utf8')).restartAttempted === true;
+  } catch (e) {
+    return false;
+  }
+}
+
 // opts: env, pipelineDir, nodeRepoDir, heartbeatOk, now (function), fs, run (git, for HEAD), notify (replaces the notice sender, tests), finishRun / rollbackRun (override the restart and the restore commands, tests), drain, rollback (module overrides, tests).
 async function codeRestartStep(opts = {}) {
   const env = opts.env || process.env;
@@ -35,13 +44,15 @@ async function codeRestartStep(opts = {}) {
   const rollback = opts.rollback || rollbackModule;
   const notice = opts.notify ? { notify: opts.notify } : {};
   try {
-    out.drain = drain.drainStep({ pipelineDir, env, now, ...notice });
-    if (out.drain === 'ready') {
-      out.finish = drain.finishDrain({ pipelineDir, env, now, ...notice, ...(opts.finishRun ? { run: opts.finishRun } : {}) });
+    const reportedSha = String(run('git', ['-C', nodeRepoDir, 'rev-parse', 'HEAD'])).trim();
+    out.drain = drain.drainStep({ pipelineDir, env, now, ...notice, ...(opts.finishRun ? { run: opts.finishRun } : {}) });
+    // 'none' with an attempted restart still on disk: finish it here (on only; dry-run changes nothing).
+    const finishable = out.drain === 'ready' || (out.drain === 'none' && mode === 'on' && pendingRestartAttempted(fs, pipelineDir));
+    if (finishable) {
+      out.finish = drain.finishDrain({ pipelineDir, env, now, ...notice, checkedOutSha: reportedSha, ...(opts.finishRun ? { run: opts.finishRun } : {}) });
       if (out.finish === 'restarted') rollback.markRestartDone({ pipelineDir, fs });
     }
     if (!fs.existsSync(path.join(pipelineDir, 'instances', PENDING_FILE))) rollback.markRestartDone({ pipelineDir, fs });
-    const reportedSha = String(run('git', ['-C', nodeRepoDir, 'rev-parse', 'HEAD'])).trim();
     const verdict = rollback.judge({ pipelineDir, heartbeatOk: opts.heartbeatOk === true, reportedSha, now: now(), fs });
     out.judge = verdict.decision;
     if (verdict.decision === 'rollback' && mode === 'on') {

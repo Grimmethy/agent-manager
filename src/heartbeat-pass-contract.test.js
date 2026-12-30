@@ -10,9 +10,27 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { writeHeartbeatFile, APPROVED_PASS_SET } = require('./heartbeat.js');
+const { writeHeartbeatFile, APPROVED_PASS_SET, CONFIG_ERROR_KIND } = require('./heartbeat.js');
 
 const SRC = __dirname;
+
+test('a rejected pass throws an error tagged kind configuration, keeping the reason text', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-kind-'));
+  try {
+    let err;
+    try {
+      writeHeartbeatFile(dir, 'worker-test', 'working', 'model', 'task-1', 'not-a-real-pass');
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err, 'expected writeHeartbeatFile to throw');
+    assert.equal(CONFIG_ERROR_KIND, 'configuration');
+    assert.equal(err.kind, 'configuration');
+    assert.match(err.message, /unapproved currentPass/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function sourceFiles() {
   const out = [];
@@ -80,6 +98,33 @@ test('every pass label a call site hands to maybeLocked or maybeLockedOn is an a
   assert.deepEqual(missing, [], `unapproved pass labels used by call sites: ${missing.join(', ')}`);
 });
 
+test('a rejected pass throws the exact unapproved-pass message and writes no heartbeat file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-reject-'));
+  try {
+    let err;
+    try {
+      writeHeartbeatFile(dir, 'worker-test', 'working', 'model', 'task-1', 'not-a-pass');
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err, 'expected writeHeartbeatFile to throw for an unapproved pass');
+    assert.equal(err.message, 'writeHeartbeatFile: unapproved currentPass "not-a-pass"');
+    assert.equal(fs.existsSync(path.join(dir, 'worker-test.json')), false, 'a rejected pass must not write a heartbeat');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an approved pass is accepted without a throw and is written to the heartbeat file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-accept-'));
+  try {
+    assert.doesNotThrow(() => writeHeartbeatFile(dir, 'worker-test', 'working', 'model', 'task-1', 'orient'));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'worker-test.json'), 'utf8')).currentPass, 'orient');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('the case list of write_heartbeat_file in scripts/agent-manager-common.sh is exactly the JS allowlist', () => {
   const sh = fs.readFileSync(path.join(SRC, '..', 'scripts', 'agent-manager-common.sh'), 'utf8');
   const start = sh.indexOf('write_heartbeat_file() {');
@@ -96,7 +141,11 @@ test('writeHeartbeatFile accepts every label the call sites use, for real, and s
       writeHeartbeatFile(dir, 'worker-test', 'working', 'model', 'task-1', pass);
       assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'worker-test.json'), 'utf8')).currentPass, pass);
     }
-    assert.throws(() => writeHeartbeatFile(dir, 'worker-test', 'working', 'model', 'task-1', 'not-a-pass'), /unapproved currentPass/);
+    assert.throws(() => writeHeartbeatFile(dir, 'worker-test', 'working', 'model', 'task-1', 'not-a-pass'), (err) => {
+      assert.equal(err.kind, CONFIG_ERROR_KIND);
+      assert.match(err.message, /unapproved currentPass/);
+      return true;
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

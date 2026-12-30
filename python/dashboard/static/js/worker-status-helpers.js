@@ -39,8 +39,9 @@ function workerStaleLabel({ stale, gpuSessionActive }) {
 }
 
 // The claim of a worker that is gone and still holds a task: null when there is nothing to flag.
-function strandedClaimLabel({ stale, currentTaskId }) {
-  if (stale && currentTaskId) return 'worker gone: claim not released';
+// Only processAlive === false (the daemon behind the heartbeat is confirmed gone) counts as gone; a live or unknown process is not.
+function strandedClaimLabel({ stale, currentTaskId, processAlive }) {
+  if (stale && currentTaskId && processAlive === false) return 'worker gone: claim not released';
   return null;
 }
 

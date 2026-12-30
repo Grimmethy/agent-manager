@@ -29,6 +29,7 @@
 
 const { getRegisteredSource } = require('./task-source-registry.js');
 const { parseArchDiscoveryCandidates } = require('./candidate-docs.js');
+const { citedPaths } = require('./brain-dump-target-check.js');
 
 // Mirrors review-task.js's own isEffectivelyEmpty / apply-group-a.js's
 // isEffectivelyEmptyResponse -- Ornith sometimes emits the two-char JSON empty-string
@@ -116,12 +117,40 @@ function decideEmptyApprovalOutcome(task) {
   // reasoning as the literal-empty case above, just triggered on the broader
   // "nothing the apply stage could act on" condition instead of raw string emptiness.
   if (isEffectivelyNoCandidates(task.source, task.implementResponse)) {
+    // The draft cites paths the harness never searched or read: it is partial grounding, not an
+    // empty payload. Do not auto-approve it; with material, route it to the normal review vote.
+    if (hasMaterial && unfoundCitedPaths(task).length > 0) return null;
     return hasMaterial ? 'approve' : 'block';
   }
   return null;
 }
 
-module.exports = { decideEmptyApprovalOutcome, isEffectivelyEmpty, isEffectivelyNoCandidates, isEmptyApprovalSource, harnessHitCount, contextFileCount };
+// Every path the harness showed the model: search hits plus pre-fetched files. Items may be
+// strings or objects with a path/file/f field; unrecognised items are ignored (fail closed).
+function searchedPathSet(task) {
+  const ctx = (task && task.promptContext) || {};
+  const pool = [];
+  if (Array.isArray(ctx.searchResults)) pool.push(...ctx.searchResults);
+  if (Array.isArray(ctx.harnessHits)) pool.push(...ctx.harnessHits);
+  if (Array.isArray(ctx.files)) pool.push(...ctx.files);
+  const out = [];
+  for (const item of pool) {
+    const p = typeof item === 'string' ? item : (item && (item.path || item.file || item.f));
+    if (typeof p === 'string' && p) out.push(p.split('\\').join('/'));
+  }
+  return out;
+}
+
+// Paths the draft cites (backticked, via citedPaths) that match no searched/read path.
+// A cited path counts as found when it equals a searched path or is the tail of one.
+function unfoundCitedPaths(task) {
+  const cited = citedPaths(task && task.implementResponse);
+  if (!cited.length) return [];
+  const searched = searchedPathSet(task);
+  return cited.filter((c) => !searched.some((s) => s === c || s.endsWith('/' + c)));
+}
+
+module.exports = { decideEmptyApprovalOutcome, isEffectivelyEmpty, isEffectivelyNoCandidates, isEmptyApprovalSource, harnessHitCount, contextFileCount, unfoundCitedPaths };
 
 // CLI: node src/empty-approval-decision.js <task.json>  ->  'approve' | 'block' | 'none'
 if (require.main === module) {

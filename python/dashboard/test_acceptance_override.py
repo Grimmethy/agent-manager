@@ -151,6 +151,39 @@ class AcceptanceOverrideRouteTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self._assert_replaced(json.loads(p.read_text(encoding="utf-8")))
 
+    def test_amend_text_only_with_stored_list_reports_kept(self):
+        p = self._write_task("blocked", "t-kept-1", OLD)
+        r = self._amend("blocked", "t-kept-1", {"rawText": "new text", "reason": REASON})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        body = r.get_json()
+        self.assertEqual(body["acceptanceKept"], OLD)
+        self.assertIn("still decides", body["acceptanceKeptNote"])
+        rec = json.loads(self._find("t-kept-1").read_text(encoding="utf-8"))
+        self.assertEqual(rec["promptContext"]["acceptanceCriteria"], OLD)
+        self.assertEqual(rec["promptContext"]["rawText"], "new text")
+        self.assertIn("acceptance list kept", [h.get("acceptance") for h in rec["history"]])
+
+    def test_amend_text_with_new_list_reports_replaced_not_kept(self):
+        self._write_task("blocked", "t-repl-1", OLD)
+        r = self._amend("blocked", "t-repl-1", {"rawText": "new text", "reason": REASON, "acceptanceCriteria": NEW})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertNotIn("acceptanceKept", r.get_json())
+        rec = json.loads(self._find("t-repl-1").read_text(encoding="utf-8"))
+        self.assertEqual(rec["promptContext"]["acceptanceCriteria"], NEW)
+        accs = [h.get("acceptance") for h in rec["history"]]
+        self.assertIn("acceptance list replaced", accs)
+        self.assertNotIn("acceptance list kept", accs)
+
+    def test_amend_text_only_without_stored_list_unchanged(self):
+        self._write_task("blocked", "t-none-1", [])
+        r = self._amend("blocked", "t-none-1", {"rawText": "new text", "reason": REASON})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertNotIn("acceptanceKept", r.get_json())
+        rec = json.loads(self._find("t-none-1").read_text(encoding="utf-8"))
+        accs = [h.get("acceptance") for h in rec["history"]]
+        self.assertNotIn("acceptance list kept", accs)
+        self.assertNotIn("acceptance list replaced", accs)
+
     # --- answer route ---
 
     def test_answer_replaces_list_and_keeps_old(self):
@@ -252,6 +285,84 @@ class AcceptanceOverrideRouteTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         rec = json.loads(self._find("t-str").read_text())
         self.assertEqual(rec["acceptanceCriteriaReplaced"][0]["previous"], ["one whole string"])
+
+
+    # --- amend: Files line, reset of blocked state, history event ---
+
+    def test_amend_files_replaces_the_single_files_line(self):
+        p = self._write_task("blocked", "t-files-1", OLD)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["promptContext"]["rawText"] = "split piece\nFiles: old/a.py, old/b.py"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        r = self._amend("blocked", "t-files-1", {"reason": REASON, "files": ["new/c.py", "new/d.py"]})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        text = json.loads(self._find("t-files-1").read_text(encoding="utf-8"))["promptContext"]["rawText"]
+        file_lines = [ln for ln in text.splitlines() if ln.lstrip().lower().startswith("files:")]
+        self.assertEqual(file_lines, ["Files: new/c.py, new/d.py"])
+        self.assertNotIn("old/a.py", text)
+
+    def test_amend_blocked_clears_blocked_reason_feedback_and_reject_count(self):
+        p = self._write_task("blocked", "t-reset-1", OLD)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["priorRejectionFeedback"] = "reviewer said no"
+        data["localRejectCount"] = 3
+        p.write_text(json.dumps(data), encoding="utf-8")
+        r = self._amend("blocked", "t-reset-1", {"rawText": "new text", "reason": REASON})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        rec = json.loads(self._find("t-reset-1").read_text(encoding="utf-8"))
+        self.assertIsNone(rec.get("blockedReason"))
+        self.assertNotIn("priorRejectionFeedback", rec)
+        self.assertEqual(rec.get("localRejectCount", 0), 0)
+
+    def test_amend_pending_clears_blocked_reason_feedback_and_reject_count(self):
+        p = self._write_task("pending", "t-reset-p", OLD)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["blockedReason"] = "criterion-not-checked"
+        data["priorRejectionFeedback"] = "reviewer said no"
+        data["localRejectCount"] = 3
+        p.write_text(json.dumps(data), encoding="utf-8")
+        r = self._amend("pending", "t-reset-p", {"rawText": "new text", "reason": REASON})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        rec = json.loads(self._find("t-reset-p").read_text(encoding="utf-8"))
+        self.assertIsNone(rec.get("blockedReason"))
+        self.assertNotIn("priorRejectionFeedback", rec)
+        self.assertEqual(rec.get("localRejectCount", 0), 0)
+
+    def test_amend_history_event_carries_reason_source_and_files(self):
+        self._write_task("blocked", "t-hist-1", OLD)
+        r = self._amend("blocked", "t-hist-1", {"rawText": "new text", "reason": REASON, "files": ["x/y.py"]})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        rec = json.loads(self._find("t-hist-1").read_text(encoding="utf-8"))
+        events = [h for h in rec["history"] if h.get("stage") == "amended"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["reason"], REASON)
+        self.assertEqual(events[0]["from"], "blocked")
+        self.assertEqual(events[0]["files"], ["x/y.py"])
+        self.assertTrue(events[0]["at"])
+
+    def test_amend_history_files_is_none_when_no_files_given(self):
+        self._write_task("blocked", "t-hist-2", OLD)
+        r = self._amend("blocked", "t-hist-2", {"rawText": "new text", "reason": REASON})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        rec = json.loads(self._find("t-hist-2").read_text(encoding="utf-8"))
+        events = [h for h in rec["history"] if h.get("stage") == "amended"]
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(events[0]["files"])
+
+    # --- pending criteria correction ---
+
+    def test_correct_criteria_refused_while_a_lane_holds_the_task(self):
+        p = self._write_task("pending", "t-cc-1", OLD)
+        hold = self.pipeline_dir / "queue" / "drafting" / "lane-alpha"
+        hold.mkdir(parents=True, exist_ok=True)
+        (hold / "t-cc-1.json").write_text("{}", encoding="utf-8")
+        before = p.read_bytes()
+        r = self.client.post("/api/task/pending/t-cc-1/correct-criteria",
+                             data=json.dumps({"correction": "use option B"}), content_type="application/json")
+        self.assertEqual(r.status_code, 409, r.get_data(as_text=True))
+        self.assertEqual(p.read_bytes(), before)
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(rec["promptContext"]["acceptanceCriteria"], OLD)
 
 
 if __name__ == "__main__":

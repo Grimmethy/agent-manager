@@ -13,7 +13,7 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { wrapWithSandbox, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, sandboxUserFiles } = require('./sandbox.js');
+const { bwrapPath, wrapWithSandbox, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, sandboxUserFiles } = require('./sandbox.js');
 
 // Every buildBwrapArgs call in this file writes the sandbox user files into a temp folder,
 // never into the real ~/.local/state/agent-manager/sandbox-user.
@@ -101,6 +101,23 @@ test('buildBwrapArgs clears the environment before setting explicit env entries 
   assert.equal(args[fooIndex + 1], 'bar');
 });
 
+test('buildBwrapArgs puts --dev /dev before the first bind, exactly once', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-dev-order-'));
+  const ro = path.join(dir, 'ro');
+  const rw = path.join(dir, 'rw');
+  fs.mkdirSync(ro);
+  fs.mkdirSync(rw);
+
+  const args = buildArgs({ workDir: rw, readOnlyBinds: [ro], writableBinds: [rw] });
+
+  const devIdx = args.indexOf('--dev');
+  assert.notEqual(devIdx, -1, '--dev must be present');
+  assert.equal(args[devIdx + 1], '/dev');
+  assert.equal(args.indexOf('--dev', devIdx + 1), -1, '--dev must appear exactly once');
+  assert.ok(devIdx < args.indexOf('--ro-bind'), '--dev must come before the first --ro-bind');
+  assert.ok(devIdx < args.indexOf('--bind'), '--dev must come before the first --bind');
+});
+
 test('buildBwrapArgs omits an env entry whose value is null/undefined', () => {
   const args = buildArgs({ workDir: os.tmpdir(), env: { FOO: null, BAR: undefined, BAZ: 'x' } });
   assert.equal(args.includes('FOO'), false);
@@ -165,6 +182,40 @@ test('wrapWithSandbox reports available:false when bwrap is not on PATH', () => 
   withPath('/nonexistent-bin-dir-for-testing', () => {
     const result = wrapWithSandbox('echo', ['hi'], { workDir: os.tmpdir(), userFilesDir: sharedUserDir });
     assert.deepEqual(result, { available: false });
+  });
+});
+
+test('bwrapPath finds bwrap by scanning PATH folders, with no which command on PATH', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-scan-'));
+  const fakeBwrap = path.join(dir, 'bwrap');
+  fs.writeFileSync(fakeBwrap, '#!/bin/sh\nexit 0\n');
+  fs.chmodSync(fakeBwrap, 0o755);
+  withPath(dir, () => {
+    assert.equal(bwrapPath(), fakeBwrap);
+    const result = wrapWithSandbox('echo', ['hi'], { workDir: os.tmpdir(), userFilesDir: sharedUserDir });
+    assert.equal(result.available, true);
+    assert.equal(result.command, fakeBwrap);
+  });
+});
+
+test('bwrapPath is null and available is false when PATH has no executable bwrap', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-nobwrap-'));
+  withPath(dir, () => {
+    assert.equal(bwrapPath(), null);
+    assert.deepEqual(wrapWithSandbox('echo', ['hi'], { workDir: os.tmpdir(), userFilesDir: sharedUserDir }), { available: false });
+  });
+});
+
+test('bwrapPath passes over a non-executable bwrap and picks a later executable one', () => {
+  const first = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-noexec-'));
+  const second = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-exec-'));
+  fs.writeFileSync(path.join(first, 'bwrap'), '#!/bin/sh\n');
+  fs.chmodSync(path.join(first, 'bwrap'), 0o644);
+  const good = path.join(second, 'bwrap');
+  fs.writeFileSync(good, '#!/bin/sh\n');
+  fs.chmodSync(good, 0o755);
+  withPath([first, second].join(path.delimiter), () => {
+    assert.equal(bwrapPath(), good);
   });
 });
 
@@ -233,8 +284,7 @@ test('buildBwrapArgs with a folder that cannot be written gives no /etc binds, d
 // same "environment-dependent, degrade gracefully" treatment other real-git/real-process
 // tests in this codebase already use (see adhoc-agentic-draft.test.js's own real-git
 // fixtures, which assume git is present the same unconditional way).
-let hasBwrap = false;
-try { execFileSync('which', ['bwrap'], { stdio: 'pipe' }); hasBwrap = true; } catch (e) { /* skip below */ }
+let hasBwrap = Boolean(bwrapPath());
 
 test('wrapWithSandbox returns a real bwrap invocation that actually runs the wrapped command', { skip: !hasBwrap && 'bwrap not installed on this host' }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-test-real-'));

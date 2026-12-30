@@ -300,8 +300,14 @@ function withoutThink(body) {
   void think;
   return rest;
 }
+// The whole-call deadline (ollama-http.js opts.deadlineMs, fires whatever the socket does: a server that closed or went silent cannot hold the call or
+// its GPU lease) is the same bound as timeoutMs: resolveRequestTimeoutMs derives it from this model's own throughput records (local-throughput.js),
+// or from the owner's LOCAL_TIMEOUT_MS when set. Without it the call fell to ollama-http.js's fixed default, shorter than a slow lane's real bound.
 async function postGenerate({ url, body, timeoutMs, headers, post = postJson, unsupported = THINK_UNSUPPORTED, gpuClass }) {
-  const lease = gpuClass ? [{ cls: gpuClass }] : []; // the arbiter class of this call; none = postJson's own default
+  const opts = {};
+  if (gpuClass) opts.cls = gpuClass; // the arbiter class of this call; none = postJson's own default
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) opts.deadlineMs = timeoutMs;
+  const lease = Object.keys(opts).length ? [opts] : [];
   const key = `${url}|${body.model}`;
   const target = `${url}/api/generate`;
   const sent = (body.think && unsupported.has(key)) ? withoutThink(body) : body;
@@ -316,7 +322,20 @@ async function postGenerate({ url, body, timeoutMs, headers, post = postJson, un
   }
 }
 
+// Test seam (step 1 of 4): a test installs a stub with setCallStubForTest(fn) and call()/callOnce() return its result instead of reaching
+// postGenerate. A later step adds the guard that makes call()/callOnce() refuse (the error says "refused") under the test runner when no stub is
+// installed; this step adds no guard, so callers that never install a stub behave exactly as before. Nothing here reads OLLAMA_URL.
+let callStub = null;
+function setCallStubForTest(fn) {
+  if (typeof fn !== 'function') throw new TypeError('setCallStubForTest requires a function');
+  callStub = fn;
+}
+function clearCallStubForTest() {
+  callStub = null;
+}
+
 async function callOnce({ prompt, images, think = true, temperature = 0.4, numCtx, numPredict = 1200, repeatPenalty, format, model, timeoutMs, source, allowSideFindings = true, allowAmplification = false, conceptId = null, post, gpuClass, consumer, taskId, taskClass } = {}) {
+  if (callStub) return await callStub(arguments[0] || {});
   // Forge exclusion (2026-10-14): never START a model call while PromptForge's comfyui-lease is held -- it would reload the model
   // PromptForge just evicted. Checked here, before any prompt building, in-flight lock or network I/O. See gpu-guard.js ForgePauseError.
   // A lease may be scoped to certain endpoints (gpu-guard.js leaseHeldFor): only a call to a leased card is refused, the other cards' lanes carry on.
@@ -607,6 +626,7 @@ function recordUnrecordedCall(opts, startedAt, latencyMs, result) {
 }
 
 async function call(opts, maxRetries = 2) {
+  if (callStub) return await callStub(opts);
   const startedAt = new Date().toISOString();
   const startMs = Date.now();
   const result = await callUnrecorded(opts, maxRetries);
@@ -867,7 +887,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, format =
   };
 }
 
-module.exports = { call, callOnce, CALLER_RECORDED_STAGES, hardFailureAllowance, majorityVote, VOTE_FORMAT, detectDegenerate, logDegenerateAudit, logHardFailureAudit, KEEP_ALIVE, NEVER_EXPIRE, maxNumPredictThatFits, capNumPredictToFit, PER_CALL_TIMEOUT_CEILING_MS, P40_PER_CALL_TIMEOUT_CEILING_MS, IS_P40_ENDPOINT, IS_SLOW_ENDPOINT, postGenerate, isThinkUnsupportedError, THINK_UNSUPPORTED, resolveRequestTimeoutMs, computeLoadContext, CPU_CONTENTION_LOAD_RATIO_THRESHOLD, onLocalModelReady };
+module.exports = { setCallStubForTest, clearCallStubForTest, call, callOnce, CALLER_RECORDED_STAGES, hardFailureAllowance, majorityVote, VOTE_FORMAT, detectDegenerate, logDegenerateAudit, logHardFailureAudit, KEEP_ALIVE, NEVER_EXPIRE, maxNumPredictThatFits, capNumPredictToFit, PER_CALL_TIMEOUT_CEILING_MS, P40_PER_CALL_TIMEOUT_CEILING_MS, IS_P40_ENDPOINT, IS_SLOW_ENDPOINT, postGenerate, isThinkUnsupportedError, THINK_UNSUPPORTED, resolveRequestTimeoutMs, computeLoadContext, CPU_CONTENTION_LOAD_RATIO_THRESHOLD, onLocalModelReady };
 
 // CLI: node local-client.js <request.json>
 // request.json: { prompt, think, temperature, numCtx, numPredict, repeatPenalty, maxRetries,

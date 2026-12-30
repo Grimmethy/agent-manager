@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
-const { writeRootIsWorktree, applyLockPath, withApplyLock, APPLY_LOCK_PATH } = require('./local-tool-fs-tools.js');
+const { writeRootIsWorktree, applyLockPath, withApplyLock, APPLY_LOCK_PATH, resetForTests } = require('./local-tool-fs-tools.js');
 
 const MODULE = path.join(__dirname, 'local-tool-fs-tools.js');
 const tmpDirs = [];
@@ -157,6 +157,22 @@ test('while a long command runs in a worktree, another process can take the lock
   assert.equal(result.exitCode, 0);
 });
 
+test('a successful command that writes to stderr returns that text in stderr, exit code 0', async () => {
+  const { home, lockPath } = fixture();
+  const { result, err } = await startLane({ root: tmp('fs-tools-stderr-'), home, lockPath, command: 'echo warn 1>&2' }).done;
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+  assert.match(result.stderr, /warn/);
+});
+
+test('a successful command whose stderr is longer than 2000 characters returns at most 2000 of it', async () => {
+  const { home, lockPath } = fixture();
+  const { result, err } = await startLane({ root: tmp('fs-tools-stderr-long-'), home, lockPath, command: 'yes x | head -c 3000 1>&2' }).done;
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+  assert.ok(result.stderr.length > 0 && result.stderr.length <= 2000, `stderr length ${result.stderr && result.stderr.length}`);
+});
+
 test('applyLockPath: AGENT_MANAGER_LOCK_DIR set gives a file in that folder', () => {
   const dir = tmp('fs-tools-applylock-');
   assert.equal(applyLockPath({ AGENT_MANAGER_LOCK_DIR: dir }), path.join(dir, 'apply-task.lock'));
@@ -205,4 +221,40 @@ test('writeRootIsWorktree: each branch', () => {
   assert.equal(writeRootIsWorktree(odd, []), false, '.git file not pointing into worktrees/');
   fs.writeFileSync(path.join(odd, '.git'), 'garbage');
   assert.equal(writeRootIsWorktree(odd, []), false, 'unparsable .git file');
+});
+
+test('writeRootIsWorktree: an unreadable registry returns false and logs exactly one line naming the registry path', () => {
+  const { worktree } = repoWithWorktree();
+  const regPath = path.join(tmp('fs-tools-reg-'), 'missing-projects.json');
+  const prevReg = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+  const prevErr = console.error;
+  const lines = [];
+  process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = regPath;
+  console.error = (...a) => lines.push(a.join(' '));
+  try {
+    resetForTests();
+    assert.equal(writeRootIsWorktree(worktree), false, 'unreadable default registry takes the lock');
+    assert.equal(writeRootIsWorktree(worktree), false);
+  } finally {
+    console.error = prevErr;
+    if (prevReg === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+    else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prevReg;
+    resetForTests();
+  }
+  assert.equal(lines.length, 1, `expected one stderr line, got ${lines.length}`);
+  assert.ok(lines[0].includes(regPath), 'the line names the registry path');
+});
+
+test('writeRootIsWorktree: a worktree I/O error propagates instead of returning false', () => {
+  const { worktree } = repoWithWorktree();
+  const origRead = fs.readFileSync;
+  fs.readFileSync = (p, ...rest) => {
+    if (String(p).endsWith('.git')) throw Object.assign(new Error('EIO: injected'), { code: 'EIO' });
+    return origRead(p, ...rest);
+  };
+  try {
+    assert.throws(() => writeRootIsWorktree(worktree, []), /EIO: injected/);
+  } finally {
+    fs.readFileSync = origRead;
+  }
 });

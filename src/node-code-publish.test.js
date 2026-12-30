@@ -41,9 +41,9 @@ test('happy path builds and publishes the bundle', (t) => {
   assert.deepEqual(fs.readdirSync(s.outDir), [res.bundle]);
   assert.equal(fs.existsSync(s.state.scratch), false);
   assert.deepEqual(s.calls.map((c) => cmdOf(c.args)),
-    ['rev-parse', 'init', 'fetch', 'bundle create', 'bundle verify', 'ls-remote']);
+    ['rev-parse', 'init', 'fetch', 'rev-parse', 'bundle create', 'bundle verify', 'ls-remote']);
   const fetch = s.calls.find((c) => c.args[0] === 'fetch');
-  assert.ok(fetch.args.includes('refs/remotes/origin/master:refs/heads/master'));
+  assert.ok(fetch.args.includes('+refs/remotes/origin/master:refs/heads/master'));
   assert.ok(fetch.args.includes(s.repoDir));
   assert.equal(fetch.cwd, s.state.scratch);
   const onLive = s.calls.filter((c) => c.cwd === s.repoDir);
@@ -56,7 +56,7 @@ test('custom repo and branch are used in names and refspec', (t) => {
   const res = buildBundle({ repoDir: s.repoDir, outDir: s.outDir, run: s.run, repo: 'x', branch: 'main' });
   assert.equal(res.bundle, `x-${SHA.slice(0, 8)}.bundle`);
   assert.equal(res.branch, 'main');
-  assert.ok(s.calls.find((c) => c.args[0] === 'fetch').args.includes('refs/remotes/origin/main:refs/heads/main'));
+  assert.ok(s.calls.find((c) => c.args[0] === 'fetch').args.includes('+refs/remotes/origin/main:refs/heads/main'));
 });
 
 test('failed verify throws and leaves no bundle', (t) => {
@@ -65,10 +65,59 @@ test('failed verify throws and leaves no bundle', (t) => {
   assert.deepEqual(fs.readdirSync(s.outDir), []);
 });
 
+test('a scratch ref that does not match after fetch names the sha it has', (t) => {
+  const s = setup(t);
+  const run = (args, cwd) => {
+    if (cmdOf(args) === 'rev-parse' && args[2] === 'refs/heads/master') return OTHER + '\n';
+    return s.run(args, cwd);
+  };
+  assert.throws(() => buildBundle({ repoDir: s.repoDir, outDir: s.outDir, run }),
+    new RegExp(`scratch refs/heads/master is ${OTHER} after fetch but expected ${SHA}`));
+  assert.deepEqual(fs.readdirSync(s.outDir), []);
+});
+
 test('ls-remote mismatch refuses and leaves no bundle', (t) => {
   const s = setup(t, { lsSha: OTHER });
   assert.throws(() => buildBundle({ repoDir: s.repoDir, outDir: s.outDir, run: s.run }), /refusing/);
   assert.deepEqual(fs.readdirSync(s.outDir), []);
+});
+
+test('scratch ref not at the expected sha after fetch names the actual sha', (t) => {
+  const s = setup(t);
+  const run = (args, cwd) => {
+    if (args[0] === 'rev-parse' && args[2] === 'refs/heads/master') return OTHER + '\n';
+    return s.run(args, cwd);
+  };
+  assert.throws(
+    () => buildBundle({ repoDir: s.repoDir, outDir: s.outDir, run }),
+    (err) => /scratch refs\/heads\/master is ffffffff\S* after fetch but expected a1b2c3d4/.test(err.message),
+  );
+  assert.deepEqual(fs.readdirSync(s.outDir), []);
+});
+
+test('scratch ref missing after fetch says missing', (t) => {
+  const s = setup(t);
+  const run = (args, cwd) => {
+    if (args[0] === 'rev-parse' && args[2] === 'refs/heads/master') return '';
+    return s.run(args, cwd);
+  };
+  assert.throws(
+    () => buildBundle({ repoDir: s.repoDir, outDir: s.outDir, run }),
+    /scratch refs\/heads\/master is missing after fetch/,
+  );
+  assert.deepEqual(fs.readdirSync(s.outDir), []);
+});
+
+test('empty or non-string repoDir is refused and writes nothing', (t) => {
+  const s = setup(t);
+  for (const bad of ['', 42]) {
+    assert.throws(
+      () => buildBundle({ repoDir: bad, outDir: s.outDir, run: s.run }),
+      /repoDir is required/,
+    );
+  }
+  assert.deepEqual(fs.readdirSync(s.outDir), []);
+  assert.deepEqual(s.calls, []);
 });
 
 test('scratch dir is removed on failure', (t) => {
@@ -159,6 +208,115 @@ test('a failed build leaves the old latest.json byte-identical', (t) => {
   };
   assert.throws(() => publishCode({ repoDir: s.repoDir, outDir: s.outDir, run: failing }), /verify failed/);
   assert.deepEqual(fs.readFileSync(latest), bytes);
+});
+
+test('publishCode passes its timeout to every git call it makes', (t) => {
+  const s = setup(t);
+  const timeouts = [];
+  const exec = (file, args, o) => {
+    timeouts.push(o.timeout);
+    if (args[0] === 'bundle' && args[1] === 'create') fs.writeFileSync(args[2], 'data');
+    if (args[0] === 'rev-parse') return SHA + '\n';
+    if (args[0] === 'ls-remote') return `${SHA}\t${args[2]}\n`;
+    return '';
+  };
+  publishCode({ repoDir: s.repoDir, outDir: s.outDir, timeoutMs: 12345, exec });
+  assert.ok(timeouts.length >= 6);
+  assert.deepEqual([...new Set(timeouts)], [12345]);
+});
+
+// Real-git tests for the kept scratch repo. They use temp folders only.
+const { execFileSync } = require('node:child_process');
+
+function git(cwd, ...args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function realRun(args, cwd) {
+  return execFileSync('git', args, { cwd: cwd || undefined, encoding: 'utf8', timeout: 25000, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function tempDir(t, prefix) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  return d;
+}
+
+// Makes one commit in dir and points refs/remotes/origin/master at it, as the live copy does.
+function commit(dir, msg) {
+  git(dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', msg);
+  const sha = git(dir, 'rev-parse', 'HEAD');
+  git(dir, 'update-ref', 'refs/remotes/origin/master', sha);
+  return sha;
+}
+
+function scratchEntries(outDir) {
+  return fs.readdirSync(outDir).filter((n) => n.startsWith('.scratch-'));
+}
+
+function headsOf(bundlePath, cwd) {
+  return git(cwd, 'bundle', 'list-heads', bundlePath);
+}
+
+test('kept scratch repo: a second publish after one commit reuses the folder and bundles the new sha', (t) => {
+  const src = tempDir(t, 'ncp-test-src-');
+  git(src, 'init', '-q');
+  const outDir = tempDir(t, 'ncp-test-kept-');
+  const sha1 = commit(src, 'one');
+  const r1 = buildBundle({ repoDir: src, outDir, run: realRun });
+  assert.equal(r1.sha, sha1);
+  const scratch = path.join(outDir, '.scratch-agent-manager.git');
+  fs.writeFileSync(path.join(scratch, 'marker'), 'kept');
+  const sha2 = commit(src, 'two');
+  const r2 = buildBundle({ repoDir: src, outDir, run: realRun });
+  assert.equal(r2.sha, sha2);
+  assert.equal(fs.readFileSync(path.join(scratch, 'marker'), 'utf8'), 'kept');
+  assert.ok(headsOf(path.join(outDir, r2.bundle), src).startsWith(sha2));
+  assert.deepEqual(scratchEntries(outDir), ['.scratch-agent-manager.git']);
+});
+
+test('a damaged kept scratch repo is replaced by one new folder and still gives a good bundle', (t) => {
+  const src = tempDir(t, 'ncp-test-src-');
+  git(src, 'init', '-q');
+  const outDir = tempDir(t, 'ncp-test-kept-');
+  commit(src, 'one');
+  buildBundle({ repoDir: src, outDir, run: realRun });
+  const scratch = path.join(outDir, '.scratch-agent-manager.git');
+  fs.rmSync(path.join(scratch, 'HEAD'));
+  const sha2 = commit(src, 'two');
+  const r = buildBundle({ repoDir: src, outDir, run: realRun });
+  assert.equal(r.sha, sha2);
+  assert.ok(headsOf(path.join(outDir, r.bundle), src).startsWith(sha2));
+  assert.ok(fs.existsSync(path.join(scratch, 'HEAD')));
+  assert.deepEqual(scratchEntries(outDir), ['.scratch-agent-manager.git']);
+});
+
+test('a failing publish with a kept scratch repo leaves no .part file', (t) => {
+  const src = tempDir(t, 'ncp-test-src-');
+  git(src, 'init', '-q');
+  const outDir = tempDir(t, 'ncp-test-kept-');
+  commit(src, 'one');
+  buildBundle({ repoDir: src, outDir, run: realRun });
+  commit(src, 'two');
+  const failing = (args, cwd) => {
+    if (args[0] === 'bundle' && args[1] === 'verify') throw new Error('verify failed');
+    return realRun(args, cwd);
+  };
+  assert.throws(() => buildBundle({ repoDir: src, outDir, run: failing }), /verify failed/);
+  assert.deepEqual(fs.readdirSync(outDir).filter((n) => n.endsWith('.part')), []);
+});
+
+test('old bundles are pruned as before and the kept scratch folder stays', (t) => {
+  const src = tempDir(t, 'ncp-test-src-');
+  git(src, 'init', '-q');
+  const outDir = tempDir(t, 'ncp-test-kept-');
+  for (let i = 0; i < 4; i++) {
+    commit(src, 'c' + i);
+    publishCode({ repoDir: src, outDir, run: realRun });
+  }
+  const bundles = fs.readdirSync(outDir).filter((n) => n.startsWith('agent-manager-') && n.endsWith('.bundle'));
+  assert.equal(bundles.length, 3);
+  assert.deepEqual(scratchEntries(outDir), ['.scratch-agent-manager.git']);
 });
 
 test('readPublished on a missing or unparsable file is null', (t) => {

@@ -121,6 +121,12 @@
     box.appendChild(row);
     return box;
   }
+  // One line per copy the refresh step last recorded as skipped; nothing when the list is empty or absent. Text goes in through el (textContent).
+  function skippedLines(box, rows) {
+    (Array.isArray(rows) ? rows : []).forEach(function (r) {
+      box.appendChild(el('div', 'Skipped: node ' + r.nodeId + ', repo ' + r.repo + ': ' + r.reason, 'bad'));
+    });
+  }
   function draw(data) {
     card.textContent = '';
     var repos = Array.isArray(data.repos) ? data.repos : null;
@@ -134,6 +140,7 @@
     else if (!repos.length) card.appendChild(el('div', 'No repo has been counted yet.', 'meta'));
     else repos.forEach(function (r) { card.appendChild(repo(r)); });
     maps(card, data.maps);
+    skippedLines(card, data.skipped);
     card.appendChild(el('h2', 'Callers still on the old link code'));
     card.appendChild(el('div', data.callers.length ? data.callers.join(', ') : 'none recorded'));
     card.appendChild(data.batch ? batchBox(data.batch) : el('div', 'No link batch is waiting.', 'meta'));

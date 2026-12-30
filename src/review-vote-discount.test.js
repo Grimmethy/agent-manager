@@ -100,6 +100,12 @@ test('runVoteAndDecide hands the diff to the classifier and names the votes it d
   assert.match(res.blockedReason, /votes: 1\/3 real, 2 REJECT vote\(s\) not counted \(undeclared-claim: secondSighting declared in the diff before use; withdrawn/);
 });
 
+test('a REJECT with a real second objection keeps its vote even when the named identifier is declared', () => {
+  const second = '{"verdict":"REJECT","reasoning":"src/dedupe-gate.test.js line 53 contains an undefined variable reference (`secondSighting`) in the test, and the ledger migration is missing, so existing rows would not parse"}';
+  assert.equal(discountReason(second, DIFF_DECLARED), null);
+  assert.match(discountReason(VOTE_UNDECLARED, DIFF_DECLARED), /^undeclared-claim/);
+});
+
 // 2026-12-09, review rounds 5 and 6 of the same carry: the votes call a file the diff creates "does not exist ... fabricated".
 const { claimedMissingFiles, createdFiles } = require('./review-vote-discount.js');
 const VOTE_R5_FILES = "{\"verdict\":\"REJECT\",\"reasoning\":\"The draft's acceptance block claims to have run `node --test src/dedupe-gate.test.js` and `node --test src/friction-ledger.test.js`, but the fact-check confirms `src/dedupe-gate.test.js` does not exist on disk (isCreateTarget:true, so the draft itself is supposed to create it) and `src/friction-ledger.test.js` exists at a different path (`/media/model-cache/github/agent-manager-pipeline-ops/src/friction-ledger.test.js`), meaning the draft's claimed test runs are unverifiable and likely fabricated.\"}";
@@ -144,6 +150,47 @@ test('"is missing the <path> file" is a missing-file claim: discounted when the 
   assert.match(discountReason(VOTE_MISSING_THE_FILE, DIFF_ADDS_CHECK), /^missing-file-claim: browser-check\/list-375\.js/);
   const other = DIFF_ADDS_CHECK.split('browser-check/list-375.js').join('browser-check/other.js');
   assert.equal(discountReason(VOTE_MISSING_THE_FILE, other), null, 'the diff lacks the file: the vote counts');
+});
+
+// absence claims: the lookup reads the named file on disk (and the diff). A counting stub is passed as opts.client; the branch must never call it.
+const absFs = require('node:fs');
+const absPath = require('node:path');
+const absOs = require('node:os');
+const ABS_ROOT = absFs.mkdtempSync(absPath.join(absOs.tmpdir(), 'absence-'));
+absFs.mkdirSync(absPath.join(ABS_ROOT, 'src'));
+absFs.writeFileSync(absPath.join(ABS_ROOT, 'src', 'gate-helpers.js'), `'use strict';\nfunction gateTwice(env, taskId) {\n  return taskId;\n}\nmodule.exports = { gateTwice };\n`);
+let absenceModelCalls = 0;
+const countingClient = { complete() { absenceModelCalls++; throw new Error('the absence lookup must not call a model'); } };
+const absenceOpts = (extra = {}) => ({ repoRoot: ABS_ROOT, client: countingClient, history: [], ...extra });
+const VOTE_ABSENT = '{"verdict":"REJECT","reasoning":"src/gate-helpers.js has no such function gateTwice, so the draft calls a helper that is not there."}';
+const VOTE_ABSENT_OTHER = '{"verdict":"REJECT","reasoning":"src/gate-helpers.js has no such function sealGate, so the draft calls a helper that is not there."}';
+const VOTE_ABSENT_NOFILE = '{"verdict":"REJECT","reasoning":"There is no such function gateTwice anywhere in the change."}';
+const VOTE_ABSENT_UNREADABLE = '{"verdict":"REJECT","reasoning":"src/nope.js has no such function gateTwice."}';
+
+test('an absence claim the lookup finds is declaration-found, with name, file, line and kind', () => {
+  assert.equal(discountReason(VOTE_ABSENT, '', absenceOpts()), 'declaration-found: gateTwice src/gate-helpers.js:2 (function)');
+});
+
+test('the same absence claim repeated after an earlier found line in the history is repeat-claim', () => {
+  const history = ['review-claim-lookup name=gateTwice file=src/gate-helpers.js status=found line=2 kind=function'];
+  assert.match(discountReason(VOTE_ABSENT, '', absenceOpts({ history })), /^repeat-claim: gateTwice in src\/gate-helpers\.js/);
+});
+
+test('absence claims the lookup cannot confirm keep the REJECT: not-found, unreadable, no file named', () => {
+  assert.equal(discountReason(VOTE_ABSENT_OTHER, '', absenceOpts()), null, 'not-found');
+  assert.equal(discountReason(VOTE_ABSENT_UNREADABLE, '', absenceOpts()), null, 'unreadable');
+  assert.equal(discountReason(VOTE_ABSENT_NOFILE, '', absenceOpts()), null, 'no file named');
+});
+
+test('the absence branch makes no model call across the five outcomes, and the four existing rules are unaffected', () => {
+  const before = absenceModelCalls;
+  discountReason(VOTE_ABSENT, '', absenceOpts());
+  discountReason(VOTE_ABSENT, '', absenceOpts({ history: ['review-claim-lookup name=gateTwice file=src/gate-helpers.js status=found line=2 kind=function'] }));
+  discountReason(VOTE_ABSENT_OTHER, '', absenceOpts());
+  discountReason(VOTE_ABSENT_UNREADABLE, '', absenceOpts());
+  discountReason(VOTE_ABSENT_NOFILE, '', absenceOpts());
+  assert.equal(absenceModelCalls, before);
+  assert.match(discountReason(VOTE_UNDECLARED, DIFF_DECLARED, absenceOpts()), /^undeclared-claim/);
 });
 
 test('"missing" before something that is not a path is not a file claim', () => {

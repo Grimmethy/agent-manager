@@ -4,6 +4,17 @@ const { test, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { runDecomposeStructureCheck, checkDecompositionCoverage, REQUIRED_PREFIX, HUB_PIECE_PREFIX } = require('./decompose-structure-check.js');
 
+const LANG_PROFILE = { language: { extensions: ['js'], folders: ['src/'] } };
+test('runLanguageCheck: a mid-sentence decompose quote does not beat a final anchored implemented verdict', () => {
+  const text = 'I will avoid writing If RESOLUTION: decompose here.\nRESOLUTION: implemented';
+  assert.equal(runDecomposeStructureCheck({}, text, { repoProfile: LANG_PROFILE }), null);
+});
+test('runLanguageCheck: a decompose pieces array after the verdict line is validated from the tail', () => {
+  const text = 'RESOLUTION: decompose\n[{"title":"p1","rawText":"Files:\\n- src/a.py"}]';
+  const v = runDecomposeStructureCheck({}, text, { repoProfile: LANG_PROFILE });
+  assert.ok(v && v.verdict === 'blocked' && v.reason.includes('Extension ".py"'), JSON.stringify(v));
+});
+
 const KEY = 'AGENT_MANAGER_DECOMPOSE_STRUCTURE_CHECK';
 const saved = process.env[KEY];
 afterEach(() => {
@@ -39,6 +50,21 @@ test('an element missing rawText blocks', () => {
   const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"a"}]');
   assert.equal(v.verdict, 'blocked');
   assert.ok(v.reason.includes('rawText'));
+});
+
+test('an element with a missing or blank-string title blocks, and the reason names title', () => {
+  const missing = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"rawText":"first piece"}]');
+  assert.equal(missing.verdict, 'blocked');
+  assert.ok(missing.reason.includes('title'), missing.reason);
+  const blank = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"   ","rawText":"first piece"}]');
+  assert.equal(blank.verdict, 'blocked');
+  assert.ok(blank.reason.includes('title'), blank.reason);
+});
+
+test('an element with an empty-string rawText (non-empty title) blocks, distinct from a missing rawText', () => {
+  const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"a","rawText":""}]');
+  assert.equal(v.verdict, 'blocked');
+  assert.ok(v.reason.includes('rawText'), v.reason);
 });
 
 test('an empty array blocks', () => {
@@ -89,6 +115,11 @@ test('the kill switches: the hub rule alone, and the whole structure check', () 
   delete process.env[HUB_KEY];
   process.env[KEY] = 'false';
   assert.equal(runDecomposeStructureCheck(piece, VALID), null);
+});
+
+test('the hub kill switch AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false lets a hub piece answering decompose with a valid array through (null)', () => {
+  process.env[HUB_KEY] = 'false';
+  assert.equal(runDecomposeStructureCheck({ id: 'p', parentHub: 'adhoc-hub-1796000000009' }, VALID), null);
 });
 
 // --- piece contract check wired in (HUB1091-03): report by default, refuse and off on request ---

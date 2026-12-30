@@ -114,3 +114,59 @@ def _apply_verdicts_change(queue_dir, modify_fn, after_write=None):
         if after_write is not None:
             after_write(_read_verdicts_strict(queue_dir))
         return True
+
+
+# Person sources beat automatic ones. Kept here (not imported from branch_verdicts.py, which imports this module).
+_HUMAN_SOURCES = ("chat", "manual")
+_AUTOMATIC_SOURCES = ("deterministic", "worker")
+
+
+def _check_verdict_record(branch, sha, rec):
+    """Raise ValueError naming the branch and sha when a record cannot take part in a merge."""
+    if not isinstance(rec, dict):
+        raise ValueError(f"verdict record for {branch} @ {sha} is not an object")
+    if "verdict" not in rec:
+        raise ValueError(f"verdict record for {branch} @ {sha} has no verdict")
+    if rec.get("source") not in _HUMAN_SOURCES + _AUTOMATIC_SOURCES:
+        raise ValueError(f"verdict record for {branch} @ {sha} has unknown source {rec.get('source')!r}")
+    when = rec.get("verifiedAt")
+    if not isinstance(when, str) or not when:
+        raise ValueError(f"verdict record for {branch} @ {sha} has no verifiedAt")
+
+
+def _verdict_rank(rec):
+    """Person beats automatic; among equals the later verifiedAt wins."""
+    return (rec["source"] in _HUMAN_SOURCES, rec["verifiedAt"])
+
+
+def merge_verdict_records(live, pipeline):
+    """Merge two {branch: {sha: record}} stores. Returns (merged, conflict_count).
+
+    For a sha in both, the winner is the person's record if one side is a person's, else the later verifiedAt;
+    on a full tie the live record is kept. conflict_count counts shas present in both whose records differ.
+    Pure: neither input is mutated, and no file is read or written. Malformed records raise ValueError.
+    """
+    merged, conflicts = {}, 0
+    for branch in sorted(set(live) | set(pipeline)):
+        a = live.get(branch) or {}
+        b = pipeline.get(branch) or {}
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            raise ValueError(f"verdicts for {branch} are not an object")
+        out = {}
+        for sha in sorted(set(a) | set(b)):
+            ra, rb = a.get(sha), b.get(sha)
+            if ra is not None:
+                _check_verdict_record(branch, sha, ra)
+            if rb is not None:
+                _check_verdict_record(branch, sha, rb)
+            if ra is None:
+                out[sha] = dict(rb)
+            elif rb is None:
+                out[sha] = dict(ra)
+            else:
+                if ra != rb:
+                    conflicts += 1
+                out[sha] = dict(rb if _verdict_rank(rb) > _verdict_rank(ra) else ra)
+        if out:
+            merged[branch] = out
+    return merged, conflicts

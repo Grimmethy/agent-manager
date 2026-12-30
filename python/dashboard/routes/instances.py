@@ -60,7 +60,7 @@ def lane_fields_for(instance_id, lane_defs):
 def api_instances():
     from app import (
         OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, _expected_instance_ids, _heartbeat_owner_alive,
-        instances_dir, parse_hb_timestamp, read_heartbeat_safe, worker_lane_defs,
+        instances_dir, is_reviewer_instance_id, lane_does_review, parse_hb_timestamp, read_heartbeat_safe, worker_lane_defs,
     )
     results = []
     seen_ids = set()
@@ -69,6 +69,8 @@ def api_instances():
         for f in sorted(inst_dir.glob("*.json")):
             data = read_heartbeat_safe(f)
             if not data or not data.get("lastHeartbeat"):
+                continue
+            if lane_does_review() and is_reviewer_instance_id(data["instanceId"]):
                 continue
             seen_ids.add(data["instanceId"])
             last_hb = parse_hb_timestamp(data["lastHeartbeat"])
@@ -91,7 +93,8 @@ def api_instances():
                 # Is the daemon behind a stale heartbeat still running? The Workers tab says "idle, waiting" for a live one and "dead" for a gone one. None when not stale.
                 "processAlive": _heartbeat_owner_alive(data) if age is not None and age > threshold else None,
             })
-    # Fill in a placeholder "offline" card for every daemon launch.sh would normally start
+    # Fill in a placeholder "offline" card for every daemon this machine would normally start: its own lanes from the lane registry
+    # (_expected_instance_ids), plus the reviewers and the watchdog only when an active repo root is set.
     # but that has no (fresh-enough) heartbeat file on disk -- previously the Workers tab
     # went entirely blank ("No instances found -- is the pipeline running?") whenever the
     # pipeline was stopped from a clean state, instead of showing operators which workers
@@ -605,6 +608,31 @@ def _task_is_placed(qdir, task_id):
     return any((p / f"{task_id}.json").is_file() for p in lanes)
 
 
+def _promote_adhoc_for_pin(qdir, task_id):
+    """Pin on a task still in queue/adhoc/: run the existing mover, `node src/task-sources.js --promote-adhoc <taskId>`, in that project's environment
+    (AGENT_MANAGER_PIPELINE_DIR, as _run_pinned_lane_cli sets it). Exit 0 means the task is now in pending/. Exit 1 means it stays in adhoc/: the
+    refusal names the task's dependsOn ids (the mover gives no reason), and the file is never moved here. A mover that cannot run or times out is
+    refused with its error. Every refusal aborts 409 with the reason, never a 404."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = {**os.environ, "AGENT_MANAGER_PIPELINE_DIR": str(qdir.parent)}
+    try:
+        res = subprocess.run(["node", os.path.join(repo_root, "src", "task-sources.js"), "--promote-adhoc", task_id],
+                             capture_output=True, text=True, cwd=repo_root, env=env, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        abort(409, description=f"'{task_id}' stays in adhoc/: the promotion mover could not run: {e}")
+    if res.returncode == 0:
+        return
+    try:
+        data = json.loads((qdir / "adhoc" / f"{task_id}.json").read_text(encoding="utf-8"))
+        waits = [str(d) for d in (data.get("dependsOn") or [])]
+    except (OSError, ValueError, AttributeError):
+        waits = []
+    if waits:
+        abort(409, description=f"'{task_id}' stays in adhoc/: it waits for {', '.join(waits)}")
+    detail = (res.stderr or res.stdout or "no output").strip()[:300]
+    abort(409, description=f"'{task_id}' stays in adhoc/: the promotion mover refused it: {detail}")
+
+
 def _restore_claim(claim, target):
     """Put the claimed copy back at target WITHOUT overwriting (os.link refuses to). 'stamped' when it went back; 'recreated' when something
     created target meanwhile, and then the claim is kept for a person (nothing is deleted)."""
@@ -695,7 +723,12 @@ def api_instance_assign_task(instance_id):
     # The check runs BEFORE the relocate and the kill below (src/pinned-lane.js assignRunningLane, checkOnly): a pin that will be refused
     # stops nothing -- no relocate, no kill, no write.
     if not _task_is_placed(qdir, task_id):
-        abort(404, description=f"'{task_id}' was not found in pending/ or any worker's drafting/")
+        if not (qdir / "adhoc" / f"{task_id}.json").is_file():
+            abort(404, description=f"'{task_id}' was not found in pending/ or any worker's drafting/")
+        # A task still in adhoc/ is promoted to pending/ by the existing mover (the call scripts/local-worker.sh makes for a dispatch offer).
+        _promote_adhoc_for_pin(qdir, task_id)
+        if not _task_is_placed(qdir, task_id):
+            abort(404, description=f"'{task_id}' was not found in pending/ or any worker's drafting/")
     status, res = _run_pinned_lane_cli(["assign", task_id, instance_id, "--pipeline-dir", str(qdir.parent), "--check"])
     if status != 200:
         refusal = res.get("error") or "refused"

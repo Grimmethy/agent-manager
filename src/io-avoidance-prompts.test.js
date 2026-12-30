@@ -44,6 +44,15 @@ test('the three texts are different jobs: plan forbids choosing, implement forbi
   assert.match(lines.REVIEW_LINES, /already in the file are NOT grounds to reject/);
 });
 
+test('the review text allows call / callOnce from src/local-client.js and still rejects direct reload causes', () => {
+  assert.match(lines.REVIEW_LINES, /call or callOnce from src\/local-client\.js is the sanctioned route/);
+  assert.match(lines.REVIEW_LINES, /is not a reload and needs no annotation/);
+  assert.match(lines.REVIEW_LINES, /\/api\/generate or \/api\/chat/);
+  assert.match(lines.REVIEW_LINES, /num_ctx/);
+  assert.match(lines.REVIEW_LINES, /keep_alive/);
+  assert.match(lines.REVIEW_LINES, /ADDED line does one of these outside src\/local-client\.js, vote REJECT unless/);
+});
+
 test('the lines module imports nothing (it can move with the detector)', () => {
   const src = require('node:fs').readFileSync(require('node:path').join(__dirname, 'lib', 'io-avoidance-lines.js'), 'utf8');
   assert.doesNotMatch(src, /require\(/);

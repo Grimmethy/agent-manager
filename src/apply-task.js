@@ -38,7 +38,7 @@ const { isNonFastForward, pushFailureResult } = require('./apply-push-rejected.j
 // throws if the base entry isn't registered yet. Order matters.
 require('./task-sources.js');
 const { refuseUnreviewedStaged, quarantinePartialWrites } = require('./lib/apply-commit-guard.js');
-const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles, emptyDigestSkip } = require('./lib/apply-core.js');
+const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, runTaskResolvedHook, assertStageableFiles, emptyDigestSkip } = require('./lib/apply-core.js');
 const { applyDirectToMainBatch, mainPartition } = require('./lib/apply-main-batch.js');
 
 ensureRegistered();
@@ -330,7 +330,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     if (task.domain === 'research') {
       const result = applyResearchTask({ task, secondBrainDir });
       if (result.skipped) return { succeeded: true, doneMarker: result.reason };
-      closeOriginatingBrainDumpEntry(task, brainDumpPath, `Researched and filed to ${result.file} -- Task: ${task.id}`);
+      runTaskResolvedHook({ task, brainDumpPath, note: `Researched and filed to ${result.file} -- Task: ${task.id}` });
       return { succeeded: true, doneMarker: `research write-up filed to ${result.file}` };
     }
 
@@ -484,7 +484,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
         };
       }
       abandonBranch();
-      closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
+      runTaskResolvedHook({ task, brainDumpPath, note: artifact.reason });
       return { succeeded: true, doneMarker: artifact.reason };
     }
 
@@ -498,7 +498,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // implementation path below.
     if (artifact && artifact.onePiece) {
       abandonBranch();
-      closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
+      runTaskResolvedHook({ task, brainDumpPath, note: artifact.reason });
       return { succeeded: true, doneMarker: artifact.reason };
     }
     // A split request is now the last step of a chain (apply-adhoc-diff.js cutRequestIntoChain): it goes back to the queue.
@@ -508,7 +508,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     }
     if (artifact && artifact.coordinating) {
       abandonBranch();
-      closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
+      runTaskResolvedHook({ task, brainDumpPath, note: artifact.reason });
       return { coordinating: true, subTasks: artifact.subTasks, reason: artifact.reason, hubSerial: artifact.hubSerial, hubLabel: artifact.hubLabel, ownerGates: artifact.ownerGates };
     }
 
@@ -622,7 +622,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       gitRunner.checkoutMain();
     }
 
-    closeOriginatingBrainDumpEntry(task, brainDumpPath, `Implemented and pushed to branch ${branchName} -- Task: ${task.id}`);
+    runTaskResolvedHook({ task, brainDumpPath, note: `Implemented and pushed to branch ${branchName} -- Task: ${task.id}` });
 
     // Auto-drain (2026-08-20, blocked-drain.js -- see its own header for the full
     // design): a signature-scoped fix just landed for real (this is the genuine

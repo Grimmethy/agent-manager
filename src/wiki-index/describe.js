@@ -12,6 +12,7 @@ const { isCloudEndpoint } = require('../lanes.js');
 const cloud = require('./cloud.js');
 const sfl = require('../single-flight-lock.js');
 const { sharedInstancesDir } = require('../instances-dir.js');
+const { OLLAMA_ERROR_CODES } = require('../ollama-http.js');
 
 // Owner 2026-12-19: this work comes first. A local call leases the model as 'review' (src/gpu-arbiter.js): ahead of the background
 // lanes' calls ('direct'), behind critical and interactive ones. It never cancels a running call.
@@ -42,6 +43,8 @@ const DEFAULT_URL = 'http://localhost:11434';
 const CLOUD_DOWN = /HTTP (429|502|503)|timed out|not Haiku|switched off/i;
 // The model cannot be reached at all (or a Forge run holds the GPU): the remaining files are not asked in this run.
 const UNREACHABLE = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|Forge|paused|model not found/i;
+// A batch that fails with one of these tagged errors (ollama-http.js) is not taken as the model being down: its files are asked one call each.
+const FALLBACK_CODES = new Set([OLLAMA_ERROR_CODES.STREAM_ERROR, OLLAMA_ERROR_CODES.CONNECTION_ERROR, OLLAMA_ERROR_CODES.TIMEOUT]);
 
 // Loopback, private ranges, the tailnet range, .local names and one-word host names.
 function isPrivateHost(url) {
@@ -213,7 +216,7 @@ async function describeFiles(files, previous = {}, options = {}) {
   const answer = (extra) => ({
     ok: true,
     lines,
-    missing: Object.entries(lines).filter(([, v]) => !v.line).map(([p, v]) => ({ path: p, since: v.missingSince, reason: v.reason })),
+    missing: Object.entries(lines).filter(([, v]) => !v.line).map(([p, v]) => ({ path: p, since: v.missingSince, reason: v.reason, status: v.status })),
     asked: 0,
     ...extra,
   });
@@ -256,6 +259,7 @@ async function describeFiles(files, previous = {}, options = {}) {
     } catch (e) {
       const reason = failed(e);
       miss(file, reason);
+      lines[file.path].status = 'failed';
       unreachable(e, reason, where);
     }
     save();
@@ -275,7 +279,7 @@ async function describeFiles(files, previous = {}, options = {}) {
       });
     } catch (e) {
       const reason = failed(e);
-      unreachable(e, reason, 'local');
+      if (!FALLBACK_CODES.has(e && e.code)) unreachable(e, reason, 'local');
       if (down.local) items.forEach((i) => miss(i.file, down.local));
       if (down.local) outcome.missingIds.clear();
     }

@@ -217,7 +217,9 @@ function buildCliArgs({ prompt, model, effort, maxTurns, allowedTools, permissio
   if (allowedTools) {
     args.push('--allowedTools', allowedTools);
   } else {
-    args.push('--tools', '');
+    // --restricted: without it the CLI attaches a file of this machine wherever the prompt says @/path, also with no tools, and a
+    // prompt can hold a stranger's words (tried with a marker file 2026-12-29).
+    args.push('--tools', '', '--restricted');
   }
   if (MAX_BUDGET_USD) args.push('--max-budget-usd', MAX_BUDGET_USD);
   // 2026-08-24 (Chat panel, Brain Dump #153: "very similar to the claude terminal I have
@@ -328,7 +330,9 @@ function spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns,
     // -- surface it as the same structured error as the JSON-parsed path below
     // so a caller can detect exhaustion uniformly instead of pattern-matching
     // free text.
-    if (/(?:max(?:imum)?[ -]?turns?|turn budget)/i.test(detail)) {
+    // The JSON envelope says it as terminal_reason "max_turns" and "Reached maximum number of turns (N)"; it also names maxOutputTokens for every
+    // call, so the turn limit is read first and the token test below never sees it.
+    if (/(?:max(?:imum)?(?:[ _-]| number of )?turns?|turn budget)/i.test(detail)) {
       const turnLimitErr = new Error(`Draft turn limit exceeded (claude -p non-zero exit): ${detail}`);
       turnLimitErr.code = 'DRAFT_TURN_LIMIT_EXCEEDED';
       turnLimitErr.maxTurns = effectiveMaxTurns;
@@ -413,6 +417,11 @@ function parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable }) {
     tokenLimitErr.stopReason = 'max_tokens';
     tokenLimitErr.numTurns = parsed.num_turns != null ? parsed.num_turns : null;
     throw tokenLimitErr;
+  }
+
+  // The CLI says the run failed: its result is then an error text (a usage limit, a server error), never an answer.
+  if (parsed.is_error === true) {
+    throw new Error(`claude -p reported an error: ${String(parsed.result || parsed.subtype || 'no text').slice(0, 500)}`);
   }
 
   return {

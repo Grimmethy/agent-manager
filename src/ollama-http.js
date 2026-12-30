@@ -48,6 +48,8 @@
 // restart the affected lane -- do NOT bypass the arbiter.
 
 const http = require('http');
+const { logPipelineEvent } = require('./pipeline-history.js');
+const { ollamaLockKey, localOllamaLockKey } = require('./lib/ollama-lock-key.js');
 
 // 2026-09-08, Second Brain [[dspy]] research applied (dspy/utils/exceptions.py's LMError
 // hierarchy -- LMTimeoutError, LMRateLimitError, ContextWindowExceededError, etc. -- each
@@ -213,13 +215,37 @@ function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps
 // throttling without giving up, which is the behaviour the stalled-task worker filed
 // this task to fix. Non-429 errors keep their current behaviour (fail immediately).
 // One-shot setTimeout delays only, never setInterval -- no new poll/timer (ADR-0024).
-const MAX_429_ATTEMPTS = 5;
-const BASE_429_DELAY_MS = 1000;
+// Per-class 429 policy. Replaces the earlier 5-attempt exponential backoff (1s/2s/4s/8s, previously MAX_429_ATTEMPTS = 5 and BASE_429_DELAY_MS = 1000).
+// MAX_RATE_LIMIT_RETRIES is the number of RETRIES after the first request, so a 429 that never clears costs exactly 4 requests (1 + 3 retries), with a
+// fixed RATE_LIMIT_WAIT_MS one-shot wait before each retry. Both classes use the same bound. A 429 whose body names a plan limit is classed 'plan-limit'
+// and is not counted as a failure by this function; anything else is 'rate-limit'. Every outcome is logged with logPipelineEvent (type 'ollama-429'),
+// and the error body is never logged (it can contain account or plan details).
+const MAX_RATE_LIMIT_RETRIES = 3;
+const RATE_LIMIT_WAIT_MS = 2000;
+const PLAN_LIMIT_PATTERN = /plan limit/i;
+function classify429(err) {
+  return PLAN_LIMIT_PATTERN.test(String((err && err.message) || '')) ? 'plan-limit' : 'rate-limit';
+}
+function log429(outcome, fields) {
+  // Best-effort: logPipelineEvent never throws, and a missing pipeline dir just skips the write.
+  logPipelineEvent(process.env.AGENT_MANAGER_PIPELINE_DIR, 'ollama-429', { outcome, ...fields });
+}
 
 // The class of a call that names none: 'interactive' inside a chat turn's own node child (python/dashboard/local_tool_client.py sets
 // AGENT_MANAGER_PRIORITY_HOLDER), so a caller that raised its own class never goes ahead of the owner's chat; 'direct' otherwise.
+// AGENT_MANAGER_LEASE_CLASS names the class of a whole program's calls (scripts/review-runner.sh sets 'review').
 function defaultLeaseClass(env = process.env) {
-  return env.AGENT_MANAGER_PRIORITY_HOLDER ? 'interactive' : 'direct';
+  return env.AGENT_MANAGER_PRIORITY_HOLDER ? 'interactive' : (env.AGENT_MANAGER_LEASE_CLASS || 'direct');
+}
+
+// The lease key of a call: the endpoint its URL names, so calls to two machines never wait for each other. The process's own endpoint gets the key every other lease
+// of this process uses (localOllamaLockKey), whichever of its loopback names the URL has. Until 2026-12-30 no key was passed and all calls stood in one nameless queue.
+function endpointLeaseKey(urlString, env = process.env) {
+  const place = (raw) => { const u = new URL(raw); return `${['127.0.0.1', '[::1]'].includes(u.hostname) ? 'localhost' : u.hostname}:${u.port || u.protocol}`; };
+  try {
+    if (place(urlString) === place(env.OLLAMA_URL || 'http://localhost:11434')) return localOllamaLockKey(env);
+    return ollamaLockKey(`http://${place(urlString)}`);
+  } catch { return ollamaLockKey(urlString); }
 }
 
 // A Claude model runs on no local GPU, so its call takes no GPU lease. Until 2026-12-21 every such call did: the lease key comes from a ?model= URL
@@ -240,11 +266,12 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, c
   const withGpu = require('./gpu-arbiter.js').withGpu;
   const baseCall = () => {
     if (instancesDir && needsGpuLease(bodyObj)) {
-      return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts));
+      return withGpu(instancesDir, { cls: leaseCls, model, lockKey: endpointLeaseKey(urlString), oneCall: true, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts));
     }
     return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts);
   };
-  return retryOn429(baseCall, MAX_429_ATTEMPTS, BASE_429_DELAY_MS);
+  // MAX_RATE_LIMIT_RETRIES retries after the first request: MAX_RATE_LIMIT_RETRIES + 1 attempts in total.
+  return retryOn429(baseCall, MAX_RATE_LIMIT_RETRIES + 1, RATE_LIMIT_WAIT_MS);
 }
 
 // Retry a postJsonInner call on HTTP 429 with exponential backoff. Non-429 errors are
@@ -258,17 +285,24 @@ async function retryOn429(call, maxAttempts, baseDelayMs) {
   let lastError = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      return await call();
+      const result = await call();
+      if (attempt > 0) log429('rate-limit-recovered', { attempt: attempt + 1 });
+      return result;
     } catch (err) {
-      if (err && err.statusCode === 429 && attempt < maxAttempts - 1) {
-        lastError = err;
-        const delay = baseDelayMs * Math.pow(2, attempt);
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        // Continue to next iteration (retry).
-      } else {
-        // Non-429, or last attempt exhausted: propagate the error.
-        throw err;
+      if (err && err.statusCode === 429) {
+        err.rateLimitClass = classify429(err);
+        if (attempt < maxAttempts - 1 && err.rateLimitClass !== 'plan-limit') {
+          lastError = err;
+          log429('rate-limit-retry', { attempt: attempt + 1, class: err.rateLimitClass });
+          // Fixed one-shot wait before the retry (setTimeout only, ADR-0024).
+          await new Promise((resolve) => setTimeout(resolve, baseDelayMs));
+          continue;
+        }
+        // Bounded attempts used up. A plan-limit 429 is deferred by the caller: no existing QUEUE_STATES value fits a deferred
+        // task, so a new state is needed to park it. postJson does not own task state (P-12), so it only reports the outcome here.
+        log429(err.rateLimitClass === 'plan-limit' ? 'plan-limit-deferred' : 'rate-limit-exhausted', { attempt: attempt + 1, class: err.rateLimitClass });
       }
+      throw err;
     }
   }
   // All attempts exhausted: re-throw the last 429 error.
@@ -415,7 +449,7 @@ function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opt
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
   if (instancesDir && needsGpuLease(bodyObj)) {
-    return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls));
+    return withGpu(instancesDir, { cls: leaseCls, model, lockKey: endpointLeaseKey(urlString), oneCall: true, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls));
   }
   return postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls);
 }
@@ -484,4 +518,5 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
   }).finally(() => unguard());
 }
 
-module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, isServerKilled, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };
+module.exports = {  endpointLeaseKey,
+ postJson, postJsonStream, classify429, OLLAMA_ERROR_CODES, taggedError, isServerKilled, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };

@@ -9,11 +9,31 @@
 
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
+const path = require('node:path');
 
 const STUCK = 'command-supervise: ended as stuck: no output and no I/O across one window';
 const ENDED_STATUS = 124;
 // Bytes the tree must have written in one window to count as progress; a timer's few bytes stay under it.
 const WRITE_FLOOR_BYTES = 4096;
+
+// Window log (measurement only, 2026-12-29): one line per window so that a later rule can be picked from real runs. It never changes what is ended.
+// Path: AGENT_MANAGER_SUPERVISE_LOG, else <AGENT_MANAGER_PIPELINE_DIR>/instances/command-supervise.jsonl, else no log. At the size cap the file becomes
+// <file>.1 (replacing the older one), so it never holds more than about twice the cap.
+const LOG_CAP_BYTES = 5 * 1024 * 1024;
+const LOG_PIDS = 32;
+
+function windowLogger(env = process.env) {
+  const file = env.AGENT_MANAGER_SUPERVISE_LOG || (env.AGENT_MANAGER_PIPELINE_DIR ? path.join(env.AGENT_MANAGER_PIPELINE_DIR, 'instances', 'command-supervise.jsonl') : null);
+  if (!file) return () => {};
+  const cap = Number(env.AGENT_MANAGER_SUPERVISE_LOG_CAP_BYTES) > 0 ? Number(env.AGENT_MANAGER_SUPERVISE_LOG_CAP_BYTES) : LOG_CAP_BYTES;
+  return (row) => {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      try { if (fs.statSync(file).size >= cap) fs.renameSync(file, `${file}.1`); } catch { /* no file yet */ }
+      fs.appendFileSync(file, `${JSON.stringify(row)}\n`);
+    } catch { /* the log is never a reason to fail or end a command */ }
+  };
+}
 
 // /proc/<pid>/io: the four counters that move when a process reads or writes.
 function ioCounters(ioText) {
@@ -47,29 +67,41 @@ function readProgress(pid, fsImpl = fs, seen = new Set()) {
   return parts.length ? parts.join('+') : null;
 }
 
-// One structured reading for the supervisor: which pids the tree has and how many bytes it has written (wchar). Reads are left out: a timer that reads a few
-// bytes is not progress. -> { pids, wrote } or null when nothing can be read.
+// One structured reading for the supervisor: which pids the tree has, how many bytes it has written (wchar), and how many bytes its pipe readers have read (rchar of a
+// process whose standard input is a pipe). A timer's own reads are left out: a timer that reads a few bytes is not progress. -> { pids, wrote, piped } or null when nothing can be read.
 function readTree(pid, fsImpl = fs, seen = new Set()) {
   if (!Number.isInteger(pid) || pid <= 1 || seen.has(pid)) return null;
   seen.add(pid);
-  let wrote = null;
-  try { const m = /^wchar:\s+(\d+)/m.exec(String(fsImpl.readFileSync(`/proc/${pid}/io`, 'utf8'))); if (m) wrote = Number(m[1]); } catch { wrote = null; }
+  let io = null;
+  try { io = String(fsImpl.readFileSync(`/proc/${pid}/io`, 'utf8')); } catch { io = null; }
+  const w = io === null ? null : /^wchar:\s+(\d+)/m.exec(io);
+  const wrote = w ? Number(w[1]) : null;
+  // A standard input that is a pipe (readlink starts with 'pipe:') is read by this process; its rchar moves only when another process writes into that pipe, so a
+  // timer's own writes do not move it.
+  let fd0 = '';
+  try { fd0 = String(fsImpl.readlinkSync(`/proc/${pid}/fd/0`)); } catch { fd0 = ''; }
+  const r0 = fd0.startsWith('pipe:') && io !== null ? /^rchar:\s+(\d+)/m.exec(io) : null;
+  const piped = r0 ? Number(r0[1]) : 0;
   const pids = wrote === null ? [] : [pid];
   let total = wrote === null ? 0 : wrote;
-  for (const k of childPids(pid, fsImpl)) { const r = readTree(k, fsImpl, seen); if (r !== null) { pids.push(...r.pids); total += r.wrote; } }
-  return pids.length ? { pids, wrote: total } : null;
+  const rc = io === null ? null : /^rchar:\s+(\d+)/m.exec(io);
+  let readTotal = rc ? Number(rc[1]) : 0;
+  let pipedTotal = piped;
+  for (const k of childPids(pid, fsImpl)) { const r = readTree(k, fsImpl, seen); if (r !== null) { pids.push(...r.pids); total += r.wrote; pipedTotal += r.piped; readTotal += r.read || 0; } }
+  return pids.length ? { pids, wrote: total, piped: pipedTotal, read: readTotal } : null;
 }
 
-// Did this window advance? Printed output, a different set of processes (one started or ended), or at least WRITE_FLOOR_BYTES written since the last window.
+// Did this window advance? Printed output, a different set of processes (one started or ended), a pipe reader that read more bytes, or at least WRITE_FLOOR_BYTES written since the last window.
 // A few bytes moved by a process's own timer is not progress.
 function advanced(last, now) {
   if (last === null) return true;
   if (now.bytes !== last.bytes) return true;
   if (now.pids !== last.pids) return true;
+  if (now.piped > last.piped) return true;
   return now.wrote - last.wrote >= WRITE_FLOOR_BYTES;
 }
 
-function supervise({ command, args, windowMs, out = process.stdout, err = process.stderr, spawn = childProcess.spawn, read = readTree, timers = { set: setTimeout, clear: clearTimeout } }) {
+function supervise({ command, args, windowMs, out = process.stdout, err = process.stderr, spawn = childProcess.spawn, read = readTree, timers = { set: setTimeout, clear: clearTimeout }, log = windowLogger() }) {
   read = read || readTree;
   return new Promise((resolve) => {
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -77,13 +109,19 @@ function supervise({ command, args, windowMs, out = process.stdout, err = proces
     let last = null;
     let stuck = false;
     let timer = null;
+    let windows = 0;
+    const what = String((args || [])[(args || []).length - 1] || command).slice(0, 160);
     for (const [from, to] of [[child.stdout, out], [child.stderr, err]]) from.on('data', (d) => { bytes += d.length; to.write(d); });
     // poll-ok: no event says "this process stopped progressing"; one reading per window, only while this one child runs.
     const arm = () => {
       timer = timers.set(() => {
         const r = read(child.pid);
-        const now = { bytes, pids: r ? [...r.pids].sort((a, b) => a - b).join(',') : '', wrote: r ? r.wrote : 0 };
-        if (last !== null && !advanced(last, now)) { stuck = true; child.kill('SIGKILL'); return; }
+        const now = { bytes, pids: r ? [...r.pids].sort((a, b) => a - b).join(',') : '', wrote: r ? r.wrote : 0, piped: r ? r.piped || 0 : 0 };
+        const ended = last !== null && !advanced(last, now);
+        windows += 1;
+        const pids = r ? r.pids : [];
+        try { log({ at: new Date().toISOString(), run: child.pid, window: windows, windowMs, pids: pids.slice(0, LOG_PIDS), pidCount: pids.length, printed: bytes, written: now.wrote, piped: now.piped, read: r ? r.read || 0 : 0, ended, command: what }); } catch { /* measurement only */ }
+        if (ended) { stuck = true; child.kill('SIGKILL'); return; }
         last = now;
         arm();
       }, windowMs);
@@ -109,4 +147,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { supervise, readProgress, readTree, WRITE_FLOOR_BYTES, ioCounters, STUCK, ENDED_STATUS };
+module.exports = { windowLogger, supervise, readProgress, readTree, WRITE_FLOOR_BYTES, ioCounters, STUCK, ENDED_STATUS };

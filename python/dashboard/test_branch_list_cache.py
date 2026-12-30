@@ -161,7 +161,7 @@ class Routes(CacheCase):
         spy.assert_called_once_with(force=False, stale_ok=True)   # the listing endpoint never recomputes inside the request
         rec.assert_not_called()
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json(), OLD)
+        self.assertEqual(resp.get_json(), {"branches": OLD, "notices": []})
         self.assertGreaterEqual(int(resp.headers["X-Branch-Cache-Age"]), 7)
 
     def test_verdict_post_uses_the_cached_gate_and_skips_the_refetch(self):
@@ -178,7 +178,7 @@ class Routes(CacheCase):
                 mock.patch("branch_verdicts.resolve_owner", return_value=([], None)), \
                 mock.patch("branch_verdicts.write_task_log"):
             resp = self.client.post("/api/git/branches/agent/t1/verdict", json={"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": "sha-A"})
-        lst.assert_called_once_with(force=False)
+        lst.assert_called_once_with(stale_ok=True)
         git.assert_not_called()
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
         self.assertEqual(resp.get_json()["headSha"], "sha-A")

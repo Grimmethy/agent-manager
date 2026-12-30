@@ -292,20 +292,39 @@ function onWorkerAssignableLoaded(id) {
   renderWorkers();
 }
 
+// Fills the Workers view's #critical-lines-container (written in renderWorkers' main.innerHTML). No-op when the view has no container.
+function paintCriticalLines(lines, numbers) {
+  const container = document.getElementById('critical-lines-container');
+  if (!container) return;
+  if (typeof renderCriticalLines === 'function') renderCriticalLines(container, lines, undefined, numbers);
+  else container.textContent = lines.join('\n');
+}
+
+// Opening the tab goes through renderMain(), which passes isPoll = true like the poll does, so what loads "when the tab opens" asks here: true for an action's redraw and
+// for the first render since the tab was opened (renderMain() calls workersTabLeft() whenever another tab is drawn).
+let workersOpenLoaded = false;
+function workersOpening(isPoll) {
+  const opening = !isPoll || !workersOpenLoaded;
+  workersOpenLoaded = true;
+  return opening;
+}
+function workersTabLeft() { workersOpenLoaded = false; }
+
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
-  // FF-28: critical-lines banner -- top of the Workers tab.
+  // FF-28: critical-lines banner -- top of the Workers tab. The fetch happens here; the DOM write is deferred to criticalPaint(), which runs after the view markup is built (the container does not exist yet at this point).
+  let criticalPaint = () => {};
   try {
     const crit = await fetchJson('/api/critical');
-    const items = (crit && Array.isArray(crit.items)) ? crit.items : [];
+    if (!crit || !Array.isArray(crit.items)) throw new Error('unreadable /api/critical response');
+    const items = crit.items;
     const claims = (crit && Array.isArray(crit.claims)) ? crit.claims : [];
     const lines = typeof criticalLines === 'function' ? criticalLines(items, claims) : ['Critical: unavailable'];
-    const container = document.getElementById('critical-lines-container');
-    if (container && typeof renderCriticalLines === 'function') renderCriticalLines(container, lines);
-    else if (container) { container.textContent = lines.join('\n'); }
+    // The number in front of each line is the server's position (1 = oldest setAt); the same filter as criticalLines (a falsy item is skipped).
+    const numbers = items.filter(Boolean).map((it, i) => (it.position || i + 1));
+    criticalPaint = () => paintCriticalLines(lines, numbers);
   } catch (e) {
-    const container = document.getElementById('critical-lines-container');
-    if (container) { container.textContent = 'Critical: owner — route unavailable'; }
+    criticalPaint = () => paintCriticalLines(['Critical: unavailable'], []);
   }
   if (typeof workersViewMode === 'function' && workersViewMode() === 'graph') { await renderGraphView(document.getElementById('main'), isPoll); return; }
   if (isPoll) {
@@ -333,13 +352,15 @@ async function renderWorkers(isPoll) {
   // route's own docstring) so it keeps the existing terminal-state recent-tasks view.
   const expandedIsWorker = !!(expandedWorkerId && expandedWorkerId.startsWith('worker'));
   // Owner-holds strip (owner-holds-strip.js): fetched only on a non-poll render; the 5s poll reuses the last result.
-  if (!isPoll) await refreshOwnerHoldsStrip();
+  const opening = workersOpening(isPoll);
+  if (opening) await refreshOwnerHoldsStrip();
   // Unlaunched-workers card (unlaunched-workers-panel.js): fetched once per non-poll render (the tab opening), never on the poll; not awaited.
-  if (!isPoll && typeof refreshUnlaunchedCard === 'function') refreshUnlaunchedCard();
+  if (opening && typeof refreshUnlaunchedCard === 'function') refreshUnlaunchedCard();
+  if (opening && typeof refreshDeveloperCasesLine === 'function') refreshDeveloperCasesLine();   // developer solve rate (lane-idle-panel.js): same rule
   // Stranded sources banner (stranded-sources-banner.js): started on a non-poll render, NOT awaited (the route can take tens of seconds); it fills its slot when it answers.
-  if (!isPoll && typeof refreshStrandedSources === 'function') refreshStrandedSources();
+  if (opening && typeof refreshStrandedSources === 'function') refreshStrandedSources();
   const ownerHoldsStrip = getOwnerHoldsStripHtml();
-  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard, cloudDial] = await Promise.all([
+  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard, cloudDial, undeliverableCard] = await Promise.all([
     fetchJson('/api/instances'),
     fetchJson('/api/worker-models'),
     fetchJson('/api/models/cost-summary'),
@@ -370,6 +391,8 @@ async function renderWorkers(isPoll) {
     fetchJson('/api/price-refresh/card').catch(() => null),
     // Cloud agents dial (cloud-dial-panel.js): fail soft, a failed fetch hides the panel.
     fetchJson('/api/cloud-dial').catch(() => null),
+    // Undeliverable-records card of this node (src/node-undeliverable-card.js): fail soft; rides the existing refresh, no timer.
+    fetchJson('/api/nodes/undeliverable').catch(() => null),
   ]);
   const gpuSessionActive = !!(forgeMode && forgeMode.gpuSession && forgeMode.gpuSession.active);
   // Candidate list for each worker's own "assign task" override dropdown (2026-09-07
@@ -441,7 +464,7 @@ async function renderWorkers(isPoll) {
   // can push #main well past one screen, and a poll landing mid-scroll would otherwise
   // silently reset the operator back to the top every 5s.
   const scrollY = window.scrollY;
-  main.innerHTML = ownerHoldsStrip + (typeof getStrandedSourcesSlotHtml === 'function' ? getStrandedSourcesSlotHtml() : '') + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + (shown.length === 0
+  main.innerHTML = ownerHoldsStrip + ((undeliverableCard && (undeliverableCard.count || undeliverableCard.unreadable) && undeliverableCard.html) || '') + (typeof getStrandedSourcesSlotHtml === 'function' ? getStrandedSourcesSlotHtml() : '') + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + '<div id="critical-lines-container" class="critical-lines"></div>' + (shown.length === 0
     ? '<div class="empty">No workers match this filter.</div>'
     : shown.map(inst => `
     <div class="worker-card clickable${typeof workerCardOffClass === 'function' ? workerCardOffClass(inst) : ''}" data-instance-id="${escapeAttr(inst.instanceId)}">
@@ -472,7 +495,7 @@ async function renderWorkers(isPoll) {
         ${inst.currentTaskId && inst.projectLabel ? ' · <span class="badge ' + (inst.borrowed ? 'warn' : 'idle') + '" title="' + (inst.borrowed ? 'Borrowed: this lane is idle in the active project and is working a task of ' + escapeAttr(inst.projectLabel) + ' (idle-pool borrowing)' : 'This task belongs to the active project') + '">📁 ' + escapeHtml(inst.projectLabel) + (inst.borrowed ? ' (borrowed)' : '') + '</span>' : ''}
         ${inst.currentTaskId && inst.hub ? ' · <span class="badge ok" title="This task belongs to hub ' + escapeAttr(inst.hub.label) + '" style="font-weight:700">🗂 ' + escapeHtml(hubTag(inst.hub)) + '</span>' : ''}
         ${inst.currentTaskId ? ' · working on <strong><a href="#" data-open-task-anywhere="' + escapeAttr(inst.currentTaskId) + '">' + escapeHtml(inst.currentTaskId) + '</a></strong>' + (inst.currentPass ? ' (' + escapeHtml(inst.currentPass) + ')' : '') + ' · ' + trajectoryLinkHtml(inst.currentTaskId) : ''}
-        ${strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId }) ? ' · <span class="badge warn">' + escapeHtml(strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId })) + '</span>' : ''}
+        ${strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId, processAlive: inst.processAlive }) ? ' · <span class="badge warn">' + escapeHtml(strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId, processAlive: inst.processAlive })) + '</span>' : ''}
         ${pendingWorkerAssign[inst.instanceId] ? ' · <strong>📌 pinned, waiting for ' + escapeAttr(inst.instanceId) + ' to pick it up…</strong>' : ''}
         ${costByInstance[inst.instanceId] ? ' · ' + fmtUsd(costByInstance[inst.instanceId]) + ' est. API cost' : ''}
       </div>
@@ -482,7 +505,8 @@ async function renderWorkers(isPoll) {
         ${recentTasks ? (recentTasks.runs ? renderRunLogList(recentTasks.runs) : renderRecentTasksList(recentTasks.tasks || [])) : '<div class="meta">Loading…</div>'}
       </div>` : ''}
     </div>
-  `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderUnlaunchedSection === 'function' ? renderUnlaunchedSection() : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof cloudDialHostHtml === 'function' ? cloudDialHostHtml() : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
+  `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderDeveloperCasesLine === 'function' ? renderDeveloperCasesLine() : '') + (typeof renderUnlaunchedSection === 'function' ? renderUnlaunchedSection() : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof cloudDialHostHtml === 'function' ? cloudDialHostHtml() : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
+  criticalPaint();
   if (typeof rememberWorkersSignature === 'function' && renderSignature) rememberWorkersSignature(renderSignature);
   if (typeof mountCloudDialPanel === 'function') mountCloudDialPanel(main.querySelector('#cloud-dial-host'), cloudDial);
   window.scrollTo(0, scrollY);

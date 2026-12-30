@@ -1,6 +1,9 @@
 'use strict';
 
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
+const { pythonTestCommandNote } = require('./review-verify.js');
+const { repoHasPython } = require('./lib/draft-sandbox.js');
+const { isRentedModel } = require('./rented-model-name.js');
 
 // Adhoc draft tier 3, LOCAL (2026-09-01, Grimmethy: "Those reasoning workers are supposed
 // to go through qwen. Claude needs to be removed as a dependency from that system."). The
@@ -26,13 +29,14 @@ const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 
 const path = require('path');
 const fs = require('fs');
+const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
 const { runPlanWithTools, ORIENT_TURN_LIMIT, REQUEST_TIMEOUT_MS } = require('./local-tool-client.js');
 const { isForgePause } = require('./gpu-guard.js');
 const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
 const { recordIfThrows } = require('./partial-usage.js');
-const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, formatSubTaskProposalsForReview, askBackAllowed, buildChoiceNote } = require('./agentic-draft-common.js');
+const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, formatSubTaskProposalsForReview, askBackAllowed, buildChoiceNote, readResolution } = require('./agentic-draft-common.js');
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const { detectContradictoryLiteralAcceptance } = require('./acceptance-criteria.js');
 const { detectStaleDecomposePremise } = require('./decompose-premise-check.js');
@@ -46,6 +50,8 @@ const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { stampTaskShape, shapeBlocksDecompose, preliminaryDecomposeDecision } = require('./task-shape.js');
 const { findAcceptanceFailures, MISSING_ACCEPTANCE_MARKER } = require('./draft-stub-check.js');
+const { requeuePriorWorkNote } = require('./requeue-prior-work-note.js');
+const { checkKnownLeads, knownLeadPromptNote, knownLeadFollowUpNote, knownLeadResultLine } = require('./lib/known-lead-check.js');
 
 // Extract file paths declared in a piece's "Files:" scope lines. Used by the stale-premise
 // gate to determine which files a sub-task (or its siblings) are meant to create, so the
@@ -100,7 +106,8 @@ const CARRY_REPEAT_STOP = 3;
 // extras (no scope gate, no split advice, the escalation prompt line) stay for Sonnet and Opus carries only.
 const UNCAPPED_MODEL_RE = /^claude-/i;
 function isUncappedRun(env = process.env) {
-  return UNCAPPED_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
+  const name = String((env && env.LOCAL_MODEL) || '').trim();
+  return UNCAPPED_MODEL_RE.test(name) || isRentedModel(name, { env });
 }
 // The tool-loop limits of one implement run: a carry gets no turn cap, the repeat stop and none of the nudges; any other run keeps the small-model settings.
 // uncapped (any claude-* lane): no turn cap, the repeat stop, no "stop exploring" nudge. carry (Sonnet/Opus) also drops the leaf push (an escalation implements).
@@ -138,7 +145,8 @@ function withStalePremise(prompt, text) {
 }
 
 function isCarryRun(task, env = process.env) {
-  return CARRY_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
+  const name = String((env && env.LOCAL_MODEL) || '').trim();
+  return CARRY_MODEL_RE.test(name) || isRentedModel(name, { env });
 }
 
 // Threshold for "premature" budget exhaustion: a pass that burns its budget but used
@@ -181,6 +189,32 @@ function buildTimeBudgetLine(timeoutMs = REQUEST_TIMEOUT_MS) {
 // sanity-confirm of the carried-forward facts before the nudge fires, per the prompt's own
 // instruction ("confirm them quickly, then GO EDIT").
 const RETRY_ORIENT_TURN_LIMIT = Number(process.env.AGENT_MANAGER_AGENTIC_RETRY_ORIENT_TURNS) || 3;
+
+// Tool-session telemetry (HUB1288): records whether any tool results were received during
+// the agentic pass. Fields:
+//   toolsEnabled           - was the tier allowed to use tools? (false on kill-switch)
+//   toolClientInitialized  - did runPlanWithTools start with a working tool client?
+//   toolCallCount          - total tool calls the model made
+//   toolResultCount        - tool calls that returned a result (non-null)
+//   toolFailureReason      - null | 'no-tool-results' (tools enabled + initialized but
+//                            zero results came back)
+// This is the data layer read by src/infra-fault-detector.js's classifySession() and
+// src/tool-loop-audit.js's worker-infra-fault BLOCKER-TYPE tag.
+function buildToolSessionTelemetry({ toolsEnabled, toolCallLog, toolClientInitialized }) {
+  const toolCalls = Array.isArray(toolCallLog) ? toolCallLog : [];
+  const toolCallCount = toolCalls.length;
+  const toolResultCount = toolCalls.filter((c) => c && c.result != null).length;
+  const toolFailureReason = (toolsEnabled && toolClientInitialized && toolCallCount > 0 && toolResultCount === 0)
+    ? 'no-tool-results'
+    : null;
+  return {
+    toolsEnabled: !!toolsEnabled,
+    toolClientInitialized: !!toolClientInitialized,
+    toolCallCount,
+    toolResultCount,
+    toolFailureReason,
+  };
+}
 
 function isEnabled() {
   return process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE !== 'false';
@@ -507,6 +541,7 @@ function hubStatusGroundingBlock(task) {
 // "decompose / too large" escape hatch (which it then over-picks and dead-ends on) is
 // exactly wrong.
 const { isLeafTask } = require('./lib/task-leaf.js');
+const { detectNoSplitDirective } = require('./lib/no-split-directive.js');
 
 // A leaf is normally forbidden RESOLUTION: decompose (a prior split supposedly made it
 // atomic). But that assumption is disproven the moment the leaf blows a full 35-turn pass
@@ -515,7 +550,10 @@ const { isLeafTask } = require('./lib/task-leaf.js');
 // still bound runaway splitting.
 function leafDecomposeLocked(task) {
   // A one-file-fix (task-shape.js) is treated like a confirmed-atomic leaf: decompose is off the table until it has burned a full turn budget.
-  return (isLeafTask(task) || shapeBlocksDecompose(task))
+  // So is a task whose text says "do not split" (lib/no-split-directive.js): the size check already obeys that line, and the builder could still cut it
+  // (2026-12-28: a tested one-piece patch came back as five steps).
+  const saysOnePiece = detectNoSplitDirective(task && task.promptContext && task.promptContext.rawText).forbidden;
+  return (isLeafTask(task) || shapeBlocksDecompose(task) || saysOnePiece)
     && !(task && task.autoDecomposeCount)
     && !(task && task.turnBudgetExhaustedBefore)
     && !(task && Number(task.decomposeBlockCount) > 0);
@@ -527,6 +565,8 @@ function leafDecomposeLocked(task) {
 // draft-attempt-record.js keeps that text on task.draftAttempts[].tiers[].response across
 // reject-retry requeues. Feed the most recent one back so the next attempt starts from its
 // own verified findings instead of re-orienting from scratch. Returns '' when there is none.
+const { hasNoTurnCap, stripBudgetClaim } = require('./implement-stop-reason.js');
+
 function priorAttemptAnalysisBlock(task) {
   const attempts = Array.isArray(task && task.draftAttempts) ? task.draftAttempts : [];
   let response = '';
@@ -540,6 +580,7 @@ function priorAttemptAnalysisBlock(task) {
       }
     }
   }
+  if (hasNoTurnCap(task)) response = stripBudgetClaim(response);
   if (!response) return '';
   const CAP = 2500;
   return [
@@ -547,6 +588,7 @@ function priorAttemptAnalysisBlock(task) {
     '',
     response.length > CAP ? `${response.slice(0, CAP)}\n...[truncated]` : response,
     '',
+    ...(hasNoTurnCap(task) ? ['That attempt had no turn limit: it did not run out of turns, and running out of turns is not a reason to stop now.', ''] : []),
   ].join('\n');
 }
 
@@ -579,11 +621,24 @@ function externalDepAdvisoryBlock(task) {
   return label ? `Note: the task text mentions ${label}. Confirm this is an ordinary code edit before treating it as an external operation; if it truly needs a resource the sandbox cannot reach, answer RESOLUTION: needs-human-decision and name it.` : '';
 }
 
+// Adhoc tasks read their grounding through resolveGrounding (src/grounding-resolver.js), the same source the fact-check gate checks against.
+// Non-adhoc tasks keep the inline fallback: resolveGrounding is adhoc-only by contract, so it cannot serve them.
+function groundingTextFor(task, ctx) {
+  if (task && (task.kind === 'adhoc' || task.domain === 'adhoc')) {
+    return require('./grounding-resolver.js').resolveGrounding(task).content;
+  }
+  return ctx.rawText || JSON.stringify(ctx).slice(0, 4000);
+}
+
 // The project's real test conventions (lib/test-framework.js) ride along on every write prompt for a task that concerns tests. Never throws.
 function buildWriteAgenticPrompt(task, opts = {}) {
   const prompt = buildWriteAgenticPromptBase(task, opts);
   try { return require('./lib/implement-critique.js').withTestConventions(task, prompt); } catch { return prompt; }
 }
+
+// Review refuses a draft whose report holds an upper-case name with an underscore that is in neither the request nor the repo (src/fact-checker.js,
+// checkGroundedValues). Builders coined such names as labels for exit codes and test runs. No example name here: a small model repeats it.
+const NO_COINED_NAMES_RULE = 'In your report, do not make up upper-case names with underscores as labels for exit codes, test runs or results: review refuses a report with such a name when it is in neither the request nor the code. Write the result in plain words, for example: exit code 0, 12 tests passed.';
 
 function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT, carry = false, uncapped = carry } = {}) {
   const ctx = task.promptContext || {};
@@ -609,7 +664,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
         ? 'This is an escalation: smaller models already failed this task, and it came to you to be implemented, so implement all of it in this pass, across as many files as it needs. Answer RESOLUTION: decompose only if parts of it truly have to land as separate merges, and then cover every deliverable.'
         : 'If the task is simply TOO LARGE to implement confidently in one pass (many files/subsystems, or you can tell you would run out of turns partway through), do NOT attempt a partial implementation and do NOT make any code changes. Instead split it into 2-6 smaller, independently-implementable pieces that together cover the original task. Each piece should touch ONE file; strongly prefer a NEW self-contained file/module over pieces that need edits scattered through a large existing file.';
   return [
-    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and have no time limit: a command is ended only when it is stuck (no output and no disk activity; processor time does not count), so let a test run to completion and do not wrap it in `timeout`. A long command must show progress as it runs: do not pipe a long test run through `| tail` (it hides all output until the end), and use a reporter or option that prints each case as it finishes. Run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
+    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and have no time limit: a command is ended only when it is stuck (no output and no disk activity; processor time does not count), do not wrap a command in `timeout`. A long command must show progress as it runs: do not pipe a long test run through `| tail` (it hides all output until the end), and use a reporter or option that prints each case as it finishes. Run the test files you changed and the test files that cover them, by name (e.g. `node --test src/x.test.js`, `npm test -- src/x.test.js`, `python3 -m unittest path/test_x.py`). Test-run rule: never the whole suite (`npm test` with no file, a bare `node --test`, `unittest discover` over a tree); run_bash refuses it and answers with the covering files to run instead. To judge whether a failure is yours, run that same file on the base copy. Never the whole suite.',
     GIT_OWNERSHIP_RULE,
     'Other registered repos on this machine (plugins and projects) are READ-ONLY and readable at their absolute paths: call list_roots to see them, then read_file / list_directory / grep_codebase (with root) or a read-only run_bash. You cannot write there, and you must never conclude a repo is absent from this machine without calling list_roots first. Do not cat .env, key, token or credential files in those repos.',
     'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out' + (uncapped ? '' : ', and your turn budget is limited') + '. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
@@ -623,7 +678,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     leaf ? 'This task is a CONFIRMED-ATOMIC LEAF: a prior decompose pass already split the larger feature and this is one indivisible piece. It MUST be implemented in this pass with edit_file / write_file. Do NOT answer RESOLUTION: decompose.' : '',
     ctx.decomposedFrom ? `(decomposed from parent task ${ctx.decomposedFrom})` : '',
     '',
-    ctx.rawText || JSON.stringify(ctx).slice(0, 4000),
+    groundingTextFor(task, ctx),
     '',
     anchorFilesPromptBlock(task),
     hubStatusGroundingBlock(task),
@@ -640,6 +695,8 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     'First, investigate whether this specific request is ALREADY satisfied by the CURRENT code -- read the real files. A commit or feature that MENTIONS the same topic is NOT proof this request is done. Two things especially: (a) if the request asks to EXTEND something ("X should ALSO ...", "WHEN Y, ALSO do Z", a reference to an existing UI element/endpoint), the base feature already existing is NOT enough -- the SPECIFIC delta being asked for must be present. (b) a feature with the same NAME may act on a DIFFERENT object than the one this request names. Before RESOLUTION: no-changes-needed you MUST enumerate every concrete object the request names and, for EACH, point at the specific CURRENT file:symbol that already implements it. If any one is not covered, this is NOT no-changes-needed -- implement the missing part (or ask, per below).',
     '',
     'If it is NOT already resolved and is a concrete, scoped change you can make confidently: implement it with edit_file / write_file. Read whatever real files you need first -- do not guess at code you have not looked at. Run a targeted check (py_compile / one test module) for what you changed before finishing, and fix any failure your own change introduced.',
+    pythonTestCommandNote(),
+    'An edit result may list the tests review will run for your changes. After your last edit, run each listed test; if one fails, fix it, or say why it already fails without your change.',
     '',
     tooLargeClause,
     '',
@@ -652,6 +709,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     'RESOLUTION: needs-human-decision',
     '',
     'If RESOLUTION: implemented -- follow with a short (2-4 sentence) plain-English summary of what you did.',
+    NO_COINED_NAMES_RULE,
     ...(Array.isArray(task.acceptanceCriteria) && task.acceptanceCriteria.length ? [
       'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result, and the check is run AFTER your last edit (a check run before a later edit proves nothing about the final change). You have a shell: run the tests and commands yourself. `-- could not check --` is ONLY for what this sandbox cannot do (no network, no root, a service or machine that is not here); say which limit on that line. A test or command you could have run is not a could-not-check. ' + failsBeforeInstruction(),
     ] : []),
@@ -690,7 +748,15 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     '1. <short label, under 8 words> :: <one-sentence description of what choosing this means>',
     '2. <short label, under 8 words> :: <one-sentence description of what choosing this means>',
     '(a free-text "Other" answer is always available separately -- do not add an "other" option yourself. If the answer space is open-ended, omit OPTIONS entirely. OPTIONS never applies to budget-exhausted or infra-error.)',
-  ].join('\n');
+  ].join('\n') + (knownLeadPromptNote(task) ? '\n\n' + knownLeadPromptNote(task) : '');
+}
+
+// Copy-failed venv note (HUB1798473603960 follow-up): when this worktree's .venv was not copied and the repo has Python, tell the drafting model the copy
+// failed and why, so the tests that need the repo's packages are reported as not run instead of claimed.
+function copyFailedVenvNote(info, repoRoot) {
+  const venv = info && info.venv;
+  if (!venv || venv.copied !== false || !repoHasPython(repoRoot)) return '';
+  return `\n\nThis worktree has no copy of the repo's .venv (${venv.reason}), so tests that import the repo's packages cannot run here. Report those tests as not run, with that reason, and do not build another environment.`;
 }
 
 // Backstop: instead of requeueing for ANOTHER doomed 35-turn pass, run a single-call
@@ -719,7 +785,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
 function partialDiffFallbackPrompt(prompt, task, info) {
   const partial = info && info.partialDiff;
   if (!partial || partial.applied || typeof task.priorPartialDiff !== 'string' || !task.priorPartialDiff.trim()) return prompt;
-  return `${prompt}\n\nCORRECTION: any note above saying a prior pass's edits are already applied does NOT hold for this run -- they could not be applied automatically. Re-apply them yourself, from this diff, then finish the remaining work:\n\n${task.priorPartialDiff.slice(0, 6000)}\n`;
+  return `${prompt}\n\nCORRECTION: any note above saying a prior pass's edits are already applied does NOT hold for this run -- they could not be applied automatically. Re-apply them yourself, from this diff, then finish the remaining work:\n\n${capDiffForPrompt(task.priorPartialDiff).text}\n`;
 }
 
 // The block reason agentic-draft-common.js's resolveDecomposeZero gives a pass that said "decompose" and produced no
@@ -815,7 +881,18 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     return { succeeded: true, blocked: true, blockedReason: 'local write-agentic adhoc tier is disabled (AGENT_MANAGER_LOCAL_AGENTIC_WRITE=false) and the cheaper local tiers could not complete this task -- needs a human.' };
   }
   if (writeToolsDisabled()) {
-    return { succeeded: true, blocked: true, blockedReason: 'local write-agentic adhoc tier is disabled (queue/.chat-write-tools-disabled kill switch) and the cheaper local tiers could not complete this task -- needs a human.' };
+    return {
+      succeeded: true,
+      blocked: true,
+      blockedReason: 'local write-agentic adhoc tier is disabled (queue/.chat-write-tools-disabled kill switch) and the cheaper local tiers could not complete this task -- needs a human.',
+      toolSessionTelemetry: {
+        toolsEnabled: false,
+        toolClientInitialized: false,
+        toolCallCount: 0,
+        toolResultCount: 0,
+        toolFailureReason: null,
+      },
+    };
   }
 
   // AC-13a: bail before spending a single turn on a task that's structurally impossible
@@ -933,15 +1010,21 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // A retry that already has its own prior attempt's verified findings fed forward (see
   // priorAttemptAnalysisBlock) gets a much shorter orientation window -- see
   // RETRY_ORIENT_TURN_LIMIT's own header for why.
+  // The whole suite runs from run_bash only when the task's own words ask for it (taskAsksWholeSuite: a forbidding sentence wins).
+  task.allowWholeSuite = require('./scoped-test-runner.js').taskAsksWholeSuite(task);
   const orientTurnLimit = priorAttemptAnalysisBlock(task) ? RETRY_ORIENT_TURN_LIMIT : ORIENT_TURN_LIMIT;
   const uncapped = carry || isUncappedRun();
-  const prompt = withStalePremise(buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped }), stalePremiseText);
+  // A done/ requeue's captured prior work gets one sentence saying so (requeue-prior-work-note.js). Only for records that carry a requeueReason.
+  const requeueNote = task.requeueReason ? requeuePriorWorkNote(task) : '';
+  const prompt = withStalePremise(buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped }), stalePremiseText) + (requeueNote ? `\n\n${requeueNote}` : '');
   const started = Date.now();
 
   const doRun = runInWorktree || (async (worktreeDir, info) => {
     // A continuation's prior edits are normally APPLIED to this worktree (agentic-draft-common.js applyPartialDiff) and the requeue note says
     // so. When that failed, the note is wrong for this run: hand the model the diff as text and say the edits are NOT on disk.
-    const runPrompt = partialDiffFallbackPrompt(prompt, task, info);
+    // The base prompt (buildWriteAgenticPrompt) is built before the worktree exists, so it carries the no-argument python note (python3). Here the
+    // worktree is known: swap that exact note text for the one that names the worktree's own .venv python when it has one.
+    const runPrompt = partialDiffFallbackPrompt(prompt, task, info).split(pythonTestCommandNote()).join(pythonTestCommandNote(worktreeDir)) + copyFailedVenvNote(info, getConfig().repoRoot);
     const usageSink = {};   // filled by the tool loop as it goes: see the catch below
     let resumedThisPass = false;
     // A loop that throws (timeout, connection error, a lane switched off) used to leave NO model_calls row, although the turns before the failure were
@@ -951,7 +1034,10 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       source: task.source,
       taskId: task.id,
       stage: 'agentic-write',
+      featureId: task.featureSlug ?? null,
       allowWrite: true,
+      // A task whose own text asks for the whole suite may run it through run_bash; every other builder gets the named-file refusal.
+      allowWholeSuite: task.allowWholeSuite === true,
       usageSink,
       primaryRoot: worktreeDir,
       // Registered plugin/project repos, READ-ONLY (2026-10-16): cross-repo verification tasks need real path:line evidence from them; writes stay in worktreeDir.
@@ -971,6 +1057,12 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
     }));
+    // Attach tool-session telemetry to the first pass result (HUB1288).
+    firstResult.toolSessionTelemetry = buildToolSessionTelemetry({
+      toolsEnabled: true,
+      toolCallLog: firstResult.toolCallLog,
+      toolClientInitialized: true,
+    });
     modelStatsSafe(recordModelCall, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started,
@@ -985,7 +1077,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       resumedThisPass = true;
       const turnsUsed = Number(firstResult.turnsUsed) || 0;
       const turnsLeft = Math.max(1, LOCAL_AGENTIC_WRITE_MAX_TURNS - turnsUsed);
-      const resumePrompt = buildResumePrompt(runPrompt, turnsLeft);
+      const resumePrompt = buildResumePrompt(runPrompt, turnsLeft, carryOverBlock(worktreeDir));
       const resumeUsageSink = {};
       const resumed = await recordIfThrows(runPlan({
         prompt: resumePrompt,
@@ -993,7 +1085,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         source: task.source,
         taskId: task.id,
         stage: 'agentic-write',
+        featureId: task.featureSlug ?? null,
         allowWrite: true,
+        allowWholeSuite: task.allowWholeSuite === true,
         usageSink: resumeUsageSink,
         primaryRoot: worktreeDir,
         readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
@@ -1010,12 +1104,18 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started,
         result: resumed, source: task.source,
       });
-      // Merge: total turns used across both calls, combined tool call log.
+      // Merge: total turns used across both calls, combined tool call log, combined telemetry.
       const resumedTurnsUsed = Number(resumed.turnsUsed) || 0;
+      const mergedToolCallLog = [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])];
       result = {
         ...resumed,
         turnsUsed: turnsUsed + resumedTurnsUsed,
-        toolCallLog: [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])],
+        toolCallLog: mergedToolCallLog,
+        toolSessionTelemetry: buildToolSessionTelemetry({
+          toolsEnabled: true,
+          toolCallLog: mergedToolCallLog,
+          toolClientInitialized: true,
+        }),
       };
     }
     // Ask-back (step 2 of 3): a build pass that parked on a how-to question is asked once more to choose, in this same worktree, before it goes to a human.
@@ -1023,10 +1123,11 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     const askBackLine = 'adhoc: the build pass asked how to build it -- asked once more to choose';
     const askBackDone = Array.isArray(task.history) && task.history.some((e) => JSON.stringify(e).includes(askBackLine));
     const firstText = String(result.response || result.text || '');
-    if (!askBackDone && /RESOLUTION:\s*needs-human-decision\b/i.test(firstText)) {
+    const firstRead = readResolution(firstText);
+    if (!askBackDone && firstRead && firstRead.verdict === 'needs-human-decision') {
       const blockerMatch = /BLOCKER-TYPE:\s*([a-z-]+)/i.exec(firstText);
       const firstBlocker = blockerMatch ? blockerMatch[1].toLowerCase() : undefined;
-      const question = firstText.replace(/^[\s\S]*?RESOLUTION:\s*needs-human-decision[^\n]*\n?/i, '').trim().slice(0, 600);
+      const question = firstRead.tail.trim().slice(0, 600);
       if (!askBackAllowed(question, firstBlocker)) {
         appendHistoryEvent(task, 'implement-started', `adhoc: ask-back skipped -- ${firstBlocker && firstBlocker !== 'design-question' ? `blocker ${firstBlocker}` : 'not a how-to question'}`);
       } else {
@@ -1040,7 +1141,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
             source: task.source,
             taskId: task.id,
             stage: 'agentic-write',
+            featureId: task.featureSlug ?? null,
             allowWrite: true,
+            allowWholeSuite: task.allowWholeSuite === true,
             usageSink: askSink,
             primaryRoot: worktreeDir,
             readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
@@ -1053,7 +1156,8 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         } catch (e) { if (isForgePause(e)) throw e; asked = null; }
         const askedText = asked ? String(asked.response || asked.text || '') : '';
         // implemented is used; a second needs-human-decision parks with the second question (it flows on to resolveNeedsHuman); anything else keeps the first result.
-        if (/RESOLUTION:\s*(implemented|needs-human-decision)\b/i.test(askedText)) {
+        const askedRead = readResolution(askedText);
+        if (askedRead && (askedRead.verdict === 'implemented' || askedRead.verdict === 'needs-human-decision')) {
           result = {
             ...asked,
             turnsUsed: (Number(result.turnsUsed) || 0) + (Number(asked.turnsUsed) || 0),
@@ -1064,7 +1168,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     }
     // One more pass for a runnable could-not-check, or a last edit after the last run (checkFollowUpNote). Only with turns left in a capped run; a pass
     // that fails or answers nothing usable keeps the result already made, so review stays the backstop.
-    const followNote = checkFollowUpNote(task, result);
+    const leadCheck = checkKnownLeads(task, worktreeDir);
+    const leadNote = leadCheck && Array.isArray(leadCheck.matches) && leadCheck.matches.length ? knownLeadFollowUpNote(task) : '';
+    const followNote = [checkFollowUpNote(task, result), leadNote].filter(Boolean).join('\n');
     // The first answer and its Acceptance block are kept on the task record (task.followUp, set only when a follow-up runs). result itself is unchanged here.
     const firstAnswerText = String(result.response || result.text || result.summary || '');
     const firstAcceptance = (/Acceptance:[\s\S]*/i.exec(firstAnswerText) || [''])[0];
@@ -1073,16 +1179,20 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     const followLimits = uncapped ? runLimits(task, carry, true) : { maxTurns: followLeft, leafMustEdit: leafDecomposeLocked(task) };
     if (followNote && followLeft > 0) {
       const followSink = {};
+      const followCarry = carryOverBlock(worktreeDir);
+      const followPrompt = followCarry ? `${runPrompt}\n\n${followCarry}\n\n${followNote}` : `${runPrompt}\n\n${followNote}`;
       task.followUp = { firstAnswer: { acceptance: firstAcceptance, response: firstAnswerText }, triggerLines: followNote, outcome: null };
       let followed = null;
       try {
         followed = await recordIfThrows(runPlan({
-          prompt: `${runPrompt}\n\n${followNote}`,
+          prompt: followPrompt,
           ...followLimits,
           source: task.source,
           taskId: task.id,
           stage: 'agentic-write',
+          featureId: task.featureSlug ?? null,
           allowWrite: true,
+          allowWholeSuite: task.allowWholeSuite === true,
           usageSink: followSink,
           primaryRoot: worktreeDir,
           readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
@@ -1093,7 +1203,8 @@ async function draftAdhocViaLocalAgenticWrite(task, {
           startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
         }));
       } catch (e) { if (isForgePause(e)) throw e; followed = null; task.followUp.error = String((e && e.message) || e).slice(0, 300); }
-      if (followed && /RESOLUTION:\s*implemented/i.test(String(followed.response || followed.text || ''))) {
+      const followedRead = followed ? readResolution(String(followed.response || followed.text || '')) : null;
+      if (followedRead && followedRead.verdict === 'implemented') {
         task.followUp.outcome = 'replaced';
         appendHistoryEvent(task, 'implement-started', `adhoc: one more pass before review for ${followNote.split('\n')[0].slice(0, 160)}`);
         result = {
@@ -1108,6 +1219,14 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       if (!task.followUp.outcome) task.followUp.outcome = task.followUp.error ? 'failed' : 'kept-first';
       appendHistoryEvent(task, 'implement-started', `adhoc: follow-up pass ${task.followUp.outcome}`);
     }
+    const finalRead = readResolution(String(result.response || result.text || result.summary || ''));
+    if (finalRead && finalRead.verdict === 'implemented') {
+      const finalCheck = checkKnownLeads(task, worktreeDir);
+      if (finalCheck) {
+        task.knownLeadCheck = finalCheck;
+        result = { ...result, response: String(result.response || result.text || '') + '\n' + knownLeadResultLine(finalCheck) };
+      }
+    }
     task.implementTurns = implementTurnsOf(result, uncapped ? null : LOCAL_AGENTIC_WRITE_MAX_TURNS);
     return result;
   });
@@ -1118,12 +1237,30 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       modelLabel: localDraftModelLabel(),
     });
+    // Ensure telemetry is on the verdict (doRun attaches it, but be defensive).
+    if (!verdict.toolSessionTelemetry) {
+      verdict.toolSessionTelemetry = buildToolSessionTelemetry({
+        toolsEnabled: true,
+        toolCallLog: verdict.toolCallLog || [],
+        toolClientInitialized: true,
+      });
+    }
+    // Worker-infra-fault (HUB1288 3/3): a tool pass with no results is the worker's fault, not the task's -- tag it and keep it off the retry budget.
+    const { classifySession } = require('./infra-fault-detector.js');
+    const { tagWorkerInfraFault } = require('./tool-loop-audit.js');
+    tagWorkerInfraFault(verdict, classifySession);
     const giveUp = await runGiveUpSplit(task, verdict);
     if (giveUp) return giveUp;
     return verdict;
   } catch (e) {
     if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft (local-draft.js, local-worker.sh) -- never turn it into a failed attempt
-    return { succeeded: false, reason: `local write-agentic draft failed: ${e.message}` };
+    return { succeeded: false, reason: `local write-agentic draft failed: ${e.message}`, toolSessionTelemetry: {
+      toolsEnabled: true,
+      toolClientInitialized: false,
+      toolCallCount: 0,
+      toolResultCount: 0,
+      toolFailureReason: 'tool-client-failed',
+    } };
   }
 }
 
@@ -1153,7 +1290,9 @@ function couldNotCheckLines(text) {
   for (const line of String(text || '').split('\n')) {
     if (!NOT_RUN_RE.test(line)) continue;
     if (!/^\s*(?:[-*]|\d+[.)])\s+/.test(line)) continue;
-    if (SANDBOX_LIMIT_RE.test(line.replace(/--\s*could not check\s*--/i, ''))) continue;
+    const marker = NOT_RUN_RE.exec(line);
+    const reason = marker ? line.slice(marker.index + marker[0].length) : '';
+    if (SANDBOX_LIMIT_RE.test(reason)) continue;
     out.push(line.trim());
   }
   return out;
@@ -1171,10 +1310,14 @@ function editedAfterLastRun(toolCallLog) {
 function failsBeforeInstruction() {
   return 'For an Acceptance line that says the test must fail before the change (fails-before): copy each old file with `git show HEAD:<path>` into a new, empty temp folder (for a new module, copy the tree without that module into it), and run the test there. Use a generated folder name, never an absolute path.';
 }
+// The follow-up is a fresh run in the same worktree, so the uncommitted changes it sees were made by this task's own first pass. Say so, or the
+// summary is written as if those edits were already there and omits them.
+const WHOLE_DIFF_NOTE = 'The uncommitted changes in this worktree are this task\'s own work from the first pass; keep them. The final RESOLUTION and summary must describe the whole `git diff HEAD` plus new files, not only this pass.';
 function checkFollowUpNote(task, result) {
   if (!task || !Array.isArray(task.acceptanceCriteria) || !task.acceptanceCriteria.length) return '';
   const text = String((result && (result.response || result.text || result.summary)) || '');
-  if (!/RESOLUTION:\s*implemented/i.test(text)) return '';
+  const textRead = readResolution(text);
+  if (!textRead || textRead.verdict !== 'implemented') return '';
   const lines = couldNotCheckLines(text);
   const stale = editedAfterLastRun(result && result.toolCallLog);
   // Acceptance bullets the draft itself marked FAIL / PARTIAL / NOT MET / UNMET,
@@ -1193,6 +1336,7 @@ function checkFollowUpNote(task, result) {
   if (stale) {
     parts.push('Your last edit came after your last command: run the checks again now, on the final files, and report the real result of that run.');
   }
+  parts.push(WHOLE_DIFF_NOTE);
   parts.push(failsBeforeInstruction());
   parts.push('Then finish with the same RESOLUTION line, the summary and the corrected Acceptance block.');
   return parts.filter(Boolean).join('\n');
@@ -1210,9 +1354,64 @@ function checkFollowUpNote(task, result) {
 // stop appending the prior output block. The model already has that context in its
 // conversation history from the prior call, so re-sending it adds drift risk with no
 // informational gain.
-function buildResumePrompt(prompt, turnsLeft) {
+// Hard cap on a diff's text in a prompt. Shared by partialDiffFallbackPrompt and carryOverBlock so the number lives in one place.
+const CARRY_DIFF_CAP = 6000;
+const CARRY_SENTENCE = 'the edits of the previous pass are already in the working tree, do not make them again';
+
+// Cuts a diff to the prompt cap. shortened is true only when text was actually cut.
+function capDiffForPrompt(text) {
+  const s = String(text || '');
+  return s.length > CARRY_DIFF_CAP ? { text: s.slice(0, CARRY_DIFF_CAP), shortened: true } : { text: s, shortened: false };
+}
+
+// Runs a read-only git command in the worktree. Some git commands exit 1 to mean "there are differences", so okStatuses lists the codes to accept.
+function carryGitOut(worktreeDir, args, okStatuses = [0]) {
+  try {
+    return execFileSync('git', args, { cwd: worktreeDir, encoding: 'utf8', timeout: 20000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    if (e && okStatuses.includes(e.status)) return String(e.stdout || '');
+    throw e;
+  }
+}
+
+// Block telling a later pass (follow or resume) what the earlier pass already changed in this worktree. Returns '' when nothing changed.
+// Read-only: no index write, so no git add. Diff is against HEAD (the base the draft branch starts from), untracked files included.
+function carryOverBlock(worktreeDir) {
+  if (!worktreeDir) return '';
+  let files;
+  let diffText;
+  try {
+    const tracked = carryGitOut(worktreeDir, ['diff', '--name-only', 'HEAD']).split('\n').filter(Boolean);
+    const untracked = carryGitOut(worktreeDir, ['ls-files', '--others', '--exclude-standard']).split('\n').filter(Boolean);
+    files = [...new Set([...tracked, ...untracked])];
+    if (files.length === 0) return '';
+    const parts = [carryGitOut(worktreeDir, ['diff', 'HEAD'])];
+    for (const f of untracked) parts.push(carryGitOut(worktreeDir, ['diff', '--no-index', '--', '/dev/null', f], [0, 1]));
+    diffText = parts.join('');
+  } catch {
+    return [
+      'Note: ' + CARRY_SENTENCE + '. Do not apply or add a patch or an edit again.',
+      'the diff could not be read, so the changed files are not listed here; inspect the worktree before editing.',
+    ].join('\n');
+  }
+  const capped = capDiffForPrompt(diffText);
+  const note = capped.shortened ? ` (the diff was shortened to ${CARRY_DIFF_CAP} characters)` : '';
+  return [
+    'Note: ' + CARRY_SENTENCE + '. If the request carries a patch or names an edit, it is already applied: do not apply or add it again.',
+    'Changed files:',
+    ...files.map((f) => `- ${f}`),
+    `Current diff against the base${note}:`,
+    '```diff',
+    capped.text.replace(/\s+$/, ''),
+    '```',
+  ].join('\n');
+}
+
+// Build the prompt for a resume call: the prompt, an optional carry-over block (carryOverBlock), then the turns-left nudge.
+// Each resume is a new runPlan call with no shared history, so the block is what tells the model the earlier edits are on disk.
+function buildResumePrompt(prompt, turnsLeft, carry = '') {
   const nudge = `You have ${turnsLeft} turns left; continue with your next steps and finish the task`;
-  return `${prompt}\n\n${nudge}`;
+  return carry ? `${prompt}\n\n${carry}\n\n${nudge}` : `${prompt}\n\n${nudge}`;
 }
 
 module.exports = {
@@ -1222,5 +1421,5 @@ module.exports = {
   isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock, runGiveUpSplit, MAX_AUTO_DECOMPOSE,
   detectExternalDependency, classifyExternalDependency, externalDependencyAdvisory, scopeComplexityGate, EXTERNAL_DEP_MARKERS, partialDiffFallbackPrompt,
   isDocContentMention, taskDeclaresFilesToCreate, isResultHandlingMention,
-  isPrematureBudgetExhausted, buildResumePrompt, isCarryRun, isUncappedRun, runLimits, implementTurnsOf, CARRY_REPEAT_STOP,
+  isPrematureBudgetExhausted, buildResumePrompt, carryOverBlock, capDiffForPrompt, CARRY_SENTENCE, CARRY_DIFF_CAP, isCarryRun, isUncappedRun, runLimits, implementTurnsOf, CARRY_REPEAT_STOP,
 };

@@ -217,3 +217,22 @@ test('the check is not requested for a task without a brain-dump entry, for a hu
     }
   });
 });
+
+// --- recordRepro (src/review-repro.js) ---
+test('recordRepro: ran and not failedOnBase stores the summary and appends one advisory line', () => {
+  const task = { executedVerification: {} };
+  const events = [];
+  const sum = repro.recordRepro(task, { repro: { ran: true, failedOnBase: false, tests: ['t1'], failures: [] } }, (t, kind, text) => events.push({ kind, text }));
+  assert.equal(task.executedVerification.repro, sum);
+  assert.equal(sum.ran, true);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].kind, 'advisory');
+  assert.ok(events[0].text.startsWith('repro check: the tests this diff adds PASS'));
+});
+
+test('recordRepro: task without executedVerification returns null and makes no history call', () => {
+  const events = [];
+  const out = repro.recordRepro({}, { repro: { ran: true, failedOnBase: false, tests: ['t1'], failures: [] } }, (t, kind, text) => events.push({ kind, text }));
+  assert.equal(out, null);
+  assert.equal(events.length, 0);
+});

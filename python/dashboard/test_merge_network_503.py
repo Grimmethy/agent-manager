@@ -68,6 +68,22 @@ class TestNetworkFailureIsARetryable503(unittest.TestCase):
         self.assertEqual(body["reason"], "push rejected")
         self.assertNotIn("retryable", body)
 
+    def _check_raises(self, exc):
+        with mock.patch.object(route, "_validate_and_authorize_merge", side_effect=exc), \
+                mock.patch.object(route, "_execute_git_merge") as merge:
+            res = self._post()
+        merge.assert_not_called()
+        return res
+
+    def test_a_network_failure_while_checking_is_a_retryable_503_and_merges_nothing(self):
+        res = self._check_raises(RuntimeError("git fetch failed: Could not resolve host: github.com"))
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual((res.get_json()["retryable"], res.get_json()["reason"]), (True, "network"))
+
+    def test_another_git_failure_while_checking_is_a_500_with_its_text(self):
+        res = self._check_raises(RuntimeError("not a git repository"))
+        self.assertEqual((res.status_code, res.get_json()["reason"]), (500, "not a git repository"))
+
     def test_merge_lock_busy_stays_a_409(self):
         res = self._merge_raises(route.MergeLockBusy("lock held"))
         self.assertEqual(res.status_code, 409)

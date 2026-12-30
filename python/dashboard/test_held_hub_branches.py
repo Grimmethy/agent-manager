@@ -121,6 +121,116 @@ class TestHeldHubRoute(unittest.TestCase):
         self.assertEqual(res.get_json(), [group])
 
 
+class TestHeldHubRouteServesOlderAnswer(unittest.TestCase):
+    """The route answers from the older groups at once while ONE background calculation runs (stale-while-revalidate, same as the unmerged list)."""
+    GROUP = {"hubId": "h", "title": "T", "progress": {"built": 1, "total": 2}, "waitingOn": ["h-2"], "branches": ["agent/h-1"]}
+
+    def setUp(self):
+        import threading
+        import time
+        with app._branch_cache_lock:
+            saved_cache = dict(app._branch_cache)
+            saved_state = dict(app._branch_fetch_state)
+        self.addCleanup(self._restore, saved_cache, saved_state)
+        self.release = threading.Event()
+        self.entered = threading.Event()
+        self.calls = []
+        self._time = time
+
+    def _restore(self, saved_cache, saved_state):
+        self.release.set()
+        self._join_refresh()
+        with app._branch_cache_lock:
+            app._branch_cache.clear()
+            app._branch_cache.update(saved_cache)
+            app._branch_fetch_state.clear()
+            app._branch_fetch_state.update(saved_state)
+
+    def _seed_invalidated(self):
+        with app._branch_cache_lock:
+            app._branch_cache.update({"at": 0.0, "branches": [], "filled": True, "held": [self.GROUP], "stored_at": self._time.time() - 30})
+            app._branch_fetch_state["refreshing"] = False
+
+    def _slow(self, *a, **kw):
+        self.calls.append(1)
+        self.entered.set()
+        self.release.wait(10)
+        return []
+
+    def _failing(self, *a, **kw):
+        self.calls.append(1)
+        raise RuntimeError("git is slow today")
+
+    def _join_refresh(self):
+        t = app._branch_fetch_state.get("thread")
+        if t is not None:
+            t.join(5)
+
+    def test_invalidated_cache_answers_at_once_with_age_while_calculation_runs(self):
+        self._seed_invalidated()
+        with mock.patch.object(app, "_list_unmerged_branches_uncached", side_effect=self._slow), mock.patch.object(app, "_store_branch_list"):
+            res = app.app.test_client().get("/api/git/held-hub-branches")
+            self.assertTrue(self.entered.wait(5))
+            self.assertFalse(self.release.is_set(), "the calculation is still running when the answer came back")
+            self.assertEqual(res.get_json(), [self.GROUP])
+            self.assertGreaterEqual(int(res.headers["X-Branch-Cache-Age"]), 30)
+            self.assertEqual(res.headers["X-Branch-Refreshing"], "1")
+            self.release.set()
+            self._join_refresh()
+
+    def test_two_simultaneous_stale_calls_start_one_calculation(self):
+        self._seed_invalidated()
+        with mock.patch.object(app, "_list_unmerged_branches_uncached", side_effect=self._slow), mock.patch.object(app, "_store_branch_list"):
+            client = app.app.test_client()
+            first = client.get("/api/git/held-hub-branches")
+            self.assertTrue(self.entered.wait(5))
+            second = client.get("/api/git/held-hub-branches")
+            self.assertEqual(first.get_json(), [self.GROUP])
+            self.assertEqual(second.get_json(), [self.GROUP])
+            self.release.set()
+            self._join_refresh()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_failed_calculation_keeps_older_list_shows_age_and_logs_once(self):
+        import io
+        self._seed_invalidated()
+        err = io.StringIO()
+        with mock.patch.object(app, "_list_unmerged_branches_uncached", side_effect=self._failing), mock.patch("sys.stderr", err):
+            res = app.app.test_client().get("/api/git/held-hub-branches")
+            self.assertEqual(res.get_json(), [self.GROUP])
+            self._join_refresh()
+        failures = [l for l in err.getvalue().splitlines() if "background refresh failed" in l]
+        self.assertEqual(len(failures), 1)
+        self.assertFalse(app._branch_fetch_state["refreshing"], "the flag is cleared so the next request can retry")
+        with mock.patch.object(app, "_list_unmerged_branches_uncached", side_effect=self._slow), mock.patch.object(app, "_store_branch_list"):
+            again = app.app.test_client().get("/api/git/held-hub-branches")
+            self.release.set()
+            self._join_refresh()
+        self.assertEqual(again.get_json(), [self.GROUP])
+        self.assertGreaterEqual(int(again.headers["X-Branch-Cache-Age"]), 30)
+
+    def test_never_computed_cache_computes_before_answering(self):
+        with app._branch_cache_lock:
+            app._branch_cache.update({"at": 0.0, "branches": []})
+            app._branch_cache.pop("filled", None)
+            app._branch_cache.pop("held", None)
+            app._branch_fetch_state["refreshing"] = False
+        group = self.GROUP
+
+        def compute(*a, **kw):
+            self.calls.append(1)
+            return []
+
+        def store(branches):
+            with app._branch_cache_lock:
+                app._branch_cache.update({"at": self._time.time(), "branches": branches, "filled": True, "held": [group]})
+
+        with mock.patch.object(app, "_list_unmerged_branches_uncached", side_effect=compute), mock.patch.object(app, "_store_branch_list", side_effect=store):
+            res = app.app.test_client().get("/api/git/held-hub-branches")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(res.get_json(), [group])
+
+
 class TestHeldHubEndToEnd(unittest.TestCase):
     """Real bare origin + clone, real routes: the hub's second piece decides whether the first piece's pushed branch is listed."""
 

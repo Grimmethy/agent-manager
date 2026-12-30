@@ -26,6 +26,29 @@ const createDiff = (p) => `diff --git a/${p} b/${p}\nnew file mode 100644\nindex
 const deleteDiff = (p) => `diff --git a/${p} b/${p}\ndeleted file mode 100644\nindex abc1234..0000000\n--- a/${p}\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n`;
 const adhoc = (rawText, planResponse) => ({ source: 'manual', promptContext: { rawText }, planResponse });
 
+// 2026-12-24: a research task with no Files: line whose acceptance criteria name one document. The criteria declare that document as its target, so a diff that creates
+// exactly it is the deliverable; a criterion naming a code file as changed keeps the task refused with a docs-only diff.
+test('criteria-declared doc: a docs-only diff creating the document named in the criteria (no Files: line) PASSES', () => {
+  const t = adhoc(
+    'Write the research note comparing mixture-of-experts benchmarking approaches.',
+    '# PLAN\nWrite the note.\n## CRITERIA:\n'
+      + '- docs/research/mixture-of-experts-benchmarking.md exists and compares the routing strategies.\n'
+      + '- The note cites its sources.',
+  );
+  assert.equal(adhocDiffSubstanceProblem(t, createDiff('docs/research/mixture-of-experts-benchmarking.md')), null);
+});
+
+test('criteria-declared doc: the same docs-only diff is REFUSED when a criterion names src/x.js as changed', () => {
+  const t = adhoc(
+    'Write the research note comparing mixture-of-experts benchmarking approaches.',
+    '# PLAN\nWrite the note and change the code.\n## CRITERIA:\n'
+      + '- docs/research/mixture-of-experts-benchmarking.md exists and compares the routing strategies.\n'
+      + '- src/x.js is changed to record the routing counter.',
+  );
+  const p = adhocDiffSubstanceProblem(t, createDiff('docs/research/mixture-of-experts-benchmarking.md'));
+  assert.equal(p.code, 'docs-only');
+});
+
 test('parseChangedFiles classifies create / edit / delete', () => {
   const d = createDiff('a.js') + editDiff('b/c.py') + deleteDiff('d.txt');
   assert.deepEqual(parseChangedFiles(d), [
@@ -110,10 +133,31 @@ test('docs-only: a code file cited as "the code anchor is real" grounding eviden
   assert.equal(p, null, 'src/reclaim-orphaned-drafts.js is cited as grounding evidence for the research note, not an edit target');
 });
 
-test('docs-only: with no citation phrasing, a bare code-file mention (no Files: line) still trips the fallback as before', () => {
+test('Write a note about scripts/check-doc-link.sh with a documents-only diff passes (a document-writing task that mentions a code file is not refused)', () => {
   const t = adhoc('Write a note about scripts/check-doc-link.sh and src/doc-accuracy-check.js.');
-  const p = adhocDiffSubstanceProblem(t, createDiff('docs/note.md'));
-  assert.equal(p.code, 'docs-only', 'no citation-context phrase present -- the old blind-scan behavior still applies');
+  assert.equal(adhocDiffSubstanceProblem(t, createDiff('docs/note.md')), null);
+});
+
+test('docs-only: a Files: list inside a line that only names docs passes with a docs-only diff', () => {
+  const t = adhoc('Add a health check. Files: docs/x.md, docs/y.md.');
+  assert.equal(adhocDiffSubstanceProblem(t, editDiff('docs/x.md')), null);
+});
+
+test('docs-only: a docs-only Files: list inside a line passes even when the next sentence names a code file', () => {
+  const t = adhoc('Add a health check. Files: docs/x.md. Also touch python/dashboard/app.py.');
+  assert.equal(adhocDiffSubstanceProblem(t, editDiff('docs/x.md')), null);
+});
+
+test('docs-only: an inline Files: list naming a code file blocks a docs-only diff', () => {
+  const t = adhoc('Add a health check to the documentation. Files: docs/x.md, python/dashboard/app.py.');
+  const p = adhocDiffSubstanceProblem(t, editDiff('docs/x.md'));
+  assert.equal(p.code, 'docs-only', 'the inline Files: list names a code path the diff never touched -- this must still block');
+});
+
+test('docs-only: an inline Files: list with a code path first also blocks a docs-only diff', () => {
+  const t = adhoc('Add a health check to the documentation. Files: python/dashboard/app.py, docs/x.md.');
+  const p = adhocDiffSubstanceProblem(t, editDiff('docs/x.md'));
+  assert.equal(p.code, 'docs-only');
 });
 
 test('docs-only: a "Files: none" declaration is treated as no code paths declared -- not blocked', () => {

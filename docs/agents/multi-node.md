@@ -77,6 +77,7 @@ The version 1 branch package and the relay stay in the code and keep working, bu
 | `AGENT_MANAGER_CLAIM_URL` | pull daemon (`POST /claim`) | required (wok's registry URL) |
 | `AGENT_MANAGER_NODE_TOKEN_FILE` | node auth (heartbeat, claim, event) | file required (exit 2 without it) |
 | `AGENT_MANAGER_NODE_REPOS_DIR` | repo on demand (clone + fetch target) | `$HOME/.local/state/agent-manager/repos` |
+| `AGENT_MANAGER_NODE_REVIEWS` | node review run (`src/node-review-run.js`) | unset = `off`; `shadow` and `on` review the draft on the node; any other value sends the draft unreviewed |
 
 Tokens are read from files, never from the environment, never printed and never in a repository. Every server binds loopback until the owner sets its `..._BIND` to the machine's LAN address.
 
@@ -88,6 +89,17 @@ Tokens are read from files, never from the environment, never printed and never 
 4. On wok: `node src/lend-task.js lend <taskId> grimm --url <grimm intake /lend url> --token-file <lender token file>` (with `AGENT_MANAGER_PIPELINE_DIR` set; it takes the lease, posts `{task, lease}` and stamps `leasedTo`).
 5. When the node has drafted it, run `node src/node-package-send.js` on the node (see "How a task travels"); on wok `node src/lease-ledger.js list` then shows `returned`.
 6. The record is now in wok's `queue/review/`: review and merge happen as for any task.
+
+## Node review (shadow)
+
+A node can review its own draft and send that review with the package. It is shadow only: a node's review decides nothing, and every draft still gets the primary's own review.
+
+- `reviewCapable` in the node's registry entry: absent or `'false'` ignores a node review; `'shadow'` and `'true'` only compare it with the primary's verdict.
+- The package field `nodeReview` is `{taskId, diffSha, claims, derivedFacts: {}}`. `diffSha` is the sha256 of the record's `rawDiff`. `claims` holds `verdict` (`approved` or `rejected`, required), and may also hold `votes`, `reasons`, `model`, `codeSha`, `baseSha` and `verification`. Without a valid `claims.verdict` the node review is not stored and the draft is still accepted.
+- Files live under `node-reviews/` in the pipeline folder: `<taskId>.<diffSha>.json` holds a node review, and `ledger.jsonl` gets one line per task and diff once the primary has reached its verdict (`needs-work` and `blocked` count as `rejected`).
+- Report the agreement: `node src/node-review-ledger.js <pipeline folder>/node-reviews/ledger.jsonl`.
+- Routing on a node's verdict is not built, and nothing sends `nodeReview` yet.
+- A review that cannot run (no checkout, base commit missing, gateway at its plan limit, a failed review) or a switch that is not `shadow` or `on` sends the draft to the primary's review unchanged, without `nodeReview`; the node's lane log names the task and the reason.
 
 ## What is not automatic
 

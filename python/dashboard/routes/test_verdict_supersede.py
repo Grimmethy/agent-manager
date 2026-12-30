@@ -3,9 +3,13 @@
 Route tests through app.test_client(). The queue dir is a temporary directory, never the real queue file.
 """
 import os
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import app as dash_app
 import branch_verdicts as bv
@@ -30,7 +34,7 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         hub.hub_for_branch = lambda *a, **k: None
         self._start(mock.patch("app.get_active_repo_root", return_value=self.repo))
         self._start(mock.patch("app.queue_dir", return_value=self.qdir))
-        self._start(mock.patch("app.list_unmerged_branches", side_effect=lambda force=False: self.listing))
+        self._start(mock.patch("app.list_unmerged_branches", side_effect=lambda force=False, stale_ok=False: self.listing))
         self._start(mock.patch("app._run_git", return_value=""))
         self._start(mock.patch("app._invalidate_branch_cache"))
         self._start(mock.patch("app.get_hub_data_provider", return_value=hub))
@@ -161,7 +165,7 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         """The branch is on origin but not listed yet, so its verdict is parked."""
         listing, self.listing = self.listing, []
         with mock.patch("app._run_git", return_value=SHA1 + "\n"):
-            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1, **body})
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", **body})
         self.listing = listing
         return resp
 
@@ -194,6 +198,152 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.get_json()["written"])
         self.assertEqual(self._stored(SHA2)["verdict"], "merge")
+
+
+    def test_listed_branch_with_invalidated_cache_is_recorded_without_a_rebuild(self):
+        with mock.patch("app._list_unmerged_branches_uncached") as uncached, mock.patch("app._run_git", return_value=SHA1 + "\n"):
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["written"])
+        self.assertFalse(uncached.called)
+
+    def test_a_moved_head_is_parked_with_the_new_head_and_a_sha_that_is_neither_is_409(self):
+        # Only an unlisted branch parks; the branch is not listed here and origin has moved to SHA2. The parking post names no sha.
+        listing, self.listing = self.listing, []
+        with mock.patch("app._run_git", return_value=SHA2 + "\n"):
+            wrong = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": "c" * 40})
+            new = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat"})
+        self.listing = listing
+        self.assertEqual(wrong.status_code, 409)
+        self.assertEqual(wrong.get_json()["headSha"], SHA2)
+        self.assertEqual(new.status_code, 200)
+        self.assertTrue(new.get_json()["pending"])
+        self.assertEqual(new.get_json()["headSha"], SHA2)
+        self.assertIsNotNone(bvp.get_pending_verdict(self.qdir, BRANCH))
+
+    def test_a_branch_listed_at_the_old_head_whose_origin_head_moved_saves_the_new_head(self):
+        with mock.patch("app._run_git", return_value=SHA2 + "\n"):
+            wrong = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": "c" * 40})
+            new = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA2})
+        self.assertEqual(wrong.status_code, 409)
+        self.assertEqual(wrong.get_json()["headSha"], SHA2)
+        self.assertEqual(new.status_code, 200)
+        self.assertTrue(new.get_json()["recorded"])
+        self.assertEqual(self._stored(SHA2)["verdict"], "merge")
+
+    def test_the_listed_head_is_recorded_without_a_rev_parse(self):
+        with mock.patch("app._run_git", return_value="") as git:
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1})
+        self.assertTrue(resp.get_json()["written"])
+        self.assertFalse([c for c in git.call_args_list if c.args and c.args[0][:1] == ["rev-parse"]])
+
+    def test_a_branch_on_origin_but_not_listed_is_parked_without_a_rebuild(self):
+        with mock.patch("app._list_unmerged_branches_uncached") as uncached:
+            resp = self._park({})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["pending"])
+        self.assertFalse(uncached.called)
+        self.assertIsNotNone(bvp.get_pending_verdict(self.qdir, BRANCH))
+
+    def test_a_worker_merge_over_a_parked_hold_is_refused_and_the_hold_stays(self):
+        self.assertEqual(self._park({"verdict": "hold", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        resp = self._park({"verdict": "merge", "source": "worker", "reasons": ["tests pass"]})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["verdict"], "hold")
+
+    def test_a_worker_merge_over_a_parked_needs_work_is_refused_and_it_stays(self):
+        self.assertEqual(self._park({"verdict": "needs-work", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        resp = self._park({"verdict": "merge", "source": "worker", "reasons": ["tests pass"]})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["verdict"], "needs-work")
+
+    def test_an_unreadable_parked_file_refuses_the_new_verdict_and_is_not_overwritten(self):
+        self.assertEqual(self._park({"verdict": "hold", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        path = bvp._pending_path(self.qdir, BRANCH)
+        path.write_text("{not json", encoding="utf-8")
+        resp = self._park({"verdict": "merge", "source": "worker", "reasons": ["tests pass"]})
+        self.assertEqual(resp.status_code, 500)
+        self.assertIn("cannot be read", resp.get_json()["reason"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "{not json")
+
+    def test_a_new_head_parks_normally_over_a_parked_hold_on_the_old_head(self):
+        self.assertEqual(self._park({"verdict": "hold", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        listing, self.listing = self.listing, []
+        with mock.patch("app._run_git", return_value=SHA2 + "\n"):
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "worker"})
+        self.listing = listing
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["pending"])
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["headSha"], SHA2)
+
+    def test_a_listed_branch_whose_origin_head_moved_saves_the_new_head_and_a_sha_that_is_neither_is_409(self):
+        # Listed at SHA1; origin has moved to SHA2.
+        with mock.patch("app._run_git", return_value=SHA2 + "\n"):
+            neither = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": "c" * 40})
+            new = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA2})
+        self.assertEqual(neither.status_code, 409)
+        self.assertEqual(neither.get_json()["headSha"], SHA2)
+        self.assertEqual(new.status_code, 200)
+        self.assertTrue(new.get_json()["recorded"])
+        self.assertEqual(self._stored(SHA2)["verdict"], "merge")
+
+    def test_a_branch_on_neither_the_list_nor_origin_answers_404(self):
+        self.listing = []
+        with mock.patch("app._run_git", side_effect=RuntimeError("no such ref")):
+            resp = self.client.post("/api/git/branches/agent/nowhere/verdict",
+                                    json={"verdict": "merge", "reasons": ["ok"], "source": "chat"})
+        self.assertEqual(resp.status_code, 404)
+        self.assertIsNone(bvp.get_pending_verdict(self.qdir, "agent/nowhere"))
+
+    # Focused supersede-rule tests (added for the Python mutant gap).
+    # Hand-applied mutants of python/dashboard/branch_verdicts.py, each restored from a saved copy and checked with cmp:
+    # MUTANT guard: SUPERSEDE_GUARDED = () -> 12 of 34 tests FAIL (e.g. test_merge_over_needs_work_is_refused_and_stored_verdict_kept, test_a_parked_merge_over_a_hold_is_refused_at_once); restored, cmp ok.
+    # MUTANT allowed: _supersede_allowed returns True -> 10 of 34 tests FAIL (e.g. test_wrong_replaces_time_is_refused, test_a_verified_at_one_character_off_does_not_replace_a_hold); restored, cmp ok.
+    # MUTANT refuse: _refuse_supersede never raises -> 10 of 34 tests FAIL (e.g. test_merge_over_a_persons_hold_is_refused, test_a_parked_merge_over_a_hold_is_refused_unless_it_names_the_parked_time); restored, cmp ok.
+    def test_a_hold_with_reasons_is_replaced_by_a_merge_naming_its_exact_time_and_a_reason(self):
+        rec = self._seed("hold", "chat")
+        resp = self._post({"verdict": "merge", "reasons": ["fixed"], "source": "chat", "sha": SHA1,
+                           "replaces_time": rec["verifiedAt"], "supersede_reason": "reader agrees"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._stored()["verdict"], "merge")
+
+    def test_a_verified_at_one_character_off_does_not_replace_a_hold(self):
+        rec = self._seed("hold", "chat")
+        off = rec["verifiedAt"][:-1] + "X"
+        self.assertNotEqual(off, rec["verifiedAt"])
+        resp = self._post({"verdict": "merge", "reasons": ["fixed"], "source": "chat", "sha": SHA1,
+                           "replaces_time": off, "supersede_reason": "reader agrees"})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(self._stored()["verdict"], "hold")
+
+    def test_a_whitespace_only_reason_does_not_replace_a_hold(self):
+        rec = self._seed("hold", "chat")
+        resp = self._post({"verdict": "merge", "reasons": ["fixed"], "source": "chat", "sha": SHA1,
+                           "replaces_time": rec["verifiedAt"], "supersede_reason": "   "})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(self._stored()["verdict"], "hold")
+
+    def test_a_needs_work_without_reasons_can_be_replaced_by_a_merge(self):
+        bv.record_verdict(self.qdir, BRANCH, SHA1, "needs-work", [], "chat")
+        self.assertEqual(self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1}).status_code, 200)
+        self.assertEqual(self._stored()["verdict"], "merge")
+
+    def test_a_deterministic_needs_work_with_reasons_is_not_guarded(self):
+        bv.record_verdict(self.qdir, BRANCH, SHA1, "needs-work", ["lint fails"], "deterministic")
+        resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._stored()["verdict"], "merge")
+
+    def test_a_parked_merge_over_a_hold_is_refused_unless_it_names_the_parked_time(self):
+        self.assertEqual(self._park({"verdict": "hold", "source": "chat", "reasons": ["defect"]}).status_code, 200)
+        parked_at = bvp.get_pending_verdict(self.qdir, BRANCH)["parkedAt"]
+        wrong = self._park({"replaces_time": "1999-01-01T00:00:00Z", "supersede_reason": "reader agrees"})
+        self.assertEqual(wrong.status_code, 409)
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["verdict"], "hold")
+        right = self._park({"replaces_time": parked_at, "supersede_reason": "reader agrees"})
+        self.assertEqual(right.status_code, 200)
+        self.assertTrue(right.get_json()["pending"])
+        self.assertEqual(bvp.get_pending_verdict(self.qdir, BRANCH)["verdict"], "merge")
 
 
 if __name__ == "__main__":

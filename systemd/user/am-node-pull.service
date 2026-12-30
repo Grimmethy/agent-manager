@@ -1,0 +1,7 @@
+[Unit]
+Description=Agent Manager node pull daemon
+
+[Service]
+WorkingDirectory=/{{REPO_DIR}}
+EnvironmentFile={{ENV_FILE}}
+ExecStart=/usr/bin/node /{{REPO_DIR}}/src/node-pull.js --daemon

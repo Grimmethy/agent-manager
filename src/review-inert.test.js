@@ -20,6 +20,11 @@ const noGrep = () => [];                                   // nothing on the bas
 const find = (parts, grep = noGrep) => findInertAdditions({ rawDiff: parts.join(''), repoRoot: '/repo', baseRef: 'origin/master', grep });
 const names = (r) => r.inert.map((i) => i.name);
 
+test(`only JavaScript and Python source files are judged: a new .ts file is not, a .cjs file is`, () => {
+  assert.deepEqual(find([fileDiff('src/types.ts', ['export function ghost() {}'], { isNew: true })]).inert, []);
+  assert.deepEqual(names(find([fileDiff('src/lib.cjs', ['function ghostHelper() {}'])])), ['ghostHelper']);
+});
+
 test('a Python function under a route or hook decorator is registered, so not inert even with no JS caller; click-style and undecorated defs are still judged', () => {
   const routed = fileDiff('python/dashboard/routes/x.py', ['@bp.route("/api/x", methods=["GET"])', 'def api_x():', '    return {}'], { start: 50 });
   assert.deepEqual(names(find([routed])), []);

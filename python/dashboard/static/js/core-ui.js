@@ -116,13 +116,8 @@ function renderStaleCheck() {
   return () => gen !== renderGeneration;
 }
 
-// First-fetch retry with loading placeholder (HUB1140 4/4): when a tab's first fetch
-// times out and there's no cached data in #main, show a loading skeleton and retry once
-// after a short fixed delay. This prevents the dashboard from flashing an error on a slow
-// initial load (e.g. adhoc-tasks taking 21s on first open) while still surfacing errors
-// on the retry. Bounded: exactly one retry, no re-arming timer.
-const FIRST_FETCH_RETRY_DELAY_MS = 3000;
-const MAX_FIRST_FETCH_RETRIES = 1;
+// First-fetch wrapper (HUB1140 4/4, ADR-0024): runs a tab's first-load render once. A timeout
+// with no cached data in #main surfaces as an error message in #main; no timer is scheduled.
 
 function _hasRealContent() {
   const main = document.getElementById('main');
@@ -133,37 +128,17 @@ function _hasRealContent() {
 }
 
 async function withFirstFetchRetry(renderFn) {
-  let attempts = 0;
-  let lastError = null;
-  while (attempts <= MAX_FIRST_FETCH_RETRIES) {
-    attempts += 1;
-    try {
-      await renderFn();
-      return; // success
-    } catch (e) {
-      lastError = e;
-      // Only retry on timeout/AbortError AND when there's no cached data
-      const isTimeout = e.message && (e.message.includes('timed out') || e.name === 'AbortError');
-      if (isTimeout && attempts <= MAX_FIRST_FETCH_RETRIES && !_hasRealContent()) {
-        // Show loading placeholder before retry
-        const main = document.getElementById('main');
-        if (main) {
-          main.innerHTML = typeof skeletonHtml === 'function'
-            ? skeletonHtml({ caption: 'Retrying...' })
-            : `<div class="empty">Retrying... (this may take a moment)</div>`;
-        }
-        // Single bounded retry after fixed delay
-        await new Promise((resolve) => setTimeout(resolve, FIRST_FETCH_RETRY_DELAY_MS));
-      } else {
-        // No more retries or not a timeout: surface the error
-        throw e;
-      }
+  try {
+    await renderFn();
+  } catch (e) {
+    const isTimeout = e && e.message && (e.message.includes('timed out') || e.name === 'AbortError');
+    if (!isTimeout || _hasRealContent()) throw e;
+    // No timer-driven retry here (ADR-0024: triggers, not polls). Retries happen on the next
+    // user action or load event, which call the renderer again.
+    const main = document.getElementById('main');
+    if (main) {
+      main.innerHTML = `<div class="empty">Error loading data: ${e.message || 'request failed'}</div>`;
     }
-  }
-  // Exhausted retries: surface last error
-  const main = document.getElementById('main');
-  if (main) {
-    main.innerHTML = `<div class="empty">Error loading data: ${lastError ? lastError.message : 'request failed'}</div>`;
   }
 }
 
@@ -502,17 +477,15 @@ async function ensurePluginTabStarted(tab, main) {
   if (!hasContent) main.innerHTML = typeof skeletonHtml === 'function' ? skeletonHtml({ caption: `Starting ${tab.label}...` }) : `<div class="empty">Starting ${escapeHtml(tab.label)}...</div>`;
   pluginTabStarting[tab.pluginName] = true;
   let why = '';
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 15000);
+  // AbortSignal.timeout (no timer of ours, ADR-0024): raises TimeoutError after 15 s.
   let r;
   try {
-    r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST', signal: controller.signal });
+    r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST', signal: AbortSignal.timeout(15000) });
     const body = await r.json().catch(() => ({}));
-    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; clearTimeout(timeoutId); return 'ready'; }
+    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; return 'ready'; }
     why = body.description || (r.ok ? 'it did not report healthy within its start window (it may still be starting; this retries on the next refresh)' : `HTTP ${r.status}`);
   } catch (e) {
-    clearTimeout(timeoutId);
-    if (e.name === 'AbortError') {
+    if (e.name === 'AbortError' || e.name === 'TimeoutError') {
       // The server may still finish starting on its own -- tell the user and let the next
       // render retry. We deliberately return 'failed' (not 'ready') so the caller at
       // renderPluginTab (line 516) takes its non-ready branch and skips the renderer.

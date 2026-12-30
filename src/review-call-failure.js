@@ -12,7 +12,7 @@
 //   printf '%s' "$review_result" | node src/review-call-failure.js classify --url "$OLLAMA_URL"
 // prints ONE log note and exits 0 when the failure is held; prints nothing (exit 0) when it counts. Any crash prints nothing, so the runner counts: today's behaviour.
 
-const HTTP_404_RE = /Ollama HTTP 404\b/;
+const HTTP_404_RE = /Ollama HTTP 404\b/i;
 const MODEL_NOT_FOUND_RE = /\bmodel\b[^\n]{0,160}\bnot found\b|\btry pulling\b/i;
 
 // { counts: false, kind: 'url-not-model-server', url } for a 404 that is not a missing model; { counts: true, kind: 'other' } for anything else. Pure.
@@ -29,11 +29,34 @@ function holdNote(reasonText, url) {
   return `review call to ${c.url || '(OLLAMA_URL unset)'} answered HTTP 404 (not a model server) -- task left in review, failure not counted`;
 }
 
-module.exports = { classifyReviewFailure, holdNote, HTTP_404_RE, MODEL_NOT_FOUND_RE };
+// true when the text parses as JSON (used for the 2xx check). Never throws.
+function isJsonText(body) {
+  if (typeof body !== 'string') return false;
+  try { JSON.parse(body); return true; } catch (_) { return false; }
+}
+
+// { kind: 'verdict' } for a 2xx JSON body; otherwise { kind: 'endpoint-error', status, endpoint, reason }.
+// Pure. The body text is never copied into the result; only its byte length appears in reason.
+function classifyEndpointResponse({ status, endpoint, contentType, body } = {}) {
+  const code = Number(status);
+  const is2xx = Number.isInteger(code) && code >= 200 && code <= 299;
+  if (is2xx && isJsonText(body)) return { kind: 'verdict' };
+  const ep = endpoint == null ? '' : String(endpoint);
+  const ct = contentType == null ? '' : String(contentType);
+  const bodyLength = typeof body === 'string' ? Buffer.byteLength(body, 'utf8') : 0;
+  return { kind: 'endpoint-error', status, endpoint: ep, reason: `review endpoint ${ep} returned HTTP ${status} (${ct}, ${bodyLength} bytes)` };
+}
+
+module.exports = { classifyReviewFailure, holdNote, HTTP_404_RE, MODEL_NOT_FOUND_RE, classifyEndpointResponse };
 
 if (require.main === module) {
   try {
     const args = process.argv.slice(2);
+    if (args[0] === 'classify-endpoint') {
+      // prints the classification as JSON; never prints the body
+      process.stdout.write(`${JSON.stringify(classifyEndpointResponse(JSON.parse(require('fs').readFileSync(0, 'utf8'))))}\n`);
+      return;
+    }
     if (args[0] !== 'classify') process.exit(0);
     const i = args.indexOf('--url');
     const url = i >= 0 ? (args[i + 1] || '') : '';

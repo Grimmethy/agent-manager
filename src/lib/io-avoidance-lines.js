@@ -30,6 +30,7 @@ const REVIEW_LINES = [
   'MODEL RELOAD CHECK:',
   WHAT_RELOADS_THE_MODEL,
   `If an ADDED line does one of these outside src/local-client.js, vote REJECT unless that line or the line directly above carries \`${IO_OK_TOKEN} <non-empty reason>\`.`,
+  'A plan or diff that reaches the model through call or callOnce from src/local-client.js is the sanctioned route: it is not a reload and needs no annotation. Only an added line that itself does one of the forbidden things counts.',
   'Test files and lines that were already in the file are NOT grounds to reject.',
 ].join(' ');
 

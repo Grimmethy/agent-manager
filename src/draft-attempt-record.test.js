@@ -461,3 +461,27 @@ test('clarificationHistoryDetail: a credential in the question is redacted befor
   assert.doesNotMatch(out, /hunter2secret/);
   assert.match(out, /redacted/i);
 });
+
+// 2026-12-24: a run_bash call saves the markers its FULL command prints as `prints`; no markers means no key.
+test('summariseToolCalls saves prints from the FULL run_bash command, past the 120-char preview cut', () => {
+  const command = 'printf "%s\\n" ' + 'a'.repeat(130) + ' ; echo GREP_EXIT=$?';
+  const s = summariseToolCalls([{ tool: 'run_bash', args: { command }, result: {} }]);
+  assert.ok(command.length > PREVIEW_CAP);
+  assert.deepEqual(s.calls[0].prints, ['GREP_EXIT']);
+});
+
+test('a node -e label is saved only when the output has it as a line of its own', () => {
+  const command = "node -e \"require('./x.js'); console.log('LOAD_OK')\"; echo \"EXIT_CODE:$?\"";
+  const prints = (result) => summariseToolCalls([{ tool: 'run_bash', args: { command }, result }]).calls[0].prints;
+  assert.deepEqual(prints({ stdout: 'LOAD_OK\nEXIT_CODE:0\n', stderr: '' }), ['LOAD_OK', 'EXIT_CODE']);
+  assert.deepEqual(prints({ stdout: 'EXIT_CODE:1\n', stderr: "[eval]:1\nrequire('./x.js'); console.log('LOAD_OK')\n^\nError: Cannot find module './x.js'\n" }), ['EXIT_CODE']);
+  assert.deepEqual(prints('LOAD_OK'), ['LOAD_OK', 'EXIT_CODE']);
+  assert.deepEqual(prints({ error: 'timed out' }), ['EXIT_CODE']);
+  assert.deepEqual(prints(null), ['EXIT_CODE']);
+  assert.deepEqual(prints({ command: `${command}\nLOAD_OK\n`, stdout: '', stderr: '' }), ['EXIT_CODE']);
+});
+
+test('summariseToolCalls saves an empty prints list on a run_bash call that prints no markers', () => {
+  const s = summariseToolCalls([{ tool: 'run_bash', args: { command: 'python3 x.py && grep -n foo bar.js' }, result: {} }]);
+  assert.deepEqual(s.calls[0].prints, []);
+});

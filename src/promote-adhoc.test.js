@@ -57,6 +57,26 @@ test('a ready task moves to pending/ with its history, and only the named one', 
   assert.ok(fs.existsSync(file(sb, 'adhoc', 'older-premium.json')), 'another task is not taken instead or as well');
 });
 
+// 2026-12-25: each waiting dependency read every merged redo record again; on a 230 MB done/ one seeding run took over 200 s and its lane stood still.
+test('one scan reads a merged redo record once, however many dependencies it asks about', () => {
+  const sb = sandbox();
+  add(sb, 'done', 'adhoc-redo-other', { mergedAt: '2026-01-01T00:00:00.000Z', replaces: ['b'] });
+  const counter = path.join(sb.root, 'count.js');
+  const log = path.join(sb.root, 'reads.log');
+  fs.writeFileSync(counter, `const fs = require('fs'); const read = fs.readFileSync; fs.readFileSync = function (p, ...a) { if (/done.adhoc-redo-other[.]json$/.test(String(p))) fs.appendFileSync(${JSON.stringify(log)}, 'x'); return read.call(fs, p, ...a); };`);
+  const reads = () => { const n = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').length : 0; fs.rmSync(log, { force: true }); return n; };
+  add(sb, 'adhoc', 'waits', { dependsOn: ['a', 'b', 'c', 'd'] });
+  stayed(sb, run(sb, ['--promote-adhoc', 'waits'], ['-r', counter]), 'waits');
+  const many = reads();
+  add(sb, 'adhoc', 'waits', { dependsOn: ['a'] });
+  stayed(sb, run(sb, ['--promote-adhoc', 'waits'], ['-r', counter]), 'waits');
+  const one = reads();
+  assert.ok(one >= 1, 'the counter works');
+  assert.equal(many, one, 'four dependencies cost the same reads as one');
+  add(sb, 'adhoc', 'waits', { dependsOn: ['b'] });
+  assert.equal(promote(sb, 'waits').status, 0, 'a replaced dependency still releases its task');
+});
+
 test('an unmet dependsOn or softDependsOn keeps the task in adhoc/', () => {
   for (const key of ['dependsOn', 'softDependsOn']) {
     const sb = sandbox();
@@ -115,4 +135,42 @@ test('a task another process took while its gates were checked is not written to
   assert.ok(fs.existsSync(file(sb, 'drafting/other', 'raced.json')), 'the hook ran');
   assert.ok(!fs.existsSync(file(sb, 'pending', 'raced.json')), 'one id in one folder');
   assert.match(r.stdout, /raced is already queued/);
+});
+
+// The record is amended before promotion: the pending copy must carry the amended content and its history entries.
+test('an amendment made before promotion reaches pending/ with its history', () => {
+  const sb = sandbox();
+  add(sb, 'adhoc', 'amend', {
+    promptContext: { rawText: 'amended text' },
+    history: [{ stage: 'created', detail: 'first' }, { stage: 'amended', detail: 'operator edit' }],
+  });
+  const r = promote(sb, 'amend');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const rec = JSON.parse(fs.readFileSync(file(sb, 'pending', 'amend.json'), 'utf8'));
+  assert.equal(rec.promptContext.rawText, 'amended text');
+  assert.deepEqual(rec.history.map((h) => h.stage), ['created', 'amended']);
+  assert.equal(rec.history[1].detail, 'operator edit');
+});
+
+// The record is gone, or not ready, at the locked re-read: nothing is written to pending/.
+test('a record gone or not ready at the locked re-read writes no pending file', () => {
+  const sb = sandbox();
+  const gone = promote(sb, 'missing');
+  assert.equal(gone.status, 1, gone.stdout + gone.stderr);
+  assert.ok(!fs.existsSync(file(sb, 'pending', 'missing.json')));
+  add(sb, 'adhoc', 'unready', { dependsOn: ['not-finished'] });
+  stayed(sb, promote(sb, 'unready'), 'unready');
+  assert.equal(fs.readdirSync(file(sb, 'pending')).length, 0, 'pending/ stays empty');
+});
+
+// A second promote of the same id after the first succeeded returns null and leaves exactly one pending file.
+test('a second promoteAdhocTask call for the same id returns null and leaves exactly one pending file', () => {
+  const sb = sandbox();
+  add(sb, 'adhoc', 'once');
+  assert.equal(promote(sb, 'once').status, 0);
+  const second = promote(sb, 'once');
+  assert.equal(second.status, 1, second.stdout + second.stderr);
+  const names = fs.readdirSync(file(sb, 'pending')).filter((n) => n.startsWith('once'));
+  assert.deepEqual(names, ['once.json']);
+  assert.ok(!fs.existsSync(file(sb, 'adhoc', 'once.json')));
 });
