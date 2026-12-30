@@ -69,6 +69,7 @@ const { readOneShotEntries } = require('./one-shot-lane-entries.js');
 
 const REPO = path.resolve(__dirname, '..');
 const LANE_ID_RE = /^worker-[a-z0-9]+$/;
+const PROFESSION_RE = /^[a-z0-9-]+$/;
 const PREEMPT_MODES = ['always', 'age-gated', 'never'];
 const PROVIDERS = ['ollama', 'cloud', 'script'];
 // contextTokens (cloud lanes only, 2026-12-02): the context budget the agentic loop's forced-summary check uses on a cloud lane
@@ -177,6 +178,12 @@ function laneFromEntry(raw, index) {
   const id = raw.id === undefined ? `worker-${gpu}` : String(raw.id).trim().toLowerCase();
   if (!LANE_ID_RE.test(id)) { warnOnce(`${where} id "${raw.id}" must match ${LANE_ID_RE}; skipped`); return null; }
   if (!validHttpUrl(raw.ollamaUrl)) { warnOnce(`${where} (${id}) needs an http(s) "ollamaUrl"; skipped`); return null; }
+  // profession (optional, a label only): a value that is not a string or fails the slug check is refused here, like the other invalid fields.
+  let profession;
+  if (raw.profession !== undefined && raw.profession !== null) {
+    if (typeof raw.profession !== 'string' || !PROFESSION_RE.test(raw.profession)) { warnOnce(`${where} (${id}) profession must be a slug matching ${PROFESSION_RE}; skipped`); return null; }
+    profession = raw.profession;
+  }
   const provider = raw.provider === undefined ? 'ollama' : raw.provider;
   if (!PROVIDERS.includes(provider)) { warnOnce(`${where} (${id}) provider must be one of ${PROVIDERS.join('|')}; skipped`); return null; }
   const script = provider === 'script';
@@ -292,6 +299,7 @@ function laneFromEntry(raw, index) {
     model,
     tier,
     reserve,
+    ...(profession !== undefined ? { profession } : {}),
     ...(node ? { node } : {}),
     ...(cloud ? { provider: 'cloud', cloud: true, reviews, contextTokens } : {}),
     ...(script ? { provider: 'script', script: true } : {}),
@@ -505,7 +513,12 @@ function validateLanesFile(file) {
   return { file, entries };
 }
 
-module.exports = { cloudDefaultContextTokens, reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem, validateLanesFile };
+// The lane definitions in definition order (host, legacy P40, registry, one-shot), each carrying its optional profession field.
+function worker_lane_defs(env = process.env, overrides = undefined) {
+  return getLanes(env, overrides);
+}
+
+module.exports = { cloudDefaultContextTokens, reviewerLanes, getLanes, worker_lane_defs, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem, validateLanesFile };
 
 if (require.main === module) {
   const [flag, arg] = process.argv.slice(2);

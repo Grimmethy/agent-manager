@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { cloudDefaultContextTokens, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isSlowLane, gpuSlugFromName } = require('./lanes.js');
+const { cloudDefaultContextTokens, getLanes, worker_lane_defs, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isSlowLane, gpuSlugFromName } = require('./lanes.js');
 
 // A throwaway registry file; returns the env that points getLanes at it. Never reads the real <repo>/lanes.json.
 function withRegistry(content, base = { AGENT_MANAGER_LOCAL_GPU: '3090' }) {
@@ -18,6 +18,40 @@ function withRegistry(content, base = { AGENT_MANAGER_LOCAL_GPU: '3090' }) {
 
 const RX580 = { gpu: 'rx580', ollamaUrl: 'http://100.96.112.78:11434', model: 'qwen3-vl:8b-instruct' };
 const noRegistry = { AGENT_MANAGER_LANES_PATH: path.join(os.tmpdir(), 'lanes-test-does-not-exist.json') };
+
+test('profession: a slug value is carried onto the lane object', () => {
+  const lanes = getLanes(withRegistry([{ ...RX580, profession: 'gpu-hosts' }]));
+  assert.equal(lanes[1].profession, 'gpu-hosts');
+});
+
+test('profession: an absent field gives an undefined profession and the lane is not rejected', () => {
+  const lanes = getLanes(withRegistry([RX580]));
+  assert.equal(lanes.length, 2);
+  assert.equal(lanes[1].profession, undefined);
+});
+
+test('profession: a non-slug or non-string value drops that entry with a warning; a valid sibling survives', () => {
+  const seen = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { seen.push(String(chunk)); return true; };
+  let lanes;
+  try {
+    lanes = getLanes(withRegistry([{ ...RX580, profession: 'Bad Slug' }, { ...RX580, gpu: 'p2', profession: 5 }]));
+  } finally {
+    process.stderr.write = realWrite;
+  }
+  assert.deepEqual(lanes.map((l) => l.id), ['worker-3090']);
+  assert.ok(seen.some((m) => m.includes('profession must be a slug')), 'a warning names the profession rule');
+});
+
+test('worker_lane_defs: returns lane definitions in definition order, each with its profession field', () => {
+  const defs = worker_lane_defs(withRegistry([
+    { ...RX580, profession: 'gpu-hosts' },
+    { gpu: 'p40', ollamaUrl: 'http://100.96.112.79:11434', model: 'm:27b', profession: 'big-models' },
+  ]));
+  assert.deepEqual(defs.map((l) => l.id), ['worker-3090', 'worker-rx580', 'worker-p40']);
+  assert.deepEqual(defs.map((l) => l.profession), [undefined, 'gpu-hosts', 'big-models']);
+});
 
 test('gpuSlugFromName: last digit-bearing token, lowercased', () => {
   assert.equal(gpuSlugFromName('NVIDIA GeForce RTX 3090'), '3090');
