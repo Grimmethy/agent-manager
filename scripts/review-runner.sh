@@ -384,6 +384,27 @@ while :; do
     file="${review_dir}/${name}"
     [[ -f "$file" && -s "$file" ]]                                             || continue        # skip non-file / empty (likely mid-write by another process) — same safety check local-worker.sh's claim loop uses.
 
+    # Deferred review (HUB0847 3/4): a task whose reviewDeferUntil is still in the future (set by the plan-limit branch) is skipped this tick, before
+    # any claim or review call. A past or absent reviewDeferUntil is cleared in the same queue-owner write that starts the attempt, so it resumes on this tick.
+    defer_gate="$(node -e '
+      const qo = require(process.argv[1]);
+      const {isDeferred} = require(process.argv[2]);
+      const file = process.argv[3];
+      const pipelineDir = process.argv[4];
+      let id = "";
+      try { id = JSON.parse(require("fs").readFileSync(file, "utf8")).id || ""; } catch (e) {}
+      const loc = id ? qo.find(id, {pipelineDir, from: "review"}) : null;
+      if (!loc) { console.log("go"); process.exit(0); }
+      const rec = loc.data;
+      if (isDeferred({deferUntil: rec.reviewDeferUntil}, Date.now())) { console.log("defer " + rec.reviewDeferUntil); process.exit(0); }
+      if (rec.reviewDeferUntil) qo.update(id, {reviewDeferUntil: null}, {pipelineDir, from: "review"});
+      console.log("go");
+    ' "${PACKAGE_SRC_DIR}/queue-owner.js" "${PACKAGE_SRC_DIR}/review-quota.js" "$file" "$QUEUE_DIR/.." 2>>"$LOG_FILE")" || defer_gate="go"
+    if [[ "$defer_gate" == defer* ]]; then
+      printf '[review-%s] %s deferred by a plan limit until %s -- skipped this tick, stays in review/\n' "$INSTANCE_ID" "$name" "${defer_gate#defer }" >&2
+      continue
+    fi
+
     claim_review_item "$name" || continue                                      # another review daemon has it
     [[ -f "$file" && -s "$file" ]]                                             || continue        # it moved between our listing and our claim
     task_id="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.id||"")}catch(e){}' "$file" 2>/dev/null)"
