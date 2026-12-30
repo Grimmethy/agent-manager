@@ -664,3 +664,37 @@ test('ungrounded-cited-name-correction-attempt: a needs-clarification task with 
   assert.ok(has(dir, 'adhoc', 'stuck-dotted'));
   assert.ok(read(dir, 'adhoc', 'stuck-dotted').requeuedForFixes.includes('ungrounded-cited-name-correction-attempt'));
 });
+
+// 2026-12-30: applies() can cost seconds, so a record the cheap checks set aside must never reach it.
+test('applies() is not called for a record that could not be released, and is for one that could', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fix-cheap-'));
+  for (const d of ['blocked', 'pending']) fs.mkdirSync(path.join(dir, 'queue', d), { recursive: true });
+  const seen = [];
+  const entry = { id: 'counting-entry', dirs: ['blocked'], applies: (t) => { seen.push(t.id); return false; } };
+  const old = [at('2026-09-19T00:00:00Z')];
+  put(dir, 'blocked', stuck('again', { requeuedForFixes: ['counting-entry'], history: old }));
+  put(dir, 'blocked', stuck('after', { history: [at('2026-09-21T00:00:00Z')] }));
+  put(dir, 'blocked', stuck('design', { history: old, needsClarification: { reason: 'design-decision' } }));
+  put(dir, 'blocked', stuck('branch', { history: [...old, { stage: 'applied', at: '2026-09-19T01:00:00Z', detail: 'agent/x' }, null] }));
+  put(dir, 'blocked', stuck('flake', { history: old, reviewInconclusive: true }));
+  put(dir, 'blocked', stuck('copy', { history: old }));
+  put(dir, 'pending', stuck('copy'));
+  put(dir, 'blocked', stuck('fresh', { history: old }));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, entries: [entry], now: NOW });
+  assert.deepEqual(seen, ['fresh']);
+  assert.equal(s.requeued.length, 0);
+  assert.equal(s.skipped, 6);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// 2026-12-30: applies() takes seconds; a copy another writer puts in place meanwhile must not be overwritten.
+test('a same-name copy that appears while applies() runs is not overwritten', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fix-race-'));
+  for (const d of ['blocked', 'pending']) fs.mkdirSync(path.join(dir, 'queue', d), { recursive: true });
+  const entry = { id: 'slow-entry', dirs: ['blocked'], applies: () => { put(dir, 'pending', stuck('one', { note: 'the owner requeued it' })); return true; } };
+  put(dir, 'blocked', stuck('one', { history: [at('2026-09-19T00:00:00Z')] }));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, entries: [entry], now: NOW });
+  assert.equal(read(dir, 'pending', 'one').note, 'the owner requeued it');
+  assert.equal(s.requeued.length, 0);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
