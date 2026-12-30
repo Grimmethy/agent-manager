@@ -148,6 +148,48 @@ test('rebuildStaleStackedBranch: shared docs only task produces no rescued branc
   assert.ok(content.includes('single-task'), 'single-task should be in the file');
 });
 
+// AC(1b): Two stacked commits on Docs/CHANGE_REVIEW_CANDIDATES.md complete without conflict.
+test('rebuildStaleStackedBranch: two stacked commits on CHANGE_REVIEW_CANDIDATES complete without conflict', () => {
+  const { repoDir, defaultBranch } = makeRepo();
+
+  commitFile(repoDir, 'Docs/CHANGE_REVIEW_CANDIDATES.md', '# Change Review Candidates\n\n', 'init change review doc');
+  git(['push', 'origin', defaultBranch], repoDir);
+
+  git(['checkout', '-b', 'agent/test'], repoDir);
+  commitFile(repoDir, 'Docs/CHANGE_REVIEW_CANDIDATES.md', '# Change Review Candidates\n\n- task-1: review one\n', 'add task 1 to change review');
+  commitFile(repoDir, 'Docs/CHANGE_REVIEW_CANDIDATES.md', '# Change Review Candidates\n\n- task-1: review one\n- task-2: review two\n', 'add task 2 to change review');
+  git(['push', '-u', 'origin', 'agent/test'], repoDir);
+
+  git(['checkout', defaultBranch], repoDir);
+  commitFile(repoDir, 'Docs/CHANGE_REVIEW_CANDIDATES.md', '# Change Review Candidates\n\n- main-task: main entry\n', 'main edits change review doc');
+  git(['push', 'origin', defaultBranch], repoDir);
+
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    rebuildStaleStackedBranch({
+      run: (args) => git(args, repoDir),
+      name: 'agent/test',
+      remote: 'origin/agent/test',
+      mainBranch: defaultBranch,
+    });
+  } catch (err) {
+    assert.fail(`rebuild should not throw for CHANGE_REVIEW conflict: ${err.message}`);
+  } finally {
+    console.error = origError;
+  }
+
+  const localTip = git(['rev-parse', 'HEAD'], repoDir).trim();
+  const mainTip = git(['rev-parse', `origin/${defaultBranch}`], repoDir).trim();
+  assert.ok(
+    git(['merge-base', '--is-ancestor', mainTip, localTip], repoDir).trim() === '',
+    'main should be an ancestor of the rebuilt branch',
+  );
+  const content = fs.readFileSync(path.join(repoDir, 'Docs/CHANGE_REVIEW_CANDIDATES.md'), 'utf8');
+  assert.ok(content.includes('task-1'), 'task-1 should be in the file');
+  assert.ok(content.includes('task-2'), 'task-2 should be in the file');
+});
+
 // AC(3): Non-shared-docs conflicts still fail (the auto-resolve only applies to the
 // whitelisted paths). This confirms we don't silently swallow real code conflicts.
 test('rebuildStaleStackedBranch: non-shared-docs conflicts still abort the rebuild', () => {
