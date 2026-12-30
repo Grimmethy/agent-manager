@@ -498,5 +498,124 @@ class PendingCriteriaCorrectTest(AnswerClarificationTest):
         self.assertEqual(resp.status_code, 404, resp.get_data(as_text=True))
 
 
+PARTIAL_DIFF = "--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-old\n+new\n"
+PARTIAL_KEYS = ("priorPartialDiff", "agenticContinuationNote", "agenticContinuationCount", "isAgenticContinuation")
+
+
+class PartialWorkRequeueTest(unittest.TestCase):
+    """Keep, drop and Files-change behaviour of partial work on a blocked continuation (routes/task.py, routes/task_amend.py)."""
+
+    def setUp(self):
+        import os
+        self._tmp = TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.queue = root / "queue"
+        for folder in ("blocked", "pending", "adhoc", "done"):
+            (self.queue / folder).mkdir(parents=True)
+        self._patches = [
+            mock.patch.object(app, "queue_dir", return_value=self.queue),
+            mock.patch.object(app, "_record_manual_requeue", return_value=None),
+            mock.patch.dict(os.environ, {"AGENT_MANAGER_NODES_DIR": str(root / "nodes")}),
+        ]
+        for p in self._patches:
+            p.start()
+        self.client = app.app.test_client()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def _write_blocked(self, task_id, continuation=True):
+        task = {
+            "id": task_id,
+            "status": "blocked",
+            "blockedReason": "review rejected",
+            "blockedStage": "review",
+            "localRejectCount": 2,
+            "history": [],
+            "promptContext": {"rawText": "task text\nFiles: src/a.js, src/b.js"},
+        }
+        if continuation:
+            task.update({
+                "isAgenticContinuation": True,
+                "agenticContinuationCount": 1,
+                "agenticContinuationNote": "resumed once",
+                "priorPartialDiff": PARTIAL_DIFF,
+            })
+        (self.queue / "blocked" / f"{task_id}.json").write_text(json.dumps(task))
+
+    def _pending(self, task_id):
+        return json.loads((self.queue / "pending" / f"{task_id}.json").read_text())
+
+    def _details(self, record):
+        return [e.get("detail", "") for e in record.get("history", []) if isinstance(e, dict) and e.get("stage") == "partial-work"]
+
+    def test_requeue_keeps_partial_work_and_says_so(self):
+        self._write_blocked("t1")
+        resp = self.client.post("/api/task/blocked/t1/requeue", json={"agenticContinuationLimit": 3})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertIn(key, record)
+        self.assertIn(f"partial work kept ({len(PARTIAL_DIFF)} characters)", self._details(record))
+
+    def test_requeue_with_drop_partial_true_drops_on_request(self):
+        self._write_blocked("t1")
+        resp = self.client.post("/api/task/blocked/t1/requeue", json={"dropPartial": True, "agenticContinuationLimit": 3})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertNotIn(key, record)
+        self.assertIn("partial work dropped on request", self._details(record))
+        self.assertTrue((self.queue / "done" / "_archived_no_action" / "t1.dropped-partial.json").is_file())
+
+    def test_amend_keeps_partial_work_when_files_still_list_the_diff_file(self):
+        self._write_blocked("t1")
+        resp = self.client.post(
+            "/api/task/blocked/t1/amend",
+            json={"reason": "tidy wording", "files": ["src/a.js", "src/b.js"], "agenticContinuationLimit": 3},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertIn(key, record)
+        self.assertIn(f"partial work kept ({len(PARTIAL_DIFF)} characters)", self._details(record))
+
+    def test_amend_whose_files_omit_a_diff_file_drops_and_names_it(self):
+        self._write_blocked("t1")
+        resp = self.client.post(
+            "/api/task/blocked/t1/amend",
+            json={"reason": "narrow scope", "files": ["src/b.js"], "agenticContinuationLimit": 3},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertNotIn(key, record)
+        details = self._details(record)
+        self.assertTrue(any("src/a.js" in d and d.startswith("partial work dropped") for d in details), details)
+
+    def test_amend_with_unparseable_files_line_keeps_partial_work_and_says_so(self):
+        self._write_blocked("t1")
+        resp = self.client.post(
+            "/api/task/blocked/t1/amend",
+            json={"reason": "reword", "rawText": "rewritten text with no Files line", "files": [], "agenticContinuationLimit": 3},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertIn(key, record)
+        self.assertTrue(any("could not be parsed" in d for d in self._details(record)), self._details(record))
+
+    def test_blocked_non_continuation_gets_no_partial_work_fields_or_events(self):
+        self._write_blocked("t1", continuation=False)
+        resp = self.client.post("/api/task/blocked/t1/requeue", json={"agenticContinuationLimit": 3})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        record = self._pending("t1")
+        for key in PARTIAL_KEYS:
+            self.assertNotIn(key, record)
+        self.assertEqual(self._details(record), [])
+
+
 if __name__ == "__main__":
     unittest.main()
