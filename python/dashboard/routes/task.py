@@ -1180,6 +1180,22 @@ def api_task_requeue(state, task_id):
     # Rule: if blockedStage == 'apply' AND the record has rawDiff AND isApprovedRecord, keep rawDiff
     # and go back to approved/ so apply is tried again (not pending/drafting).
     partial_decision = _partial_work_decision(data, partial_limit, drop_partial) if state == "blocked" else "none"
+    # A correction sent with an apply-failed record: the stored diff is not re-approved. It is archived into the draft-started history detail and
+    # cleared from the record, and the task takes the normal redraft path below (pending/), which writes the correction. No requeued_with_diff
+    # event and no approved/ write happens for this case. Clearing rawDiff makes _is_apply_only_failure false for the block after this one.
+    if _is_apply_only_failure(data) and requeue_feedback is not None:
+        _archived_diff = data.pop("rawDiff", "")
+        _redraft_history = list(data.get("history") or [])
+        _redraft_history.append({
+            "stage": "draft-started",
+            "at": datetime.now(timezone.utc).isoformat(),
+            "detail": (
+                f"correction-redraft: apply failed ({data.get('blockedReason') or 'no reason recorded'}); "
+                "the stored diff was not re-applied and is archived here. Archived rawDiff:\n"
+                + str(_archived_diff)
+            ),
+        })
+        data["history"] = _redraft_history
     if _is_apply_only_failure(data):
         _now = datetime.now(timezone.utc).isoformat()
         _history = list(data.get("history") or [])

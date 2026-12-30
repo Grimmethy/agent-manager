@@ -174,6 +174,31 @@ class RequeueApplyOnlyTest(unittest.TestCase):
         self.assertFalse((self.pipeline_dir / "queue" / "approved" / f"{task_id}.json").exists())
         self.assertNotIn("diffCarried", resp.get_json())
 
+    def test_apply_failed_correction_redrafts_and_archives_stale_diff(self):
+        task_id = "adhoc-requeue-apply-correction-1"
+        self._write_blocked_apply_record(task_id)
+        resp = self.client.post(
+            f"/api/task/blocked/{task_id}/requeue",
+            data=json.dumps({"feedback": "use the other helper"}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertFalse((self.pipeline_dir / "queue" / "approved" / f"{task_id}.json").exists(),
+                         "a correction must not re-approve the stale diff")
+        pending_path = self.pipeline_dir / "queue" / "pending" / f"{task_id}.json"
+        self.assertTrue(pending_path.exists(), "correction must redraft via pending/")
+        moved = json.loads(pending_path.read_text(encoding="utf-8"))
+        self.assertNotIn("rawDiff", moved, "stored rawDiff must be cleared")
+        stages = [ev.get("stage") for ev in moved.get("history", []) if isinstance(ev, dict)]
+        self.assertNotIn("requeued_with_diff", stages)
+        draft = [ev for ev in moved.get("history", [])
+                 if isinstance(ev, dict) and ev.get("stage") == "draft-started"]
+        self.assertEqual(len(draft), 1, "exactly one draft-started history entry")
+        self.assertTrue(draft[0].get("at"))
+        self.assertIn("diff --git a/x b/x", draft[0].get("detail", ""),
+                      "old diff must be archived in the history detail")
+        self.assertIn("use the other helper", json.dumps(moved.get("priorCorrections")))
+
 
 class ApplyOnlyFailurePredicateTest(unittest.TestCase):
     """Direct checks of _is_apply_only_failure, one case per branch its docstring names."""
