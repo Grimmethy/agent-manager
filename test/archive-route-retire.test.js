@@ -41,7 +41,28 @@ const HARNESS = [
   '            "draftingCopyLeft": (q / "drafting" / "lane-a" / "t1.json").exists(),',
   '        }',
   '',
-  'print(json.dumps({"named": run({"copyState": "pending"}), "noState": run({})}))',
+  'def run_lanes(body):',
+  '    with TemporaryDirectory() as tmp:',
+  '        q = Path(tmp) / "queue"',
+  '        for d in ["drafting/lane-a", "drafting/lane-b", "done/_archived_no_action"]:',
+  '            (q / d).mkdir(parents=True, exist_ok=True)',
+  '        task = {"id": "t1", "status": "drafting", "history": []}',
+  '        (q / "drafting" / "lane-a" / "t1.json").write_text(json.dumps(task))',
+  '        (q / "drafting" / "lane-b" / "t1.json").write_text(json.dumps(task))',
+  '        (Path(tmp) / "instances").mkdir(exist_ok=True)',
+  '        for ln in ["lane-a", "lane-b"]:',
+  '            (Path(tmp) / "instances" / f"{ln}.json").write_text(json.dumps({"instanceId": ln, "status": "idle", "currentTaskId": None}))',
+  '        with mock.patch.object(app, "queue_dir", return_value=q):',
+  '            resp = app.app.test_client().post("/api/task/drafting/t1/archive", json=body)',
+  '        payload = resp.get_json(silent=True)',
+  '        return {',
+  '            "status": resp.status_code,',
+  '            "body": payload if payload is not None else resp.get_data(as_text=True),',
+  '            "laneACopyLeft": (q / "drafting" / "lane-a" / "t1.json").exists(),',
+  '            "laneBCopyLeft": (q / "drafting" / "lane-b" / "t1.json").exists(),',
+  '        }',
+  '',
+  'print(json.dumps({"named": run({"copyState": "pending"}), "noState": run({}), "sameStateLanes": run_lanes({"copyState": "drafting", "copyLane": "lane-a"})}))',
   '',
 ].join('\n');
 
@@ -72,4 +93,11 @@ test('no-state archive with two live copies answers 409 TaskLookupConflict and m
   assert.match(JSON.stringify(out.noState.body), /TaskLookupConflict|more than one|copies|t1/, JSON.stringify(out.noState.body));
   assert.strictEqual(out.noState.queueCopyLeft, true, 'no file may move on a 409');
   assert.strictEqual(out.noState.draftingCopyLeft, true, 'no file may move on a 409');
+});
+
+test('two same-state copies in different lanes: naming lane-a retires only lane-a and lane-b stays live', () => {
+  assert.strictEqual(out.sameStateLanes.status, 200, JSON.stringify(out.sameStateLanes));
+  assert.strictEqual(out.sameStateLanes.laneACopyLeft, false, 'the named lane-a copy must be retired');
+  assert.strictEqual(out.sameStateLanes.laneBCopyLeft, true, 'the other lane-b copy must stay live');
+  assert.strictEqual(out.sameStateLanes.body.retiredCopy.lane, 'lane-a', JSON.stringify(out.sameStateLanes.body));
 });

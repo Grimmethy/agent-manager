@@ -285,7 +285,10 @@ function retireCopy(pipelineDir, id, target, opts) {
   const plan = planRetirements(copies);
   if (plan.kept === cand) return finish(SKIP, 'is-kept');
   if (copies.length < 2) return finish(SKIP, 'sole-copy');
-  if (plan.ambiguous) return finish(SKIP, 'ambiguous');
+  // With a lane named, the ambiguity check judges only that lane's copies, so a same-state copy in another lane does not tie it.
+  const judged = lane ? copies.filter((c) => (c.lane || null) === lane) : copies;
+  const ambiguous = lane ? planRetirements(judged).ambiguous : plan.ambiguous;
+  if (ambiguous) return finish(SKIP, 'ambiguous');
   if (laneActiveOn(instancesDir, lane, id)) return finish(SKIP, 'lane-active');
   if (fs.existsSync(archivePath)) return finish(SKIP, 'archive-exists');
 
