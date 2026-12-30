@@ -57,17 +57,41 @@ function resolveInsideRepo(repoRoot, relPath) {
   return full;
 }
 
+// The containment check is on the REAL path: a draft can make a link inside its own checkout, and these tools run on the host, outside its sandbox.
+// Returns the path inside a root after following every link in the deepest part that exists, or null when it lands outside every root or cannot be followed.
+function realInsideRoots(roots, full) {
+  let existing = full;
+  for (;;) {
+    try { fs.lstatSync(existing); break; } catch { /* not there yet */ }
+    if (path.dirname(existing) === existing) return null;
+    existing = path.dirname(existing);
+  }
+  let real;
+  try { real = path.join(fs.realpathSync(existing), path.relative(existing, full)); } catch { return null; }   // a dangling link
+  for (const r of roots) {
+    let realRoot;
+    try { realRoot = fs.realpathSync(r); } catch { realRoot = r; }
+    if (real === realRoot || real.startsWith(realRoot + path.sep)) return path.relative(realRoot, real);
+  }
+  return null;
+}
+
 function resolveInsideRoots(allowedRoots, p) {
   const roots = allowedRoots.map((r) => path.resolve(r));
+  let full;
+  let root;
   if (p && path.isAbsolute(p)) {
-    const full = path.resolve(p);
-    const root = roots.find((r) => full === r || full.startsWith(r + path.sep));
-    return root ? { full, root } : null;
+    full = path.resolve(p);
+    root = roots.find((r) => full === r || full.startsWith(r + path.sep));
+    if (!root) return null;
+  } else {
+    root = roots[0];
+    full = path.resolve(root, p || '');
+    if (full !== root && !full.startsWith(root + path.sep)) return null;
   }
-  const root = roots[0];
-  const full = path.resolve(root, p || '');
-  if (full !== root && !full.startsWith(root + path.sep)) return null;
-  return { full, root };
+  const realRelative = realInsideRoots(roots, full);
+  if (realRelative === null) return null;
+  return { full, root, inGitFolder: realRelative.split(path.sep).includes('.git') };
 }
 
 function rootsAndArgs(a, b) {
@@ -256,6 +280,7 @@ function writeFileTool(a, b) {
     if (readOnlySiblingHit(args.readOnlyRoots, relPath)) return { error: `${relPath} is in a read-only sibling repo, refusing to write it. Writes are limited to this task's own checkout.` };
     return { error: `path is not inside any accessible repo, refusing to write: ${relPath}` };
   }
+  if (resolved.inGitFolder) return { error: `${relPath} is git's own data, refusing to write it` };
   const { full } = resolved;
   try {
     fs.mkdirSync(path.dirname(full), { recursive: true });
@@ -426,6 +451,7 @@ function editFileTool(a, b) {
     if (readOnlySiblingHit(args.readOnlyRoots, relPath)) return { error: `${relPath} is in a read-only sibling repo, refusing to edit it. Writes are limited to this task's own checkout.` };
     return { error: `path is not inside any accessible repo, refusing to edit: ${relPath}` };
   }
+  if (resolved.inGitFolder) return { error: `${relPath} is git's own data, refusing to edit it` };
   const { full } = resolved;
   let content;
   try {
