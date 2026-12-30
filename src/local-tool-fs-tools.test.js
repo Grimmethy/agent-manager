@@ -157,6 +157,22 @@ test('while a long command runs in a worktree, another process can take the lock
   assert.equal(result.exitCode, 0);
 });
 
+test('a successful command that writes to stderr returns that text in stderr, exit code 0', async () => {
+  const { home, lockPath } = fixture();
+  const { result, err } = await startLane({ root: tmp('fs-tools-stderr-'), home, lockPath, command: 'echo warn 1>&2' }).done;
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+  assert.match(result.stderr, /warn/);
+});
+
+test('a successful command whose stderr is longer than 2000 characters returns at most 2000 of it', async () => {
+  const { home, lockPath } = fixture();
+  const { result, err } = await startLane({ root: tmp('fs-tools-stderr-long-'), home, lockPath, command: 'yes x | head -c 3000 1>&2' }).done;
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+  assert.ok(result.stderr.length > 0 && result.stderr.length <= 2000, `stderr length ${result.stderr && result.stderr.length}`);
+});
+
 test('applyLockPath: AGENT_MANAGER_LOCK_DIR set gives a file in that folder', () => {
   const dir = tmp('fs-tools-applylock-');
   assert.equal(applyLockPath({ AGENT_MANAGER_LOCK_DIR: dir }), path.join(dir, 'apply-task.lock'));
