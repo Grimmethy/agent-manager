@@ -2347,8 +2347,14 @@ async function draftTask(task, deps = {}) {
   // network_unavailable: the offline gate aborted the draft before it ran at all --
   // the task never got a real attempt, so requeue WITHOUT stamping task.draftAttempts
   // (a blocked network_unavailable task must not consume a draft-attempt slot).
+  let missingDataRequest = false;
   if (!(result && result.blocked && result.blockedReason === 'network_unavailable')) {
     const gate = gateStoppedAttempt(task, attempt, result, existingRepoRoot);
+    // Missing data source: ONE clarification request on the claimed task. The draft ends below with needsClarification, so no further tier attempt starts.
+    if (gate && gate.signal === 'clarification-request' && gate.stop) {
+      require('./chat-task-requeue.js').recordMissingDataBlocker(task, gate.stop);
+      missingDataRequest = true;
+    }
     finalizeDraftAttempt(task, attempt, result, { emitHistory: appendHistoryEvent });
     // Escalation: a timeout / degenerate / error on a lane with a bigger tier above it sends the retry up a tier (avoidLanes).
     try {
@@ -2366,6 +2372,7 @@ async function draftTask(task, deps = {}) {
       recordLedgerAttempt(process.env.AGENT_MANAGER_PIPELINE_DIR || repoRoot, attempt, { source: sourceName, taskId: task && task.id, throughput: require('./local-throughput.js').takeAttemptThroughput() });
     }
   }
+  if (missingDataRequest) return { succeeded: true, blocked: false, needsClarification: true };
   return result;
 }
 
@@ -2396,6 +2403,7 @@ function gateStoppedAttempt(task, attempt, result, repoRoot) {
       taskId: task.id, attemptNo: attempt.attemptNo, ...decision.record,
       message: require('./failure-signature').blockerMessage(category, conflictingCriterion),
     });
+    decision.stop = { category, conflictingCriterion, specText: String((task.promptContext && task.promptContext.rawText) || task.title || ''), repoHead: head };
     return decision;
   } catch (_) { return null; /* best-effort: without a decision the retry escalates as before */ }
 }
