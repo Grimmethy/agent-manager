@@ -121,7 +121,7 @@ function becomeLastStep(task, piece, siblingIds = [], waitIds = siblingIds) {
   task.promptContext = {
     ...task.promptContext,
     // Before a closing `Files:` line, which stays the last line of the step's text.
-    rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${piece.dependsOn ? '\n\nThe earlier steps of this chain are already merged; do what is left of it.' : ''}\n\nIn this chain, every file the earlier steps added has a caller after this step.${files || ''}`),
+    rawText: pieceText.replace(/(\nFiles:[^\n]*)?\s*$/i, (_, files) => `\n\nOut of scope for this step (its sibling steps are separate tasks and stay out of this one): ${siblings}.${gap}${piece.dependsOn ? '\n\nThe earlier steps of this chain are already merged; do what is left of it.' : '\n\nThe whole request this chain delivers, for context only.'}\n\nIn this chain, every file the earlier steps added has a caller after this step.${files || ''}`),
     acceptanceCriteria: ownCriteria || [],
   };
   // The last step ends the request: it waits for every other step, not only for the ones its own plan names (a folded-in tests piece loses its waits).
