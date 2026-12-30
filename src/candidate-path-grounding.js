@@ -201,9 +201,72 @@ function rankCandidatesByMissingTokens(candidates, missingPaths) {
     .map((x) => x.p);
 }
 
+// Keyword candidate lister: repo-relative tracked files whose path contains a keyword (3+ chars) from rawText.
+// Read-only (git ls-files). Returns [] outside a git repo or when nothing matches. Deduplicated.
+function listGroundingCandidates(repoRoot, rawText) {
+  if (!repoRoot) return [];
+  const words = [...new Set(String(rawText || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3))];
+  if (!words.length) return [];
+  let files;
+  try {
+    const { execFileSync } = require('child_process');
+    const raw = execFileSync('git', ['-C', repoRoot, 'ls-files', '-z'], { encoding: 'utf8', timeout: 15000, maxBuffer: 256 * 1024 * 1024 });
+    files = raw.split('\u0000').filter(Boolean);
+  } catch {
+    return [];
+  }
+  const out = [];
+  const seen = new Set();
+  for (const f of files) {
+    if (seen.has(f)) continue;
+    const lower = f.toLowerCase();
+    if (!words.some((w) => lower.includes(w))) continue;
+    const r = resolveCitedFile(repoRoot, f);
+    if (!r.exists || !r.isFile || r.relPath !== f) continue;
+    seen.add(f);
+    out.push(f);
+  }
+  return out;
+}
+
+// Exactly one model call through local-client.js callOnce(). Only the prompt is passed: no context size,
+// keep-alive or model. Returns the trimmed reply, or null on an empty reply or any thrown error. No retry.
+async function regroundWithLocalModel(fabricatedPaths, context) {
+  try {
+    const missing = (Array.isArray(fabricatedPaths) ? fabricatedPaths : []).map(String).filter(Boolean);
+    if (!missing.length) return null;
+    const ctx = context || {};
+    const draft = String(ctx.draft || '');
+    const found = listGroundingCandidates(ctx.repoRoot, missing.join(' ')).slice(0, REGROUND_MAX_CANDIDATES);
+    const prompt = [
+      'Your draft cited file paths that do NOT exist in the repository:',
+      ...missing.map((m) => `- ${m}`),
+      '',
+      'Real files that may be relevant:',
+      ...(found.length ? found.map((c) => `- ${c}`) : ['- (none found)']),
+      '',
+      'Draft:',
+      draft,
+      '',
+      `Reply with ONLY a corrected line of the form 'Files: a, b'. Use real paths from the list, 'create <path>' for a file the change will add, or ${NO_SUPPORTING_FILE} if nothing fits.`,
+    ].join('\n');
+    const { callOnce } = require('./local-client.js');
+    const out = await callOnce({ prompt });
+    const text = typeof out === 'string' ? out : ((out && (out.text || out.content || out.response)) || '');
+    return String(text).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 // One re-ground attempt: ask the model (via the injected callModel) to fix a Files: line that cited
 // missing paths. Returns the revised Files: value, or null on any failure. Exactly one model call.
-async function regroundOnce({ draft, missingPaths, repoRoot, candidates, callModel } = {}) {
+async function regroundOnce(arg, context) {
+  if (Array.isArray(arg)) return regroundWithLocalModel(arg, context);
+  return regroundWithCallModel(arg);
+}
+
+async function regroundWithCallModel({ draft, missingPaths, repoRoot, candidates, callModel } = {}) {
   try {
     if (typeof callModel !== 'function') return null;
     const missing = (missingPaths || []).map(String).filter(Boolean);
@@ -211,8 +274,7 @@ async function regroundOnce({ draft, missingPaths, repoRoot, candidates, callMod
     if (!Array.isArray(list)) {
       list = [];
       try {
-        const { listGroundingCandidates } = require('./grounding-candidates.js');
-        const got = listGroundingCandidates(repoRoot, missing);
+        const got = listGroundingCandidates(repoRoot, missing.join(' '));
         if (Array.isArray(got)) list = got;
       } catch { /* module absent or failed: proceed with no candidates */ }
     }
@@ -463,6 +525,7 @@ module.exports = {
   NO_SUPPORTING_FILE,
   classifyFilesLineEntry,
   regroundOnce,
+  listGroundingCandidates,
   citedContextFiles,
   resolveCitedFile,
   resolveCitedFileAtMain,
