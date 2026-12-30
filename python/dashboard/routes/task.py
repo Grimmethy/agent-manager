@@ -257,6 +257,44 @@ def _requeue_adhoc_cause_fixed(task_id, src, data, cause, qdir, scope, requeue_f
     return jsonify({"id": task_id, "requeued": True, "to": "adhoc"})
 
 
+_PARTIAL_WORK_FIELDS = ("priorPartialDiff", "agenticContinuationNote", "agenticContinuationCount", "isAgenticContinuation")
+
+
+def _partial_work_decision(data, limit, drop):
+    """Pure: what a manual requeue does with a continuation's partial work. 'none' for a non-continuation; otherwise
+    'dismiss_no_limit' (no limit supplied), 'dismiss_limit' (count at or above the limit), 'drop' (dropPartial true) or 'keep'."""
+    if data.get("isAgenticContinuation") is not True:
+        return "none"
+    if limit is None:
+        return "dismiss_no_limit"
+    count = data.get("agenticContinuationCount")
+    if not isinstance(count, int) or isinstance(count, bool):
+        count = 0
+    if count >= limit:
+        return "dismiss_limit"
+    return "drop" if drop else "keep"
+
+
+def _partial_work_events(task_id, qdir, data, decision, now_iso):
+    """History events for a partial-work decision. A drop writes the dropped fields to the archive FIRST; a write error propagates,
+    so the caller writes no new record."""
+    if decision == "none":
+        return []
+    if decision == "keep":
+        n = len(str(data.get("priorPartialDiff") or ""))
+        return [{"stage": "partial-work", "at": now_iso, "detail": f"partial work kept ({n} characters)"}]
+    if decision == "drop":
+        archive_dir = qdir / "done" / "_archived_no_action"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        kept = {f: data[f] for f in _PARTIAL_WORK_FIELDS if f in data}
+        kept["id"] = task_id
+        kept["droppedAt"] = now_iso
+        (archive_dir / f"{task_id}.dropped-partial.json").write_text(json.dumps(kept, indent=2), encoding="utf-8")
+        return [{"stage": "partial-work", "at": now_iso, "detail": "partial work dropped on request"}]
+    reason = "continuation limit reached" if decision == "dismiss_limit" else "no limit supplied"
+    return [{"stage": "partial-work", "at": now_iso, "detail": f"partial work not kept: {reason}"}]
+
+
 _PREMIUM_FIELDS = ("premiumPriority", "premiumSetBy", "premiumSetAt")
 
 
@@ -1062,6 +1100,12 @@ def api_task_requeue(state, task_id):
         if not isinstance(_requeue_body["feedback"], str):
             abort(400, description="feedback must be a string")
         requeue_feedback = _clean_requeue_feedback(_requeue_body["feedback"])
+    drop_partial = _requeue_body.get("dropPartial", False)
+    if not isinstance(drop_partial, bool):
+        abort(400, description="dropPartial must be true or false")
+    partial_limit = _requeue_body.get("agenticContinuationLimit")
+    if partial_limit is not None and (not isinstance(partial_limit, int) or isinstance(partial_limit, bool)):
+        abort(400, description="agenticContinuationLimit must be an integer")
     if state not in ("blocked", "needs-clarification", "done", "archived", "adhoc", "pending"):
         abort(400, description="only a blocked, needs-clarification, done, archived, adhoc, or pending task can be requeued")
     qdir, scope = _qdir_for_request(request.get_json(silent=True) or {})   # ?project=<repoRoot>: that registered project's queue, repo and pipeline
@@ -1135,6 +1179,7 @@ def api_task_requeue(state, task_id):
     # went to pending/drafting, losing the approved result and forcing a full redraft from title.
     # Rule: if blockedStage == 'apply' AND the record has rawDiff AND isApprovedRecord, keep rawDiff
     # and go back to approved/ so apply is tried again (not pending/drafting).
+    partial_decision = _partial_work_decision(data, partial_limit, drop_partial) if state == "blocked" else "none"
     if _is_apply_only_failure(data):
         _now = datetime.now(timezone.utc).isoformat()
         _history = list(data.get("history") or [])
@@ -1150,6 +1195,10 @@ def api_task_requeue(state, task_id):
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             abort(409, description=f"'{task_id}' already has a task in approved/")
+        _history.extend(_partial_work_events(task_id, qdir, data, partial_decision, _now))
+        if partial_decision in ("drop", "dismiss_limit", "dismiss_no_limit"):
+            for _f in _PARTIAL_WORK_FIELDS:
+                data.pop(_f, None)
         _carry_premium_fields(src, data)
         data["history"] = _history
         dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -1281,6 +1330,8 @@ def api_task_requeue(state, task_id):
         "blockedReasonAtRequeue": data.get("blockedReason"),
         "priorRejectionFeedbackAtRequeue": data.get("priorRejectionFeedback"),
     })
+    for _ev in _partial_work_events(task_id, qdir, data, partial_decision, now_iso):
+        history.append(_ev)
     fresh = {
         "id": data.get("id", task_id),
         "domain": data.get("domain"),
@@ -1332,6 +1383,10 @@ def api_task_requeue(state, task_id):
         fresh["acceptanceCriteriaReplaced"] = data["acceptanceCriteriaReplaced"]
     if "setAside" in data:
         fresh["setAside"] = data["setAside"]
+    if partial_decision == "keep":
+        for _f in _PARTIAL_WORK_FIELDS:
+            if _f in data:
+                fresh[_f] = data[_f]
     # Fresh read of the source file to ensure premium fields are preserved even if
     # something between the initial read and this write modified the in-memory copy.
     # This is the defensive pattern: re-read the file to get the canonical current
