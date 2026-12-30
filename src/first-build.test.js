@@ -9,7 +9,41 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { beginDraftAttempt, recordTier, finalizeDraftAttempt, collapseOldAttempts } = require('./draft-attempt-record.js');
-const { recordFirstBuildHead, setDraftDiff, diffBaseOf } = require('./first-build.js');
+const { recordFirstBuildHead, setDraftDiff, diffBaseOf, summarizeDiffStat, binaryDiffPaths } = require('./first-build.js');
+
+test('summarizeDiffStat keeps only the text section and binaryDiffPaths only the binary one', () => {
+  const diff = [
+    'diff --git a/x.js b/x.js',
+    'index 1..2 100644',
+    '--- a/x.js',
+    '+++ b/x.js',
+    '@@ -1 +1,2 @@',
+    '+one',
+    '+two',
+    '-old',
+    'diff --git a/x.png b/x.png',
+    'index 3..4 100644',
+    'Binary files a/x.png and b/x.png differ',
+  ].join('\n');
+  assert.deepEqual(summarizeDiffStat(diff), [{ path: 'x.js', added: 2, removed: 1 }]);
+  assert.deepEqual(binaryDiffPaths(diff), ['x.png']);
+});
+
+test('a rename diff reports the new path', () => {
+  const diff = [
+    'diff --git a/old.js b/new.js',
+    'similarity index 90%',
+    'rename from old.js',
+    'rename to new.js',
+    'index 1..2 100644',
+    '--- a/old.js',
+    '+++ b/new.js',
+    '@@ -1 +1 @@',
+    '+a',
+    '-b',
+  ].join('\n');
+  assert.deepEqual(summarizeDiffStat(diff), [{ path: 'new.js', added: 1, removed: 1 }]);
+});
 
 const diffOf = (file, lines = ['+a']) => `diff --git a/${file} b/${file}\nindex 1..2 100644\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${lines.join('\n')}\n`;
 
