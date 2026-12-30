@@ -928,6 +928,98 @@ test('a persist hook registered around a draft is flushed on every checkpoint, s
   });
 });
 
+// Plan-stage truncation retry (HUB1343 2/3): a truncated plan roll is re-rolled up to
+// MAX_PLAN_TRUNCATION_RETRIES (2) times before the task blocks. Every model call is a stub;
+// HOME and the state paths are temp dirs, so nothing reaches 127.0.0.1:11434.
+async function withTempHome(fn) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'local-draft-home-test-'));
+  leakedDirs.add(home);
+  const prevHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    return await fn(home);
+  } finally {
+    if (prevHome !== undefined) process.env.HOME = prevHome; else delete process.env.HOME;
+  }
+}
+
+const TRUNCATED_ROLL = { response: '', degenerate: 'truncated', attempts: 1 };
+const DEGENERATE_ROLL = { response: '', degenerate: 'repetition', attempts: 1 };
+const GOOD_ROLL = { response: PLAN_STUB, degenerate: null, attempts: 1 };
+
+// Plan prompts (matched by the same marker other tests use) consume `rolls` in order, the
+// last one repeating; every other prompt gets a stub 'no match' answer.
+function planRollLocalCall(rolls) {
+  const counts = { plan: 0 };
+  const localCall = async ({ prompt }) => {
+    if (/numbered, actionable PLAN/.test(prompt)) {
+      const roll = rolls[Math.min(counts.plan, rolls.length - 1)];
+      counts.plan += 1;
+      return roll;
+    }
+    return { response: 'confident match: none', degenerate: null, attempts: 1 };
+  };
+  return { localCall, counts };
+}
+
+function planRetryDraftOpts(localCall, spy) {
+  return {
+    localCall,
+    withLockFn: spy.withLockFn,
+    runOrientPassFn: async () => ({ notes: '', turnsUsed: 0, skipped: true }),
+    draftAdhocViaLocalAgenticWriteFn: async (t) => {
+      t.adhocResolution = 'no-changes-needed';
+      t.implementResponse = 'RESOLUTION: no-changes-needed';
+      return { succeeded: true, blocked: false };
+    },
+  };
+}
+
+test('plan-stage truncation retry: a truncated roll followed by a good roll reaches the next stage with no blocked state', async () => {
+  await withTempHome(() => withFixtureRepo(async (draftTask) => {
+    const spy = spyLock();
+    const { localCall, counts } = planRollLocalCall([TRUNCATED_ROLL, GOOD_ROLL]);
+    const task = { id: 'adhoc-trunc-retry-ok', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
+    await draftTask(task, planRetryDraftOpts(localCall, spy));
+    const history = task.history || [];
+    assert.equal(counts.plan, 2, 'one truncated roll, then one successful re-roll');
+    assert.notEqual(task.blockedStage, 'plan', 'no plan-stage block');
+    assert.ok(!history.some((h) => h.stage === 'blocked'), 'no blocked history event');
+    assert.ok(history.some((h) => h.stage === 'advisory' && /Plan pass truncated/.test(h.detail)), 'the truncated retry is recorded');
+    assert.ok(history.some((h) => h.stage === 'plan-done'), 'the good roll reached plan-done');
+  }));
+});
+
+test('plan-stage truncation retry: truncation on every roll blocks at stage plan with a truncation-naming reason', async () => {
+  await withTempHome(() => withFixtureRepo(async (draftTask) => {
+    const spy = spyLock();
+    const { localCall, counts } = planRollLocalCall([TRUNCATED_ROLL]);
+    const task = { id: 'adhoc-trunc-retry-exhausted', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
+    await draftTask(task, planRetryDraftOpts(localCall, spy));
+    // first roll + MAX_PLAN_TRUNCATION_RETRIES (2) re-rolls, then the block
+    assert.equal(counts.plan, 3, 'first roll plus 2 retries, then stop');
+    assert.equal(task.blockedStage, 'plan', 'blocked at the plan stage');
+    const blocked = (task.history || []).find((h) => h.stage === 'blocked');
+    assert.ok(blocked, 'a blocked history event was appended');
+    assert.match(blocked.detail, /truncat/, 'the block reason names truncation');
+  }));
+});
+
+test('plan-stage truncation retry: a non-truncated degenerate roll blocks at stage plan with no retry', async () => {
+  await withTempHome(() => withFixtureRepo(async (draftTask) => {
+    const spy = spyLock();
+    const { localCall, counts } = planRollLocalCall([DEGENERATE_ROLL]);
+    const task = { id: 'adhoc-degenerate-no-retry', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
+    await draftTask(task, planRetryDraftOpts(localCall, spy));
+    const history = task.history || [];
+    assert.equal(counts.plan, 1, 'a non-truncated degenerate roll is never re-rolled');
+    assert.equal(task.blockedStage, 'plan', 'still blocked at the plan stage');
+    const blocked = history.find((h) => h.stage === 'blocked');
+    assert.match(blocked.detail, /Plan pass degenerate: repetition/, 'the unchanged degenerate block reason');
+    assert.ok(!history.some((h) => /truncat/.test(h.detail || '')), 'no truncation retry was recorded');
+  }));
+});
+
 test('draftDoneDetail summarises whatever the branch stamped, and is undefined when there is nothing', () => {
   const { draftDoneDetail } = require('./local-draft.js');
   assert.equal(draftDoneDetail({}), undefined);
