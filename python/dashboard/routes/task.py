@@ -515,7 +515,10 @@ def api_task_archive(state, task_id):
             abort(500, description=f"retire of '{task_id}' could not run: {exc}")
         if proc.returncode != 0:
             abort(500, description=f"retire of '{task_id}' failed: {proc.stderr.strip()[:300]}")
-        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        try:
+            result = json.loads(proc.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError) as exc:
+            abort(500, description=f"retire of '{task_id}' gave unreadable output: {exc}")
         if result.get("action") != "retired":
             return jsonify({"error": f"'{task_id}' copy in {copy_state} not retired: {result.get('reason')}",
                             "reason": result.get("reason"), "holdingLane": None}), 409

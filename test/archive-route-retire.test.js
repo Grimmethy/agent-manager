@@ -62,7 +62,24 @@ const HARNESS = [
   '            "laneBCopyLeft": (q / "drafting" / "lane-b" / "t1.json").exists(),',
   '        }',
   '',
-  'print(json.dumps({"named": run({"copyState": "pending"}), "noState": run({}), "sameStateLanes": run_lanes({"copyState": "drafting", "copyLane": "lane-a"})}))',
+  'def run_stub(stdout, returncode=0, raise_timeout=False):',
+  '    import subprocess',
+  '    from subprocess import CompletedProcess',
+  '    with TemporaryDirectory() as tmp:',
+  '        q = Path(tmp) / "queue"',
+  '        for d in ["pending", "done/_archived_no_action"]:',
+  '            (q / d).mkdir(parents=True, exist_ok=True)',
+  '        (q / "pending" / "t1.json").write_text(json.dumps({"id": "t1", "status": "pending", "history": []}))',
+  '        if raise_timeout:',
+  '            fake = mock.Mock(side_effect=subprocess.TimeoutExpired(cmd="node", timeout=30))',
+  '        else:',
+  '            fake = mock.Mock(return_value=CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="boom"))',
+  '        with mock.patch.object(app, "queue_dir", return_value=q), mock.patch("subprocess.run", fake):',
+  '            resp = app.app.test_client().post("/api/task/pending/t1/archive", json={"copyState": "pending"})',
+  '        payload = resp.get_json(silent=True)',
+  '        return {"status": resp.status_code, "body": payload if payload is not None else resp.get_data(as_text=True), "queueCopyLeft": (q / "pending" / "t1.json").exists()}',
+  '',
+  'print(json.dumps({"named": run({"copyState": "pending"}), "noState": run({}), "sameStateLanes": run_lanes({"copyState": "drafting", "copyLane": "lane-a"}), "skipped": run_stub(json.dumps({"action": "skipped", "reason": "is-kept", "archivePath": None})), "timeout": run_stub("", raise_timeout=True), "nonZero": run_stub("", returncode=1), "badOutput": run_stub("not json")}))',
   '',
 ].join('\n');
 
@@ -100,4 +117,26 @@ test('two same-state copies in different lanes: naming lane-a retires only lane-
   assert.strictEqual(out.sameStateLanes.laneACopyLeft, false, 'the named lane-a copy must be retired');
   assert.strictEqual(out.sameStateLanes.laneBCopyLeft, true, 'the other lane-b copy must stay live');
   assert.strictEqual(out.sameStateLanes.body.retiredCopy.lane, 'lane-a', JSON.stringify(out.sameStateLanes.body));
+});
+
+test('a skipped CLI answer returns 409 and never 200, and moves no file', () => {
+  assert.strictEqual(out.skipped.status, 409, JSON.stringify(out.skipped));
+  assert.notStrictEqual(out.skipped.status, 200);
+  assert.strictEqual(out.skipped.queueCopyLeft, true, 'no file may move on a skip');
+});
+
+test('a CLI timeout returns an error and never 200', () => {
+  assert.strictEqual(out.timeout.status, 500, JSON.stringify(out.timeout));
+  assert.notStrictEqual(out.timeout.status, 200);
+  assert.strictEqual(out.timeout.queueCopyLeft, true, 'no file may move on a timeout');
+});
+
+test('a CLI non-zero exit returns an error and never 200', () => {
+  assert.strictEqual(out.nonZero.status, 500, JSON.stringify(out.nonZero));
+  assert.notStrictEqual(out.nonZero.status, 200);
+});
+
+test('unparseable CLI output returns an error and never 200', () => {
+  assert.strictEqual(out.badOutput.status, 500, JSON.stringify(out.badOutput));
+  assert.notStrictEqual(out.badOutput.status, 200);
 });
