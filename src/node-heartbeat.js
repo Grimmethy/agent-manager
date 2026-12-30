@@ -33,7 +33,7 @@ const childProcess = require('child_process');
 const http = require('http');
 const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
-const { countHeldTasks, inFlightTaskIds, blockedTaskIds } = require('./node-pull-entry.js');
+const { countHeldTasks, inFlightTaskIds, blockedTaskIds, planBlockedDetails } = require('./node-pull-entry.js');
 const { readLoadedSha } = require('./node-loaded-sha.js');
 const { okMarkerFrom, stateFileFrom } = require('./node-pull.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
@@ -159,8 +159,52 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   if (pausesWholeNode(nodePause) && typeof nodePause.source === 'string' && nodePause.source) payload.pauseSource = nodePause.source;
   if (inFlight !== null) payload.inFlight = inFlight;
   if (blocked !== null) payload.blocked = blocked;
+  if (blocked !== null && deps.blockedPlan) payload.blockedDetails = deps.blockedPlan.details;
   if (cfg.address) payload.address = cfg.address;
   return payload;
+}
+
+// blockedDetails (step 4): the details of the blocked ids, planned by planBlockedDetails (src/node-pull-entry.js) against the ack map, within the registry's body cap
+// (MAX_BODY_BYTES in src/node-registry-server.js) less a reserve for the rest of the payload. Null without a pipeline dir.
+const BLOCKED_DETAILS_RESERVE_BYTES = 16 * 1024;
+function planBlockedForHeartbeat(env, acked) {
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+  if (!pipelineDir) return null;
+  const ids = blockedTaskIds(pipelineDir);
+  const cap = require('./node-registry-server.js').MAX_BODY_BYTES;
+  return { ids, ...planBlockedDetails(pipelineDir, ids, acked, cap - BLOCKED_DETAILS_RESERVE_BYTES) };
+}
+// The ack map: instances/blocked-details-acked.json under AGENT_MANAGER_PIPELINE_DIR, task id to the mtime ms of the record last sent. Null without a pipeline dir.
+function blockedAckPath(env) {
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+  return pipelineDir ? path.join(pipelineDir, 'instances', 'blocked-details-acked.json') : null;
+}
+// Missing, unreadable or not a JSON object gives {}: the cost is sending the details again.
+function readBlockedAck(file) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+// The map after a 200 answer: a still-blocked id keeps the mtime sent, or its old acked mtime when it was skipped. Deferred ids have no new mtime, so they are sent again.
+function mergeBlockedAck(acked, plan) {
+  const next = {};
+  for (const id of plan.ids) {
+    if (plan.mtimes[id] !== undefined) next[id] = plan.mtimes[id];
+    else if (acked[id] !== undefined) next[id] = acked[id];
+  }
+  return next;
+}
+// Written atomically. A failure is logged once and never changes the run's result.
+function writeBlockedAck(file, map, log = (s) => process.stderr.write(`${s}\n`)) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeJsonAtomicSync(file, map);
+  } catch (e) {
+    log(`node-heartbeat: could not write the blocked details ack map: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
 }
 
 // A node pause whose lanes list is non-empty holds only those lanes, not the whole node, so it is not reported as a node pause.
@@ -225,17 +269,23 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
     return { usage: true, error: `cannot read the token file: ${e.code || e.message}` };
   }
   const at = now();
+  const ackFile = blockedAckPath(env);
+  const ackedBefore = ackFile ? readBlockedAck(ackFile) : {};
+  let blockedPlan = null;
+  try { blockedPlan = planBlockedForHeartbeat(env, ackedBefore); } catch (e) { blockedPlan = null; }
   let answer;
   try {
     let planLimit = null;
     if (env.AGENT_MANAGER_LANE_FEED === 'on') {
       try { planLimit = await (deps.gatewaysPlanLimit || require('./node-lane-feed.js').gatewaysPlanLimit)({ env }); } catch (e) { planLimit = null; }
     }
-    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, { ...deps, planLimit })), cfg.timeoutMs);
+    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, { ...deps, planLimit, blockedPlan })), cfg.timeoutMs);
   } catch (e) {
     return { sent: false, applied: 'none', reason: `could not reach wok: ${String((e && e.message) || e).slice(0, 120)}` };
   }
   if (answer.status < 200 || answer.status >= 300) return { sent: false, applied: 'none', status: answer.status, reason: `wok answered HTTP ${answer.status}` };
+  // the ack map is written only after a 200 answer (the non-200 returns above)
+  if (answer.status === 200 && blockedPlan && ackFile) writeBlockedAck(ackFile, mergeBlockedAck(ackedBefore, blockedPlan), deps.log);
   let reply;
   try {
     reply = JSON.parse(answer.text);
