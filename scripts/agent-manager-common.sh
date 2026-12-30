@@ -168,12 +168,12 @@ cloud_settle_pin() {
   [[ -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] || return 0
   local here out rc
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  if out="$(node "${here}/../src/pinned-lane-cli.js" settle 2>&1)"; then
+  out="$(node "${here}/../src/pinned-lane-cli.js" settle 2>&1)" && rc=0 || rc=$?
+  if [[ $rc -eq 0 ]]; then
     return 0
   fi
-  rc=$?
-  printf 'pin settle failed for %s: %s; lane left on, retrying next tick\n' "$id" "$out" >&2
-  return 0
+  printf 'pin settle failed for %s (exit %s): %s; lane left on, retrying next tick\n' "$id" "$rc" "$out" >&2
+  return "$rc"
 }
 
 # lane_take_review <instance_id> -> the same one-item review as cloud_take_review, for a NON-cloud worker lane, only when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true'

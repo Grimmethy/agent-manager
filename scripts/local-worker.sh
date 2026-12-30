@@ -1302,7 +1302,7 @@ while :; do                                                                     
 
   # A lane switched on for one pinned task turns itself off as soon as that task has left it (cloud_settle_pin, src/pinned-lane-cli.js settle). Settle FIRST
   # so an endpoint-down or RAM-yield tick still clears the pin before any other work runs -- the lane must not claim anything while a pin is pending.
-  cloud_settle_pin "$INSTANCE_ID"
+  cloud_settle_pin "$INSTANCE_ID" || true   # a failed settle is already logged on stderr; the tick goes on
 
   # Endpoint circuit breaker (2026-10-23, Grimmethy: the rx580 lane sat idle for 12 h after grimm hard-reset and its Ollama never came back; "this is a recurring
   # event"). While this lane's Ollama endpoint does not answer, claim and resume NOTHING: every draft would fail identically, burn the task's infra requeue
