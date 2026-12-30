@@ -13,6 +13,7 @@ const ASKED = '2026-12-28T01:00:00.000Z';
 const AFTER = '2026-12-28T02:00:00.000Z';
 const BEFORE = '2026-12-28T00:00:00.000Z';
 const quiet = { log: () => {} };
+const LIVE = ['adhoc', 'pending', 'blocked', 'needs-clarification', 'review', 'approved', 'coordinating', 'awaiting-confirm'];
 
 function setup({ folder = 'done', task = { mergedAt: AFTER, terminalDisposition: 'merged' }, title = 'Verdict on critical task: x', holder = 'owner', stalled } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-'));
@@ -55,15 +56,48 @@ test('a question closes when its task ended as a no-op', () => {
   assert.deepStrictEqual(closeSettled(s.home, quiet), ['question-a']);
 });
 
+test('the ending takes the latest of the merge time and the history times', () => {
+  const s = setup({ task: { mergedAt: BEFORE, terminalDisposition: 'merged', history: [{ stage: 'merged', at: AFTER }] } });
+  assert.deepStrictEqual(closeSettled(s.home, quiet), ['question-a']);
+  assert.strictEqual(read(s.home, 'done').question.closed.reason, 'the task ended: merged');
+});
+
+test('the ending is the merge time when the only time is before the question was asked', () => {
+  const s = setup({ task: { mergedAt: BEFORE, terminalDisposition: 'merged', history: [{ stage: 'merged', at: BEFORE }] } });
+  stays(s);
+});
+
+test('an ending at the moment the question was asked does not close it', () => stays(setup({ task: { mergedAt: BEFORE, terminalDisposition: 'merged', history: [{ stage: 'merged', at: ASKED }] } })));
+test('an ending a millisecond after the question was asked closes it', () => {
+  const s = setup({ task: { mergedAt: BEFORE, terminalDisposition: 'merged', history: [{ stage: 'merged', at: '2026-12-28T01:00:00.001Z' }] } });
+  assert.deepStrictEqual(closeSettled(s.home, quiet), ['question-a']);
+});
+test('a merge wins over a terminal disposition when both are on the record', () => {
+  const s = setup({ task: { mergedAt: AFTER, terminalDisposition: 'abandoned', history: [] } });
+  assert.deepStrictEqual(closeSettled(s.home, quiet), ['question-a']);
+  assert.strictEqual(read(s.home, 'done').question.closed.reason, 'the task ended: merged');
+});
+
 test('a parked task keeps its question', () => stays(setup({ folder: 'needs-clarification', task: {} })));
 test('a finished draft that still waits for its merge keeps its question', () => stays(setup({ task: {} })));
 test('a question asked after the task had ended stays', () => stays(setup({ task: { mergedAt: BEFORE, terminalDisposition: 'merged' } })));
 test('another kind of question stays', () => stays(setup({ title: 'Manager check failed: t1' })));
 test('a question a role still holds is left to the lanes', () => stays(setup({ holder: 'ceo' })));
-test('a task that is live again keeps its question', () => {
+
+for (const folder of [...LIVE, 'drafting', 'drafting/lane-1']) {
+  test(`a task that sits in ${folder} keeps its question`, () => {
+    const s = setup();
+    s.put(folder, 't1', { id: 't1' });
+    stays(s);
+  });
+}
+
+test('a close sets the question status and writes a history event on the record', () => {
   const s = setup();
-  s.put('pending', 't1', { id: 't1' });
-  stays(s);
+  assert.deepStrictEqual(closeSettled(s.home, quiet), ['question-a']);
+  const record = read(s.home, 'done');
+  assert.strictEqual(record.status, 'closed');
+  assert.ok(JSON.stringify(record.history).includes('question-closed'), JSON.stringify(record.history));
 });
 
 test('the listener closes it on its pass', () => {
