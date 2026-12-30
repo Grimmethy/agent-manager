@@ -145,17 +145,18 @@ function defaultCheck(worktree, diff) {
 // (GIT_INDEX_FILE), so the real index and working tree are untouched, and `git apply --cached --check` runs against that index. Writes nothing.
 // An unknown ref makes read-tree throw; the caller treats that as no precheck, not as "diff does not apply".
 function checkAgainstRef(worktree, diff, baseRef) {
-  // New-file diffs (--- /dev/null) are creations: check them against the worktree, without depending on the base index.
-  if (isCreationOnly(diff)) {
-    const created = runGitApply(worktree, diff, ['--check']);
-    if (created.ok) return { kind: 'ok', detail: `the new file(s) can be created (checked as creations, not against ${baseRef})` };
-    return { kind: 'patch-apply-failed', detail: `the diff does not apply to the scratch worktree: ${created.stderr || 'unknown'}`, conflictDetail: parseConflictDetail(created.stderr) };
-  }
-
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'precheck-index-'));
   const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, 'index') };
   try {
-    execFileSync('git', ['read-tree', baseRef], { cwd: worktree, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 });
+    try {
+      execFileSync('git', ['read-tree', baseRef], { cwd: worktree, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 });
+    } catch (e) {
+      // A diff of new files only needs no base: with an unreadable ref it is still checked, against the worktree. Any other diff keeps the old answer (no precheck).
+      if (!isCreationOnly(diff)) throw e;
+      const created = runGitApply(worktree, diff, ['--check']);
+      if (created.ok) return { kind: 'ok', detail: `the new file(s) can be created (${baseRef} is not readable, checked against the worktree)` };
+      return { kind: 'patch-apply-failed', detail: `the diff does not apply to the scratch worktree: ${created.stderr || 'unknown'}`, conflictDetail: parseConflictDetail(created.stderr) };
+    }
     try {
       execFileSync('git', ['apply', '--cached', '--check', '-'], { cwd: worktree, env, input: diff, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000 });
     } catch (e) {
