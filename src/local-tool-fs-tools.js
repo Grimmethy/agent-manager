@@ -11,6 +11,7 @@ const { wrapWithSandbox } = require('./sandbox.js');
 const { isSecretLookingPath } = require('./accessible-roots.js');
 const { listProjects } = require('./chat-projects.js');
 const { STUCK, ENDED_STATUS } = require('./command-supervise.js');
+const { externalDependencyLinks, codeBindPaths } = require('./lib/draft-sandbox.js');
 const { readPluginsManifest, enabledRegisterPaths } = require('./plugins-manifest.js');
 
 const MAX_READ_FILE_CHARS = 8000;
@@ -571,6 +572,22 @@ function sandboxShellEnv(libDir) {
   return env;
 }
 
+// The read-only binds a draft shell needs to load its dependencies: the code of each folder the MAIN checkout's node_modules links to (lib/draft-sandbox.js).
+// The links are read from the main checkout, which the draft cannot write, and only when that checkout is a registered root: a draft that rewrites its own
+// .git file or node_modules gains nothing. The review sandbox already exposes the same paths (review-verify.js).
+function linkedDependencyBinds(root, registeredRoots = readRegisteredRoots) {
+  try {
+    const dotGit = path.join(root, '.git');
+    if (!fs.lstatSync(dotGit).isFile()) return [];
+    const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+    if (!m) return [];
+    const main = fs.realpathSync(path.resolve(root, m[1].trim(), '..', '..', '..'));
+    const list = typeof registeredRoots === 'function' ? registeredRoots() : registeredRoots;
+    if (!list.some((r) => typeof r === 'string' && realOrResolved(r) === main)) return [];
+    return externalDependencyLinks(main).flatMap((link) => codeBindPaths(link.target));
+  } catch { return []; }
+}
+
 function runBashTool(a, b) {
   const { roots: allowedRoots, args } = rootsAndArgs(a, b);
   const { command, readOnly } = args;
@@ -599,6 +616,7 @@ function runBashTool(a, b) {
   const realRoots = allowedRoots.map((r) => fs.realpathSync(r));
   // args.sandboxWrap / args.lockPath / args.registeredRoots are test seams (the tool handlers never set them).
   const wrap = typeof args.sandboxWrap === 'function' ? args.sandboxWrap : wrapWithSandbox;
+  const depBinds = readOnly ? [] : linkedDependencyBinds(realRoots[0], args.registeredRoots);
   const wrapped = wrap('bash', ['-c', command], {
     workDir: realRoots[0],
     // Every accessible repo is still BOUND (must be, or --chdir into it fails and every
@@ -616,7 +634,7 @@ function runBashTool(a, b) {
     // local-agentic-write-draft.js) -- unaffected, readOnly is never set there.
     readOnlyBinds: readOnly
       ? ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/ssl', ...realRoots]
-      : ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/ssl', ...siblingRoots],
+      : ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/ssl', ...siblingRoots, ...depBinds],
     writableBinds: readOnly ? [] : realRoots,
     env: sandboxShellEnv(),
   });
