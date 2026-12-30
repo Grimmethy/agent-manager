@@ -180,7 +180,7 @@ function laneFromEntry(raw, index) {
   if (!validHttpUrl(raw.ollamaUrl)) { warnOnce(`${where} (${id}) needs an http(s) "ollamaUrl"; skipped`); return null; }
   // profession (optional, a label only): a value that is not a string or fails the slug check is refused here, like the other invalid fields.
   let profession;
-  if (raw.profession !== undefined && raw.profession !== null) {
+  if (raw.profession !== undefined) {
     if (typeof raw.profession !== 'string' || !PROFESSION_RE.test(raw.profession)) { warnOnce(`${where} (${id}) profession must be a slug matching ${PROFESSION_RE}; skipped`); return null; }
     profession = raw.profession;
   }
