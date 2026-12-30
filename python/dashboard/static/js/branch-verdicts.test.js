@@ -215,6 +215,44 @@ test('verdict age text: minutes, hours, days, unknown', () => {
   assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 'x' })), '');
 });
 
+test('verdict age text: exact thresholds -- under 1 h, 1 h, just under 48 h, 48 h, and non-finite/absent ages are empty', () => {
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 0.5 })), 'verdict under an hour old');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 1 })), 'verdict 1 h old');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 47.9 })), 'verdict 47 h old');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 48 })), 'verdict 2 days old');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: NaN })), '');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: Infinity })), '');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: null })), '');
+  assert.equal(branchVerdictAgeText(undefined), '');
+});
+
+test('duplicate notice: a single name reads as one entry, falsy entries are dropped before joining', () => {
+  assert.equal(branchDuplicateText(B('merge', { duplicateOf: ['agent/a'] })), 'duplicate of agent/a');
+  assert.equal(branchDuplicateText(B('merge', { duplicateOf: ['', null, 'agent/a', undefined, 'agent/b'] })), 'duplicate of agent/a, agent/b');
+  assert.equal(branchDuplicateText(B('merge', { duplicateOf: ['', null] })), '');
+});
+
+test('verdict key: an unknown verdict string and a missing branch both fall into unverified', () => {
+  assert.equal(branchVerdictKey(B('bogus')), 'unverified');
+  assert.equal(branchVerdictKey(null), 'unverified');
+  assert.equal(branchVerdictKey(undefined), 'unverified');
+  assert.equal(branchVerdictKey(B('merge', { reverify: { reasons: ['conflicts'] } })), 'reverify');
+  assert.equal(branchVerdictKey(B(null, { reverify: { reasons: ['behind master past the limit'] } })), 'reverify');
+});
+
+test('notes: the age line and the duplicate line each render a data-verdict-note element under the badge', () => {
+  const html = branchVerdictBadgeHtml(B('merge', { verdictAgeHours: 2, duplicateOf: ['agent/a'] }));
+  assert.equal((html.match(/data-verdict-note/g) || []).length, 2);
+  assert.match(html, /data-verdict-note[^>]*>verdict 2 h old</);
+  assert.match(html, /data-verdict-note[^>]*>duplicate of agent\/a</);
+  const detail = branchVerdictDetailHtml(B('merge', { verdictAgeHours: 2, duplicateOf: ['agent/a'] }));
+  assert.equal((detail.match(/data-verdict-note/g) || []).length, 2);
+});
+
+test('notes: with no age and no duplicate, no data-verdict-note element is rendered', () => {
+  assert.doesNotMatch(branchVerdictBadgeHtml(B('merge')), /data-verdict-note/);
+});
+
 test('duplicate notice: lists the other branches, empty when none', () => {
   assert.equal(branchDuplicateText(B('merge', { duplicateOf: ['agent/a', 'agent/b'] })), 'duplicate of agent/a, agent/b');
   assert.equal(branchDuplicateText(B('merge', { duplicateOf: [] })), '');
