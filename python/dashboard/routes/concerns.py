@@ -9,6 +9,7 @@ blueprint and in the same queue: src/question.js is the only owner of a question
 Answering and passing up are the owner's actions. They are recorded as 'owner', so they are
 accepted only from a page this dashboard served (the browser's Origin names this host).
 """
+import datetime
 import json
 import os
 import re
@@ -72,9 +73,62 @@ def concerns_page():
     return render_template("concerns.html")
 
 
+def today_iso():
+    return datetime.date.today().isoformat()
+
+
+def checkin_line(daily, last_checkin, filed_at, today):
+    """The line under a card's title. None when the daily switch is off; otherwise one of three states."""
+    if not daily:
+        return None
+    if last_checkin == today:
+        return "checked daily"
+    if last_checkin:
+        return f"last check-in {last_checkin}"
+    return f"no check-in since {str(filed_at or '')[:10]}"
+
+
+def _last_checkin(log):
+    """The day of the newest 'on' daily entry in the concern's log, or None. Read from the record; no new store."""
+    for entry in reversed(log or []):
+        if entry.get("action") == "daily" and entry.get("on") is True:
+            return str(entry.get("at") or "")[:10] or None
+    return None
+
+
+def _checkin_fields(concern, today, refusal=None):
+    daily = concern.get("checkDaily") is True
+    last = _last_checkin(concern.get("log"))
+    return {"daily": daily, "last_checkin": last, "refusal": refusal, "checkin_line": checkin_line(daily, last, concern.get("filedAt"), today)}
+
+
+def _words(description):
+    text = str(description or "")
+    return text[len("concern: "):] if text.startswith("concern: ") else text
+
+
+def _daily(concern_id, decision):
+    """The daily switch. A refusal (a bad 'on', or a held or closed concern) comes back as the card with the reason in words; nothing is written."""
+    refusal = None
+    try:
+        _run("act", json.dumps({"id": concern_id, "decision": decision, "by": "person"}))
+    except HTTPException as error:
+        if error.code not in (400, 409):
+            raise
+        refusal = _words(error.description)
+    found = next((c for c in _run("list") if c.get("id") == concern_id), None)
+    if found is None:
+        abort(404, description="concern not found")
+    return jsonify({"id": found["id"], "state": found["state"], "role": found["role"], **_checkin_fields(found, today_iso(), refusal)})
+
+
 @concerns_bp.route("/api/concerns", methods=["GET"])
 def concerns_list():
-    return jsonify({"roles": _run("roles"), "concerns": _run("list")})
+    today = today_iso()
+    concerns = _run("list")
+    for c in concerns:
+        c.update(_checkin_fields(c, today))
+    return jsonify({"roles": _run("roles"), "concerns": concerns})
 
 
 @concerns_bp.route("/api/concerns", methods=["POST"])
@@ -92,6 +146,8 @@ def concerns_file():
 @concerns_bp.route("/api/concerns/<concern_id>/act", methods=["POST"])
 def concerns_act(concern_id):
     data = _body()
+    if data.get("action") == "daily":
+        return _daily(concern_id, data)
     record = _run("act", json.dumps({"id": concern_id, "decision": data, "by": "person"}))
     return jsonify({"id": record["id"], "state": record["concern"]["state"], "role": record["concern"]["role"]})
 

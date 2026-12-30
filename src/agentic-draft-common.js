@@ -766,7 +766,12 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
 
   try {
     // The commit the draft starts from, for task.firstBuild (first-build.js).
-    try { task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim(); } catch (e) { console.warn('[agentic-draft] could not read the draft base commit', e.message); }
+    // groundingSha: the HEAD this draft was grounded against. Unset when no SHA is available.
+    delete task.groundingSha;
+    try {
+      task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim();
+      if (task._draftBaseSha) task.groundingSha = task._draftBaseSha;
+    } catch (e) { console.warn('[agentic-draft] could not read the draft base commit', e.message); }
 
     // Continuation / carried-work: put the earlier pass's landed edits on disk before the model starts (see applyPartialDiff).
     let partialDiff = null;

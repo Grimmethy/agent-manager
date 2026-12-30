@@ -7,6 +7,28 @@ const path = require('node:path');
 
 const { validateEntry, validateCadence, validateJob } = require('./schedule-schema.js');
 
+test('ceo-daily-check entry (08:00 daily run-command) passes schema validation', () => {
+  const entry = {
+    id: 'ceo-daily-check',
+    cadence: { at: { time: '08:00' } },
+    node: 'wok',
+    job: { 'run-command': { command: 'node', args: ['scripts/ceo-daily-check.js'] } },
+  };
+  const result = validateEntry(entry, 0);
+  assert.equal(result.ok, true, JSON.stringify(result.errors));
+});
+
+test('ceo-daily-check shaped entry with a weekday and an empty run-command is rejected', () => {
+  const entry = {
+    id: 'ceo-daily-check',
+    cadence: { at: { time: '08:00', weekday: 'mon' } },
+    job: { 'run-command': { command: '' } },
+  };
+  const result = validateEntry(entry, 0);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.length > 0);
+});
+
 function readFixture(name) {
   return fs.readFileSync(
     path.join(__dirname, '..', 'test', 'fixtures', 'schedule', name),
