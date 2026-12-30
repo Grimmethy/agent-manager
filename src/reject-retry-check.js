@@ -43,6 +43,7 @@ const { reviewTextIsInfra } = require('./lib/infra-outage.js');
 const { strongerTierAvoid } = require('./lib/stronger-tier-retry.js');
 const { handleInconclusiveReview } = require('./lib/inconclusive-review-retry.js');
 const { escalateOversizedDraft } = require('./lib/escalate-oversized-draft.js');
+const { enqueueTask: defaultEnqueueTask } = require('./dispatch-enqueue.js');
 
 // Task-move lock (2026-09-27): every requeue/escalation below used to be a plain,
 // unguarded write-then-unlink -- no atomic rename, no check for whether a file for this
@@ -575,8 +576,17 @@ function buildSweepContext({ blockedDir, pipelineDir, needsClarificationDir, app
   return { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig };
 }
 
-function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome }) {
+function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome, enqueueTask = defaultEnqueueTask }) {
   const summary = { checked: 0, requeued: 0, exhausted: 0, recovered: 0, errors: 0 };
+  // Called after the move of every requeue. The first claim took the task's dispatch row away, so it gets a new one; after the move, never before it: enqueueTask reads the
+  // premium flag and the dependsOn from the record in the queue. A failure never undoes the requeue; the ranking pass adds the row later.
+  const countRequeue = (task) => {
+    summary.requeued++;
+    try {
+      const row = enqueueTask(task.id, pipelineDir, { event: 'requeued by reject-retry-check' });
+      if (row && row.reason === 'lock busy') console.warn('[reject-retry-check] no dispatch row for', task.id, '-- lock busy');
+    } catch (e) { console.warn('[reject-retry-check] no dispatch row for', task.id, '--', e.message); }
+  };
   const { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig } = buildSweepContext({
     blockedDir, pipelineDir, needsClarificationDir, approvedDir, repoRootOverride,
   });
@@ -648,7 +658,8 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
             if (ghostRoot) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'reject-retry-check:inconclusive-review-exhausted', pipelineDir: ghostRoot });
           },
         });
-        if (outcome) summary[outcome]++;
+        if (outcome === 'requeued' && !fs.existsSync(path.join(path.dirname(pendingDir), 'review', name))) countRequeue(task);   // a kept draft went to review/, which takes no dispatch row
+        else if (outcome) summary[outcome]++;
         continue;
       }
 
@@ -713,7 +724,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -733,7 +744,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -752,7 +763,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -769,7 +780,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -792,7 +803,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -863,7 +874,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -1131,7 +1142,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
       // writeTaskAndUnlinkOld only unlinks when the source and destination genuinely
       // differ, or we'd delete the file we just wrote.
       writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-      summary.requeued++;
+      countRequeue(task);
     } catch (e) {
       console.warn('[reject-retry-check] requeue failed for', filePath, e.message, e.code);
       summary.errors++;
