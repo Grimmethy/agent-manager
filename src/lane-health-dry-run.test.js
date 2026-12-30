@@ -74,3 +74,30 @@ test('dry-run: a local lane with another model resident fails and runs no probe'
   assert.equal(probed, 0);
   assert.equal(summary.fail, 1);
 });
+
+test('dry-run: a host record is ignored when hostLaneId is omitted, even if files for it exist', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-dry-'));
+  fs.writeFileSync(path.join(dir, 'lane-health.host.json'), JSON.stringify({ samples: [{ at: new Date().toISOString(), ok: true, tps: 31.5 }] }));
+  fs.writeFileSync(path.join(dir, 'lane-health.null.json'), JSON.stringify({ samples: [{ at: new Date().toISOString(), ok: true, tps: 31.5 }] }));
+  const calls = [];
+  const { rows, summary } = await dryRunLanes([{ id: 'worker', model: 'small:8b' }], {
+    instancesDir: dir,
+    fetchFn: fakeFetch(['small:8b'], calls), probeFn: okProbe, resident: async () => ['small:8b'],
+  });
+  assert.equal(rows[0].status, 'ok');
+  assert.equal(rows[0].host_lane, null);
+  assert.equal(rows[0].host_tokens_per_s, null);
+  assert.equal(summary.ok, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('dry-run: a hostLaneId without instancesDir reads no host record and does not throw', async () => {
+  const calls = [];
+  const { rows, summary } = await dryRunLanes([{ id: 'worker', model: 'small:8b' }], {
+    hostLaneId: 'host',
+    fetchFn: fakeFetch(['small:8b'], calls), probeFn: okProbe, resident: async () => ['small:8b'],
+  });
+  assert.equal(rows[0].status, 'ok');
+  assert.equal(rows[0].host_tokens_per_s, null);
+  assert.equal(summary.ok, 1);
+});
