@@ -20,6 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { draftGitCall } = require('./draft-git.js');
 
 const DEFAULT_MAX_MB = 800;
 const DU_TIMEOUT_MS = 30_000;
@@ -32,6 +33,12 @@ function switchedOff(env = process.env) {
 function maxMb(env = process.env) {
   const n = Number(env.AGENT_MANAGER_DRAFT_NODE_MODULES_MAX_MB);
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_MB;
+}
+
+// Runs after draft test code in a review worktree, and check-ignore starts core.fsmonitor: pinned config only (lib/draft-git.js).
+function checkIgnore(run, worktreeDir, rel) {
+  const c = draftGitCall(['check-ignore', '-q', rel], worktreeDir);
+  run('git', c.args, { cwd: worktreeDir, env: c.env, stdio: 'ignore' });
 }
 
 function isNonEmptyDir(dir) {
@@ -74,7 +81,7 @@ function copyNodeModules(repoRoot, worktreeDir, { run = execFileSync, env = proc
   try {
     // Probe a path INSIDE node_modules: a directory-only pattern (`node_modules/`, PF's own .gitignore) does not match the bare name while the
     // directory does not exist yet, which is exactly the state of a fresh worktree.
-    try { run('git', ['check-ignore', '-q', 'node_modules/.bin'], { cwd: worktreeDir, stdio: 'ignore' }); }
+    try { checkIgnore(run, worktreeDir, 'node_modules/.bin'); }
     catch { return { copied: false, reason: 'node_modules is not gitignored in this repo' }; }
     // realpath: if the repo's node_modules is itself a symlink, `cp -a` would copy the LINK and the sandbox would share the real tree.
     run('cp', ['-a', '--reflink=auto', fs.realpathSync(path.join(repoRoot, 'node_modules')), path.join(worktreeDir, 'node_modules')], { timeout: COPY_TIMEOUT_MS, stdio: 'ignore' });
@@ -159,7 +166,7 @@ function copyPythonVenv(repoRoot, worktreeDir, { run = execFileSync, env = proce
       if (Number.isFinite(kb)) sizeMb = Math.round(kb / 1024);
     } catch { /* unknown size: copy under the copy timeout */ }
     if (sizeMb != null && sizeMb > maxMb(env)) return { copied: false, reason: `.venv is ${sizeMb} MB (cap ${maxMb(env)} MB)`, sizeMb };
-    try { run('git', ['check-ignore', '-q', '.venv/bin/python'], { cwd: worktreeDir, stdio: 'ignore' }); }
+    try { checkIgnore(run, worktreeDir, '.venv/bin/python'); }
     catch { return { copied: false, reason: '.venv is not gitignored in this repo' }; }
     run('cp', ['-a', '--reflink=auto', fs.realpathSync(src), dest], { timeout: COPY_TIMEOUT_MS, stdio: 'ignore' });
     return { copied: true, ms: Date.now() - started, sizeMb };
@@ -209,7 +216,7 @@ function copyPackageNodeModules(repoRoot, worktreeDir, pkgRel, { run = execFileS
       if (Number.isFinite(kb)) sizeMb = Math.round(kb / 1024);
     } catch { /* unknown size: copy under the copy timeout */ }
     if (sizeMb != null && sizeMb > maxMb(env)) return { copied: false, reason: `${pkgRel}/node_modules is ${sizeMb} MB (cap ${maxMb(env)} MB)`, sizeMb };
-    try { run('git', ['check-ignore', '-q', `${pkgRel}/node_modules/.bin`], { cwd: worktreeDir, stdio: 'ignore' }); }
+    try { checkIgnore(run, worktreeDir, `${pkgRel}/node_modules/.bin`); }
     catch { return { copied: false, reason: `${pkgRel}/node_modules is not gitignored in this repo` }; }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     run('cp', ['-a', '--reflink=auto', fs.realpathSync(src), dest], { timeout: COPY_TIMEOUT_MS, stdio: 'ignore' });

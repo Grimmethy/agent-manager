@@ -792,7 +792,8 @@ function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = [], o
   const coveringTestsNote = () => {
     try {
       const rel = changedFiles.map(repoRelative);
-      const diff = execFileSync('git', ['-C', repoRoot, 'diff'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      const c = require('./lib/draft-git.js').draftGitCall(['diff'], repoRoot);
+      const diff = execFileSync('git', c.args, { cwd: repoRoot, env: c.env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
       const sel = selectCoveringTests(repoRoot, rel, diff) || {};
       const js = [...(sel.js || [])];
       const py = [...(sel.py || [])];
