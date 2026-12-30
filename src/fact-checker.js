@@ -1370,6 +1370,8 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
   return { unconfirmedCitations, warnings };
 }
 
+const { KNOWN_PRODUCT_NAMES, findBasenameInRepo } = require('./product-names.js');
+
 // Pre-fact-check gate for project_search / arch_import (2026-09-08 brain-dump request):
 // those two sources' implement drafts are plain prose citing specific files and line
 // numbers as evidence for a claim, not a Group B diff -- checkDraft's own fabricated-path
@@ -1414,13 +1416,24 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = [], gitRef) {
     }
   }
 
+  const productNameSkips = [];
   for (const claimedPath of barePaths) {
     if (seenPaths.has(claimedPath) || createModeTargets.has(claimedPath)) continue;
+    // Product-name gate: a bare token with no directory separator and no :NN suffix whose basename is a
+    // listed product name is skipped only when no file of that name exists in the repo. A walk result of
+    // 'unknown' is treated as existing, so it is never skipped.
+    const hasDirOrLine = claimedPath.includes('/') || claimedPath.includes('\\') || /:\d+$/.test(claimedPath);
+    if (!hasDirOrLine && KNOWN_PRODUCT_NAMES.has(claimedPath.split(/[\\/]/).pop().toLowerCase())) {
+      if (findBasenameInRepo(claimedPath, repoRoot, extraRoots) === false) {
+        productNameSkips.push({ token: claimedPath, basename: claimedPath.toLowerCase(), reason: 'product-name:no-repo-file' });
+        continue;
+      }
+    }
     const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
     if (!resolvedPath) failures.push(`fabricated path: ${claimedPath}`);
   }
 
-  return { valid: failures.length === 0, failures };
+  return { valid: failures.length === 0, failures, productNameSkips };
 }
 
 // Hard pre-flight citation gate (2026-09-16): validates every file path a draft
@@ -1774,6 +1787,7 @@ module.exports = {
   recordedPrintMarkersForGate,
   checkFileLineCitations,
   preValidateCitedPaths,
+  KNOWN_PRODUCT_NAMES,
   checkCitationsAgainstHarnessFiles,
   checkCommitClaims,
   checkRevertsAPriorFix,
