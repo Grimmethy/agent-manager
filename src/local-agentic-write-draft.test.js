@@ -1403,6 +1403,35 @@ test('every claude-* lane (Haiku too) runs uncapped with the repeat stop and no 
   assert.match(haiku, /TOO LARGE/, 'the split advice stays for Haiku');
 });
 
+test('a rented escalation model (enabled tier file) gets the escalation limits; a local model keeps 35 turns; no tier file means small-model rules', () => {
+  const fs2 = require('fs');
+  const os2 = require('os');
+  const path2 = require('path');
+  const home = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'rented-home-'));
+  const noTierHome = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'rented-none-'));
+  try {
+    fs2.mkdirSync(path2.join(home, '.config', 'agent-manager'), { recursive: true });
+    fs2.writeFileSync(path2.join(home, '.config', 'agent-manager', 'rented-tier.json'), JSON.stringify({ enabled: true, model: 'rented-test-model' }));
+    const m = freshModule();
+    const env = { HOME: home, LOCAL_MODEL: 'rented-test-model' };
+    const carry = m.isCarryRun({}, env);
+    const uncapped = carry || m.isUncappedRun(env);
+    assert.equal(carry, true, 'rented carry');
+    assert.equal(m.isUncappedRun(env), true, 'rented uncapped');
+    assert.deepEqual(m.runLimits({ promptContext: {} }, carry, uncapped), { maxTurns: Infinity, repeatStop: m.CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false });
+    const localEnv = { HOME: home, LOCAL_MODEL: 'ornith:35b' };
+    assert.equal(m.isCarryRun({}, localEnv), false, 'local carry');
+    assert.equal(m.isUncappedRun(localEnv), false, 'local uncapped');
+    assert.equal(m.runLimits({ promptContext: {} }, false, false).maxTurns, m.LOCAL_AGENTIC_WRITE_MAX_TURNS, 'local turn cap');
+    const noTierEnv = { HOME: noTierHome, LOCAL_MODEL: 'rented-test-model' };
+    assert.equal(m.isCarryRun({}, noTierEnv), false, 'no tier file carry');
+    assert.equal(m.isUncappedRun(noTierEnv), false, 'no tier file uncapped');
+  } finally {
+    fs2.rmSync(home, { recursive: true, force: true });
+    fs2.rmSync(noTierHome, { recursive: true, force: true });
+  }
+});
+
 test('implementTurnsOf records turns, model, cap and what stopped the run; the implement-done line shows it', () => {
   const m = freshModule();
   assert.deepEqual(m.implementTurnsOf({ turnsUsed: 13 }, null, { LOCAL_MODEL: 'claude-haiku-5-5' }), { turnsUsed: 13, model: 'claude-haiku-5-5', cap: null, stoppedBy: null });

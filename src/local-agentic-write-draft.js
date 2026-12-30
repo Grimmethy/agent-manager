@@ -3,6 +3,7 @@
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 const { pythonTestCommandNote } = require('./review-verify.js');
 const { repoHasPython } = require('./lib/draft-sandbox.js');
+const { isRentedModel } = require('./rented-model-name.js');
 
 // Adhoc draft tier 3, LOCAL (2026-09-01, Grimmethy: "Those reasoning workers are supposed
 // to go through qwen. Claude needs to be removed as a dependency from that system."). The
@@ -105,7 +106,8 @@ const CARRY_REPEAT_STOP = 3;
 // extras (no scope gate, no split advice, the escalation prompt line) stay for Sonnet and Opus carries only.
 const UNCAPPED_MODEL_RE = /^claude-/i;
 function isUncappedRun(env = process.env) {
-  return UNCAPPED_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
+  const name = String((env && env.LOCAL_MODEL) || '').trim();
+  return UNCAPPED_MODEL_RE.test(name) || isRentedModel(name, { env });
 }
 // The tool-loop limits of one implement run: a carry gets no turn cap, the repeat stop and none of the nudges; any other run keeps the small-model settings.
 // uncapped (any claude-* lane): no turn cap, the repeat stop, no "stop exploring" nudge. carry (Sonnet/Opus) also drops the leaf push (an escalation implements).
@@ -143,7 +145,8 @@ function withStalePremise(prompt, text) {
 }
 
 function isCarryRun(task, env = process.env) {
-  return CARRY_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
+  const name = String((env && env.LOCAL_MODEL) || '').trim();
+  return CARRY_MODEL_RE.test(name) || isRentedModel(name, { env });
 }
 
 // Threshold for "premature" budget exhaustion: a pass that burns its budget but used
