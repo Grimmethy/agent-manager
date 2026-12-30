@@ -2166,3 +2166,81 @@ test('a skipped fulfillment escalation (already escalated) appends a history ent
   assert.match(JSON.stringify(skips[0]), /already escalated/);
   clearRegistry();
 });
+
+// 2026-12-30: a review rejection (or draft-call failure) that moves the task back to pending
+// must also re-add its dispatch queue row -- otherwise the row was burned by the first claim
+// and the task sits unclaimed until some other pass re-ranks it. The dispatch row is restored
+// via the existing enqueueTask(src/dispatch-enqueue.js) so the normal ordering rules (premium,
+// critical feature) place it correctly. When the lock is busy or enqueueTask throws, the
+// requeue still stands and the failure lands in the task's history (P-4).
+
+test('a review rejection that goes back to pending calls enqueueTask once with the task id and pipeline folder', () => {
+  const { blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'task-enq-1', { localRejectCount: 0 });
+  let calls = [];
+  const fakeEnqueue = (taskId, pipelineDir, opts) => {
+    calls.push({ taskId, pipelineDir, opts });
+    return { added: true };
+  };
+
+  rejectRetryCheck({ blockedDir, pendingDir, pipelineDir: '/p', enqueueTask: fakeEnqueue, recordModelOutcome: () => {} });
+
+  assert.equal(calls.length, 1, 'enqueueTask called exactly once');
+  assert.equal(calls[0].taskId, 'task-enq-1');
+  assert.equal(calls[0].pipelineDir, '/p');
+  assert.equal(calls[0].opts.event, 'review sent it back');
+});
+
+test('a draft-call failure likewise calls enqueueTask once', () => {
+  const { blockedDir, pendingDir } = setupDirs();
+  // Trigger the draft-call failure branch: blockedStage:'draft', isDraftFailureBlock true, no retryableDraftBlock.
+  const task = {
+    id: 'task-df-1',
+    blockedStage: 'draft',
+    blockedReason: 'draft call failed',
+    history: [],
+    localRejectCount: 0,
+    draftAttempts: [{ critique: { outcome: 'draft-call-degenerate' } }],
+  };
+  fs.writeFileSync(path.join(blockedDir, 'task-df-1.json'), JSON.stringify(task, null, 2));
+  let calls = [];
+  const fakeEnqueue = (taskId, pipelineDir, opts) => {
+    calls.push({ taskId, pipelineDir, opts });
+    return { added: true };
+  };
+
+  rejectRetryCheck({ blockedDir, pendingDir, pipelineDir: '/p', enqueueTask: fakeEnqueue, recordModelOutcome: () => {} });
+
+  assert.equal(calls.length, 1, 'enqueueTask called exactly once');
+  assert.equal(calls[0].taskId, 'task-df-1');
+  assert.equal(calls[0].opts.event, 'draft call failed');
+});
+
+test('a task that goes to blocked (no rejection, no draft failure) does NOT call enqueueTask', () => {
+  const { blockedDir, pendingDir } = setupDirs();
+  // A task with no review rejection, no draft failure, no retryable block -- just sits in blocked.
+  const task = { id: 'task-noop', blockedStage: 'apply', blockedReason: 'git conflict', history: [] };
+  fs.writeFileSync(path.join(blockedDir, 'task-noop.json'), JSON.stringify(task, null, 2));
+  let calls = [];
+  const fakeEnqueue = (taskId, pipelineDir, opts) => {
+    calls.push({ taskId, pipelineDir, opts });
+    return { added: true };
+  };
+
+  rejectRetryCheck({ blockedDir, pendingDir, pipelineDir: '/p', enqueueTask: fakeEnqueue, recordModelOutcome: () => {} });
+
+  assert.equal(calls.length, 0, 'enqueueTask must NOT be called for a non-rejection block');
+});
+
+test('an enqueueTask that throws leaves the record in pending with a history line', () => {
+  const { blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'task-throw', { localRejectCount: 0 });
+  const fakeEnqueue = () => { throw new Error('lock busy'); };
+
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, pipelineDir: '/p', enqueueTask: fakeEnqueue, recordModelOutcome: () => {} });
+
+  assert.equal(summary.requeued, 1, 'the requeue still stands');
+  assert.ok(fs.existsSync(path.join(pendingDir, 'task-throw.json')), 'task moved to pending despite enqueue failure');
+  const out = JSON.parse(fs.readFileSync(path.join(pendingDir, 'task-throw.json'), 'utf8'));
+  assert.ok(out.history.some((h) => h.stage === 'requeued' && /enqueueTask threw/.test(h.detail || '')), 'history includes the enqueue failure');
+});

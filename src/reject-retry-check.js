@@ -43,6 +43,7 @@ const { reviewTextIsInfra } = require('./lib/infra-outage.js');
 const { strongerTierAvoid } = require('./lib/stronger-tier-retry.js');
 const { handleInconclusiveReview } = require('./lib/inconclusive-review-retry.js');
 const { escalateOversizedDraft } = require('./lib/escalate-oversized-draft.js');
+const { enqueueTask: defaultEnqueueTask } = require('./dispatch-enqueue.js');
 
 // Task-move lock (2026-09-27): every requeue/escalation below used to be a plain,
 // unguarded write-then-unlink -- no atomic rename, no check for whether a file for this
@@ -575,7 +576,7 @@ function buildSweepContext({ blockedDir, pipelineDir, needsClarificationDir, app
   return { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig };
 }
 
-function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome }) {
+function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome, enqueueTask: enqueueTaskOverride }) {
   const summary = { checked: 0, requeued: 0, exhausted: 0, recovered: 0, errors: 0 };
   const { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig } = buildSweepContext({
     blockedDir, pipelineDir, needsClarificationDir, approvedDir, repoRootOverride,
@@ -1060,6 +1061,15 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         delete task.blockedStage;
         delete task.blockedReason;
         appendHistoryEvent(task, 'requeued', 'review rejection -- cleared stale plan/implement state for fresh redraft');
+        try {
+          const enqueue = typeof enqueueTaskOverride === 'function' ? enqueueTaskOverride : defaultEnqueueTask;
+          const r = enqueue(task.id, pipelineDir, { event: 'review sent it back' });
+          if (r && !r.added) {
+            appendHistoryEvent(task, 'requeued', `review rejection -- enqueueTask returned ${JSON.stringify(r)}`);
+          }
+        } catch (e) {
+          appendHistoryEvent(task, 'requeued', `review rejection -- enqueueTask threw: ${e && e.message ? e.message : String(e)}`);
+        }
       } else if (preCritiqueBlock) {
         // The bad citation lives IN implementResponse -- carrying it forward would just
         // hand the next pass its own broken output as "prior work" to build on. planResponse
@@ -1086,6 +1096,15 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         delete task.planResponse;
         delete task.implementResponse;
         appendHistoryEvent(task, 'requeued', 'draft-call failure -- cleared stale plan/implement state for fresh redraft');
+        try {
+          const enqueue = typeof enqueueTaskOverride === 'function' ? enqueueTaskOverride : defaultEnqueueTask;
+          const r = enqueue(task.id, pipelineDir, { event: 'draft call failed' });
+          if (r && !r.added) {
+            appendHistoryEvent(task, 'requeued', `draft call failed -- enqueueTask returned ${JSON.stringify(r)}`);
+          }
+        } catch (e) {
+          appendHistoryEvent(task, 'requeued', `draft call failed -- enqueueTask threw: ${e && e.message ? e.message : String(e)}`);
+        }
       } else if (planDegenerateBlock) {
         // The plan itself is what was degenerate -- nothing usable to carry forward.
         // implementResponse never even ran yet at this stage, but clear it too in case a
