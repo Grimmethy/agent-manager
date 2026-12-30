@@ -1409,6 +1409,24 @@ def api_task_requeue(state, task_id):
         for _f in _PARTIAL_WORK_FIELDS:
             if _f in data:
                 fresh[_f] = data[_f]
+    # Blocked requeue (requeue_continuation.plan_blocked_requeue decides what is kept): the continuation fields come from the plan
+    # alone, so a fresh requeue never carries the old partial diff forward, and the discarded diff is recorded in history with its stamp.
+    blocked_plan = None
+    if state == "blocked":
+        try:
+            from routes.requeue_continuation import plan_blocked_requeue
+        except ImportError:
+            from requeue_continuation import plan_blocked_requeue
+        blocked_plan = plan_blocked_requeue(data, requeue_feedback or "", _requeue_body.get("fresh", False))
+        for _f in _PARTIAL_WORK_FIELDS:
+            fresh.pop(_f, None)
+        if partial_decision in ("drop", "dismiss_limit"):
+            # An explicit drop or a spent continuation limit overrides the plan: nothing is carried.
+            blocked_plan["partialKept"] = False
+        else:
+            fresh.update(blocked_plan["fields"])
+        for _h in blocked_plan["history"]:
+            history.append(dict(_h, at=now_iso))
     # Fresh read of the source file to ensure premium fields are preserved even if
     # something between the initial read and this write modified the in-memory copy.
     # This is the defensive pattern: re-read the file to get the canonical current
@@ -1450,12 +1468,17 @@ def api_task_requeue(state, task_id):
     if redo_reasons:
         fresh["redoSplit"] = True
         fresh["priorRejectionFeedback"] = redo_reasons + ([requeue_feedback] if requeue_feedback else [])
-    dest.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+    try:
+        dest.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+    except (OSError, TypeError, ValueError) as e:
+        abort(500, description=f"requeue of '{task_id}' failed, the record was not moved: {e}")
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"manually requeued from {state}/", requeue_writer="operator-manual",
                            pipeline_dir=scope["pipelineDir"] if scope else None)
     _enqueue_dispatch(task_id, qdir, fresh, "requeue")
-    return jsonify({"id": task_id, "requeued": True})
+    if blocked_plan is not None:
+        return jsonify({"id": task_id, "requeued": True, "partialKept": blocked_plan["partialKept"], "resumes": blocked_plan["resumes"]})
+    return jsonify({"id": task_id, "requeued": True, "partialKept": False, "resumes": "Starts from a clean worktree."})
 
 
 @task_bp.route("/api/task/needs-clarification/<task_id>/resolve", methods=["POST"])
