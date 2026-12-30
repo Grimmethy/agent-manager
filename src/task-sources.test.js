@@ -879,6 +879,96 @@ test('nextDeepDiveTask queues only the community with local files, records the e
   assert.ok(!second || second.promptContext.communityId !== 0, 'the no-local-files community must not be returned on the next call');
 });
 
+// Strengthens the no-local-files stop (the candidates loop skips a community whose skipReason is
+// 'no-local-files', and the file-resolution loop sets that skipReason when a community has no
+// readable local file). Each test below kills a different mutant of that stop.
+
+test('nextDeepDiveTask never offers a community already marked no-local-files, even when its files exist on disk', () => {
+  const dir = makeDeepDiveFixtureRepo();
+  const tag = path.basename(dir);
+  fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
+  const clonePath = path.join(dir, 'clones', 'someproject');
+  fs.mkdirSync(path.join(clonePath, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(clonePath, 'src', 'a.js'), 'module.exports = 1;\n');
+  fs.writeFileSync(path.join(clonePath, 'src', 'b.js'), 'module.exports = 2;\n');
+  fs.writeFileSync(path.join(clonePath, '.deep-dive-graph.json'), JSON.stringify({
+    nodes: [
+      { id: 'n1', community: 0, source_file: 'src/a.js' },
+      { id: 'n2', community: 1, source_file: 'src/b.js' },
+    ],
+    links: [],
+  }));
+  fs.writeFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, JSON.stringify({
+    projects: {
+      someproject: {
+        sourceUrl: 'https://github.com/x/someproject',
+        clonePath,
+        relevantToProject: tag,
+        communities: [
+          // Listed first so a mutant that ignores the mark would offer it ahead of the sibling.
+          { id: 0, name: 'marked-but-has-files', lastReviewedAt: null, actionItemCount: null, skipReason: 'no-local-files' },
+          { id: 1, name: 'unmarked', lastReviewedAt: null, actionItemCount: null },
+        ],
+      },
+    },
+  }));
+  const { nextDeepDiveTask } = freshTaskSources(dir);
+  const task = nextDeepDiveTask();
+  assert.ok(task, 'the unmarked sibling community must still be queued');
+  assert.equal(task.promptContext.communityId, 1, 'the marked community must be skipped even though its file is readable');
+});
+
+test('nextDeepDiveTask returns null when the only community is marked no-local-files (mark alone is enough to stop it)', () => {
+  const dir = makeDeepDiveFixtureRepo();
+  const tag = path.basename(dir);
+  fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
+  const clonePath = path.join(dir, 'clones', 'someproject');
+  fs.mkdirSync(path.join(clonePath, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(clonePath, 'src', 'a.js'), 'module.exports = 1;\n');
+  fs.writeFileSync(path.join(clonePath, '.deep-dive-graph.json'), JSON.stringify({
+    nodes: [{ id: 'n1', community: 0, source_file: 'src/a.js' }],
+    links: [],
+  }));
+  fs.writeFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, JSON.stringify({
+    projects: {
+      someproject: {
+        sourceUrl: 'https://github.com/x/someproject',
+        clonePath,
+        relevantToProject: tag,
+        communities: [{ id: 0, name: 'marked', lastReviewedAt: null, actionItemCount: null, skipReason: 'no-local-files' }],
+      },
+    },
+  }));
+  const { nextDeepDiveTask } = freshTaskSources(dir);
+  assert.equal(nextDeepDiveTask(), null, 'a marked community must never be returned, even on its own');
+});
+
+test('nextDeepDiveTask records a community whose nodes carry no source_file as no-local-files and returns null', () => {
+  const dir = makeDeepDiveFixtureRepo();
+  const tag = path.basename(dir);
+  fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
+  const clonePath = path.join(dir, 'clones', 'someproject');
+  fs.mkdirSync(clonePath, { recursive: true });
+  fs.writeFileSync(path.join(clonePath, '.deep-dive-graph.json'), JSON.stringify({
+    nodes: [{ id: 'n1', community: 0, source_file: null }],
+    links: [],
+  }));
+  fs.writeFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, JSON.stringify({
+    projects: {
+      someproject: {
+        sourceUrl: 'https://github.com/x/someproject',
+        clonePath,
+        relevantToProject: tag,
+        communities: [{ id: 0, name: 'no-source-files', lastReviewedAt: null, actionItemCount: null }],
+      },
+    },
+  }));
+  const { nextDeepDiveTask } = freshTaskSources(dir);
+  assert.equal(nextDeepDiveTask(), null, 'an ungroundable community must never produce a task');
+  const cov = JSON.parse(fs.readFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, 'utf8'));
+  assert.equal(cov.projects.someproject.communities[0].skipReason, 'no-local-files', 'the skip must be persisted to the coverage file');
+});
+
 test('nextDeepDiveTask excludes an already-onboarded project with NO relevantToProject at all (legacy, predates the scoping fix)', () => {
   const dir = makeDeepDiveFixtureRepo();
   fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
