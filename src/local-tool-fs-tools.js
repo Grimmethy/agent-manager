@@ -5,7 +5,7 @@
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const { getConfig } = require('./config.js');
 const { wrapWithSandbox } = require('./sandbox.js');
 const { isSecretLookingPath } = require('./accessible-roots.js');
@@ -633,11 +633,18 @@ function runBashTool(a, b) {
     : { command: process.execPath, args: [COMMAND_SUPERVISE, String(draftCommandStallMs()), '--', wrapped.command, ...wrapped.args], limit: {} };
   try {
     // A command whose writable root is a lane's own linked worktree does not take the machine-wide apply lock; anything else does.
-    const rawStdout = runWithWriteLock(realRoots[0], () => execFileSync(run.command, run.args, {
+    const done = runWithWriteLock(realRoots[0], () => spawnSync(run.command, run.args, {
       encoding: 'utf8', maxBuffer: 1024 * 1024, ...run.limit,
     }), { lockPath: args.lockPath, registeredRoots: args.registeredRoots });
-    const { text: stdout, truncated } = capBashOutput(rawStdout);
-    return { command, stdout, exitCode: 0, truncated };
+    if (done.error || done.status !== 0) {
+      // The same failure shape execFileSync threw; the catch below reads stdout, stderr, status and signal from it.
+      const failure = done.error || new Error(`Command failed: ${run.command}`);
+      throw Object.assign(failure, { stdout: done.stdout, stderr: done.stderr, status: done.status, signal: done.signal, killed: done.signal != null });
+    }
+    const { text: stdout, truncated } = capBashOutput(done.stdout);
+    // A successful command's stderr (e.g. a test runner's summary) is returned too, capped like the failure path.
+    const stderr = (done.stderr || '').toString();
+    return { command, stdout, exitCode: 0, truncated, ...(stderr ? { stderr: stderr.slice(0, 2000) } : {}) };
   } catch (e) {
     const { text: stdout, truncated } = capBashOutput(e.stdout);
     const stderr = (e.stderr || e.message || '').toString();
