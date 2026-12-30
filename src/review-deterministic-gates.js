@@ -15,6 +15,7 @@ const { decidePremiseRecheckOutcome } = require('./premise-recheck-decision.js')
 const { isStructuredGroupBChange, looksLikeReadToolCall } = require('./lib/structured-change.js');
 const { logFactCheckAudit } = require('./review-grounding.js');
 const { checkDraftGrounding } = require('./file-path-grounding.js');
+const { recoverFabricatedPaths } = require('./lib/fabricated-path-retry.js');
 const { uncoveredBlockReason } = require('./split-covers.js');
 const {
   isEmptyApprovalSource, isAdvisoryProseSource, isEffectivelyEmpty, validateRelocatedDraftSymbols, verifyDeterministicScriptExtractDraft,
@@ -118,6 +119,24 @@ function ungroundedValueGate(ctx) {
   const searchResults = task.promptContext.searchResults;
   const unfoundPaths = checkDraftGrounding(groundingDraft, searchResults);
   if (unfoundPaths.length === 0) return null;
+  const advisoryNote = () => {
+    const note = `Unverified cited path(s), not found in the harness search results: ${unfoundPaths.join(', ')}. Harness search results: ${searchResults.join(', ')}. Check each cited path against the real grounding source before accepting it.`;
+    task.groundingUnverified = { paths: unfoundPaths, searchResults: searchResults.slice() };
+    task.groundingWarnings = (Array.isArray(task.groundingWarnings) ? task.groundingWarnings : []).concat(note);
+    appendHistoryEvent(task, 'unverified', note);
+    return null;
+  };
+  if (searchResults.length > 0) return (async () => {
+    if (typeof ctx.localCall !== 'function') throw new Error('ungroundedValueGate: localCall is required for fabricated-path recovery');
+    const attempts = [];
+    const recovery = await recoverFabricatedPaths(task, { localCall: ctx.localCall, repoRoot: repoRootForCheck, attempts });
+    if (recovery.fabricated.length === 0) return advisoryNote();
+    const reason = `Deterministic gate: draft cites file path(s) that are not in the repository -- ${recovery.fabricated.join(', ')}. One grounded redraft attempt was made and the draft still cites them. No local-model review call spent on it.`;
+    task.reviewProvider = 'deterministic-fabricated-paths';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+    appendHistoryEvent(task, 'blocked', reason);
+    return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+  })();
   if (searchResults.length === 0) {
     const reason = `Deterministic gate: draft cites file path(s) the harness never found -- ${unfoundPaths.join(', ')}. The harness returned zero search results, so nothing in this draft is grounded. No local-model review call spent on it.`;
     task.reviewProvider = 'deterministic-ungrounded-paths';
@@ -125,11 +144,7 @@ function ungroundedValueGate(ctx) {
     appendHistoryEvent(task, 'blocked', reason);
     return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
   }
-  const note = `Unverified cited path(s), not found in the harness search results: ${unfoundPaths.join(', ')}. Harness search results: ${searchResults.join(', ')}. Check each cited path against the real grounding source before accepting it.`;
-  task.groundingUnverified = { paths: unfoundPaths, searchResults: searchResults.slice() };
-  task.groundingWarnings = (Array.isArray(task.groundingWarnings) ? task.groundingWarnings : []).concat(note);
-  appendHistoryEvent(task, 'unverified', note);
-  return null;
+  return advisoryNote();
 }
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
@@ -528,26 +543,34 @@ function missingCodeShapeGate(ctx) {
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome }
 // -> { early } (the first gate's final result) or { trimmedImplResponse } when every gate falls through.
+function thenOr(value, fn) {
+  return value && typeof value.then === 'function' ? value.then(fn) : fn(value);
+}
+
 function runDeterministicGates(base) {
   const { task, factCheck } = base;
   const isDecomposeProposal = getDecomposeProposalDetection().isDecomposeOrSplitProposal(task);
   const isProposalNotClaim = isDecomposeProposal || isAdvisoryProseSource(resolveSourceName(task));
-  const first = (gates, ctx) => {
-    for (const gate of gates) {
-      const r = gate(ctx);
+  const firstFrom = (gates, i, ctx) => {
+    for (let j = i; j < gates.length; j++) {
+      const r = gates[j](ctx);
+      if (r && typeof r.then === 'function') return r.then((v) => v || firstFrom(gates, j + 1, ctx));
       if (r) return r;
     }
     return null;
   };
+  const first = (gates, ctx) => firstFrom(gates, 0, ctx);
   const ctx = { ...base, isProposalNotClaim };
-  const early1 = first([ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate], ctx);
-  if (early1) return { early: early1 };
-  const trimmedImplResponse = (task.implementResponse || '').trim();
-  const effectivelyEmpty = isEffectivelyEmpty(trimmedImplResponse);
-  const ctx2 = { ...ctx, trimmedImplResponse, effectivelyEmpty };
-  const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, missingCodeShapeGate, testCoverageGate], ctx2);
-  if (early2) return { early: early2 };
-  return { trimmedImplResponse };
+  return thenOr(first([ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate], ctx), (early1) => {
+    if (early1) return { early: early1 };
+    const trimmedImplResponse = (task.implementResponse || '').trim();
+    const effectivelyEmpty = isEffectivelyEmpty(trimmedImplResponse);
+    const ctx2 = { ...ctx, trimmedImplResponse, effectivelyEmpty };
+    return thenOr(first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, missingCodeShapeGate, testCoverageGate], ctx2), (early2) => {
+      if (early2) return { early: early2 };
+      return { trimmedImplResponse };
+    });
+  });
 }
 
 module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, deferredWorkLines, DEFERRED_WORK_RES, describesProgramBehaviour, missingCodeShapeGate, testCoverageGate, runDeterministicGates };

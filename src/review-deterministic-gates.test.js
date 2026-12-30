@@ -69,22 +69,22 @@ class Fx {
   }
 }
 
-test('ungroundedValueGate blocks an ungrounded url or field, logs it under pipelineDir, and ignores a proposal source', () => {
+test('ungroundedValueGate blocks an ungrounded url or field, logs it under pipelineDir, and ignores a proposal source', async () => {
   const flags = [{ type: 'ungrounded-url', detail: 'http://nowhere.example/x' }, { type: 'missing-file', detail: 'ignored' }];
   const ctx = Fx.ctx({ factCheck: { flags }, factCheckVerdict: 'flagged' });
-  const r = gates.ungroundedValueGate(ctx);
+  const r = await gates.ungroundedValueGate(ctx);
   Fx.blockedBy(r, 'deterministic-ungrounded-value', ctx);
   assert.match(r.blockedReason, /ungrounded-url: http:\/\/nowhere\.example\/x/);
   assert.doesNotMatch(r.blockedReason, /ignored/);
   assert.equal(Fx.auditLines(ctx.pipelineDir).length, 1);
-  assert.equal(gates.ungroundedValueGate(Fx.ctx({ factCheck: { flags }, isProposalNotClaim: true })), null);
-  assert.equal(gates.ungroundedValueGate(Fx.ctx({ factCheck: { flags: [{ type: 'missing-file', detail: 'x' }] } })), null);
+  assert.equal(await gates.ungroundedValueGate(Fx.ctx({ factCheck: { flags }, isProposalNotClaim: true })), null);
+  assert.equal(await gates.ungroundedValueGate(Fx.ctx({ factCheck: { flags: [{ type: 'missing-file', detail: 'x' }] } })), null);
 });
 
-test('ungroundedValueGate forgives a flagged symbol that is only truncated out of the frozen window', () => {
+test('ungroundedValueGate forgives a flagged symbol that is only truncated out of the frozen window', async () => {
   const task = Fx.task({ promptContext: { fetchedFiles: [{ path: 'frozen.js', context: 'text WINDOW_SYM more' }] } });
   const ctx = Fx.ctx({ task, factCheck: { flags: [{ type: 'ungrounded-field', detail: 'WINDOW_SYM' }] } });
-  assert.equal(gates.ungroundedValueGate(ctx), null);
+  assert.equal(await gates.ungroundedValueGate(ctx), null);
   assert.equal(task.history.some((h) => h.stage === 'relocation-validated'), true);
 });
 
@@ -280,32 +280,32 @@ test('splitCoversGate sends back a decompose that leaves a parent acceptance lin
   assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], []], { adhocResolution: undefined }) })), null, 'not a decompose');
 });
 
-test('runDeterministicGates runs the split-covers gate after the one-pass-decompose gate and before the second stage', () => {
+test('runDeterministicGates runs the split-covers gate after the one-pass-decompose gate and before the second stage', async () => {
   const task = Fx.task({ adhocResolution: 'decompose', planResponse: 'CRITERIA:\n- one\n- two\n', implementResponse: 'Let me read the file first and then decide what to do about it all, long enough for length',
     subTaskProposals: [{ title: 'a', rawText: 'a', covers: [1] }, { title: 'b', rawText: 'b', covers: [] }] });
   const c = Fx.ctx({ task });
-  const out = gates.runDeterministicGates({ task, factCheck: c.factCheck, factCheckVerdict: 'pass', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: () => {} });
+  const out = await gates.runDeterministicGates({ task, factCheck: c.factCheck, factCheckVerdict: 'pass', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: () => {} });
   assert.equal(out.early.verdict, 'blocked');
   assert.equal(task.reviewProvider, 'deterministic-split-covers-reject', 'before the non-implementation gate that the same draft would trip');
 });
 
-test('runDeterministicGates keeps the original gate order, returns the trimmed draft when nothing fires, and passes its context to the gates', () => {
+test('runDeterministicGates keeps the original gate order, returns the trimmed draft when nothing fires, and passes its context to the gates', async () => {
   clearRegistry();
   const both = Fx.ctx({ task: Fx.task({ implementResponse: 'Let me read the file first and then decide what to do about it all, long enough for length' }),
     factCheck: { flags: [{ type: 'ungrounded-url', detail: 'http://u.example' }] } });
   const base = (c) => ({ task: c.task, factCheck: c.factCheck, factCheckVerdict: 'flagged', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: c.recordModelOutcome });
-  const first = gates.runDeterministicGates(base(both));
+  const first = await gates.runDeterministicGates(base(both));
   assert.equal(first.early.verdict, 'blocked');
   assert.equal(both.task.reviewProvider, 'deterministic-ungrounded-value');
   const twoFlags = Fx.ctx({ factCheck: { flags: [{ type: 'reverts-a-prior-fix', detail: 'rev' }, { type: 'ungrounded-field', detail: 'FIELD_X' }] } });
-  gates.runDeterministicGates(base(twoFlags));
+  await gates.runDeterministicGates(base(twoFlags));
   assert.equal(twoFlags.task.reviewProvider, 'deterministic-ungrounded-value', 'the ungrounded-value gate runs before the reverts-a-prior-fix gate');
   const clean = Fx.ctx({ task: Fx.task({ implementResponse: '  ```diff\n+x\n```  ' }) });
-  const out = gates.runDeterministicGates(base(clean));
+  const out = await gates.runDeterministicGates(base(clean));
   assert.equal(out.early, undefined);
   assert.equal(out.trimmedImplResponse, '```diff\n+x\n```');
   const crit = Fx.ctx({ task: Fx.task({ critiqueOutcome: 'issues-flagged', revisionApplied: false, implementResponse: 'I think it is fine.' }) });
-  const secondStage = gates.runDeterministicGates(base(crit));
+  const secondStage = await gates.runDeterministicGates(base(crit));
   assert.equal(crit.task.reviewProvider, 'deterministic-non-implementation', 'the non-implementation gate runs before the critique gate');
   assert.equal(secondStage.early.verdict, 'blocked');
   assert.equal(Fx.auditLines(both.pipelineDir).length, 1);
@@ -525,15 +525,15 @@ test('deferredWorkGate: a criterion that states what the program does with a cas
   clearRegistry();
 }));
 
-test('runDeterministicGates runs the deferred-work gate after the missing-acceptance gate and before the code-shape gate', () => withDefaultGates(() => {
+test('runDeterministicGates runs the deferred-work gate after the missing-acceptance gate and before the code-shape gate', () => withDefaultGates(async () => {
   clearRegistry();
   registerTaskSource('adhoc', { priority: 5, next: () => null });
   const base = (c) => ({ task: c.task, factCheck: c.factCheck, factCheckVerdict: 'pass', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: c.recordModelOutcome });
   const both = Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['lists the remote as human follow-ups'] }) });
-  gates.runDeterministicGates(base(both));
+  await gates.runDeterministicGates(base(both));
   assert.equal(both.task.reviewProvider, 'deterministic-missing-acceptance', 'no acceptance results: the missing-acceptance gate fires first');
   const deferred = Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['lists the remote as human follow-ups'], acceptanceResults: [{ result: 'PASS' }] }) });
-  const out = gates.runDeterministicGates(base(deferred));
+  const out = await gates.runDeterministicGates(base(deferred));
   assert.equal(out.early.verdict, 'blocked');
   assert.equal(deferred.task.reviewProvider, 'deterministic-deferred-work');
   clearRegistry();
@@ -546,43 +546,43 @@ function withTempHome(fn) {
   try { return fn(); } finally { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; }
 }
 
-test('ungroundedValueGate grounding: a draft whose cited paths are all in the harness results passes', () => withTempHome(() => {
+test('ungroundedValueGate grounding: a draft whose cited paths are all in the harness results passes', () => withTempHome(async () => {
   const task = Fx.task({ implementResponse: 'Edit src/a.js to add the check.', promptContext: { searchResults: ['src/a.js'] } });
   const ctx = Fx.ctx({ task, factCheck: { flags: [] } });
-  assert.equal(gates.ungroundedValueGate(ctx), null);
+  assert.equal(await gates.ungroundedValueGate(ctx), null);
   assert.equal(ctx.outcomes.length, 0);
   assert.equal(task.groundingUnverified, undefined);
 }));
 
-test('ungroundedValueGate grounding: a missing cited path with harness hits is unverified, not blocked, and the note carries the paths and results', () => withTempHome(() => {
-  const task = Fx.task({ implementResponse: 'Edit src/a.js and src/missing.js.', promptContext: { searchResults: ['src/a.js', 'src/other.js'] } });
+test('ungroundedValueGate grounding: a known fabricated path with harness hits is blocked at review, names the path and the single redraft, and makes no review call', () => withTempHome(async () => {
+  const task = Fx.task({ implementResponse: 'Edit src/missing.js to add the check.', promptContext: { searchResults: ['src/a.js', 'src/other.js'] } });
   const ctx = Fx.ctx({ task, factCheck: { flags: [] } });
-  const r = gates.ungroundedValueGate(ctx);
-  assert.equal(r, null, 'unverified falls through instead of blocking');
-  assert.equal(ctx.outcomes.length, 0);
-  assert.deepEqual(task.groundingUnverified.paths, ['src/missing.js']);
-  const note = task.groundingWarnings.join('\n');
-  assert.match(note, /src\/missing\.js/);
-  assert.match(note, /src\/a\.js, src\/other\.js/);
-  assert.equal(task.history.some((h) => h.stage === 'unverified'), true);
+  ctx.repoRootForCheck = fs.mkdtempSync(path.join(os.tmpdir(), 'hub1328-repo-'));
+  let calls = 0;
+  ctx.localCall = async () => { calls += 1; return 'Revised: still cites src/missing.js.'; };
+  const r = await gates.ungroundedValueGate(ctx);
+  Fx.blockedBy(r, 'deterministic-fabricated-paths', ctx);
+  assert.equal(calls, 1, 'exactly one redraft call, and no review call');
+  assert.match(r.blockedReason, /src\/missing\.js/);
+  assert.match(r.blockedReason, /One grounded redraft attempt/);
 }));
 
-test('ungroundedValueGate grounding: a design description skips grounding entirely', () => withTempHome(() => {
+test('ungroundedValueGate grounding: a design description skips grounding entirely', () => withTempHome(async () => {
   const task = Fx.task({ implementResponse: 'Refactor the retry loop into a helper that returns early when the budget is spent.', promptContext: { searchResults: ['src/a.js'] } });
   const ctx = Fx.ctx({ task, factCheck: { flags: [] } });
-  assert.equal(gates.ungroundedValueGate(ctx), null);
+  assert.equal(await gates.ungroundedValueGate(ctx), null);
   assert.equal(ctx.outcomes.length, 0);
   assert.equal(task.groundingUnverified, undefined);
   assert.equal(task.history.some((h) => h.stage === 'grounding-skipped'), true);
 }));
 
-test('ungroundedValueGate grounding: zero harness hits with an unfound cited path stays blocked, and a real flag still blocks with its existing reason', () => withTempHome(() => {
+test('ungroundedValueGate grounding: zero harness hits with an unfound cited path stays blocked, and a real flag still blocks with its existing reason', () => withTempHome(async () => {
   const zero = Fx.ctx({ task: Fx.task({ implementResponse: 'Edit src/missing.js to add the check.', promptContext: { searchResults: [] } }), factCheck: { flags: [] } });
-  const r = gates.ungroundedValueGate(zero);
+  const r = await gates.ungroundedValueGate(zero);
   Fx.blockedBy(r, 'deterministic-ungrounded-paths', zero);
   assert.match(r.blockedReason, /src\/missing\.js/);
   const flagged = Fx.ctx({ task: Fx.task({ implementResponse: 'Edit src/a.js.', promptContext: { searchResults: [] } }), factCheck: { flags: [{ type: 'ungrounded-url', detail: 'http://nowhere.example/x' }] }, factCheckVerdict: 'flagged' });
-  const r2 = gates.ungroundedValueGate(flagged);
+  const r2 = await gates.ungroundedValueGate(flagged);
   Fx.blockedBy(r2, 'deterministic-ungrounded-value', flagged);
   assert.match(r2.blockedReason, /ungrounded-url: http:\/\/nowhere\.example\/x/);
 }));

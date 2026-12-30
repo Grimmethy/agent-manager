@@ -673,7 +673,8 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
   if (prepared.early) return prepared.early;
   const { factCheck, factCheckVerdict, repoRootForCheck, groundingText, factCheckExtraRoots, groundingRef } = prepared;
 
-  const gated = runDeterministicGates({ task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome });
+  let gated = runDeterministicGates({ task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, localCall: (prompt) => require('./local-client.js').callOnce({ prompt }).then((r) => { if (!r || typeof r.response !== 'string' || r.response.trim() === '') throw new Error('local model returned no usable response'); return r.response; }) });
+  if (gated && typeof gated.then === 'function') gated = await gated;
   if (gated.early) return gated.early;
   const { trimmedImplResponse } = gated;
 
