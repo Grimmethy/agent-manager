@@ -107,7 +107,7 @@ test('state-named archive retires the named queue copy and returns 200 with the 
 
 test('no-state archive with two live copies answers 409 TaskLookupConflict and moves no file', () => {
   assert.strictEqual(out.noState.status, 409, JSON.stringify(out.noState));
-  assert.match(JSON.stringify(out.noState.body), /TaskLookupConflict|more than one|copies|t1/, JSON.stringify(out.noState.body));
+  assert.match(String(out.noState.body.error), /exists in more than one active location/, JSON.stringify(out.noState.body));
   assert.strictEqual(out.noState.queueCopyLeft, true, 'no file may move on a 409');
   assert.strictEqual(out.noState.draftingCopyLeft, true, 'no file may move on a 409');
 });
