@@ -2466,6 +2466,36 @@ async function runDraftPasses(task, attempt, {
       recordPlan(attempt, { text: task.planResponse, attempts: 0 });
       recordImplement(attempt, { text: task.implementResponse, note: 'pre-drafted (caller-supplied implementResponse)' });
     } else {
+      // derived_recheck (derived-recheck-source.js, step 2 of 2): a finding recheck is one small local
+      // question, not a plan/implement/review pass. handleRecheckTask logs the verdict; this record ends
+      // as 'recorded' with the verdict in its history, and no branch is made.
+      if (task.domain === 'derived_recheck') {
+        const { execFileSync } = require('child_process');
+        const { handleRecheckTask, defaultBranchReader } = require('./derived-recheck-source.js');
+        const cfg = getConfig();
+        const queueDir = path.join(cfg.pipelineDir, 'queue');
+        const readFile = defaultBranchReader(process.env.AGENT_MANAGER_REPO_ROOT || cfg.repoRoot);
+        const ask = async (prompt) => {
+          const r = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt, think: false, temperature: 0, numPredict: 400, allowEmpty: false, source: task.source, taskId: task.id, stage: 'derived-recheck', isDraft: true }), 'derived-recheck');
+          return typeof r === 'string' ? r : String((r && (r.text || r.response || r.content)) || '');
+        };
+        let out;
+        try {
+          out = await handleRecheckTask(task, { queueDir, readFile, ask });
+        } catch (err) {
+          out = { ok: false, reason: (err && err.message) || String(err) };
+        }
+        if (!out || !out.ok) {
+          const reason = (out && out.reason) || 'derived recheck failed';
+          appendHistoryEvent(task, 'blocked', reason);
+          return { succeeded: true, blocked: true, blockedReason: reason, blockedStage: 'derived-recheck' };
+        }
+        appendHistoryEvent(task, 'derived-recheck', `${out.verdict || 'no verdict'} -> ${out.decision}: ${out.reason}`);
+        task.terminalDisposition = 'recorded';
+        task.status = 'recorded';
+        appendHistoryEvent(task, 'recorded', 'derived recheck finished; no branch, no review');
+        return { succeeded: true, recorded: true };
+      }
       // research_task's plan pass grants Claude-only WebSearch/WebFetch. If research
       // can't run on Claude (not opted in / no token / paused) block BEFORE the plan
       // pass rather than run a webless plan that produces nothing usable.
