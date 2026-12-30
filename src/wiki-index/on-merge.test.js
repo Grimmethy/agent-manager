@@ -77,6 +77,16 @@ test('a missing description stops the run before publish and files one premium t
   assert.strictEqual(filed(w).length, 1);
 });
 
+test('a page with no path is named (unnamed page) when its description is missing', async (t) => {
+  const w = world(t);
+  const env = { ...w.env, WIKI_INDEX: 'on' };
+  const generate = async () => ({ changed: [], failed: [], missing: [{ path: '', status: 'failed', reason: 'no description' }] });
+  const row = await runOnMerge(w.repo, { ...w.options, env, generate });
+  assert.match(row.problems[0], /description\(s\) missing for page\(s\) \(unnamed page\); first reason: no description/);
+  assert.ok(!row.problems[0].includes('[object Object]'), row.problems[0]);
+  assert.strictEqual(row.published, undefined, 'the run stops before publish');
+});
+
 test('a step that throws files the task and leaves the counts as they were', async (t) => {
   const w = world(t);
   const env = { ...w.env, WIKI_INDEX: 'on' };
