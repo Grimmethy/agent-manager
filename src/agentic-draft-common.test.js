@@ -2645,3 +2645,28 @@ test('resolveAgenticDraft(implemented): a diff over 1 MB is captured whole', () 
     assert.ok(task.rawDiff.length > 3000000);
   });
 });
+
+test('applyPartialDiffWithReconcile: no model call when the plain apply succeeds, reconciled result applied when it fails', async () => {
+  const localClient = require('./local-client.js');
+  const { applyPartialDiffWithReconcile: applyRec } = require('./agentic-draft-common.js');
+  const mk = (content) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'adc-rec-')); fs.writeFileSync(path.join(d, 'package.json'), content); return d; };
+  const DIFF = ['diff --git a/package.json b/package.json', '--- a/package.json', '+++ b/package.json', '@@ -1,5 +1,5 @@', ' {', '   "name": "x",', '-  "version": "1.0.0",', '+  "version": "1.0.1",', '   "main": "a.js"', ' }', ''].join('\n');
+  const V1 = '{\n  "name": "x",\n  "version": "1.0.0",\n  "main": "a.js"\n}\n';
+  const V2 = V1.replace('"name": "x"', '"name": "y"');
+  const RECONCILED = DIFF.replace('"name": "x"', '"name": "y"');
+  const calls = [];
+  localClient.setCallStubForTest(async (args) => { calls.push(args); return RECONCILED; });
+  const clean = mk(V1);
+  const stale = mk(V2);
+  try {
+    const a = await applyRec(clean, DIFF);
+    assert.equal(a.applied, true);
+    assert.equal(calls.length, 0);
+    const b = await applyRec(stale, DIFF);
+    assert.equal(b.applied, true);
+    assert.equal(calls.length, 1);
+  } finally {
+    localClient.clearCallStubForTest();
+    for (const d of [clean, stale]) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
