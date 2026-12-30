@@ -78,7 +78,7 @@ function clearBwrapPathCache() {
 // then skips any of these paths that does not exist on the host, as with all other binds.
 // The git folder of the worktree at workDir, only when git itself registered it: <main>/.git/worktrees/<name> whose `gitdir` file points back
 // to workDir/.git. The `.git` file sits in the draft's own writable worktree, so what it says is never trusted on its own. null otherwise.
-function registeredWorktreeGitDir(workDir) {
+function registeredWorktreeGitDir(workDir, writable = []) {
   try {
     const gitFile = path.join(workDir, '.git');
     if (!fs.lstatSync(gitFile).isFile()) return null;
@@ -86,15 +86,16 @@ function registeredWorktreeGitDir(workDir) {
     if (!line) return null;
     const gitDir = fs.realpathSync(path.resolve(workDir, line.slice('gitdir:'.length).trim()));
     if (path.basename(path.dirname(gitDir)) !== 'worktrees') return null;
-    // A registration inside the draft's own folder is one the draft wrote: git keeps a worktree's git folder outside the worktree.
-    if ((gitDir + path.sep).startsWith(fs.realpathSync(workDir) + path.sep)) return null;
+    // A registration inside a folder the command can write is one a draft could have written: git keeps a worktree's git folder outside the worktree.
+    // The command's folder can be a sub-folder of the worktree, so every writable folder counts, not only that one.
+    if ([workDir, ...writable.filter((p) => fs.existsSync(p))].some((root) => (gitDir + path.sep).startsWith(fs.realpathSync(root) + path.sep))) return null;
     const back = fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim();
     return fs.realpathSync(path.resolve(gitDir, back)) === fs.realpathSync(gitFile) ? gitDir : null;
   } catch { return null; }
 }
 
-function linkedWorktreeBinds(workDir) {
-  const worktreeGitDir = registeredWorktreeGitDir(workDir);
+function linkedWorktreeBinds(workDir, writable) {
+  const worktreeGitDir = registeredWorktreeGitDir(workDir, writable);
   if (worktreeGitDir) return { readOnlyBinds: [path.dirname(path.dirname(worktreeGitDir))], writableBinds: [worktreeGitDir] };
   let entry = null;
   try { entry = fs.lstatSync(path.join(workDir, '.git')); } catch { entry = null; }
@@ -146,7 +147,8 @@ function sandboxUserFiles(dir = path.join(os.homedir(), '.local/state/agent-mana
 // without that, git inside the sandbox errors "not a git repository" or fails to refresh
 // the worktree's index/HEAD (adhoc-brain-dump-bd-1788863683714 acceptance criterion 4).
 function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env = {}, userFilesDir }) {
-  const wt = linkedWorktreeBinds(workDir);
+  const wt = linkedWorktreeBinds(workDir, writableBinds);
+  const callerWritable = writableBinds;
   readOnlyBinds = [...readOnlyBinds, ...wt.readOnlyBinds];
   writableBinds = [...writableBinds, ...wt.writableBinds];
   const args = [];
@@ -167,6 +169,14 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
     for (const p of [path.join(workDir, '.git'), ...['commondir', 'gitdir', 'config.worktree'].map((n) => path.join(gitDir, n))]) {
       if (fs.existsSync(p)) args.push('--ro-bind', p, p);
     }
+  }
+  // A command can run in a sub-folder of the worktree it may write (review runs a package's tests from the package folder), so the .git file
+  // of every writable folder is locked too, not only the command's own.
+  for (const root of callerWritable.filter((p) => p !== workDir)) {
+    const dotGit = path.join(root, '.git');
+    let entry = null;
+    try { entry = fs.lstatSync(dotGit); } catch { entry = null; }
+    if (entry && entry.isFile()) args.push('--ro-bind', dotGit, dotGit);
   }
   // The sandbox's own one-line passwd and group (see sandboxUserFiles). Added last, so they win
   // over any /etc bind a caller passed in. If the folder cannot be written, neither is bound.
