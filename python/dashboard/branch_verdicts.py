@@ -160,6 +160,9 @@ def _leave_reader_note(branch, sha, reasons):
         handoff = Path(os.environ.get('HOME') or '~').expanduser() / '.local/state/agent-manager/chat-handoff'
         if not handoff.is_dir():
             return
+        # A build's head is a full commit id. A made-up one ('sha-A' of a test that did not set HOME) is no build and announces nothing.
+        if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', str(sha)):
+            return
         task = re.search(r'(\d{13}(?:-\d+)?)$', branch)
         number = task.group(1) if task else re.sub(r'[^A-Za-z0-9._-]+', '-', branch)[-80:]
         news = handoff / 'news'
