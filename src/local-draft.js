@@ -2307,11 +2307,12 @@ async function draftTask(task, deps = {}) {
   // the task never got a real attempt, so requeue WITHOUT stamping task.draftAttempts
   // (a blocked network_unavailable task must not consume a draft-attempt slot).
   if (!(result && result.blocked && result.blockedReason === 'network_unavailable')) {
+    const gate = gateStoppedAttempt(task, attempt, result, existingRepoRoot);
     finalizeDraftAttempt(task, attempt, result, { emitHistory: appendHistoryEvent });
     // Escalation: a timeout / degenerate / error on a lane with a bigger tier above it sends the retry up a tier (avoidLanes).
     try {
       const lanes = require('./lanes.js').getLanes();
-      if (require('./capability-routing.js').escalationLane(attempt, lanes)) {
+      if (!(gate && !gate.escalate) && require('./capability-routing.js').escalationLane(attempt, lanes)) {
         const avoided = recordAvoidedLane(task, lanes.length, process.env, lanes);
         if (avoided) appendHistoryEvent(task, 'lane-escalated', `${attempt.reason || attempt.blockedReason || attempt.outcome} on ${avoided}; a larger lane gets the retry`);
       }
@@ -2325,6 +2326,37 @@ async function draftTask(task, deps = {}) {
     }
   }
   return result;
+}
+
+// Escalation gate for one stopped attempt: stamps attempt.gate, logs one 'escalation-gate' record, returns the decision.
+// escalate:false keeps the retry on its tier (a repeat of the same spec conflict on the same spec and HEAD, or a missing data source).
+function gateStoppedAttempt(task, attempt, result, repoRoot) {
+  if (!result || !(result.succeeded === false || result.blocked || result.needsClarification)) return null;
+  try {
+    const { classifyBlocker, attemptFingerprint } = require('./attempt-blocker');
+    const stopText = [result.reason, result.blockedReason].filter(Boolean).join(' ');
+    const { category, conflictingCriterion } = classifyBlocker(stopText, task.acceptanceCriteria);
+    let head = null;
+    try {
+      head = require('child_process').execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 }).trim();
+    } catch (_) { /* unread HEAD: counts as changed */ }
+    const fingerprint = attemptFingerprint(String((task.promptContext && task.promptContext.rawText) || task.title || ''), head);
+    const prior = (task.draftAttempts || []).filter((a) => a && a.gate);
+    const lane = require('./lanes').getLanes().find((l) => l.id === attempt.lane);
+    const decision = require('./escalation-gate').decideEscalation({
+      currentFingerprint: fingerprint,
+      lastFingerprint: prior.length ? prior[prior.length - 1].gate.fingerprint : null,
+      blockerCategory: category,
+      tier: lane ? lane.tier : undefined,
+      clarificationAlreadyRequested: prior.some((a) => a.gate.category === 'missing-data-source'),
+    });
+    attempt.gate = decision.record;
+    logPipelineEvent(process.env.AGENT_MANAGER_PIPELINE_DIR || repoRoot, 'escalation-gate', {
+      taskId: task.id, attemptNo: attempt.attemptNo, ...decision.record,
+      message: require('./failure-signature').blockerMessage(category, conflictingCriterion),
+    });
+    return decision;
+  } catch (_) { return null; /* best-effort: without a decision the retry escalates as before */ }
 }
 
 async function runDraftPasses(task, attempt, {
