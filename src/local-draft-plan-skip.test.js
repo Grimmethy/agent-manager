@@ -387,3 +387,59 @@ test('the skip stays for "Do not create", an existing file, a test file and a fi
     assert.equal(calls.n, 0, JSON.stringify(task.history));
   });
 });
+
+test('the AGENT_MANAGER_ADHOC_CHECKLIST_SKIP=false kill switch turns the checklist skip off', async () => {
+  const saved = process.env.AGENT_MANAGER_ADHOC_CHECKLIST_SKIP;
+  process.env.AGENT_MANAGER_ADHOC_CHECKLIST_SKIP = 'false';
+  try {
+    assert.equal(isDeterministicChecklist(makeTask()), false);
+    await withPrinciplesRepo(async (dir) => {
+      const task = makeTask({ generatedForRepoRoot: dir });
+      const calls = { n: 0 };
+      try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* only the skip decision is under test */ }
+      assert.equal(task.history.some((e) => /skipped plan pass: deterministic checklist/.test(JSON.stringify(e))), false);
+      assert.ok(calls.n >= 1, 'the plan pass must run when the kill switch is off');
+    });
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_MANAGER_ADHOC_CHECKLIST_SKIP; else process.env.AGENT_MANAGER_ADHOC_CHECKLIST_SKIP = saved;
+  }
+});
+
+test('a deterministic checklist from a non-adhoc source is not skipped', () => {
+  assert.equal(isDeterministicChecklist(makeTask({ source: 'brain_dump' })), false);
+});
+
+test('a checklist item with no check wording makes the checklist not deterministic', () => {
+  const criteria = [CHECKLIST[0], CHECKLIST[1], 'src/foo.js is well organised'];
+  assert.equal(isDeterministicChecklist(makeTask({ promptContext: { acceptanceCriteria: criteria } })), false);
+});
+
+test('a checklist item with no file path makes the checklist not deterministic', () => {
+  const criteria = [CHECKLIST[0], CHECKLIST[1], 'the bar function contains 42'];
+  assert.equal(isDeterministicChecklist(makeTask({ promptContext: { acceptanceCriteria: criteria } })), false);
+});
+
+test('a 4-item deterministic checklist is skipped and its history line counts 4 items', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const criteria = [...CHECKLIST, 'src/foo.js exports bar and `node -e "require(\'./src/foo.js\')"` exits 0'];
+    const task = makeTask({ promptContext: { acceptanceCriteria: criteria, rawText: 'In src/foo.js add bar.' }, generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    const result = await runPlanPass(task, planOptions(calls));
+    assert.equal(result.blocked, false);
+    assert.equal(calls.n, 0, 'the 4-item checklist must skip the plan pass');
+    assert.ok(task.history.some((e) => e.stage === 'plan-done' && /skipped plan pass: deterministic checklist \(4 items\)/.test(JSON.stringify(e))));
+  });
+});
+
+test('a skipped plan stores the criteria as lastGoodPlan and planResponse, with no principles section when none apply', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    await runPlanPass(task, planOptions(calls));
+    const expected = `CRITERIA:\n${CHECKLIST.map((c) => `- ${c}`).join('\n')}`;
+    assert.equal(calls.n, 0);
+    assert.equal(task.lastGoodPlan, expected);
+    assert.equal(task.planResponse, expected);
+    assert.doesNotMatch(task.planResponse, /## Principles/);
+  });
+});
