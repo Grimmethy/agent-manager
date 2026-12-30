@@ -86,6 +86,8 @@ function registeredWorktreeGitDir(workDir) {
     if (!line) return null;
     const gitDir = fs.realpathSync(path.resolve(workDir, line.slice('gitdir:'.length).trim()));
     if (path.basename(path.dirname(gitDir)) !== 'worktrees') return null;
+    // A registration inside the draft's own folder is one the draft wrote: git keeps a worktree's git folder outside the worktree.
+    if ((gitDir + path.sep).startsWith(fs.realpathSync(workDir) + path.sep)) return null;
     const back = fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim();
     return fs.realpathSync(path.resolve(gitDir, back)) === fs.realpathSync(gitFile) ? gitDir : null;
   } catch { return null; }
