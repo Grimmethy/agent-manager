@@ -123,6 +123,7 @@ test('a skipped CLI answer returns 409 and never 200, and moves no file', () => 
   assert.strictEqual(out.skipped.status, 409, JSON.stringify(out.skipped));
   assert.notStrictEqual(out.skipped.status, 200);
   assert.strictEqual(out.skipped.queueCopyLeft, true, 'no file may move on a skip');
+  assert.match(String(out.skipped.body.error), /not retired: is-kept/, JSON.stringify(out.skipped.body));
 });
 
 test('a CLI timeout returns an error and never 200', () => {
