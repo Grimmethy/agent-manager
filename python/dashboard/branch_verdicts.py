@@ -186,6 +186,25 @@ def _is_protected(rec):
     return rec.get('owner_decision') is True or rec.get('source') in HUMAN_SOURCES
 
 
+# A task asks for a reader with this line, capitals, at the start of a line or a sentence of its request (a quoted mention does not count).
+_ASKS_FOR_READER_RE = re.compile(r'(?:^|[.!]\s+)(?:HOLD AND SECOND READER|NEEDS A READER)\b', re.MULTILINE)
+READER_HOLD_REASON = 'the task asks for a second reader: waits for a second reader before it may merge'
+
+
+def _task_asks_for_reader(queue_dir, branch):
+    if not branch.startswith('agent/'):
+        return False
+    path = _task_file(queue_dir, branch[len('agent/'):])
+    if path is None:
+        return False
+    try:
+        rec = json.loads(path.read_text(encoding='utf-8'))
+        return bool(_ASKS_FOR_READER_RE.search(str((rec.get('promptContext') or {}).get('rawText') or '')))
+    except (OSError, ValueError, AttributeError) as exc:
+        logger.warning("could not read whether %s asks for a reader: %s", branch, exc)
+        return False
+
+
 def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
     # Persist a verdict for (branch, sha). Returns (record, written).
     # A standing verdict that refuses this one (a deterministic or worker verdict against a person's) comes back with written False: nothing is written and nothing is announced.
@@ -198,6 +217,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
     for name, val in (('replaces_time', replaces_time), ('supersede_reason', supersede_reason)):
         if val is not None and not isinstance(val, str):
             raise ValueError(f'{name} must be a string')
+    # An automatic 'merge' for a build whose task asks for a reader is stored as a hold, so no merge loop can be quicker than the hold.
+    # Only ever adds a hold: a person's verdict (the reader's, or the owner's Merge press) passes as it is.
+    as_hold = verdict == 'merge' and source not in HUMAN_SOURCES and _task_asks_for_reader(queue_dir, branch)
     out = {}
 
     def _apply(verdicts):
@@ -210,9 +232,15 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         if existing and ((source == 'deterministic' and existing.get('source') != 'deterministic') or (source == 'worker' and existing.get('source') in HUMAN_SOURCES)):
             out['record'], out['written'] = existing, False
             return False
+        # The guards above judge what was sent; only what is stored changes, and a hold that already stands is left as it is.
+        if as_hold and existing and existing.get('verdict') == 'hold':
+            out['record'], out['written'] = existing, False
+            return False
+        stored = 'hold' if as_hold else verdict
+        why = ([READER_HOLD_REASON] if as_hold else []) + list(reasons)
         # owner_decision: a person's hold, needs-work or discard. Derived from source only, never from reasons.
-        owner_decision = verdict in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
-        record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
+        owner_decision = stored in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
+        record = {'verdict': stored, 'reasons': why, 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
         per_branch[sha] = record
         # Only unprotected (non-human) records count toward _KEEP_SHAS and are pruned oldest-first. Human holds are kept regardless of count, so the store can grow past _KEEP_SHAS for human-owned heads (deliberate trade-off).
         unprotected = sorted((s for s in per_branch if not _is_protected(per_branch[s])), key=lambda s: per_branch[s].get('verifiedAt', ''))
@@ -227,9 +255,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
 
     _apply_verdicts_change(queue_dir, _apply, after_write=_check_readback)
     if out['written']:
-        _emit_verdict_event(queue_dir, branch, sha, verdict, source)
-        if verdict == 'hold':
-            _leave_reader_note(branch, sha, reasons)
+        _emit_verdict_event(queue_dir, branch, sha, out['record']['verdict'], source)
+        if out['record']['verdict'] == 'hold':
+            _leave_reader_note(branch, sha, out['record']['reasons'])
     return out['record'], out['written']
 
 
