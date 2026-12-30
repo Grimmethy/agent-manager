@@ -107,3 +107,24 @@ test('a lookup that cannot read its file makes no client call and does not throw
   assert.equal(result.verdict, 'approved');
   assert.deepEqual(lookupLines(ctx.task), ['review-claim-lookup name=gone file=src/absent.js status=unreadable']);
 });
+
+test('a second absence claim after a declaration is found ends the review as review-inconclusive without a third call', async () => {
+  const root = repoWithThing();
+  const calls = [];
+  const { run } = runWith([[FOUND, APPROVE, APPROVE], [FOUND]], calls, root);
+  await assert.rejects(run(), /review-inconclusive: the new vote after an absence claim again named an absence claim/);
+  assert.equal(calls.length, 2);
+});
+
+test('a claim in the post-declaration vote that stands writes its own lookup line and is counted', async () => {
+  const root = repoWithThing();
+  const calls = [];
+  const { ctx, run } = runWith([[FOUND, APPROVE, APPROVE], [STANDS]], calls, root);
+  const result = await run();
+  assert.equal(calls.length, 2);
+  assert.equal(result.verdict, 'approved');
+  assert.deepEqual(lookupLines(ctx.task), [
+    'review-claim-lookup name=realThing file=src/thing.js status=found line=1 kind=function',
+    'review-claim-lookup name=missingThing file=src/thing.js status=not-found',
+  ]);
+});
