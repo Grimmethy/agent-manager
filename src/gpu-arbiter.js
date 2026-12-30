@@ -259,7 +259,10 @@ function createTicket(instancesDir, { cls, key, model, taskId, phase, oneCall })
 // This pid already has its spot for this key: a place ticket (holdPlace) or a ticket it is HOLDING right now (an outer withGpu around a
 // call that takes its own per-call ticket, e.g. runPlanWithTools inside a draft pass). A place counts only in an equal or higher class. Waiting in the queue
 // then would deadlock: the outer holder keeps the flock while the inner waits behind a higher-class waiter that itself waits for the flock.
+// The tickets alone do not show every holder: withLock (a draft pass) takes the flock without a ticket, and a ticket that waited more than
+// TICKET_STALE_MS for the flock was swept (a hygiene sweep). So the lock's own in-process record is asked first (2026-12-30: the card idled 76% of 39 minutes).
 function shouldSkipWait(instancesDir, key, myRank) {
+  if (sfl.heldHere(instancesDir, key)) return true;
   return liveTickets(instancesDir, key).some(
     (t) => t.pid === process.pid && (t.holding || (t.place && classRank(t.cls) <= myRank)),
   );
