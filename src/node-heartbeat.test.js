@@ -27,6 +27,61 @@ function setup(extra = {}) {
   return { dir, env, sent, reply, post, deps, run: () => runOnce({ env, now: () => T0, post, deps }) };
 }
 
+function blockedPipelineEnv(t, ids) {
+  const pipe = path.join(t.dir, 'pipe');
+  fs.mkdirSync(path.join(pipe, 'queue', 'blocked'), { recursive: true });
+  const files = {};
+  for (const id of ids) {
+    files[id] = path.join(pipe, 'queue', 'blocked', `${id}.json`);
+    fs.writeFileSync(files[id], JSON.stringify({ id, blockedReason: `reason of ${id}` }));
+  }
+  return { env: { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe }, pipe, files };
+}
+
+test('the POST body carries blockedDetails for the blocked ids, and blocked keeps its value', async () => {
+  const t = setup();
+  const { env, pipe } = blockedPipelineEnv(t, ['task-a', 'task-b']);
+  const expectedBlocked = require('./node-pull-entry.js').blockedTaskIds(pipe);
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(r.sent, true);
+  const body = t.sent[0].body;
+  assert.deepEqual(body.blocked, expectedBlocked);
+  assert.deepEqual(body.blockedDetails.map((d) => d.id).sort(), ['task-a', 'task-b']);
+  assert.equal(body.blockedDetails.find((d) => d.id === 'task-a').blockedReason, 'reason of task-a');
+});
+
+test('an id whose mtime is in the ack map is not resent, and the ack map keeps it', async () => {
+  const t = setup();
+  const { env, pipe, files } = blockedPipelineEnv(t, ['task-a', 'task-b']);
+  const ackFile = path.join(pipe, 'instances', 'blocked-details-acked.json');
+  fs.mkdirSync(path.dirname(ackFile), { recursive: true });
+  const mtimeA = fs.statSync(files['task-a']).mtimeMs;
+  fs.writeFileSync(ackFile, JSON.stringify({ 'task-a': mtimeA }));
+  await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.deepEqual(t.sent[0].body.blockedDetails.map((d) => d.id), ['task-b']);
+  const acked = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+  assert.equal(acked['task-a'], mtimeA);
+  assert.equal(acked['task-b'], fs.statSync(files['task-b']).mtimeMs);
+});
+
+test('the ack map is written after a 200 answer with the sent mtimes', async () => {
+  const t = setup();
+  const { env, pipe, files } = blockedPipelineEnv(t, ['task-a']);
+  const ackFile = path.join(pipe, 'instances', 'blocked-details-acked.json');
+  await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.deepEqual(JSON.parse(fs.readFileSync(ackFile, 'utf8')), { 'task-a': fs.statSync(files['task-a']).mtimeMs });
+});
+
+test('a non-200 answer does not write the ack map', async () => {
+  const t = setup();
+  const { env, pipe } = blockedPipelineEnv(t, ['task-a']);
+  const ackFile = path.join(pipe, 'instances', 'blocked-details-acked.json');
+  t.reply.status = 500;
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(r.sent, false);
+  assert.equal(fs.existsSync(ackFile), false);
+});
+
 function okMarkerEnv(t, config) {
   const cfgFile = path.join(t.dir, 'nodes.json');
   fs.writeFileSync(cfgFile, JSON.stringify(config));
