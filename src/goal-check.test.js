@@ -54,6 +54,34 @@ test('a miss stores sentence and proof and files one repair on the feature', () 
   assert.equal(s.results[0].proof.text, 'no caller');
 });
 
+test('goal check reads only matching done records that have a merge time', () => {
+  const d = dir();
+  const done = path.join(d, 'queue', 'done');
+  fs.mkdirSync(done, { recursive: true });
+  fs.writeFileSync(path.join(done, 'p1.json'), JSON.stringify({ id: 'p1', featureSlug: 'f1', featureName: 'Pretty F', mergedAt: '2026-12-01T00:00:00Z', promptContext: { rawText: 'Do X.' }, settings: [{ name: 'FLAG', value: 'on' }] }));
+  fs.writeFileSync(path.join(done, 'p2.json'), JSON.stringify({ id: 'p2', featureSlug: 'other', featureName: 'Other', mergedAt: '2026-12-02T00:00:00Z', settings: [{ name: 'OTHER', value: 'x' }] }));
+  fs.writeFileSync(path.join(done, 'p3.json'), JSON.stringify({ id: 'p3', featureSlug: 'f1', settings: [{ name: 'NOMERGE', value: 'y' }] }));
+  const r = gc.onFeatureCompletedGoalCheck('f1', { pipelineDir: d });
+  assert.equal(r.queued, true);
+  assert.deepEqual(r.item.mergedPieceIds, ['p1']);
+  assert.deepEqual(r.item.settings, [{ name: 'FLAG', value: 'on', pieceId: 'p1' }]);
+  assert.equal(r.item.featureName, 'Pretty F');
+  assert.equal(r.item.requestText, 'Do X.');
+});
+
+test('a feature with no matching done records is queued with its id as name and empty text', () => {
+  const d = dir();
+  const done = path.join(d, 'queue', 'done');
+  fs.mkdirSync(done, { recursive: true });
+  fs.writeFileSync(path.join(done, 'p2.json'), JSON.stringify({ id: 'p2', featureSlug: 'other', mergedAt: '2026-12-02T00:00:00Z' }));
+  fs.writeFileSync(path.join(done, 'bad.json'), 'null');
+  const r = gc.onFeatureCompletedGoalCheck('f1', { pipelineDir: d });
+  assert.equal(r.queued, true);
+  assert.equal(r.item.featureName, 'f1');
+  assert.equal(r.item.requestText, '');
+  assert.deepEqual(r.item.mergedPieceIds, []);
+});
+
 test('failed enqueue shows not checked; no result shows waiting; no timers in source', () => {
   const d = dir();
   const bad = gc.onFeatureCompletedGoalCheck('f9', { pipelineDir: path.join(d, 'x', 'queue-missing'), sources: undefined });
