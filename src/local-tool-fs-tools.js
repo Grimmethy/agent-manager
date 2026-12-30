@@ -126,6 +126,13 @@ function boundWindow(lines, off, endLine) {
   };
 }
 
+// The sibling-credential rule is asked of the path as written AND of the real path behind it, so no name for a file leads around it.
+function siblingSecret(readOnlyRoots, full) {
+  if (!Array.isArray(readOnlyRoots) || !readOnlyRoots.length) return false;
+  const real = realOrResolved(full);
+  return [full, real].some((p) => inReadOnlyRoot([...readOnlyRoots, ...readOnlyRoots.map(realOrResolved)], p) && isSecretLookingPath(p));
+}
+
 // readOnlyRoots (the implement pass's sibling repos): the optional list of roots in `allowedRoots` that are read-only. Absent for every other caller.
 function inReadOnlyRoot(readOnlyRoots, full) {
   if (!Array.isArray(readOnlyRoots) || !readOnlyRoots.length) return false;
@@ -143,7 +150,7 @@ function readFileTool(a, b) {
     return { error: `path is not inside any accessible repo, refusing to read: ${relPath}` };
   }
   const { full } = resolved;
-  if (inReadOnlyRoot(args.readOnlyRoots, full) && isSecretLookingPath(full)) {
+  if (siblingSecret(args.readOnlyRoots, full)) {
     return { error: `refusing to read a credential-looking file in a read-only sibling repo: ${relPath}` };
   }
   let raw;
@@ -192,8 +199,8 @@ function listDirectoryTool(a, b) {
     return { error: `path is not inside any accessible repo, refusing to list: ${target}` };
   }
   const { full } = resolved;
-  const siblingRead = inReadOnlyRoot(args.readOnlyRoots, full);
-  if (siblingRead && isSecretLookingPath(full)) {
+  const siblingRead = inReadOnlyRoot([...(args.readOnlyRoots || []), ...(args.readOnlyRoots || []).map(realOrResolved)], realOrResolved(full));
+  if (siblingSecret(args.readOnlyRoots, full)) {
     return { error: `refusing to list a credential-looking path in a read-only sibling repo: ${target}` };
   }
   let entries;
