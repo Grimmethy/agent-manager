@@ -18,7 +18,8 @@
 // the model said. See adhoc-agentic-draft.js's own comment on this.
 
 const fs = require('fs');
-const { becomeLastStep, cutLoses, cutsIntoChain, keepWhole, linkPiece, noCallerYetLine, filesOfPiece, addBeforeFiles, markSeparate } = require('./split-chain.js');
+const { becomeLastStep, cutLoses, cutsIntoChain, keepWhole, linkPiece, noCallerYetLine, filesOfPiece, addBeforeFiles, markSeparate, findAlreadyOnBase, alreadyOnMainLine } = require('./split-chain.js');
+const { detectDefaultBranch } = require('./git-runner.js');
 const { parentCriteria } = require('./split-covers.js');
 const { createIntentFiles } = require('./decompose-premise-check.js');
 const { allocateHubSerial, formatHubLabel, memberId, memberTitle } = require('./hub-serial.js');
@@ -684,17 +685,41 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
 
 const { runAcceptanceCommand } = require('./acceptance-command-gate.js');
 
-function buildDecomposedPlan(task, pipelineDir) {
+// Reads a file as the base branch has it: `git show <base>:<file>`, read-only. The branch name is looked up on each read, so no git runs until a read is needed.
+function baseFileReader(repoRoot) {
+  return (file) => execFileSync('git', ['show', `${detectDefaultBranch(repoRoot)}:${file}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function buildDecomposedPlan(task, pipelineDir, readBaseFile) {
   const subTasks = Array.isArray(task.subTaskProposals) ? task.subTaskProposals : [];
   if (!subTasks.length) {
     return { skipped: true, reason: 'RESOLUTION: decompose but no sub-task proposals survived to apply time -- nothing queued' };
+  }
+  // A piece that only builds a function the base branch already exports is dropped before anything is filed (split-chain.js findAlreadyOnBase).
+  const gate = findAlreadyOnBase(subTasks, readBaseFile);
+  const noteGate = (detail) => { task.history = [...(Array.isArray(task.history) ? task.history : []), { stage: 'already-on-main-check', at: new Date().toISOString(), detail }]; };
+  for (const d of gate.dropped) noteGate(`dropped ${d.name} in ${d.file}: already on main`);
+  for (const f of gate.readFailures) noteGate(`could not read ${f.file} on the base branch: piece for ${f.name} kept`);
+  let pieces = subTasks;
+  let alreadyLines = [];
+  if (gate.dropped.length && gate.kept.length) {
+    pieces = gate.kept;
+    alreadyLines = gate.dropped.map(alreadyOnMainLine);
+  } else if (gate.dropped.length) {
+    noteGate('every piece already on main: the split is kept as filed');
+  }
+  // A chain whose pieces lost one to the gate names its first step, so the step text reads `Step 1 of N` (the chain note names the rest).
+  if (gate.dropped.length && pieces.length > 1) {
+    const total = pieces.length;
+    pieces = pieces.map((p, i) => (i === 0 ? { ...p, rawText: `Step 1 of ${total}. ${p.rawText}` } : p));
   }
   // A hub of ONE sub-task is the same work again: it adds a lane draft, two reviews,
   // and a coordinating record, and nothing is built. When decompose yields exactly one
   // sub-task, skip the hub and proceed to implement with the sub-task's sharper text.
   // This applies to hub pieces and to ordinary pieces alike.
-  if (subTasks.length === 1) {
-    const single = subTasks[0];
+  if (pieces.length === 1) {
+    const only = pieces[0];
+    const single = alreadyLines.length ? { ...only, rawText: `${only.rawText}\n\n${alreadyLines.join('\n')}` } : only;
     return {
       kind: 'one-piece',
       subTask: single,
@@ -702,14 +727,14 @@ function buildDecomposedPlan(task, pipelineDir) {
       reason: `Decompose yielded one piece, building it directly: ${single.title}`,
     };
   }
-  if (cutsIntoChain(task)) return cutRequestIntoChain(task, subTasks, pipelineDir);
-  const queued = queueSubTasks(subTasks, pipelineDir, task.id, task);
+  if (cutsIntoChain(task)) return cutRequestIntoChain(task, pieces, pipelineDir);
+  const queued = queueSubTasks(pieces, pipelineDir, task.id, task);
   // The diff now lives on the first piece; the hub record must not keep a second, large copy.
   if (task.carriedPartialDiff) { task.carriedPartialDiffChars = task.carriedPartialDiff.length; delete task.carriedPartialDiff; }
   // Account for dropped proposals: how many came in, how many pieces went out, which were dropped and why.
   const children = queued.map((t) => ({ title: t.title }));
   const refusedForAccounting = (queued.blocked || []).map((r) => ({ title: r.title || r.excerpt || 'unknown', reason: r.reason || 'refused' }));
-  const accounting = accountProposals({ proposals: subTasks, children, refused: refusedForAccounting, folds: queued.folds || [] });
+  const accounting = accountProposals({ proposals: pieces, children, refused: refusedForAccounting, folds: queued.folds || [] });
   // The parent does NOT go to done/ -- it becomes a coordinator in queue/coordinating/,
   // tracking its children on a checklist and auto-completing (coordinator-sweep.js) once
   // every child reaches done/. See recordApplyOutcome + apply-task.sh for the routing.
@@ -833,9 +858,9 @@ function restoreFilesAfterFailedApply(files, repoRoot) {
   return { restored, removed, unrestored };
 }
 
-function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
+function applyAdhocDiff({ task, repoRoot, pipelineDir, exec, readBaseFile }) {
   if (task && task.adhocResolution === 'decompose') {
-    const plan = buildDecomposedPlan(task, pipelineDir);
+    const plan = buildDecomposedPlan(task, pipelineDir, readBaseFile || baseFileReader(repoRoot));
     // One-piece case: skip hub creation, proceed with the sub-task's sharper text.
     if (plan && plan.kind === 'one-piece') {
       const { subTask, task: originalTask } = plan;
