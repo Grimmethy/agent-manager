@@ -16,9 +16,12 @@ delete process.env.AGENT_MANAGER_PRIORITY_HOLDER;
 
 const { postJson, postJsonStream } = require('./ollama-http.js');
 
-// The default queue's ticket count as the server sees it while the request is in flight.
+// The ticket count of every queue (one per endpoint) as the server sees it while the request is in flight.
 function ticketsHeld() {
-  try { return fs.readdirSync(path.join(dir, 'instances', '.gpu-tickets')).filter((n) => n.endsWith('.json')).length; } catch { return 0; }
+  const instances = path.join(dir, 'instances');
+  let queues;
+  try { queues = fs.readdirSync(instances).filter((n) => n.startsWith('.gpu-tickets')); } catch { return 0; }
+  return queues.reduce((n, q) => n + fs.readdirSync(path.join(instances, q)).filter((f) => f.endsWith('.json')).length, 0);
 }
 
 async function seenBy(send, model) {

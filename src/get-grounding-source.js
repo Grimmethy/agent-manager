@@ -69,6 +69,7 @@ function extractPromptContextValues(promptContext) {
   if (!promptContext || typeof promptContext !== 'object') return [];
   const values = [];
   function walk(obj) {
+    if (obj === null) return; // typeof null is 'object': without this Object.keys throws and the review runs with no source text
     if (typeof obj === 'string') {
       if (obj.trim()) values.push(obj);
       return;

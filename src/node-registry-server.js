@@ -587,4 +587,4 @@ if (require.main === module) {
   listenWithRetry(server, port, host);
 }
 
-module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs, listenWithRetry, readPipelineTasks };
+module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs, listenWithRetry, readPipelineTasks, MAX_BODY_BYTES };

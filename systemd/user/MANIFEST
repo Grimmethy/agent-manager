@@ -1,0 +1,10 @@
+am-node-heartbeat.service ~/.config/systemd/user/am-node-heartbeat.service
+am-node-heartbeat.service.d/restart-units.conf ~/.config/systemd/user/am-node-heartbeat.service.d/restart-units.conf
+am-node-heartbeat.service.d/skills-pull.conf ~/.config/systemd/user/am-node-heartbeat.service.d/skills-pull.conf
+am-node-intake.service ~/.config/systemd/user/am-node-intake.service
+am-node-pull.service ~/.config/systemd/user/am-node-pull.service
+am-node-send.service ~/.config/systemd/user/am-node-send.service
+am-node-worker-cloud4.service ~/.config/systemd/user/am-node-worker-cloud4.service
+am-node-worker-cloud5.service ~/.config/systemd/user/am-node-worker-cloud5.service
+am-node-worker-cloud6.service ~/.config/systemd/user/am-node-worker-cloud6.service
+am-node-worker-cloud7.service ~/.config/systemd/user/am-node-worker-cloud7.service

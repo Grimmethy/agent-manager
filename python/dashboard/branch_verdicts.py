@@ -138,6 +138,49 @@ def _emit_verdict_event(queue_dir, branch, sha, verdict, source):
         logger.warning("queue-events: verdict_recorded not journaled for %s: %s", branch, exc)
 
 
+# A hold that waits for a person to read the build, in the wordings the stored holds use: "waits for a fresh second reader", "waits for a short
+# fresh read", "a second reader reads it before it merges", "held until ... a second reader". Not one that "no longer waits", and not a hold that says
+# the build is replaced or never to be merged.
+_WAITS_FOR_READER_RE = re.compile(
+    r'(?<!no longer )(?<!not )\bwaits? for\b[^.;]*\bread(?:er|ing)?\b'
+    r'|\b(?:second|fresh|independent) reader (?:reads|checks)\b'
+    r'|\bheld (?:until|only while)\b[^.;]*\bsecond reader\b', re.IGNORECASE)
+_NEVER_READ_RE = re.compile(r'\breplaced by\b|\bnever merge\b', re.IGNORECASE)
+
+
+def _leave_reader_note(branch, sha, reasons):
+    """Tell the chats a held build waits for a reader: a file in chat-handoff/news, written under a hidden name and then renamed.
+
+    Only where that hand-off folder exists. Best-effort, as the verdict is already stored: a failure is logged."""
+    text = [str(r) for r in reasons]
+    if any(_NEVER_READ_RE.search(r) for r in text) or not any(_WAITS_FOR_READER_RE.search(r) for r in text):
+        return
+    hidden = None
+    try:
+        handoff = Path(os.environ.get('HOME') or '~').expanduser() / '.local/state/agent-manager/chat-handoff'
+        if not handoff.is_dir():
+            return
+        # A build's head is a full commit id. A made-up one ('sha-A' of a test that did not set HOME) is no build and announces nothing.
+        if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', str(sha)):
+            return
+        task = re.search(r'(\d{13}(?:-\d+)?)$', branch)
+        number = task.group(1) if task else re.sub(r'[^A-Za-z0-9._-]+', '-', branch)[-80:]
+        news = handoff / 'news'
+        news.mkdir(exist_ok=True)
+        # One name per build: the chat tells each note name once, so a repaired build held again needs a new one.
+        name = f'reader-wanted-{number}-{sha[:8]}.md'
+        hidden = news / f'.{name}.{os.getpid()}'
+        hidden.write_text(f'a build is ready to read: {number}\nbranch: {branch}\nhead: {sha}\n', encoding='utf-8')
+        os.replace(hidden, news / name)
+    except Exception as exc:  # noqa: BLE001 -- never let the note break a verdict
+        logger.warning("reader note not written for %s: %s", branch, exc)
+        if hidden is not None:
+            try:
+                hidden.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _is_protected(rec):
     # A person's verdict (chat/manual source) or an owner decision is never pruned by age, so it cannot silently vanish when newer heads are recorded.
     return rec.get('owner_decision') is True or rec.get('source') in HUMAN_SOURCES
@@ -185,6 +228,8 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
     _apply_verdicts_change(queue_dir, _apply, after_write=_check_readback)
     if out['written']:
         _emit_verdict_event(queue_dir, branch, sha, verdict, source)
+        if verdict == 'hold':
+            _leave_reader_note(branch, sha, reasons)
     return out['record'], out['written']
 
 

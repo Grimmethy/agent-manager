@@ -85,7 +85,7 @@ class LaneRestartRouteTest(unittest.TestCase):
         proc.wait(timeout=5)
 
     def test_unknown_or_non_worker_lane_is_404_and_nothing_runs(self):
-        for lane in ("worker-nope", "reviewer"):
+        for lane in ("worker-nope", "reviewer-abc"):
             resp = self.client.post(f"/api/instances/{lane}/restart", json={})
             self.assertEqual(resp.status_code, 404, lane)
         self.assertEqual(list(self.inst.glob("*.restart")), [])
@@ -168,6 +168,72 @@ class ReviewerRestartAfterMergeTest(unittest.TestCase):
         body = self._merge(read_error=RuntimeError("git diff failed"))
         self.assertTrue(body["succeeded"])
         self.assertNotIn("reviewer", body["restartNeeded"])
+
+
+class ReviewerRestartRouteTest(unittest.TestCase):
+    """POST /api/instances/reviewer[-<n>]/restart: one SIGTERM to the review-runner pid, through an injected fake signal function. Nothing real is signalled."""
+
+    def setUp(self):
+        import routes.instances as instances
+        self.instances = instances
+        self._tmp = TemporaryDirectory()
+        self.pids = Path(self._tmp.name) / "pids"
+        self.pids.mkdir()
+        self.sent = []
+        self._patches = [
+            mock.patch.dict(os.environ, {"AGENT_MANAGER_PID_DIR": str(self.pids)}),
+            mock.patch.object(app, "worker_lane_ids", return_value=[]),
+            mock.patch.object(instances, "_send_signal", side_effect=lambda pid, sig: self.sent.append((pid, sig))),
+        ]
+        for p in self._patches:
+            p.start()
+        self.client = app.app.test_client()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_matching_pid_gets_exactly_one_sigterm(self):
+        import signal
+        (self.pids / "review-runner.pid").write_text("4242\n")
+        with mock.patch.object(self.instances, "_proc_cmdline", return_value="bash /repo/scripts/review-runner.sh reviewer"):
+            resp = self.client.post("/api/instances/reviewer/restart", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["note"], "the reviewer restarts after its current review")
+        self.assertEqual(self.sent, [(4242, signal.SIGTERM)])
+
+    def test_numbered_reviewer_reads_its_own_pid_file(self):
+        import signal
+        (self.pids / "review-runner-2.pid").write_text("4343\n")
+        with mock.patch.object(self.instances, "_proc_cmdline", return_value="bash /repo/scripts/review-runner.sh reviewer-2"):
+            resp = self.client.post("/api/instances/reviewer-2/restart", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertEqual(self.sent, [(4343, signal.SIGTERM)])
+
+    def test_pid_file_pointing_at_another_process_is_refused_with_a_reason(self):
+        (self.pids / "review-runner.pid").write_text(f"{os.getpid()}\n")
+        resp = self.client.post("/api/instances/reviewer/restart", json={})
+        self.assertEqual(resp.status_code, 409)
+        body = resp.get_json()
+        self.assertFalse(body["ok"])
+        self.assertIn("is not scripts/review-runner.sh", body["error"])
+        self.assertEqual(self.sent, [])
+
+    def test_missing_pid_file_answers_not_running_without_a_signal(self):
+        resp = self.client.post("/api/instances/reviewer/restart", json={})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["error"], "not running")
+        self.assertEqual(self.sent, [])
+
+    def test_unknown_name_is_404_and_nothing_is_signalled(self):
+        (self.pids / "review-runner.pid").write_text("4242\n")
+        for name in ("reviewer-abc", "reviewers", "reviewer-"):
+            resp = self.client.post(f"/api/instances/{name}/restart", json={})
+            self.assertEqual(resp.status_code, 404, name)
+        self.assertEqual(self.sent, [])
 
 
 if __name__ == "__main__":

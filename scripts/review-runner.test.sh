@@ -38,6 +38,7 @@ rm -f "$PKG/review-task.js"
 cat > "$PKG/review-task.js" <<'EOF'
 const fs = require('fs');
 fs.writeFileSync(process.env.STUB_STARTED, 'started');
+fs.writeFileSync(process.env.STUB_STARTED + '.class', String(process.env.AGENT_MANAGER_LEASE_CLASS));
 setTimeout(() => process.stdout.write(JSON.stringify({ succeeded: true, verdict: 'approved', reasons: [] })), 2000);
 EOF
 
@@ -57,6 +58,10 @@ RUNNER_PID=$!
 # Wait until the stub review is in progress (bounded: about 20 s).
 for _ in $(seq 1 100); do [[ -f "$STARTED" ]] && break; sleep 0.2; done
 [[ -f "$STARTED" ]] || fail "stub review never started"
+
+# While the review runs, the endpoint's lock is free for anyone else.
+flock -n "$INST/.pipeline-single-flight.ollama-127.0.0.1-$OLLAMA_PORT.lock" true || fail "the runner holds the endpoint lock during the review"
+[[ "$(cat "$STARTED.class")" == review ]] || fail "review calls do not run in the lease class 'review'"
 
 # Send TERM while review-task.js is running.
 kill -TERM "$RUNNER_PID"

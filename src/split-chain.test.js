@@ -166,6 +166,13 @@ test('becomeLastStep names every sibling but waits only for the ones the caller 
   assert.match(task.promptContext.rawText, /STEP-1, NOTE-2/);
 });
 
+test('becomeLastStep uses the plain whole-request wording when the piece has no dependsOn', () => {
+  const task = request();
+  becomeLastStep(task, { promptContext: { rawText: 'Use it.\nFiles: src/c.js', acceptanceCriteria: ['the step works'] }, acceptanceCriteria: ['the step works'] }, ['STEP-1']);
+  assert.match(task.promptContext.rawText, /The whole request this chain delivers, for context only\./);
+  assert.doesNotMatch(task.promptContext.rawText, /already merged/);
+});
+
 test('markSeparate does nothing and does not throw without a parent', () => {
   assert.doesNotThrow(() => markSeparate(null));
 });

@@ -216,10 +216,16 @@ def _requeue_adhoc_cause_fixed(task_id, src, data, cause, qdir, scope, requeue_f
     from app import _record_manual_requeue
     now = datetime.now(timezone.utc).isoformat()
     data.setdefault("promptContext", {})
-    data["promptContext"]["rawText"] = str(data["promptContext"].get("rawText") or "") + (
-        f"\n\nNOTE (automatic requeue, {now}): the earlier attempt stalled on a cause that has since been fixed: {cause}\n"
+    raw_now = data["promptContext"].get("rawText")
+    note = (
+        f"NOTE (automatic requeue, {now}): the earlier attempt stalled on a cause that has since been fixed: {cause}\n"
         "No decision is needed from anyone. Implement the task as specified above."
     )
+    if isinstance(raw_now, str) and raw_now.strip():
+        data["promptContext"]["rawText"] = raw_now + "\n\n" + note
+    else:
+        # An empty request: the note must not become the whole request. It goes to priorRejectionFeedback (and the history event) instead.
+        requeue_feedback = note if requeue_feedback is None else f"{requeue_feedback}\n\n{note}"
     # Snapshot the existing priorRejectionFeedback BEFORE clean-slate strips it, so the
     # feedback append can see and preserve any prior entries (including a legacy string).
     prior_snapshot = data.get("priorRejectionFeedback")
@@ -1445,6 +1451,24 @@ def api_task_requeue(state, task_id):
         for _f in _PARTIAL_WORK_FIELDS:
             if _f in data:
                 fresh[_f] = data[_f]
+    # Blocked requeue (requeue_continuation.plan_blocked_requeue decides what is kept): the continuation fields come from the plan
+    # alone, so a fresh requeue never carries the old partial diff forward, and the discarded diff is recorded in history with its stamp.
+    blocked_plan = None
+    if state == "blocked":
+        try:
+            from routes.requeue_continuation import plan_blocked_requeue
+        except ImportError:
+            from requeue_continuation import plan_blocked_requeue
+        blocked_plan = plan_blocked_requeue(data, requeue_feedback or "", _requeue_body.get("fresh", False))
+        for _f in _PARTIAL_WORK_FIELDS:
+            fresh.pop(_f, None)
+        if partial_decision in ("drop", "dismiss_limit"):
+            # An explicit drop or a spent continuation limit overrides the plan: nothing is carried.
+            blocked_plan["partialKept"] = False
+        else:
+            fresh.update(blocked_plan["fields"])
+        for _h in blocked_plan["history"]:
+            history.append(dict(_h, at=now_iso))
     # Fresh read of the source file to ensure premium fields are preserved even if
     # something between the initial read and this write modified the in-memory copy.
     # This is the defensive pattern: re-read the file to get the canonical current
@@ -1486,12 +1510,17 @@ def api_task_requeue(state, task_id):
     if redo_reasons:
         fresh["redoSplit"] = True
         fresh["priorRejectionFeedback"] = redo_reasons + ([requeue_feedback] if requeue_feedback else [])
-    dest.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+    try:
+        dest.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+    except (OSError, TypeError, ValueError) as e:
+        abort(500, description=f"requeue of '{task_id}' failed, the record was not moved: {e}")
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"manually requeued from {state}/", requeue_writer="operator-manual",
                            pipeline_dir=scope["pipelineDir"] if scope else None)
     _enqueue_dispatch(task_id, qdir, fresh, "requeue")
-    return jsonify({"id": task_id, "requeued": True})
+    if blocked_plan is not None:
+        return jsonify({"id": task_id, "requeued": True, "partialKept": blocked_plan["partialKept"], "resumes": blocked_plan["resumes"]})
+    return jsonify({"id": task_id, "requeued": True, "partialKept": False, "resumes": "Starts from a clean worktree."})
 
 
 @task_bp.route("/api/task/needs-clarification/<task_id>/resolve", methods=["POST"])
@@ -1631,13 +1660,28 @@ def api_task_answer_clarification(task_id):
     data.setdefault("promptContext", {})
     # A `Files:` line in the answer REPLACES the task's stale first one (same rule as the chat answer), so the guards read the corrected paths.
     prior, files_replaced = replace_files_line(data["promptContext"].get("rawText", ""), answer)
-    data["promptContext"]["rawText"] = prior + (
-        f"\n\nHUMAN DESIGN DECISION (answered directly from the Needs Clarification "
+    decision = (
+        f"HUMAN DESIGN DECISION (answered directly from the Needs Clarification "
         f"picker, {datetime.now(timezone.utc).isoformat()}):\n{answer}\n"
         f"This answer resolves the open question(s) above -- implement against it "
         f"directly rather than re-asking for clarification."
     )
+    has_request = isinstance(prior, str) and bool(prior.strip())
+    prior_feedback = data.get("priorRejectionFeedback")
+    if has_request:
+        data["promptContext"]["rawText"] = prior + "\n\n" + decision
     _clean_slate_for_fresh_adhoc_attempt(data)
+    if not has_request:
+        # An empty request: the answer must not become the whole request. rawText stays empty; the decision goes to priorRejectionFeedback.
+        data["promptContext"]["rawText"] = prior
+        if prior_feedback is None:
+            entries = []
+        elif isinstance(prior_feedback, str):
+            entries = [prior_feedback]
+        else:
+            entries = list(prior_feedback)
+        entries.append(decision)
+        data["priorRejectionFeedback"] = entries
     if files_replaced:
         data.setdefault("history", []).append({
             "stage": "files-line-replaced", "at": datetime.now(timezone.utc).isoformat(),

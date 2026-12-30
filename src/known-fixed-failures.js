@@ -183,6 +183,24 @@ function ungroundedFailureLinesOnly(task) {
   return lines.length > 0 && lines.every((l) => /ungrounded-field: [A-Za-z_][A-Za-z0-9_]*/.test(l));
 }
 
+// A capital label: the only shape of name the gate reads as a printed marker (fact-checker.js RECORDED_MARKER_TOKEN_RE / GIS_FIELD_RE).
+const CAPITAL_LABEL_NAME_RE = /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/;
+
+// Does any run_bash call of the LAST draft attempt carry a saved prints list (the list the gate reads since 45a80f04a)? No attempts at all is "no".
+// The same path the gate reads (fact-checker.js recordedPrintMarkersForGate). A malformed draftAttempts / attempt / tier throws, so the caller gives no match.
+function lastAttemptHasPrintsList(task) {
+  if (task.draftAttempts === undefined) return false;
+  if (!Array.isArray(task.draftAttempts)) throw new Error('draftAttempts is not a list');
+  if (!task.draftAttempts.length) return false;
+  const last = task.draftAttempts[task.draftAttempts.length - 1];
+  if (!last || typeof last !== 'object' || (last.tiers !== undefined && !Array.isArray(last.tiers))) throw new Error('last draft attempt is malformed');
+  return (last.tiers || []).some((tier) => {
+    const calls = tier && tier.toolCalls && tier.toolCalls.calls;
+    if (calls !== undefined && !Array.isArray(calls)) throw new Error('tool call list is malformed');
+    return (calls || []).some((c) => c && c.tool === 'run_bash' && Array.isArray(c.prints));
+  });
+}
+
 const KNOWN_FIXED = [
   {
     // 2026-12-30: the planner parked plans whose '## Principles' section lacked the P-4 failure-state answer or the P-5 visibility answer. The planner now asks for both
@@ -415,6 +433,44 @@ const KNOWN_FIXED = [
         const source = `${(task && task.title) || ''}\n${(task && task.promptContext && task.promptContext.rawText) || ''}`;
         const still = new Set(checkGroundedValues(draft, source).filter((f) => f.type === 'ungrounded-field').map((f) => f.detail));
         return names.every((n) => draft.includes(n) && !still.has(n));
+      } catch { return false; }
+    },
+  },
+  {
+    // 2026-12-30: two fact-check gate repairs left their refusals parked with no entry here: the 2026-12-29 repair of 'grounding source is missing or empty'
+    // (a generated adhoc task with no rawText is now checked against the gathered source text) and 45a80f04a (2026-12-24: capital labels a run_bash call
+    // printed itself are excused). Of 33 parked refusals, 9 pass today's gate. The latest refusal must list ungrounded-field / ungrounded-url names only, and then
+    // (a) today's checkDraft with buildGroundingText raises neither flag on the stored draft, or (b) every flagged name is a capital label and the last attempt's
+    // run_bash calls carry no prints list (a record from before 45a80f04a cannot show whether the label was printed or invented; the new build meets the gate again).
+    // A release is a fresh pending task, so an invented label is refused again and the sweep's once-only rule keeps it parked. A malformed record or a throw is no match.
+    id: 'fact-check-refusal-after-grounding-and-prints-repairs',
+    fixedIn: 'agent-manager (fact-checker: missing grounding source repaired 2026-12-29; recorded run_bash prints excused, 45a80f04a, 2026-12-24)',
+    description: 'an ungrounded-field / ungrounded-url refusal that today\'s gate no longer raises, or that names only capital labels from a build whose run_bash calls saved no prints list',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => {
+      try {
+        if (!task || typeof task !== 'object') return false;
+        const nc = task.needsClarification;
+        const reason = typeof task.blockedReason === 'string' && task.blockedReason.trim() ? task.blockedReason : (nc && typeof nc.reason === 'string' ? nc.reason : '');
+        const at = reason.search(require('./lib/gate-readmit.js').UNGROUNDED_REASON_RE);
+        if (at < 0) return false;
+        // The flag list the gate wrote (review-deterministic-gates.js): '<type>: <detail> in <source>' items joined by '; ', before '. This fact-check flag ...'.
+        const list = reason.slice(at).split(' -- ').slice(1).join(' -- ').split(/\.\s+This fact-check flag/)[0];
+        const items = list.split('; ').map((s) => /^ungrounded-(field|url): (\S+)/.exec(s.trim()));
+        if (!list.trim() || items.some((m) => !m)) return false;
+        const printsListed = lastAttemptHasPrintsList(task);
+        const draft = task.implementResponse;
+        if (draft !== undefined && typeof draft !== 'string') return false;
+        if (draft) {
+          const root = require('./config.js').getConfig().repoRoot;
+          const grounding = require('./review-grounding.js').buildGroundingText(task);
+          if (grounding) {
+            const ref = require('./stacked-grounding.js').resolveGroundingRef(task, root);
+            const flags = require('./fact-checker.js').checkDraft(draft, root, grounding, [], ref, task).flags || [];
+            if (!flags.some((f) => f && (f.type === 'ungrounded-field' || f.type === 'ungrounded-url'))) return true;
+          }
+        }
+        return !printsListed && items.every((m) => m[1] === 'field' && CAPITAL_LABEL_NAME_RE.test(m[2].replace(/[.,;:]+$/, '')));
       } catch { return false; }
     },
   },

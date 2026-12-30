@@ -542,6 +542,7 @@ function hubStatusGroundingBlock(task) {
 // exactly wrong.
 const { isLeafTask } = require('./lib/task-leaf.js');
 const { detectNoSplitDirective } = require('./lib/no-split-directive.js');
+const { exactPatchOf } = require('./lib/exact-patch.js');
 
 // A leaf is normally forbidden RESOLUTION: decompose (a prior split supposedly made it
 // atomic). But that assumption is disproven the moment the leaf blows a full 35-turn pass
@@ -549,6 +550,8 @@ const { detectNoSplitDirective } = require('./lib/no-split-directive.js');
 // auto-decomposed once -- in those cases let it split again. MAX_AUTO_DECOMPOSE + review
 // still bound runaway splitting.
 function leafDecomposeLocked(task) {
+  // An exact patch is never cut, whatever happened on earlier passes (lib/exact-patch.js).
+  if (exactPatchOf(task)) return true;
   // A one-file-fix (task-shape.js) is treated like a confirmed-atomic leaf: decompose is off the table until it has burned a full turn budget.
   // So is a task whose text says "do not split" (lib/no-split-directive.js): the size check already obeys that line, and the builder could still cut it
   // (2026-12-28: a tested one-piece patch came back as five steps).
@@ -943,9 +946,15 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // Context extraction: which files this sub-task and its siblings create, so the
   // staleness check can distinguish "expected to be created" from "truly missing".
   const decomposeCtx = task?.promptContext?.decomposedFrom;
+  // filesToCreate (apply-adhoc-diff.js): paths the piece itself says it creates, and paths its siblings create.
+  const ownFilesToCreate = Array.isArray(task?.promptContext?.filesToCreate) ? task.promptContext.filesToCreate : [];
+  const siblingFilesToCreate = [];
+  for (const sib of decomposeCtx?.pieces || []) {
+    if (Array.isArray(sib?.filesToCreate)) siblingFilesToCreate.push(...sib.filesToCreate);
+  }
   const context = {
-    createdFiles: extractScopeFiles(task),
-    siblingCreatedFiles: extractSiblingScopeFiles(decomposeCtx),
+    createdFiles: new Set([...extractScopeFiles(task), ...ownFilesToCreate]),
+    siblingCreatedFiles: new Set([...extractSiblingScopeFiles(decomposeCtx), ...siblingFilesToCreate, ...(Array.isArray(task?.promptContext?.siblingFilesToCreate) ? task.promptContext.siblingFilesToCreate : [])]),
   };
   const staleDecompose = detectStaleDecomposePremise(task, { repoRoot: getConfig().repoRoot, context });
   // 2026-12-23 (operator): a cited line past the end of an existing file no longer stops the task. It is reported to the draft instead: stalePremiseReport

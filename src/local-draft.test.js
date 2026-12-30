@@ -4474,6 +4474,53 @@ test('runPlanPass (adhoc): two thin rolls fall back to a prior attempt\'s plan v
   });
 });
 
+// Refused-seed and exact-P-n tests (step 2 of 3). A plan the principles gate refused for a
+// failing P-4 must not seed the next plan with that line; a passing plan seeds whole; an exact
+// P-4 line in the task text must reach the planner prompt verbatim.
+// local-draft.js reads AGENT_MANAGER_REPO_ROOT at load time; set a temp root when no earlier test has.
+function loadBestPriorPlan() {
+  if (!process.env.AGENT_MANAGER_REPO_ROOT) process.env.AGENT_MANAGER_REPO_ROOT = os.tmpdir();
+  return require('./local-draft.js').bestPriorPlan;
+}
+const REFUSED_SEED_PLAN = [
+  '1. Read src/a.js and confirm the current empty-case behaviour before changing anything in it.',
+  '2. Add the empty-case branch to renderWidgetStore and keep the rest of the function unchanged.',
+  '3. Run the targeted check on src/a.js and hand back the diff for review.',
+  '',
+  '## Principles',
+  'P-4: a failing refused seed passes into the next plan -> caught by test 1, goes to the implementer',
+].join('\n');
+
+test('refused seed: a lastGoodPlan refused for a failing P-4 is seeded without that line but keeps its steps', () => {
+  const bestPriorPlan = loadBestPriorPlan();
+  const task = { lastGoodPlan: REFUSED_SEED_PLAN, needsClarification: { reason: 'missing P-4 failure-state answer' } };
+  const seed = bestPriorPlan(task);
+  assert.ok(seed, 'a seed is returned');
+  assert.ok(!seed.includes('P-4: a failing refused seed'), 'the refused P-4 line is stripped from the seed');
+  assert.ok(!seed.includes('## Principles'), 'the Principles section is stripped from the refused seed');
+  assert.ok(seed.includes('2. Add the empty-case branch to renderWidgetStore'), 'the plan step text is kept');
+});
+
+test('seed: a plan that passes the principles check with no refusal reason is seeded whole, Principles section included', () => {
+  const bestPriorPlan = loadBestPriorPlan();
+  const passing = REFUSED_SEED_PLAN.replace('P-4: a failing refused seed', 'P-4: a passing seed');
+  const seed = bestPriorPlan({ lastGoodPlan: passing });
+  assert.equal(seed, passing, 'the whole plan is seeded unchanged');
+  assert.ok(seed.includes('## Principles'), 'the Principles section stays in a non-refused seed');
+});
+
+test('exact P-4 line: a P-4 line in the task text reaches the planner prompt verbatim under the principle-lines heading', () => {
+  withFixtureRepo(() => {
+    const { buildPlanPrompt } = require('./prompts.js');
+    const exact = 'P-4: the refused seed keeps its failing line -> caught by test 3, goes to the implementer';
+    const prompt = buildPlanPrompt({
+      id: 'adhoc-exact-p4-1', domain: 'adhoc', source: 'manual', title: 'test',
+      promptContext: { rawText: 'Strip refused principles from the seed.\n' + exact + '\n' },
+    });
+    assert.ok(prompt.includes('PRINCIPLE LINES (keep these verbatim in your plan):\n\n' + exact), 'the exact P-4 line is passed to the planner under the principle-lines heading');
+  });
+});
+
 test('bestPriorPlan: newest usable plan wins; degenerate and thin records are skipped; lastGoodPlan is the fallback', () => {
   const { bestPriorPlan } = require('./local-draft.js');
   const good = Array.from({ length: 6 }, (_, i) => `${i + 1}. a reasonably detailed step that describes some real work to carry out`).join('\n');
@@ -5330,3 +5377,20 @@ test('pre-implement: pipeline_debrief with empty planResponse skips the gate', a
     assert.equal(callCount, 2, 'both plan and implement must run');
   });
 });
+
+// The one re-ask after a coverage miss: its answer is not put through the structure check again, so a list with no usable pieces must keep the block.
+const reaskCalls = (second) => {
+  const first = 'RESOLUTION: decompose\n```json\n' + JSON.stringify([{ title: 'a', rawText: 'do A', covers: [1] }, { title: 'b', rawText: 'more A', covers: [1] }]) + '\n```';
+  let n = 0;
+  return async () => { n += 1; return { response: n === 1 ? 'plan' : n === 2 ? first : second, degenerate: null, attempts: 1 }; };
+};
+for (const [label, second] of [['no rawText', 'RESOLUTION: decompose\n```json\n[{"title":"a","covers":[1]}]\n```'], ['no list', 'RESOLUTION: decompose\nDone.']]) {
+  test(`coverage re-ask that returns ${label} stays blocked`, async () => {
+    await withFixtureRepo(async (draftTask) => {
+      const task = forensicsTask(`reask-${label.replace(/ /g, '-')}`, { rawText: 'Split this.\n1. want A\n2. want B' });
+      await draftTask(task, { localCall: reaskCalls(second), withLockFn: async (dir, fn) => fn() });
+      assert.ok(task.history.some((h) => h.stage === 'implement-retry' && /coverage miss/.test(h.detail)));
+      assert.ok(task.history.some((h) => h.stage === 'blocked' && /numbered item|re-ask/.test(h.detail)));
+    });
+  });
+}

@@ -21,6 +21,93 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import app  # noqa: E402
 
 
+class BlockedRequeueContinuationTest(unittest.TestCase):
+    DIFF = "diff --git a/x.py b/x.py\n+print('partial')\n"
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.queue = Path(self._tmp.name) / "queue"
+        for d in ("blocked", "pending"):
+            (self.queue / d).mkdir(parents=True)
+        task_mod = sys.modules[app.app.view_functions["task-bp.api_task_requeue"].__module__]
+        self._patches = [
+            mock.patch.object(app, "queue_dir", return_value=self.queue),
+            mock.patch.object(app, "_record_manual_requeue", return_value=None),
+            mock.patch.object(task_mod, "_enqueue_dispatch", return_value=None),
+        ]
+        for p in self._patches:
+            p.start()
+        self.client = app.app.test_client()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def _write_blocked(self, task_id, continuation):
+        task = {
+            "id": task_id,
+            "status": "blocked",
+            "title": "t",
+            "blockedReason": "review rejected",
+            "history": [{"stage": "blocked", "at": "2026-01-01T00:00:00+00:00"}],
+            "promptContext": {"rawText": "do the thing"},
+        }
+        if continuation:
+            task.update({
+                "priorPartialDiff": self.DIFF,
+                "agenticContinuationNote": "first pass",
+                "agenticContinuationCount": 1,
+                "isAgenticContinuation": True,
+            })
+        (self.queue / "blocked" / f"{task_id}.json").write_text(json.dumps(task))
+
+    def _requeue(self, task_id, body):
+        return self.client.post(f"/api/task/blocked/{task_id}/requeue", json=body)
+
+    def _pending(self, task_id):
+        return json.loads((self.queue / "pending" / f"{task_id}.json").read_text())
+
+    def test_continuation_with_feedback_keeps_partial_work(self):
+        self._write_blocked("c1", continuation=True)
+        resp = self._requeue("c1", {"feedback": "use the other file"})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIs(body["partialKept"], True)
+        self.assertTrue(body["resumes"])
+        pending = self._pending("c1")
+        self.assertEqual(pending["priorPartialDiff"], self.DIFF)
+        self.assertEqual(pending["agenticContinuationNote"].split("\n")[0], "first pass")
+        self.assertIn("Operator feedback: use the other file", pending["agenticContinuationNote"])
+        self.assertIs(pending["isAgenticContinuation"], True)
+
+    def test_fresh_continuation_discards_partial_work_into_history(self):
+        self._write_blocked("c2", continuation=True)
+        resp = self._requeue("c2", {"feedback": "start over", "fresh": True})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIs(body["partialKept"], False)
+        self.assertTrue(body["resumes"])
+        pending = self._pending("c2")
+        for key in ("priorPartialDiff", "agenticContinuationNote", "agenticContinuationCount", "isAgenticContinuation"):
+            self.assertNotIn(key, pending)
+        discarded = [h for h in pending["history"] if h.get("stage") == "requeue-fresh-discarded-partial"]
+        self.assertEqual(len(discarded), 1)
+        self.assertEqual(discarded[0]["priorPartialDiff"], self.DIFF)
+        self.assertTrue(discarded[0].get("at"))
+
+    def test_normal_blocked_task_keeps_nothing(self):
+        self._write_blocked("n1", continuation=False)
+        resp = self._requeue("n1", {})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIs(body["partialKept"], False)
+        self.assertTrue(body["resumes"])
+        pending = self._pending("n1")
+        for key in ("priorPartialDiff", "agenticContinuationNote", "agenticContinuationCount", "isAgenticContinuation"):
+            self.assertNotIn(key, pending)
+
+
 class AnswerClarificationTest(unittest.TestCase):
     def setUp(self):
         self._tmp = TemporaryDirectory()
@@ -252,6 +339,21 @@ class RequeueFeatureSlugTest(AnswerClarificationTest):
         pending = json.loads((self.queue / "pending" / "t4.json").read_text())
         for key in ("kind", "blocks", "severity"):
             self.assertNotIn(key, pending)
+
+
+class RequeueResumesCardLineTest(unittest.TestCase):
+    """Source check: the blocked card shows the requeue response's resumes text as one escaped status line."""
+
+    def setUp(self):
+        self.js = (Path(__file__).parent.parent / "static/js/queue-tab.js").read_text(encoding="utf-8")
+
+    def test_requeue_response_resumes_is_kept_only_when_a_non_empty_string(self):
+        self.assertIn("typeof requeued.resumes === 'string'", self.js)
+        self.assertIn("if (resumes) requeueResumes[id] = resumes;", self.js)
+
+    def test_card_draws_the_resumes_line_as_escaped_text(self):
+        self.assertIn("${escapeHtml(requeueResumes[t.id])}", self.js)
+        self.assertIn("class=\"requeue-resumes-line\"", self.js)
 
 
 class RequeueCauseFixedTest(AnswerClarificationTest):

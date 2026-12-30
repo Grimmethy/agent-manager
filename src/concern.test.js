@@ -197,8 +197,20 @@ test('every role in the list accepts a hand-off', () => {
     const box = sandbox();
     const r = make(box);
     concerns.act(box.dir, r.id, { action: 'hand', role: id, reason: 'x' }, 'owner', box.opts);
-    assert.deepStrictEqual(box.where(r.id), ['concerns'], id);
+    assert.deepStrictEqual(box.where(r.id), [id === 'dev-manager' ? 'pending' : 'concerns'], id);
   }
+});
+
+test('a concern handed to the dev manager waits in pending/ with a dispatch entry, and the dev manager has its own colour', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'hand', role: 'dev-manager', reason: 'task stalled' }, 'owner', box.opts);
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+  assert.deepStrictEqual(box.queued, [r.id]);
+  assert.strictEqual(concerns.list(box.dir)[0].role, 'dev-manager');
+  const dm = concerns.professions({}).find((p) => p.id === 'dev-manager');
+  assert.strictEqual(dm.label, 'Dev Manager');
+  assert.strictEqual(dm.colour, '#C0392B');
 });
 
 // ---- profession registry (src/concern-roles.json) ----
@@ -210,9 +222,9 @@ function rolesFileEnv(content) {
   return { file, env: { CEO_ROLES_PATH: file } };
 }
 
-test('the shipped registry has sixteen professions, each with a label, and every declared colour is hex and not reserved', () => {
+test('the shipped registry has seventeen professions, each with a label, and every declared colour is hex and not reserved', () => {
   const all = concerns.professions({});
-  assert.strictEqual(all.length, 16);
+  assert.strictEqual(all.length, 17);
   const reserved = ['#F28C28', '#E5383B', '#808080']; // critical orange, edits-on red, disconnected grey (chat plugin static/professions.json)
   for (const p of all) assert.ok(p.label, p.id);
   // student and teacher ship with no colour yet (the profession-registry entry sets colours later), so only the declared colours are checked
@@ -228,7 +240,7 @@ test('Conversational is the last entry, marked chats-only, and no list of roles 
   const all = concerns.professions({});
   const last = all[all.length - 1];
   assert.deepStrictEqual([last.id, last.label, last.chatsOnly], ['conversational', 'Conversational', true]);
-  assert.strictEqual(concerns.roles({}).length, 15);
+  assert.strictEqual(concerns.roles({}).length, 16);
   assert.ok(!concerns.roles({}).some((r) => r.id === 'conversational'));
   assert.ok(concerns.roles({}).every((r) => r.colour && r.chatsOnly === false));
 });

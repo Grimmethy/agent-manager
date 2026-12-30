@@ -468,6 +468,21 @@ function acquire(instancesDir, key, opts = {}) {
   }
 }
 
+// True when THIS process holds the lock of `key` now, whoever in it took it (gpu-arbiter.js, withLock of a draft pass or a sweep).
+function heldHere(instancesDir, key) {
+  return held.has(lockFilePath(instancesDir, key));
+}
+
+// One user of the lock in this process is done; the last one gives it back. Two overlapping calls can end in either order: when only the outermost
+// handle could close the file, a call that ended after it left the lock taken until the process ended.
+function leave(lp, e) {
+  e.depth -= 1;
+  if (e.depth > 0) return;
+  clearHolder(lp);
+  try { fs.closeSync(e.fd); } catch (err) { /* already closed */ }
+  held.delete(lp);
+}
+
 // Releases a lock acquired above. Safe to call more than once, with null/undefined, or
 // with an already-closed fd (best-effort, matching release_single_flight_lock()'s own
 // `|| true`). For a reentrant token this just decrements the depth; the underlying fd is
@@ -476,20 +491,19 @@ function release(handle) {
   if (handle == null) return;
 
   if (typeof handle === 'object' && handle.__sflReentrant) {
+    if (handle.released) return;
+    handle.released = true;
     const e = held.get(handle.lockPath);
-    if (e && e.depth > 0) e.depth -= 1;
+    if (e) leave(handle.lockPath, e);
     return;
   }
 
   // A raw fd (number) -- the outermost holder. Decrement its depth; close for real at 0.
   for (const [lp, e] of held) {
     if (e.fd === handle) {
-      e.depth -= 1;
-      if (e.depth <= 0) {
-        clearHolder(lp);
-        try { fs.closeSync(e.fd); } catch (err) { /* already closed */ }
-        held.delete(lp);
-      }
+      if (e.outerReleased) return;
+      e.outerReleased = true;
+      leave(lp, e);
       return;
     }
   }
@@ -557,7 +571,7 @@ function withTaskMoveLock(instancesDir, taskId, fn) {
 // would block a live chat, or vice versa, for a resource conflict that doesn't actually
 // exist.
 module.exports = {
-  acquire, release, withLock, lockFilePath, queueDirPath,
+  acquire, release, withLock, heldHere, lockFilePath, queueDirPath,
   dropPriorityMarker, refreshPriorityMarker, removePriorityMarker, someoneIsWaiting,
   DISCUSS_MARKER_FRESH_MS, discussPriorityMaxWaitMs, withTaskMoveLock, taskMoveLockKey, queueHead,
 };

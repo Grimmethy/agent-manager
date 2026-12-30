@@ -33,8 +33,10 @@ const childProcess = require('child_process');
 const http = require('http');
 const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
-const { countHeldTasks, inFlightTaskIds, blockedTaskIds } = require('./node-pull-entry.js');
+const { countHeldTasks, inFlightTaskIds, blockedTaskIds, planBlockedDetails } = require('./node-pull-entry.js');
 const { readLoadedSha } = require('./node-loaded-sha.js');
+const { okMarkerFrom, stateFileFrom } = require('./node-pull.js');
+const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const GLOBAL_PAUSE_TTL_MIN = 3;
 
@@ -74,6 +76,22 @@ function readCodeSha(dir, deps = {}) {
     return /^[0-9a-f]{40}$/.test(out) ? out : null;
   } catch (e) {
     return null;
+  }
+}
+
+// The pull state the node-pull daemon wrote to pull.stateFile (src/node-pull.js writePullState): state, since and lastFailureReason, sent as pullState, pullSince and pullReason.
+// Synchronous and never throws: an unset key, a missing file or corrupt JSON gives 'unknown' for all three.
+function pullStateFields(env = process.env) {
+  const unknown = { pullState: 'unknown', pullSince: 'unknown', pullReason: 'unknown' };
+  try {
+    const file = stateFileFrom(env);
+    if (!file) return unknown;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return unknown;
+    const pick = (v) => (v === undefined ? 'unknown' : v);
+    return { pullState: pick(parsed.state), pullSince: pick(parsed.since), pullReason: pick(parsed.lastFailureReason) };
+  } catch (e) {
+    return unknown;
   }
 }
 
@@ -134,14 +152,59 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     duplicates_ignored,
     escalation,
     skillsSha,
+    ...pullStateFields(env),
   };
   // the pause's source (src/worker-switch.js marker.source), only while paused, so wok keeps lending cloud work under a site-traffic pause (src/node-registry.js pauseHoldsNodeWork)
   const nodePause = readPause('node', env, now);
   if (pausesWholeNode(nodePause) && typeof nodePause.source === 'string' && nodePause.source) payload.pauseSource = nodePause.source;
   if (inFlight !== null) payload.inFlight = inFlight;
   if (blocked !== null) payload.blocked = blocked;
+  if (blocked !== null && deps.blockedPlan) payload.blockedDetails = deps.blockedPlan.details;
   if (cfg.address) payload.address = cfg.address;
   return payload;
+}
+
+// blockedDetails (step 4): the details of the blocked ids, planned by planBlockedDetails (src/node-pull-entry.js) against the ack map, within the registry's body cap
+// (MAX_BODY_BYTES in src/node-registry-server.js) less a reserve for the rest of the payload. Null without a pipeline dir.
+const BLOCKED_DETAILS_RESERVE_BYTES = 16 * 1024;
+function planBlockedForHeartbeat(env, acked) {
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+  if (!pipelineDir) return null;
+  const ids = blockedTaskIds(pipelineDir);
+  const cap = require('./node-registry-server.js').MAX_BODY_BYTES;
+  return { ids, ...planBlockedDetails(pipelineDir, ids, acked, cap - BLOCKED_DETAILS_RESERVE_BYTES) };
+}
+// The ack map: instances/blocked-details-acked.json under AGENT_MANAGER_PIPELINE_DIR, task id to the mtime ms of the record last sent. Null without a pipeline dir.
+function blockedAckPath(env) {
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+  return pipelineDir ? path.join(pipelineDir, 'instances', 'blocked-details-acked.json') : null;
+}
+// Missing, unreadable or not a JSON object gives {}: the cost is sending the details again.
+function readBlockedAck(file) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+// The map after a 200 answer: a still-blocked id keeps the mtime sent, or its old acked mtime when it was skipped. Deferred ids have no new mtime, so they are sent again.
+function mergeBlockedAck(acked, plan) {
+  const next = {};
+  for (const id of plan.ids) {
+    if (plan.mtimes[id] !== undefined) next[id] = plan.mtimes[id];
+    else if (acked[id] !== undefined) next[id] = acked[id];
+  }
+  return next;
+}
+// Written atomically. A failure is logged once and never changes the run's result.
+function writeBlockedAck(file, map, log = (s) => process.stderr.write(`${s}\n`)) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeJsonAtomicSync(file, map);
+  } catch (e) {
+    log(`node-heartbeat: could not write the blocked details ack map: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
 }
 
 // A node pause whose lanes list is non-empty holds only those lanes, not the whole node, so it is not reported as a node pause.
@@ -183,6 +246,18 @@ function applyReply(reply, env = process.env, now = Date.now()) {
   return 'none';
 }
 
+// After a successful POST (a 2xx answer with a JSON reply) writes the heartbeat.okMarker file named in the nodes config (src/node-pull.js okMarkerFrom), atomically, holding
+// the run's timestamp. Nothing is written when the key is unset. A write error is logged and never changes the run's result.
+function writeOkMarker(env, at, log = (s) => process.stderr.write(`${s}\n`)) {
+  try {
+    const markerPath = okMarkerFrom(env);
+    if (!markerPath) return;
+    writeJsonAtomicSync(markerPath, { at: new Date(at).toISOString() });
+  } catch (e) {
+    log(`node-heartbeat: could not write the ok marker: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
+
 async function runOnce({ env = process.env, now = () => Date.now(), post = defaultPost, deps = {} } = {}) {
   const cfg = config(env);
   const missing = [['AGENT_MANAGER_NODE_ID', cfg.id], ['AGENT_MANAGER_NODE_URL', cfg.url], ['AGENT_MANAGER_NODE_TOKEN_FILE', cfg.tokenFile]].filter(([, v]) => !v).map(([k]) => k);
@@ -194,17 +269,23 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
     return { usage: true, error: `cannot read the token file: ${e.code || e.message}` };
   }
   const at = now();
+  const ackFile = blockedAckPath(env);
+  const ackedBefore = ackFile ? readBlockedAck(ackFile) : {};
+  let blockedPlan = null;
+  try { blockedPlan = planBlockedForHeartbeat(env, ackedBefore); } catch (e) { blockedPlan = null; }
   let answer;
   try {
     let planLimit = null;
     if (env.AGENT_MANAGER_LANE_FEED === 'on') {
       try { planLimit = await (deps.gatewaysPlanLimit || require('./node-lane-feed.js').gatewaysPlanLimit)({ env }); } catch (e) { planLimit = null; }
     }
-    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, { ...deps, planLimit })), cfg.timeoutMs);
+    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, { ...deps, planLimit, blockedPlan })), cfg.timeoutMs);
   } catch (e) {
     return { sent: false, applied: 'none', reason: `could not reach wok: ${String((e && e.message) || e).slice(0, 120)}` };
   }
   if (answer.status < 200 || answer.status >= 300) return { sent: false, applied: 'none', status: answer.status, reason: `wok answered HTTP ${answer.status}` };
+  // the ack map is written only after a 200 answer (the non-200 returns above)
+  if (answer.status === 200 && blockedPlan && ackFile) writeBlockedAck(ackFile, mergeBlockedAck(ackedBefore, blockedPlan), deps.log);
   let reply;
   try {
     reply = JSON.parse(answer.text);
@@ -213,7 +294,9 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   }
   const cap = reply && Number.isInteger(reply.concurrencyCap) && reply.concurrencyCap > 0 ? reply.concurrencyCap : null;
   const skillsSha = reply && typeof reply.skillsSha === 'string' && /^[0-9a-f]{40}$/.test(reply.skillsSha) ? reply.skillsSha : null;
-  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
+  const applied = applyReply(reply, env, at);
+  writeOkMarker(env, at, deps.log);
+  return { sent: true, applied, status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
 }
 
 // Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either

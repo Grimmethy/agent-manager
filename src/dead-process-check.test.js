@@ -710,6 +710,17 @@ test('planned restart: a restarting heartbeat with no marker and a gone pid also
   assert.equal(actions[0].action, 'restart');
 });
 
+test('planned restart: a review daemon that left with a restarting heartbeat is started again at once', async () => {
+  for (const id of ['reviewer']) {
+    const dir = tempInstancesDir();
+    writeHeartbeat(dir, id, { pid: 999999, daemonPid: 999999, status: 'restarting', lastHeartbeat: new Date(Date.now() - 10_000).toISOString() });
+    const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath: path.join(dir, '.cooldown.json') });
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].action, 'restart');
+    assert.equal(actions[0].script, 'review-runner.sh');
+  }
+});
+
 test('planned restart: without the marker, a stopped heartbeat (stop.sh) aged 10 s with a gone pid is left alone', async () => {
   const dir = tempInstancesDir();
   writeHeartbeat(dir, 'worker-3090', { pid: 999999, daemonPid: 999999, status: 'stopped', lastHeartbeat: new Date(Date.now() - 10_000).toISOString() });

@@ -56,9 +56,9 @@ function readRecord(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
-// The task's record in the project's adhoc/ or pending/ folder, or null.
+// The task's record in the project's adhoc/, pending/ or derived/ folder, or null.
 function findQueuedRecord(pipelineDir, taskId) {
-  for (const folder of ['adhoc', 'pending']) {
+  for (const folder of ['adhoc', 'pending', 'derived']) {
     const rec = readRecord(path.join(pipelineDir, 'queue', folder, `${taskId}.json`));
     if (rec) return rec;
   }
