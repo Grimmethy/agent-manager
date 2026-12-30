@@ -31,6 +31,8 @@ const logPathFor = (queueDir) => path.join(path.dirname(queueDir), LOG_NAME);
 function hashCited(task, readFile) {
   const out = {};
   for (const file of gate.citedPaths(task)) {
+    // A reader with hashOf answers from its listing; a plain readFile is hashed as before.
+    if (readFile && typeof readFile.hashOf === 'function') { out[file] = readFile.hashOf(file); continue; }
     let text = null;
     try { text = readFile(file); } catch { text = null; }
     out[file] = typeof text === 'string' ? crypto.createHash('sha256').update(text).digest('hex') : 'missing';
@@ -94,7 +96,7 @@ function alreadyDecided(entry, task, hashes, acts) {
 }
 
 // Synchronous and writes nothing. Returns null or one plain task object for the oldest finding that is not already decided.
-function nextDerivedRecheckTask({ queueDir, readFile, env = process.env } = {}) {
+function nextDerivedRecheckTask({ queueDir, readFile, env = process.env, log = (line) => console.error(line) } = {}) {
   if (!queueDir || typeof readFile !== 'function') return null;
   const acts = actsEnabled(env);
   let latest;
@@ -103,7 +105,11 @@ function nextDerivedRecheckTask({ queueDir, readFile, env = process.env } = {}) 
     const task = loadFinding(row.file);
     if (!task) continue;
     const findingId = task.id || row.name.slice(0, -5);
-    const hashes = hashCited(task, readFile);
+    let hashes;
+    try { hashes = hashCited(task, readFile); } catch (err) {
+      log(`derived-recheck: ${findingId} the cited files could not be read (${err.message}), so no finding is offered; for the dev manager`);
+      return null;
+    }
     if (alreadyDecided(latest.get(findingId), task, hashes, acts)) continue;
     return {
       id: `derived-recheck-${findingId}`,
@@ -158,7 +164,14 @@ async function handleRecheckTask(task, { queueDir, readFile, ask, log = (line) =
 
   const before = loadFinding(file);
   const title = (before && before.title) || (task && task.title) || findingId;
-  const hashes = before ? hashCited(before, readFile) : {};
+  let hashes = {};
+  if (before) {
+    try { hashes = hashCited(before, readFile); } catch (err) {
+      const why = `the cited files could not be read (${err.message}), so the finding is left as it is; for the dev manager`;
+      log(`derived-recheck: ${findingId} ${why}`);
+      return outcome(findingId, null, 'hold', false, why);
+    }
+  }
 
   let result;
   if (before) {
@@ -173,7 +186,9 @@ async function handleRecheckTask(task, { queueDir, readFile, ask, log = (line) =
       return outcome(findingId, null, 'hold', false, reason);
     }
     const fresh = loadFinding(file);
-    if (!fresh || !sameHashes(hashes, hashCited(fresh, readFile))) {
+    let freshHashes = null;
+    try { freshHashes = fresh ? hashCited(fresh, readFile) : null; } catch { freshHashes = null; }
+    if (!fresh || !freshHashes || !sameHashes(hashes, freshHashes)) {
       const reason = 'the finding changed or vanished during the read, so it is left unwritten; for the dev manager';
       log(`derived-recheck: ${findingId} ${reason}`);
       return outcome(findingId, result.verdict, 'hold', false, reason);
@@ -222,10 +237,30 @@ async function handleRecheckTask(task, { queueDir, readFile, ask, log = (line) =
 
 // The reader for cited files: a file's content at origin/<default branch> of repoRoot. The branch comes from detectDefaultBranch (master in this repo, main elsewhere).
 function defaultBranchReader(repoRoot) {
-  const { execFileSync } = require('child_process');
+  const cp = require('child_process');
+  // Looked up on each call, so every git program the reader runs goes through child_process.
+  const execFileSync = (...args) => cp.execFileSync(...args);
   const { detectDefaultBranch } = require('./git-runner.js');
   const branch = detectDefaultBranch(repoRoot);
-  return (file) => execFileSync('git', ['show', `origin/${branch}:${file}`], { cwd: repoRoot, encoding: 'utf8', timeout: 30_000 });
+  let listing = null;
+  // One git ls-tree on first use: repo-relative path -> blob id. Kept only in this reader. A failed or unparseable listing throws.
+  const loadListing = () => {
+    if (listing) return listing;
+    const out = execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', `origin/${branch}`], { cwd: repoRoot, encoding: 'utf8', timeout: 30_000, maxBuffer: 512 * 1024 * 1024 });
+    const map = new Map();
+    for (const rec of out.split('\0')) {
+      if (!rec) continue;
+      const tab = rec.indexOf('\t');
+      const meta = tab < 0 ? [] : rec.slice(0, tab).split(' ');
+      if (meta.length !== 3 || !/^[0-7]{6}$/.test(meta[0]) || !/^[0-9a-f]+$/.test(meta[2])) throw new Error(`unparseable git ls-tree record: ${JSON.stringify(rec)}`);
+      map.set(rec.slice(tab + 1), meta[2]);
+    }
+    listing = map;
+    return map;
+  };
+  const read = (file) => execFileSync('git', ['show', `origin/${branch}:${file}`], { cwd: repoRoot, encoding: 'utf8', timeout: 30_000 });
+  read.hashOf = (file) => { const map = loadListing(); return map.has(file) ? map.get(file) : 'missing'; };
+  return read;
 }
 
 module.exports = { name: DOMAIN, readOnly: true, nextDerivedRecheckTask, handleRecheckTask, defaultBranchReader, ACTS_ENV, actsEnabled, hashCited, sameHashes, logPathFor };
