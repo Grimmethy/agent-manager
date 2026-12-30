@@ -113,3 +113,17 @@ test('--apply sets dependsOn and a history entry on the linked step; a step with
   assert.equal(linked.history[0].stage, 'chain-link');
   assert.ok(fs.readFileSync(orphanFile).equals(orphanBefore), 'record with no sibling unchanged');
 });
+
+test('step 1 of a chain is never linked; the later step is linked to it', (t) => {
+  const root = seedPipeline([
+    step('adhoc-a-1', 1, 2, 'parent-1'),
+    step('adhoc-b-2', 2, 2, 'parent-1'),
+  ]);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const res = run([root]);
+
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /^adhoc-b-2 would wait for adhoc-a-1$/m);
+  assert.doesNotMatch(res.stdout, /^adhoc-a-1 /m);
+});
