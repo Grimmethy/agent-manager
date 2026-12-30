@@ -1435,6 +1435,22 @@ test('buildInfraErrorDetail: an entry carrying error itself is a failure; an emp
   assert.equal(lastToolFailureText(undefined), '');
 });
 
+test('toolCallFailed via buildInfraErrorDetail: a bash result with exitCode null (sandbox spawn failure, bwrap ETIMEDOUT) is failed, and its stderr is the failure text', () => {
+  const { buildInfraErrorDetail, lastToolFailureText, toolCallFailed } = require('./agentic-draft-common.js');
+  const bwrap = [{ tool: 'run_bash', args: { command: 'node -v' }, result: { exitCode: null, error: '', stderr: 'spawnSync /usr/bin/bwrap ETIMEDOUT', stdout: '' } }];
+  assert.equal(buildInfraErrorDetail({ toolCallLog: bwrap, finalText: '', lane: null, sandbox: null }).toolFailed, true);
+  assert.equal(lastToolFailureText(bwrap), 'spawnSync /usr/bin/bwrap ETIMEDOUT');
+  assert.equal(toolCallFailed(bwrap[0]), true);
+});
+
+test('toolCallFailed via buildInfraErrorDetail: a bash result with exitCode 0 is not failed, even with empty stderr', () => {
+  const { buildInfraErrorDetail, lastToolFailureText, toolCallFailed } = require('./agentic-draft-common.js');
+  const ok = [{ tool: 'run_bash', args: { command: 'node -v' }, result: { exitCode: 0, stderr: '', stdout: 'v20' } }];
+  assert.equal(buildInfraErrorDetail({ toolCallLog: ok, finalText: '', lane: null, sandbox: null }).toolFailed, false);
+  assert.equal(lastToolFailureText(ok), '');
+  assert.equal(toolCallFailed(ok[0]), false);
+});
+
 test('detectMissingTargetReport: knows the accessible-root refusals the tools give, and not a credential refusal', () => {
   const { detectMissingTargetReport } = require('./agentic-draft-common.js');
   assert.ok(detectMissingTargetReport('root is not an accessible repo: /media/model-cache/github/claude-skills (call list_roots)'));
