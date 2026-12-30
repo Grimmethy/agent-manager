@@ -263,8 +263,11 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     const stashBefore = stashTip();
     let stashOk = false;
     let stashFallback = null;
+    const perFileStashes = []; // shared checkout only: untracked files also on origin's main, each stashed by name
     try {
-      run(['stash', 'push', '-u', '-m', `agent-manager auto-stash before reset ${new Date().toISOString()}`]);
+      // A dedicated apply clone keeps stash -u (its quarantine depends on it). A shared checkout stashes tracked changes only.
+      if (dedicatedApplyClone) run(['stash', 'push', '-u', '-m', `agent-manager auto-stash before reset ${new Date().toISOString()}`]);
+      else run(['stash', 'push', '-m', `agent-manager auto-stash before reset ${new Date().toISOString()}`]);
       stashOk = true;
     } catch (e) {
       // 2026-11-05 (stalled-task fix): a timed-out stash used to abort the whole reset,
@@ -312,6 +315,26 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
         );
       } else {
         throw new Error(`auto-stash before resetToMain failed, reset aborted to avoid destroying work: ${e.message}`);
+      }
+    }
+    // Shared checkout: untracked files stay in place and are named in a notice. Only one that origin's main also carries (it would block the reset)
+    // is stashed by name with a pathspec, and it is put back after the reset.
+    const trackedStashed = !dedicatedApplyClone && stashOk && stashTip() !== stashBefore;
+    if (!dedicatedApplyClone && stashOk) {
+      let untracked = [];
+      try { untracked = String(run(['ls-files', '--others', '--exclude-standard'])).split('\n').map((s) => s.trim()).filter(Boolean); } catch { untracked = []; }
+      if (untracked.length) {
+        try { run(['fetch', 'origin', mainBranch]); } catch { /* best-effort, matches the fetch below */ }
+        const left = [];
+        for (const file of untracked) {
+          let onMain = true;
+          try { run(['cat-file', '-e', `origin/${mainBranch}:${file}`]); } catch { onMain = false; }
+          if (!onMain) { left.push(file); continue; }
+          run(['stash', 'push', '--include-untracked', '-m', `agent-manager auto-stash before reset: ${file}`, '--', file]);
+          perFileStashes.push(file);
+        }
+        if (left.length) console.error(`[git-runner] resetToMain: left untracked file(s) in place in the shared checkout: ${left.join(', ')}`);
+        if (perFileStashes.length) console.error(`[git-runner] resetToMain: untracked file(s) also on origin/${mainBranch} stashed by name (restored after the reset): ${perFileStashes.join(', ')}`);
       }
     }
     run(['checkout', mainBranch]);
@@ -393,6 +416,26 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // thrown -- the reset itself already succeeded, and git leaves the stash entry intact
     // on a failed pop for manual recovery, so this can never make things worse than the
     // old never-popped behavior, only better.
+    if (!dedicatedApplyClone) {
+      // Shared checkout: put back each per-file stash (newest on top first), then the tracked-changes stash.
+      for (let i = perFileStashes.length - 1; i >= 0; i--) {
+        try {
+          run(['checkout', 'stash@{0}^3', '--', perFileStashes[i]]);
+          run(['stash', 'drop']);
+        } catch (e) {
+          console.error(`[git-runner] could not restore ${perFileStashes[i]} from its auto-stash (entry left in place for manual recovery): ${e.message}`);
+          return;
+        }
+      }
+      if (!trackedStashed) return;
+      try {
+        run(['stash', 'pop']);
+      } catch (e) {
+        const msg = e.stderr ? e.stderr.toString() : e.message;
+        if (!/no stash entries found/i.test(msg)) console.error(`[git-runner] stash pop after resetToMain failed (stash entry left in place for manual recovery): ${msg}`);
+      }
+      return;
+    }
     const stashCreated = stashTip() !== '' && stashTip() !== stashBefore;
     if (dedicatedApplyClone && stashCreated && quarantineStash()) return;
     // Pop only the stash THIS reset created. Popping the tip unconditionally brought back an OLDER labelled quarantine stash (the apply.sh

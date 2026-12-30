@@ -86,6 +86,41 @@ test('resetToMain auto-stashes an uncommitted tracked-file edit, then pops it ba
   assert.equal(git(['stash', 'list'], repoDir).trim(), '');
 });
 
+test('shared checkout: an untracked file whose path is NOT on origin/main stays in the worktree and is never stashed', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'v1 + local edit\n');
+  fs.writeFileSync(path.join(repoDir, 'notes.txt'), 'new work\n');
+  quietly(() => runner.resetToMain());
+  assert.equal(fs.readFileSync(path.join(repoDir, 'notes.txt'), 'utf8'), 'new work\n');
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v1 + local edit\n');
+  assert.equal(git(['stash', 'list'], repoDir).trim(), '');
+});
+
+test('shared checkout: an untracked file that origin/main also has is stashed by name, named in the notice, and restored', () => {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
+  const otherClone = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-other-clone-'));
+  git(['clone', bareDir, otherClone]);
+  git(['config', 'user.email', 'test@example.com'], otherClone);
+  git(['config', 'user.name', 'Test'], otherClone);
+  fs.writeFileSync(path.join(otherClone, 'notes.txt'), 'origin notes\n');
+  git(['add', 'notes.txt'], otherClone);
+  git(['commit', '-m', 'add notes on origin'], otherClone);
+  git(['push', 'origin', 'main'], otherClone);
+  fs.writeFileSync(path.join(repoDir, 'notes.txt'), 'local notes\n');
+  const logOutput = [];
+  const origError = console.error;
+  console.error = (...args) => logOutput.push(args.join(' '));
+  try {
+    createRealGitRunner(repoDir).resetToMain();
+  } finally {
+    console.error = origError;
+  }
+  assert.equal(fs.readFileSync(path.join(repoDir, 'notes.txt'), 'utf8'), 'local notes\n');
+  assert.equal(git(['stash', 'list'], repoDir).trim(), '');
+  assert.ok(logOutput.some(l => /stashed by name/.test(l) && /notes\.txt/.test(l)), 'notice names notes.txt');
+});
+
 test('resetToMain auto-stashes an untracked file too (stash -u), then pops it back', () => {
   const { repoDir } = makeRepoWithOrigin();
   const runner = createRealGitRunner(repoDir);
