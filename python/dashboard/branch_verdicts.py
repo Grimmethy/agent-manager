@@ -85,7 +85,7 @@ def _supersede_allowed(existing, replaces_time, supersede_reason):
 def _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason):
     """Raise when a merge would replace a person's standing needs-work or hold (with reasons). Only a person may replace it, by naming its time and giving a reason."""
     if (verdict == "merge" and existing and existing.get("verdict") in SUPERSEDE_GUARDED and existing.get("reasons")
-            and existing.get("source") in HUMAN_SOURCES):
+            and existing.get("source") in HUMAN_SOURCES and existing.get("reader_hold") is not True):
         if source not in HUMAN_SOURCES or not _supersede_allowed(existing, replaces_time, supersede_reason):
             raise VerdictSupersedeRefused(existing)
 
@@ -186,6 +186,53 @@ def _is_protected(rec):
     return rec.get('owner_decision') is True or rec.get('source') in HUMAN_SOURCES
 
 
+# A task asks for a reader with its own words: the fixed phrase, or a sentence that names a second reader (or another chat that reads)
+# together with a coming merge. Quoted text, code and quoted lines are not a request; a report of what a reader found is not one either.
+_QUOTED_RE = re.compile(r'^[ \t]*```.*?(?:^[ \t]*```[ \t]*$|\Z)|^[ \t]*>[^\n]*|`[^`\n]*`|"[^"\n]*"|\u201c[^\u201d\n]*\u201d', re.M | re.S)
+_READER_PHRASE_RE = re.compile(r'(?i:\bHOLD AND SECOND READER\b)|\bNEEDS A READER\b')
+_READER_NAMED_RE = re.compile(r'second[ -](?:read(?:er|ing)|chat)|(?:independent|fresh) reader|another (?:chat|session) (?:reads|checks)', re.I)
+_MERGE_AHEAD_RE = re.compile(
+    r'before (?:(?:the|any|its) )?merge\b|before (?:it|this(?: piece| branch| change)?) (?:may )?merges?\b|\bmerge (?:waits|is held)\b'
+    r'|\b(?:needs?|waits? for|for) (?:a |an )?(?:hold and (?:a )?)?(?:fresh )?second[ -]read(?:er|ing)\b'
+    r'|\bneeds a (?:hold|replay) and (?:a )?second[ -]reader\b'
+    r'|before (?:merging|it (?:lands|is merged))\b|\b(?:do not|don\'t) merge\b[^.]{0,40}\b(?:until|without)\b|\bmerge only after\b', re.I)
+READER_HOLD_REASON = ("the task asks for a second reader: waits for a second reader before it may merge (a reader's own chat merge "
+                      "has a reason that starts with 'READER: <name>'; the owner's Merge button also lifts it)")
+
+
+def _asks_for_reader(text):
+    plain = _QUOTED_RE.sub(' ', text)
+    if _READER_PHRASE_RE.search(plain):
+        return True
+    return any(_READER_NAMED_RE.search(line) and _MERGE_AHEAD_RE.search(line) for line in re.split(r'(?<=[.!?])\s+|\n', plain))
+
+
+def _names_reader(reasons):
+    return any(re.match(r'\s*READER:\s*\S', str(r), re.I) for r in reasons or [])
+
+
+def _lifts_reader_hold(source, reasons):
+    """A person's Merge press, or a chat that says it is the reader. A chat's plain merge (a writer's own, or by habit) does not."""
+    return source == 'manual' or (source == 'chat' and _names_reader(reasons))
+
+
+def _task_asks_for_reader(queue_dir, branch):
+    if not branch.startswith('agent/'):
+        return False
+    task_id = branch[len('agent/'):]
+    path = _task_file(queue_dir, task_id)
+    if path is None:  # a task sent back for a redraft sits in drafting/<lane>/, and its old head can still be judged
+        path = next((found for found in sorted((Path(queue_dir) / 'drafting').glob('*/*.json')) if found.stem == task_id), None)
+    if path is None:
+        return False
+    try:
+        rec = json.loads(path.read_text(encoding='utf-8'))
+        return _asks_for_reader(str((rec.get('promptContext') or {}).get('rawText') or ''))
+    except (OSError, ValueError, AttributeError) as exc:
+        logger.warning("could not read whether %s asks for a reader: %s", branch, exc)
+        return False
+
+
 def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
     # Persist a verdict for (branch, sha). Returns (record, written).
     # A standing verdict that refuses this one (a deterministic or worker verdict against a person's) comes back with written False: nothing is written and nothing is announced.
@@ -198,6 +245,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
     for name, val in (('replaces_time', replaces_time), ('supersede_reason', supersede_reason)):
         if val is not None and not isinstance(val, str):
             raise ValueError(f'{name} must be a string')
+    # A 'merge' for a build whose task asks for a reader is stored as a hold, unless it is the reader's or the owner's, so no merge loop
+    # and no writer's own chat verdict can be quicker than the reading. Only ever adds a hold.
+    as_hold = verdict == 'merge' and not _lifts_reader_hold(source, reasons) and _task_asks_for_reader(queue_dir, branch)
     out = {}
 
     def _apply(verdicts):
@@ -210,9 +260,22 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         if existing and ((source == 'deterministic' and existing.get('source') != 'deterministic') or (source == 'worker' and existing.get('source') in HUMAN_SOURCES)):
             out['record'], out['written'] = existing, False
             return False
+        # The guards above judge what was sent; only what is stored changes, and a hold that already stands is left as it is.
+        if as_hold and existing and (existing.get('verdict') in ('hold', 'needs-work', 'discard')
+                                     or (existing.get('verdict') == 'merge' and _lifts_reader_hold(existing.get('source'), existing.get('reasons')))):
+            out['record'], out['written'] = existing, False
+            return False
+        # A hold this rule made stays until a reader or the owner lifts it, also when the task record can no longer be found.
+        if (verdict == 'merge' and existing and existing.get('reader_hold') is True and not _lifts_reader_hold(source, reasons)):
+            out['record'], out['written'] = existing, False
+            return False
+        stored = 'hold' if as_hold else verdict
+        why = ([READER_HOLD_REASON] if as_hold else []) + list(reasons)
         # owner_decision: a person's hold, needs-work or discard. Derived from source only, never from reasons.
-        owner_decision = verdict in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
-        record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
+        owner_decision = not as_hold and stored in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
+        record = {'verdict': stored, 'reasons': why, 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
+        if as_hold:
+            record['reader_hold'] = True  # made by this rule, not by a person: the reader's merge replaces it without naming its time
         per_branch[sha] = record
         # Only unprotected (non-human) records count toward _KEEP_SHAS and are pruned oldest-first. Human holds are kept regardless of count, so the store can grow past _KEEP_SHAS for human-owned heads (deliberate trade-off).
         unprotected = sorted((s for s in per_branch if not _is_protected(per_branch[s])), key=lambda s: per_branch[s].get('verifiedAt', ''))
@@ -227,9 +290,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
 
     _apply_verdicts_change(queue_dir, _apply, after_write=_check_readback)
     if out['written']:
-        _emit_verdict_event(queue_dir, branch, sha, verdict, source)
-        if verdict == 'hold':
-            _leave_reader_note(branch, sha, reasons)
+        _emit_verdict_event(queue_dir, branch, sha, out['record']['verdict'], source)
+        if out['record']['verdict'] == 'hold':
+            _leave_reader_note(branch, sha, out['record']['reasons'])
     return out['record'], out['written']
 
 
