@@ -51,6 +51,9 @@ const WRITE_FILE_PHRASE_RE = /\bwrite\s+(?:(?:the|a|an|one|single|new)\s+)+file[
 // it only matters for a path that does not exist, so "Add a summary of the problem, then edit src/x.js" still leaves src/x.js an ordinary target.
 const DIRECT_CREATE_RE = /\b(?:create|creates|creating|add|adds|adding)\s+(?:(?:the|a|an|one|single|new)\s+)*(?:file\s+)?[\s`'"*_(]*$/i;
 const ONCE_IT_EXISTS_AFTER_RE = /^[\s`'"*_)(,.;:-]{0,6}once[\s*_]+it[\s*_]+(?:exists|is[\s*_]+(?:created|written))\b/i;
+// 2026-12-30 (Cletus handler FF-29, blocked on every try): a task whose Files line says "src/x.js (new)" has said that the file is created. Only the mark directly behind
+// the path in the TASK text counts; the same mark in a plan does not, so a plan cannot excuse a path it made up.
+const NEW_MARK_AFTER_RE = /^[`'"*_]*\s*\(new(?:\s+file)?\)/i;
 // 2026-11-18 (this task: plan cites main.ts/main.tsx and instances/code-bad-sha.json as missing, both clearly create intents): broader create-signal patterns that
 // catch "make X", "generate X", "produce X", "output X", "introduce X", "build X" phrasings the tighter regexes above miss. Checked at every mention, same strict form as
 // DIRECT_CREATE_RE: the verb must sit DIRECTLY against the path (only articles, "file" and punctuation or quotes between), so "Make a summary, then edit src/x.js" still
@@ -146,7 +149,7 @@ function isDeclaredCreateTarget(planText, targetPath, taskText = '') {
   // "Files:" line that EXACTLY lists the target path AND the task title (first line) contains a create-intent verb near its start, treat the path as a create
   // target. The guard only reaches this branch for missing files, so no new exemption is added for existing files.
   if (hasFilesLineListing(task, targetPath) && hasCreateVerbInTitle(task)) return true;
-  return tIdxs.length > 0 && (CREATE_FILE_VERBS_RE.test(win(tIdxs[0])) || tIdxs.some((i) => WRITE_FILE_PHRASE_RE.test(win(i)) || DIRECT_CREATE_RE.test(win(i)) || ONCE_IT_EXISTS_AFTER_RE.test(afterWin(i))));
+  return tIdxs.length > 0 && (CREATE_FILE_VERBS_RE.test(win(tIdxs[0])) || tIdxs.some((i) => WRITE_FILE_PHRASE_RE.test(win(i)) || DIRECT_CREATE_RE.test(win(i)) || ONCE_IT_EXISTS_AFTER_RE.test(afterWin(i)) || NEW_MARK_AFTER_RE.test(afterWin(i))));
 }
 
 // 2026-11-09 (pf-lessons hub pieces): does the task text have a "Files:" line that

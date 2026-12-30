@@ -675,3 +675,20 @@ test('a short name the plan path stage corrected to one file is not blocked as a
     assert.equal(run([{ ...fixed, action: 'existing' }]).blocked, true);
   } finally { fsx.rmSync(root, { recursive: true, force: true }); }
 });
+
+const GONE = ['src', 'phantom.js'].join('/');   // a path that the test repo does not have
+test('a file marked "(new)" directly behind its path in the task text is a file to create', () => {
+  const repo = tmpRepo();
+  const plan = 'EDIT `' + GONE + '` to add the check.';
+  const run = (rawText) => planTargetGuard({ title: 'The handler looks at the first pictures', promptContext: { rawText } }, plan, repo, ['src']);
+  for (const files of [GONE + ' (new)', '`' + GONE + '` (new file)', 'src/real.js, ' + GONE + ' (New)']) assert.equal(run(`WANTED: a check.\nFiles: ${files}`).blocked, false, files);
+  for (const files of [GONE, GONE + ', src/real.js (new)', GONE + ' (newer than src/real.js)', GONE + ' and a (new) check']) {
+    assert.equal(run(`WANTED: a check.\nFiles: ${files}`).blocked, true, files);
+  }
+});
+
+test('"(new)" in the plan alone does not excuse a path the task never marked', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Edit the guard', promptContext: { rawText: 'Edit ' + GONE + '.' } }, 'EDIT `' + GONE + '` (new) to add the guard.', repo, ['src']);
+  assert.equal(r.blocked, true);
+});
