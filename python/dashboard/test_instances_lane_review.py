@@ -75,5 +75,28 @@ class ApiInstancesWithLaneReviewTest(unittest.TestCase):
             self.assertIn("reviewer", ids)
 
 
+class ApiInstancesLaneMetadataWithLaneReviewTest(unittest.TestCase):
+    def test_flag_true_worker_rows_carry_lane_metadata(self):
+        defs = [
+            {"id": "worker-a", "provider": "cloud", "taskClasses": ["change_review"], "tier": 70},
+            {"id": "worker-b", "script": True, "tier": True},
+        ]
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            for lane in ("worker-a", "worker-b", "reviewer"):
+                _hb(d, lane)
+            with _env("true"), patch.object(app, "instances_dir", return_value=d), \
+                    patch.object(app, "worker_lane_defs", return_value=defs), \
+                    patch.object(app, "get_active_repo_root", return_value="/repo"):
+                app.app.config["TESTING"] = True
+                rows = {r["instanceId"]: r for r in app.app.test_client().get("/api/instances").get_json()}
+        self.assertNotIn("reviewer", rows)
+        self.assertEqual(rows["worker-a"]["provider"], "cloud")
+        self.assertEqual(rows["worker-a"]["taskClasses"], ["change_review"])
+        self.assertEqual(rows["worker-a"]["tierB"], 70)
+        self.assertEqual(rows["worker-b"]["provider"], "script")
+        self.assertIsNone(rows["worker-b"]["tierB"])
+
+
 if __name__ == "__main__":
     unittest.main()
