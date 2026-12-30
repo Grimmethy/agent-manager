@@ -76,23 +76,28 @@ function clearBwrapPathCache() {
 // for a normal repo (.git directory), a workDir with no .git at all, or a .git file that
 // somehow lacks a "gitdir:" line (malformed -- nothing safe to derive from). buildBwrapArgs
 // then skips any of these paths that does not exist on the host, as with all other binds.
-function linkedWorktreeBinds(workDir) {
-  const gitFile = path.join(workDir, '.git');
-  let stat;
+// The git folder of the worktree at workDir, only when git itself registered it: <main>/.git/worktrees/<name> whose `gitdir` file points back
+// to workDir/.git. The `.git` file sits in the draft's own writable worktree, so what it says is never trusted on its own. null otherwise.
+function registeredWorktreeGitDir(workDir) {
   try {
-    stat = fs.statSync(gitFile);
-  } catch (e) {
-    return { readOnlyBinds: [], writableBinds: [] };
-  }
-  if (!stat.isFile()) return { readOnlyBinds: [], writableBinds: [] };
-  const gitdirLine = fs.readFileSync(gitFile, 'utf8')
-    .split('\n')
-    .find((l) => l.startsWith('gitdir:'));
-  if (!gitdirLine) return { readOnlyBinds: [], writableBinds: [] };
-  const worktreeGitDir = gitdirLine.slice('gitdir:'.length).trim();
-  // e.g. /repo/.git/worktrees/feat-x -> /repo/.git (the two path segments above the name)
-  const mainGitDir = path.dirname(path.dirname(worktreeGitDir));
-  return { readOnlyBinds: [mainGitDir], writableBinds: [worktreeGitDir] };
+    const gitFile = path.join(workDir, '.git');
+    if (!fs.lstatSync(gitFile).isFile()) return null;
+    const line = fs.readFileSync(gitFile, 'utf8').split('\n').find((l) => l.startsWith('gitdir:'));
+    if (!line) return null;
+    const gitDir = fs.realpathSync(path.resolve(workDir, line.slice('gitdir:'.length).trim()));
+    if (path.basename(path.dirname(gitDir)) !== 'worktrees') return null;
+    const back = fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim();
+    return fs.realpathSync(path.resolve(gitDir, back)) === fs.realpathSync(gitFile) ? gitDir : null;
+  } catch { return null; }
+}
+
+function linkedWorktreeBinds(workDir) {
+  const worktreeGitDir = registeredWorktreeGitDir(workDir);
+  if (worktreeGitDir) return { readOnlyBinds: [path.dirname(path.dirname(worktreeGitDir))], writableBinds: [worktreeGitDir] };
+  let entry = null;
+  try { entry = fs.lstatSync(path.join(workDir, '.git')); } catch { entry = null; }
+  if (entry && !entry.isDirectory()) process.stderr.write(`sandbox: ${path.join(workDir, '.git')} does not name a worktree git registered for this folder, so no git folder is mounted\n`);
+  return { readOnlyBinds: [], writableBinds: [] };
 }
 
 // Writes the sandbox's own one-line /etc/passwd and /etc/group (for the running uid, home
@@ -205,4 +210,4 @@ function wrapWithSandbox(bin, binArgs, opts) {
   return { available: true, command: bwrap, args: [...sandboxArgs, '--', bin, ...binArgs] };
 }
 
-module.exports = { bwrapPath, wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, sandboxUserFiles };
+module.exports = { bwrapPath, wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, registeredWorktreeGitDir, sandboxUserFiles };
