@@ -2006,3 +2006,77 @@ test('follow pass: a first pass that changed nothing gets no carry-over block', 
   assert.equal(prompts.length, 2);
   assert.equal(prompts[1].includes(CARRY_SENTENCE), false);
 });
+
+// --- kill-switch + ordering coverage (step 1 of 2) ---
+// Own awaited helper: withRepo's finally runs before an async body's awaits finish, so these tests restore env and remove the temp repo only after they complete.
+async function withKillSwitchRepo(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'law-ks-test-'));
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test' });
+  delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
+  try { return await fn(dir); } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// Worktree dirs are created under os.tmpdir() as `${label}-adhoc-worktree-${taskId}`, so look for that name there and under the temp repo.
+function worktreeEntriesFor(repoDir, taskId) {
+  const inRepo = fs.readdirSync(repoDir).filter((n) => n.includes('worktree'));
+  const inTmp = fs.readdirSync(os.tmpdir()).filter((n) => n.includes(`adhoc-worktree-${taskId}`));
+  return [...inRepo, ...inTmp];
+}
+
+test('kill switch (env): AGENT_MANAGER_LOCAL_AGENTIC_WRITE=false blocks before any model call or worktree', async () => {
+  await withKillSwitchRepo(async (dir) => {
+    process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE = 'false';
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const id = `ks-env-${process.pid}`;
+    let calls = 0;
+    const res = await draftAdhocViaLocalAgenticWrite({ id, source: 'manual', promptContext: { rawText: 'x' } }, {
+      runInWorktree: async () => { calls += 1; return { response: 'RESOLUTION: implemented' }; },
+    });
+    assert.equal(res.succeeded, true);
+    assert.equal(res.blocked, true);
+    assert.match(res.blockedReason, /disabled \(AGENT_MANAGER_LOCAL_AGENTIC_WRITE=false\)/);
+    assert.equal(calls, 0, 'runInWorktree must not be called');
+    assert.deepEqual(worktreeEntriesFor(dir, id), []);
+  });
+});
+
+test('kill switch (file): queue/.chat-write-tools-disabled blocks before any model call and reports tools disabled', async () => {
+  await withKillSwitchRepo(async (dir) => {
+    fs.writeFileSync(path.join(dir, 'queue', '.chat-write-tools-disabled'), '');
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const id = `ks-file-${process.pid}`;
+    let calls = 0;
+    const res = await draftAdhocViaLocalAgenticWrite({ id, source: 'manual', promptContext: { rawText: 'x' } }, {
+      runInWorktree: async () => { calls += 1; return { response: 'RESOLUTION: implemented' }; },
+    });
+    assert.equal(res.succeeded, true);
+    assert.equal(res.blocked, true);
+    assert.match(res.blockedReason, /queue\/\.chat-write-tools-disabled kill switch/);
+    assert.equal(res.toolSessionTelemetry.toolsEnabled, false);
+    assert.equal(calls, 0, 'runInWorktree must not be called');
+    assert.deepEqual(worktreeEntriesFor(dir, id), []);
+  });
+});
+
+test('kill-switch ordering: the file switch wins over an enabled env and blocks before the worktree is created', async () => {
+  await withKillSwitchRepo(async (dir) => {
+    process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE = 'true';
+    fs.writeFileSync(path.join(dir, 'queue', '.chat-write-tools-disabled'), '');
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const id = `ks-order-${process.pid}`;
+    let calls = 0;
+    const res = await draftAdhocViaLocalAgenticWrite({ id, source: 'manual', promptContext: { rawText: 'do the change in src/x.js' } }, {
+      runInWorktree: async () => { calls += 1; return { response: 'RESOLUTION: implemented' }; },
+    });
+    assert.equal(res.blocked, true);
+    assert.match(res.blockedReason, /chat-write-tools-disabled/);
+    assert.equal(calls, 0, 'runInWorktree must not be called after a blocked run');
+    assert.deepEqual(worktreeEntriesFor(dir, id), [], 'no worktree directory may exist after a blocked run');
+  });
+});
