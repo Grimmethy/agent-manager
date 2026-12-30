@@ -76,23 +76,30 @@ function clearBwrapPathCache() {
 // for a normal repo (.git directory), a workDir with no .git at all, or a .git file that
 // somehow lacks a "gitdir:" line (malformed -- nothing safe to derive from). buildBwrapArgs
 // then skips any of these paths that does not exist on the host, as with all other binds.
-function linkedWorktreeBinds(workDir) {
-  const gitFile = path.join(workDir, '.git');
-  let stat;
+// The git folder of the worktree at workDir, only when git itself registered it: <main>/.git/worktrees/<name> whose `gitdir` file points back
+// to workDir/.git. The `.git` file sits in the draft's own writable worktree, so what it says is never trusted on its own. null otherwise.
+function registeredWorktreeGitDir(workDir) {
   try {
-    stat = fs.statSync(gitFile);
-  } catch (e) {
-    return { readOnlyBinds: [], writableBinds: [] };
-  }
-  if (!stat.isFile()) return { readOnlyBinds: [], writableBinds: [] };
-  const gitdirLine = fs.readFileSync(gitFile, 'utf8')
-    .split('\n')
-    .find((l) => l.startsWith('gitdir:'));
-  if (!gitdirLine) return { readOnlyBinds: [], writableBinds: [] };
-  const worktreeGitDir = gitdirLine.slice('gitdir:'.length).trim();
-  // e.g. /repo/.git/worktrees/feat-x -> /repo/.git (the two path segments above the name)
-  const mainGitDir = path.dirname(path.dirname(worktreeGitDir));
-  return { readOnlyBinds: [mainGitDir], writableBinds: [worktreeGitDir] };
+    const gitFile = path.join(workDir, '.git');
+    if (!fs.lstatSync(gitFile).isFile()) return null;
+    const line = fs.readFileSync(gitFile, 'utf8').split('\n').find((l) => l.startsWith('gitdir:'));
+    if (!line) return null;
+    const gitDir = fs.realpathSync(path.resolve(workDir, line.slice('gitdir:'.length).trim()));
+    if (path.basename(path.dirname(gitDir)) !== 'worktrees') return null;
+    // A registration inside the draft's own folder is one the draft wrote: git keeps a worktree's git folder outside the worktree.
+    if ((gitDir + path.sep).startsWith(fs.realpathSync(workDir) + path.sep)) return null;
+    const back = fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim();
+    return fs.realpathSync(path.resolve(gitDir, back)) === fs.realpathSync(gitFile) ? gitDir : null;
+  } catch { return null; }
+}
+
+function linkedWorktreeBinds(workDir) {
+  const worktreeGitDir = registeredWorktreeGitDir(workDir);
+  if (worktreeGitDir) return { readOnlyBinds: [path.dirname(path.dirname(worktreeGitDir))], writableBinds: [worktreeGitDir] };
+  let entry = null;
+  try { entry = fs.lstatSync(path.join(workDir, '.git')); } catch { entry = null; }
+  if (entry && !entry.isDirectory()) process.stderr.write(`sandbox: ${path.join(workDir, '.git')} does not name a worktree git registered for this folder, so no git folder is mounted\n`);
+  return { readOnlyBinds: [], writableBinds: [] };
 }
 
 // Writes the sandbox's own one-line /etc/passwd and /etc/group (for the running uid, home
@@ -151,6 +158,16 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
   for (const p of writableBinds) {
     if (fs.existsSync(p)) args.push('--bind', p, p);
   }
+  // The files that tell git where its folder and config are stay read-only: the pipeline runs git on the host in this worktree, and a draft
+  // that rewrote one of them would choose the config that git obeys. Bound last, so they win over the writable binds.
+  if (wt.writableBinds.length) {
+    const [gitDir] = wt.writableBinds;
+    // git reads config.worktree where the repo turns extensions.worktreeConfig on. It must exist to be bound, or the command would create it.
+    try { fs.writeFileSync(path.join(gitDir, 'config.worktree'), '', { flag: 'a' }); } catch { /* unwritable git folder: nothing can create it either */ }
+    for (const p of [path.join(workDir, '.git'), ...['commondir', 'gitdir', 'config.worktree'].map((n) => path.join(gitDir, n))]) {
+      if (fs.existsSync(p)) args.push('--ro-bind', p, p);
+    }
+  }
   // The sandbox's own one-line passwd and group (see sandboxUserFiles). Added last, so they win
   // over any /etc bind a caller passed in. If the folder cannot be written, neither is bound.
   let userFiles = null;
@@ -205,4 +222,4 @@ function wrapWithSandbox(bin, binArgs, opts) {
   return { available: true, command: bwrap, args: [...sandboxArgs, '--', bin, ...binArgs] };
 }
 
-module.exports = { bwrapPath, wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, sandboxUserFiles };
+module.exports = { bwrapPath, wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, registeredWorktreeGitDir, sandboxUserFiles };

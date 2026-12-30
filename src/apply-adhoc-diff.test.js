@@ -79,6 +79,43 @@ test('applyAdhocDiff applies a real diff that creates a new file', () => {
   assert.equal(fs.readFileSync(path.join(repoDir, 'new-file.txt'), 'utf8'), 'hello\n');
 });
 
+test('applyAdhocDiff applies a non-empty diff: result is not skipped and the file has the new content', () => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v3\n'));
+  const task = { id: 'apply-test-nonempty', rawDiff, implementResponse: 'summary', adhocResolution: 'implemented' };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+
+  assert.notEqual(result.skipped, true);
+  assert.equal(result.emptyDiff, undefined);
+  assert.deepEqual(result.files, ['tracked.txt']);
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v3\n');
+});
+
+test('applyAdhocDiff skips a whitespace-only rawDiff with a reason, whatever adhocResolution claims', () => {
+  const repoDir = makeRepo();
+  for (const adhocResolution of ['implemented', 'no-changes-needed']) {
+    const task = { id: 'apply-test-ws-' + adhocResolution, rawDiff: '  \n\t\n', implementResponse: 'summary', adhocResolution };
+    const result = applyAdhocDiff({ task, repoRoot: repoDir });
+    assert.equal(result.skipped, true, adhocResolution);
+    assert.ok(typeof result.reason === 'string' && result.reason.length > 0, adhocResolution);
+  }
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v1\n');
+});
+
+test('applyAdhocDiff throws naming the file and leaves it untouched when the diff context does not match', () => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v2\n'));
+  // Diverge the real file so the diff's v1 context is gone.
+  fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'other\n');
+  git(['add', 'tracked.txt'], repoDir);
+  git(['commit', '-m', 'diverge'], repoDir);
+  const task = { id: 'apply-test-nonapply', rawDiff, implementResponse: 'summary', adhocResolution: 'implemented' };
+
+  assert.throws(() => applyAdhocDiff({ task, repoRoot: repoDir }), (err) => /git apply failed/.test(err.message) && /tracked\.txt/.test(err.message));
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'other\n');
+});
+
 test('applyAdhocDiff returns {skipped} when task.rawDiff is empty, without touching git', () => {
   const repoDir = makeRepo();
   const task = { id: 'apply-test-3', rawDiff: '', implementResponse: 'Already resolved, no change needed.', adhocResolution: 'no-changes-needed' };

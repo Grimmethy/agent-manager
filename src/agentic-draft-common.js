@@ -14,6 +14,7 @@ const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
+const { exactPatchOf } = require('./lib/exact-patch.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { copyNodeModules, copyPythonVenv } = require('./lib/draft-sandbox.js');
@@ -604,7 +605,7 @@ function resolveDraftBase(mainBranch, repoRoot) {
 }
 
 // `anchorPaths` (optional 5th argument) overrides the config key; undefined reads the config key.
-function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName, anchorPaths) {
+function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName, anchorPaths, groundingSha) {
   try {
     runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot);
   } catch (e) {
@@ -638,9 +639,22 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   try { runGit(['worktree', 'prune'], resolvedRepoRoot); } catch (e) { console.warn('createAdhocWorktree: pre-cleanup worktree prune failed', e.message); }
   try { runGit(['branch', '-D', branchName], resolvedRepoRoot); } catch (e) { console.warn('createAdhocWorktree: pre-cleanup branch -D failed', branchName, e.message); }
 
-  const draftBase = resolveDraftBase(mainBranch, resolvedRepoRoot);
+  // groundingSha: the commit the draft was grounded against. When recorded, the worktree is built from exactly that commit, so the tracked files match
+  // the state the diff was generated against. Without it the old origin/<main> base is kept and the result says 'base unverified'.
+  let base;
+  let baseNote = null;
+  if (typeof groundingSha === 'string' && groundingSha.trim()) {
+    try {
+      base = runGit(['rev-parse', '--verify', '--quiet', `${groundingSha.trim()}^{commit}`], resolvedRepoRoot).trim();
+    } catch (e) {
+      return { ok: false, reason: `grounding error: groundingSha ${groundingSha.trim()} is not a commit in this repository, so the draft cannot be grounded against it` };
+    }
+  } else {
+    base = resolveDraftBase(mainBranch, resolvedRepoRoot);
+    baseNote = 'base unverified';
+  }
   try {
-    runGit(['worktree', 'add', worktreeDir, '-b', branchName, draftBase], resolvedRepoRoot);
+    runGit(['worktree', 'add', worktreeDir, '-b', branchName, base], resolvedRepoRoot);
   } catch (e) {
     return { ok: false, reason: `could not create adhoc scratch worktree: ${e.message}` };
   }
@@ -661,7 +675,7 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   // in #420 and made every successful PF draft read as "draft call failed" (58 wasted drafts, 4 tasks sent to needs-clarification, 2026-09-20).
   if (nodeModules.copied) console.error(`[draft-sandbox] copied node_modules into ${path.basename(worktreeDir)} (${nodeModules.sizeMb ?? '?'} MB, ${nodeModules.ms} ms)`);
   else if (nodeModules.reason && !/no package\.json/.test(nodeModules.reason)) console.error(`[draft-sandbox] no node_modules in the draft sandbox: ${nodeModules.reason}`);
-  return { ok: true, nodeModules, venv };
+  return { ok: true, nodeModules, venv, baseNote };
 }
 
 // Applies the partial diff an earlier pass landed (task.priorPartialDiff) to the FRESH worktree as uncommitted changes, so a continuation
@@ -754,7 +768,10 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
   const projectLabel = projects.find((p) => p.repoRoot === resolvedRepoRoot)?.label || path.basename(resolvedRepoRoot);
   const { worktreeDir, branchName } = agenticWorktreePaths(task.id, projectLabel);
 
-  const prep = prepareAdhocWorktree(resolvedRepoRoot, groundingBranch, worktreeDir, branchName);
+  // The recorded groundingSha is read once here and cleared, so a stale value never survives a run (the worktree-prep failure path returns before the record is rewritten).
+  const recordedGroundingSha = task.groundingSha;
+  delete task.groundingSha;
+  const prep = prepareAdhocWorktree(resolvedRepoRoot, groundingBranch, worktreeDir, branchName, undefined, recordedGroundingSha);
   if (!prep.ok) return { succeeded: false, reason: prep.reason };
   // Record the private .venv copy result on the task history, so a draft's venv outcome is visible. A failed write must never fail the draft.
   try {
@@ -1519,6 +1536,15 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
       return resolveNoResolutionForced(ctx);
     }
     return resolveNoResolutionUnforced(ctx);
+  }
+
+  if (resolution === 'decompose' && exactPatchOf(task)) {
+    // The builder may not cut an exact patch either: refused and counted like the size check's refused split, then asked of the owner.
+    const { refuseDecomposeDraft } = require('./lib/draft-context.js');
+    const verdict = refuseDecomposeDraft(task, { line: exactPatchOf(task).line });
+    if (verdict) return { ...verdict, ...meta };
+    task.retryableDraftBlock = true;
+    return { succeeded: true, blocked: true, blockedReason: 'The request carries an exact patch: apply it as it is, do not split it', ...meta, capturedDiff: bestEffortDiff() };
   }
 
   if (resolution === 'decompose') {

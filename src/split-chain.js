@@ -151,4 +151,52 @@ function keepWhole(task) {
   task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
 }
 
-module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote, noCallerYetLine, filesOfPiece, addBeforeFiles };
+// A piece that changes existing code is never dropped. A piece that adds one plain function to a repo file, by name and path, is checked against main.
+const CHANGE_VERB = /\b(?:change|extend|fix|rename)\b/i;
+const BUILD_CALL = /\b(?:add|create|export)\s+(?:a\s+|an\s+|the\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\([^)\n]*\)[^\n]*?\b(?:in|to)\s+([\w./-]+\.\w+)/i;
+
+// The build a piece asks for, as {name, file}, or null when the piece changes code or names no plain build.
+function buildOfPiece(text) {
+  const t = String(text || '');
+  if (CHANGE_VERB.test(t)) return null;
+  const m = BUILD_CALL.exec(t);
+  return m ? { name: m[1], file: m[2] } : null;
+}
+
+// Does the base file text export `name`, by module.exports = { name } or by exports.name?
+function exportsName(baseText, name) {
+  for (const m of baseText.matchAll(/\bexports\.([A-Za-z_][A-Za-z0-9_]*)/g)) if (m[1] === name) return true;
+  const obj = /module\.exports\s*=\s*\{([\s\S]*?)\}/.exec(baseText);
+  return !!obj && obj[1].split(',').some((s) => s.trim().split(/[:\s]/)[0] === name);
+}
+
+// The line the split shows for a piece whose function is already on main.
+function alreadyOnMainLine({ name, file }) {
+  return `ALREADY ON MAIN, do not build again: ${name} in ${file}`;
+}
+
+// Sorts pieces into those still to build (`kept`) and those whose function is already on main (`dropped`). Each target file is read from
+// the base branch through `readBaseFile(path)`, which returns its text or throws. A piece whose file cannot be read is kept and recorded in `readFailures`.
+function findAlreadyOnBase(subTasks, readBaseFile) {
+  const kept = [];
+  const dropped = [];
+  const readFailures = [];
+  for (const piece of subTasks || []) {
+    const text = typeof piece === 'string' ? piece : (piece && piece.promptContext ? piece.promptContext.rawText : piece && piece.rawText);
+    const build = buildOfPiece(text);
+    if (!build) { kept.push(piece); continue; }
+    let baseText;
+    try {
+      baseText = String(readBaseFile(build.file) || '');
+    } catch (err) {
+      readFailures.push({ name: build.name, file: build.file });
+      kept.push(piece);
+      continue;
+    }
+    if (exportsName(baseText, build.name)) dropped.push({ name: build.name, file: build.file });
+    else kept.push(piece);
+  }
+  return { kept, dropped, readFailures };
+}
+
+module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote, noCallerYetLine, filesOfPiece, addBeforeFiles, findAlreadyOnBase, alreadyOnMainLine };

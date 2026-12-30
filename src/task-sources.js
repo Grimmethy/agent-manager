@@ -906,6 +906,9 @@ function nextDeepDiveTask() {
   for (const [slug, proj] of Object.entries(coverage.projects)) {
     if (proj.relevantToProject !== projectTag) continue;
     for (const community of proj.communities || []) {
+      // Recorded by the file-resolution loop below as having no local files to ground on -- skip
+      // without re-checking, so the next tick does not spend a graph read + file reads on it again.
+      if (community.skipReason === 'no-local-files') continue;
       candidates.push({ slug, proj, community, hotlist: !!proj.hotlist });
     }
   }
@@ -994,6 +997,14 @@ function nextDeepDiveTask() {
     if (!c.community.consumedSlices && rankedFiles.length <= DEEP_DIVE_MAX_FILES_PER_TASK
         && taskIdExistsInQueue(`deep-dive-${c.slug}-${c.community.id}`)) continue;
     const files = collectFiles(c.proj, rankedFiles);
+    // No local file to ground on (every ranked file is missing or the community's nodes carry
+    // no usable source_file): never queue an ungroundable deep_dive task. Record the skip on the
+    // community so the candidate build below drops it on later ticks instead of re-checking it.
+    if (files.length === 0) {
+      c.community.skipReason = 'no-local-files';
+      saveCoverage();
+      continue;
+    }
 
     const totalSlices = Math.max(1, Math.ceil(files.length / DEEP_DIVE_MAX_FILES_PER_TASK));
     let id;

@@ -840,6 +840,45 @@ test('nextDeepDiveTask excludes an already-onboarded project whose relevantToPro
   assert.equal(nextDeepDiveTask(), null, 'a community from a project onboarded for a different consumer must never be offered here');
 });
 
+test('nextDeepDiveTask queues only the community with local files, records the empty one as no-local-files, and does not re-check it', () => {
+  const dir = makeDeepDiveFixtureRepo();
+  const tag = path.basename(dir);
+  fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
+  const clonePath = path.join(dir, 'clones', 'someproject');
+  fs.mkdirSync(path.join(clonePath, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(clonePath, 'src', 'a.js'), 'module.exports = 1;\n');
+  fs.writeFileSync(path.join(clonePath, '.deep-dive-graph.json'), JSON.stringify({
+    nodes: [
+      { id: 'n1', community: 1, source_file: 'src/a.js' },
+      { id: 'n2', community: 0, source_file: null },
+    ],
+    links: [{ source: 'n1', target: 'n2' }],
+  }));
+  fs.writeFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, JSON.stringify({
+    projects: {
+      someproject: {
+        sourceUrl: 'https://github.com/x/someproject',
+        clonePath,
+        relevantToProject: tag,
+        communities: [
+          { id: 0, name: 'no-files', lastReviewedAt: null, actionItemCount: null },
+          { id: 1, name: 'with-files', lastReviewedAt: null, actionItemCount: null },
+        ],
+      },
+    },
+  }));
+  const { nextDeepDiveTask } = freshTaskSources(dir);
+  const first = nextDeepDiveTask();
+  assert.ok(first, 'the community with local files must still be queued');
+  assert.equal(first.promptContext.communityId, 1);
+  assert.ok(first.promptContext.files.length > 0, 'promptContext.files must be non-empty');
+  const cov = JSON.parse(fs.readFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, 'utf8'));
+  const empty = cov.projects.someproject.communities.find((c) => c.id === 0);
+  assert.equal(empty.skipReason, 'no-local-files', 'the empty community must be recorded with reason no-local-files');
+  const second = nextDeepDiveTask();
+  assert.ok(!second || second.promptContext.communityId !== 0, 'the no-local-files community must not be returned on the next call');
+});
+
 test('nextDeepDiveTask excludes an already-onboarded project with NO relevantToProject at all (legacy, predates the scoping fix)', () => {
   const dir = makeDeepDiveFixtureRepo();
   fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));

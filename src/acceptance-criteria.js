@@ -37,6 +37,7 @@ function normalizeList(value) {
 // original text comes back in `invented` for the caller's advisory. Lookups are read-only
 // git (grep / ls-files) through execFileSync with no shell and a time limit.
 const { execFileSync } = require('child_process');
+const { exactPatchOf, exactPatchCriteria } = require('./lib/exact-patch.js');
 const INVENTED_TAG = 'invented identifier';
 const INVENTED_HINT = 'not in the request, the plan steps or the repo; meet the intent with the real name';
 const INVENTED_LOOKUP_TIMEOUT_MS = 5000;
@@ -353,7 +354,7 @@ function applyWholeSuiteFilter(criteria, promptContext) {
   return replaceWholeSuiteCriteria(criteria, asksWholeSuite);
 }
 
-// task -> { criteria: string[], source: 'promptContext' | 'plan-derived' | null, invented?: string[], inventedSkipped?: string }.
+// task -> { criteria: string[], source: 'promptContext' | 'exact-patch' | 'plan-derived' | null, invented?: string[], inventedSkipped?: string }.
 // opts.repoRoot (optional) enables the Python test-command rewrite and the invented-identifier
 // check (read-only git); opts.isInRepo (optional) replaces that git lookup. invented lists the
 // original text of each plan criterion that was tagged. The older filters (fix) run on the
@@ -381,6 +382,8 @@ function resolveAcceptanceCriteriaCore(task, opts = {}) {
       return out;
     }
   }
+  const patch = exactPatchOf(task, repoRoot);
+  if (patch) return { criteria: fix(exactPatchCriteria(patch)), source: 'exact-patch' };
   const planText = String((task && (task.planResponse || task.lastGoodPlan)) || '');
   const fromPlan = parseCriteriaBullets(planText).map(stripInventedTags).filter(Boolean);
   if (!fromPlan.length) return { criteria: [], source: null };
