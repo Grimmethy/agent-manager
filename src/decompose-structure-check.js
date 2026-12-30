@@ -19,6 +19,7 @@
 const { requiredNames, coverageGaps } = require('./decompose-coverage-check.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { withContractNames } = require('./decompose-contract-names.js');
 const { readResolution } = require('./agentic-draft-common.js');
 
 const HUB_PIECE_PREFIX = 'A piece of a hub is never split into a hub of its own.';
@@ -366,4 +367,20 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
   return null;
 }
 
-module.exports = { runDecomposeStructureCheck, parseSubTaskArray, invalidElementProblem, REQUIRED_PREFIX, HUB_PIECE_PREFIX, checkDecompositionCoverage };
+// CONTRACT NAMES ON THE SPLIT PATH: a name that the SHARED CONTRACT gives to a step ("subtask <n> defines ...") is added to that step's own text, so a later
+// step does not block on it. A name whose subtask index has no step is returned as a finding and added to no step. Returns null when the draft is not a
+// parseable decompose array. Otherwise { implementResponse, findings }: implementResponse is rewritten (RESOLUTION line plus a fenced json array) only when a step changed.
+function applyContractNames(task, implementResponse) {
+  const text = String(implementResponse || '');
+  if (!isDecompose(task, text)) return null;
+  const verdictRead = readResolution(text);
+  const arr = parseSubTaskArray(verdictRead ? verdictRead.tail : text);
+  if (!Array.isArray(arr) || !arr.length) return null;
+  const taskText = (task && task.promptContext && task.promptContext.rawText) || (task && task.rawText) || '';
+  const { subtasks, findings } = withContractNames(taskText, arr);
+  const changed = subtasks.some((s, i) => s.rawText !== arr[i].rawText);
+  if (!changed) return { implementResponse: text, findings };
+  return { implementResponse: `${verdictRead ? 'RESOLUTION: decompose\n' : ''}\`\`\`json\n${JSON.stringify(subtasks, null, 2)}\n\`\`\``, findings };
+}
+
+module.exports = { runDecomposeStructureCheck, parseSubTaskArray, invalidElementProblem, REQUIRED_PREFIX, HUB_PIECE_PREFIX, checkDecompositionCoverage, applyContractNames };

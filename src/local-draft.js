@@ -1985,6 +1985,17 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   // as a sub-task array. A miss re-asks the model ONCE through the same local call path the implement retries use, naming the uncovered items.
   // The re-ask is inline with no loop, so it adds no counter and no flag. If the re-ask still misses it is blocked below, and the existing
   // reject-retry loop (localRejectCount against MAX_LOCAL_REJECT_RETRIES) decides any further attempt. A throwing checker is advisory.
+  // Contract names on the split path (applyContractNames in src/decompose-structure-check.js): a name the SHARED CONTRACT gives to a step is added to that
+  // step's text, so a later step does not block on it. A name with no step is recorded as a finding and added to no step. A throwing helper leaves the draft as it was.
+  try {
+    const named = require('./decompose-structure-check.js').applyContractNames(task, task.implementResponse);
+    if (named) {
+      if (named.implementResponse !== task.implementResponse) task.implementResponse = named.implementResponse;
+      for (const f of named.findings) appendHistoryEvent(task, 'advisory', `contract name ${f.name}: ${f.reason} (not added to any step)`.slice(0, 500));
+    }
+  } catch (e) {
+    if (isForgePause(e)) throw e;
+  }
   let coverageMiss = null;
   try {
     const checker = require('./decompose-structure-check.js');
