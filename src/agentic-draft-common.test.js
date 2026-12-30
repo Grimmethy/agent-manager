@@ -2645,3 +2645,17 @@ test('resolveAgenticDraft(implemented): a diff over 1 MB is captured whole', () 
     assert.ok(task.rawDiff.length > 3000000);
   });
 });
+
+test('resolveAgenticDraft: the partial diff kept for a continuation is captured whole over 1 MB', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), `${'x'.repeat(99)}\n`.repeat(30000));
+    const task = { id: 'tbigpartial' };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'I wrote the data.\n\nRESOLUTION: decompose\n[{"title":"p1","rawText":"a"},{"title":"p2","rawText":"b"}]\nrest is big' },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.isAgenticContinuation, true);
+    assert.ok(task.priorPartialDiff.length > 3000000);
+  });
+});
