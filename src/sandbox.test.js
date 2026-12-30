@@ -367,6 +367,12 @@ test('a .git file git did not register for this folder mounts nothing and is log
     fs.writeFileSync(path.join(forged, 'gitdir'), `${path.join(workDir, '.git')}\n`);
     fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${forged}\n`);
     assert.deepEqual(linkedWorktreeBinds(workDir), { readOnlyBinds: [], writableBinds: [] });
+    // the same from a command that runs in a sub-folder: the registration is outside that folder but still inside one it can write
+    const sub = path.join(workDir, 'pkg');
+    fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(sub, '.git'), `gitdir: ${forged}\n`);
+    fs.writeFileSync(path.join(forged, 'gitdir'), `${path.join(sub, '.git')}\n`);
+    assert.equal(buildArgs({ workDir: sub, writableBinds: [workDir] }).includes(path.join(workDir, 'a')), false);
   } finally { process.stderr.write = write; }
   assert.match(said.join(''), /no git folder is mounted/);
 });
@@ -395,4 +401,25 @@ test('a sandboxed command cannot change which git folder or config the host git 
   assert.deepEqual(files.map((f) => fs.readFileSync(f, 'utf8')), before);
   assert.equal(fs.readFileSync(ownConfig, 'utf8'), '');
   assert.match(output, /^\?\? made\.txt$/m);
+});
+
+test('a command that runs in a sub-folder cannot replace the .git file of the worktree it may write', (t) => {
+  if (!bwrapPath()) return t.skip('bwrap not available');
+  clearBwrapPathCache();
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-sub-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const main = path.join(base, 'main');
+  const workDir = path.join(base, 'wt');
+  const git = (...args) => execFileSync('git', ['-C', main, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { stdio: 'ignore' });
+  fs.mkdirSync(main);
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'base');
+  git('worktree', 'add', '-q', '--detach', workDir);
+  fs.mkdirSync(path.join(workDir, 'pkg'));
+  const dotGit = path.join(workDir, '.git');
+  const before = fs.readFileSync(dotGit, 'utf8');
+  const script = `(echo changed > '${dotGit}') 2>/dev/null; rm -f '${dotGit}' 2>/dev/null; echo ran`;
+  const run = wrapWithSandbox('/bin/sh', ['-c', script], { workDir: path.join(workDir, 'pkg'), readOnlyBinds: ['/usr', '/bin', '/lib', '/lib64'], writableBinds: [workDir] });
+  assert.equal(execFileSync(run.command, run.args, { encoding: 'utf8' }), 'ran\n');
+  assert.equal(fs.readFileSync(dotGit, 'utf8'), before);
 });
