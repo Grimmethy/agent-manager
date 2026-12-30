@@ -61,3 +61,46 @@ test('a result record also resets the count', (t) => {
   assert.equal(r.trip, false);
   assert.equal(r.count, 2);
 });
+
+// Appends a blocked history entry with the given detail to the task's pending record.
+function addBlocked(pipelineDir, id, detail, now) {
+  const file = path.join(pipelineDir, 'queue', 'pending', `${id}.json`);
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  rec.history.push({ stage: 'blocked', at: new Date(now).toISOString(), detail });
+  fs.writeFileSync(file, JSON.stringify(rec));
+}
+
+const CONT = 'Agentic implement pass stopped mid-work -- requeued as continuation 1/2';
+
+test('two claims each followed by a continuation entry do not trip a third claim', (t) => {
+  const { pipelineDir, id } = setup(t);
+  const env = {};
+  noteClaim(id, { pipelineDir, env, now: T0 });
+  addBlocked(pipelineDir, id, CONT, T0 + MIN / 2);
+  noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+  addBlocked(pipelineDir, id, CONT, T0 + 1.5 * MIN);
+  const r = noteClaim(id, { pipelineDir, env, now: T0 + 2 * MIN });
+  assert.equal(r.trip, false);
+  assert.equal(r.count, 1);
+});
+
+test('three claims with no continuation entry still trip', (t) => {
+  const { pipelineDir, id } = setup(t);
+  const env = {};
+  noteClaim(id, { pipelineDir, env, now: T0 });
+  noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+  const r = noteClaim(id, { pipelineDir, env, claimId: 'CLAIM-3', now: T0 + 2 * MIN });
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a guard trip notice quoting a continuation does not finish a claim', (t) => {
+  const { pipelineDir, id } = setup(t);
+  const env = {};
+  noteClaim(id, { pipelineDir, env, now: T0 });
+  addBlocked(pipelineDir, id, `claim-repeat-guard: claim X had no result -- ${CONT}`, T0 + MIN / 2);
+  noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+  addBlocked(pipelineDir, id, `claim-repeat-guard: claim Y had no result -- ${CONT}`, T0 + 1.5 * MIN);
+  const r = noteClaim(id, { pipelineDir, env, now: T0 + 2 * MIN });
+  assert.equal(r.trip, true);
+  assert.equal(r.count, 3);
+});

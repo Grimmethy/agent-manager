@@ -19,6 +19,7 @@ const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { copyNodeModules, copyPythonVenv } = require('./lib/draft-sandbox.js');
 const { normalizeDiffOutput } = require('./group-b-worktree-diff.js');
 const { stageDraftChanges } = require('./lib/draft-side-effects.js');
+const { captureWorktreeDiff } = require('./lib/git-diff-capture.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { adhocDiffSubstanceProblem, adhocNoChangesClaimProblem } = require('./adhoc-diff-sanity.js');
 const { checkLeftoverReferences, makeGrepBase } = require('./lib/leftover-references.js');
@@ -709,6 +710,23 @@ function applyPartialDiff(worktreeDir, diff, options = {}) {
   }
 }
 
+const diffReconcile = require('./diff-reconcile.js');
+
+// 2026-12-30: a partial diff that no longer applies because its target changed since it was made ('patch does not apply') is reconciled once
+// against the file's current contents (diff-reconcile.js) and the reconciled diff is applied. A reconcile that cannot produce an applying diff
+// returns { applied:false, reconcileReason } so the caller blocks the task with the file and hunk named.
+async function applyPartialDiffWithReconcile(worktreeDir, diff, options = {}) {
+  const first = applyPartialDiff(worktreeDir, diff, options);
+  if (first.applied || !/patch does not apply/.test(String(first.reason || ''))) return first;
+  const { file } = diffReconcile.parseApplyFailure(first.reason);
+  if (!file) return first;
+  const r = await diffReconcile.reconcileDiff({ diffText: diff, worktree: worktreeDir, file });
+  if (!r.ok) return { applied: false, chars: first.chars, reason: first.reason, reconcileReason: r.reason };
+  const second = applyPartialDiff(worktreeDir, r.diff, options);
+  if (second.applied) return { applied: true, chars: second.chars, reconciled: true };
+  return { applied: false, chars: second.chars, reason: second.reason, reconcileReason: `reconciled diff for ${file} did not apply: ${second.reason}` };
+}
+
 function cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName) {
   try { runGit(['worktree', 'remove', '--force', worktreeDir], resolvedRepoRoot); } catch (e) { console.error('[draft-cleanup] git worktree remove', worktreeDir, e.message, e.stack); }
   try { runGit(['branch', '-D', branchName], resolvedRepoRoot); } catch (e) { console.error('[draft-cleanup] git branch -D', branchName, e.message, e.stack); }
@@ -748,7 +766,12 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
 
   try {
     // The commit the draft starts from, for task.firstBuild (first-build.js).
-    try { task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim(); } catch (e) { console.warn('[agentic-draft] could not read the draft base commit', e.message); }
+    // groundingSha: the HEAD this draft was grounded against. Unset when no SHA is available.
+    delete task.groundingSha;
+    try {
+      task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim();
+      if (task._draftBaseSha) task.groundingSha = task._draftBaseSha;
+    } catch (e) { console.warn('[agentic-draft] could not read the draft base commit', e.message); }
 
     // Continuation / carried-work: put the earlier pass's landed edits on disk before the model starts (see applyPartialDiff).
     let partialDiff = null;
@@ -760,7 +783,8 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
         versionToken: task.applyBranchVersion,
         branchName: task.stacked ? task.stacked.branch : `agent/${task.id}`,
       } : {};
-      partialDiff = applyPartialDiff(worktreeDir, task.priorPartialDiff, versionOptions);
+      partialDiff = await applyPartialDiffWithReconcile(worktreeDir, task.priorPartialDiff, versionOptions);
+      if (partialDiff.reconcileReason) return { succeeded: false, reason: `prior partial diff does not apply to the fresh worktree and could not be reconciled: ${partialDiff.reconcileReason}` };
       appendHistoryEvent(task, 'advisory', partialDiff.applied
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
@@ -1459,7 +1483,9 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
       // requires (corrupt binary patch at apply time), and for an ordinary text diff
       // fails to restore the exactly-one trailing newline `git apply` needs (the
       // original 2026-09-08 incident this shared helper exists to fix).
-      return normalizeDiffOutput(runGit(['diff', '--cached', '--full-index', '--binary'], worktreeDir)) || undefined;
+      // git writes the diff to a file: a diff over runGit's 1 MB stdout buffer fails with ENOBUFS.
+      const outFile = path.join(os.tmpdir(), `draft-diff-${process.pid}-${Date.now()}-best.patch`);
+      return normalizeDiffOutput(captureWorktreeDiff({ worktree: worktreeDir, revArgs: ['--cached', '--full-index', '--binary'], outFile, timeoutMs: GIT_TIMEOUT_MS })) || undefined;
     } catch {
       return undefined;
     }
@@ -1524,7 +1550,9 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
     if (excluded.length) appendHistoryEvent(task, 'advisory', `excluded side-effect file(s) from the captured diff: ${excluded.join(', ')}`);
     for (const name of savedTestRuns) appendHistoryEvent(task, 'advisory', `left out of the diff: ${name} (saved test run)`);
     // --full-index --binary: see group-b-worktree-diff.js's own note (2026-09-14).
-    rawDiff = runGit(['diff', '--cached', '--full-index', '--binary'], worktreeDir);
+    // git writes the diff to a file: a diff over runGit's 1 MB stdout buffer failed with ENOBUFS on every attempt.
+    const outFile = path.join(os.tmpdir(), `draft-diff-${process.pid}-${Date.now()}.patch`);
+    rawDiff = captureWorktreeDiff({ worktree: worktreeDir, revArgs: ['--cached', '--full-index', '--binary'], outFile, timeoutMs: GIT_TIMEOUT_MS });
   } catch (e) {
     return { succeeded: false, reason: `could not capture git diff from the worktree: ${e.message}`, ...meta };
   }
@@ -1739,7 +1767,7 @@ function summariseInvestigation(responseText, toolCallLog) {
 module.exports = {
   GIT_ENV, GIT_TIMEOUT_MS, runGit, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
-  agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff,
+  agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff, applyPartialDiffWithReconcile,
   runAgenticDraftInWorktree, resolveAgenticDraft,
   summariseInvestigation,
   BLOCKER_TYPE_RE,

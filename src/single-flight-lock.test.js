@@ -438,6 +438,25 @@ test('reentrant depth: the lock stays held until the OUTERMOST holder releases',
   assert.match(stillHeld(), /FREE/, 'free only after the outermost release');
 });
 
+test('overlapping calls of one process: the lock is free once the last one ended, whichever ended first, and a second release changes nothing', () => {
+  const sfl = require('./single-flight-lock.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sfl-overlap-'));
+  const free = () => spawnSync('flock', ['-n', sfl.lockFilePath(dir, 'm'), 'true']).status === 0;
+  const first = sfl.acquire(dir, 'm');
+  const second = sfl.acquire(dir, 'm');
+  sfl.release(first);
+  sfl.release(first);
+  assert.equal(free(), false, 'the second call still runs');
+  assert.equal(sfl.heldHere(dir, 'm'), true);
+  const third = sfl.acquire(dir, 'm');
+  sfl.release(second);
+  sfl.release(second);
+  assert.equal(free(), false, 'the third call still runs');
+  sfl.release(third);
+  assert.equal(free(), true);
+  assert.equal(sfl.heldHere(dir, 'm'), false);
+});
+
 test('reentrancy is per-key: two different keys in the same process each take a real lock', () => {
   const dir = makeInstancesDir();
   const m1 = acquire(dir, 'm1');

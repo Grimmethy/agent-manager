@@ -2166,3 +2166,27 @@ test('a skipped fulfillment escalation (already escalated) appends a history ent
   assert.match(JSON.stringify(skips[0]), /already escalated/);
   clearRegistry();
 });
+
+test('a requeued task gets a dispatch row, asked for once and only after its record is back in the queue', () => {
+  const { root, blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'row-review', { premiumPriority: true });
+  writeBlockedTask(blockedDir, 'row-premise', { blockedStage: undefined, blockedReason: INVALID_PREMISE, source: 'arch_import_review' });
+  writeBlockedTask(blockedDir, 'row-draft', { blockedStage: 'draft', blockedReason: 'Local draft call failed: timed out' });
+  const calls = [];
+  const enqueueTask = (id, project) => { calls.push([id, project, fs.existsSync(path.join(pendingDir, `${id}.json`)), fs.existsSync(path.join(blockedDir, `${id}.json`))]); return { added: true }; };
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, pipelineDir: root, enqueueTask, recordModelOutcome: () => {} });
+  assert.equal(summary.requeued, 3);
+  assert.deepEqual(calls.sort(), [['row-draft', root, true, false], ['row-premise', root, true, false], ['row-review', root, true, false]]);
+});
+
+test('a task that stays blocked gets no dispatch row, and a row that cannot be added never undoes a requeue', () => {
+  const { root, blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'row-stays', { blockedStage: 'apply', blockedReason: 'git conflict' });
+  writeBlockedTask(blockedDir, 'row-throws');
+  const calls = [];
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, pipelineDir: root, enqueueTask: (id) => { calls.push(id); throw new Error('disk full'); }, recordModelOutcome: () => {} });
+  assert.deepEqual(calls, ['row-throws']);
+  assert.deepEqual([summary.requeued, summary.errors], [1, 0]);
+  assert.ok(fs.existsSync(path.join(pendingDir, 'row-throws.json')));
+  assert.ok(fs.existsSync(path.join(blockedDir, 'row-stays.json')));
+});

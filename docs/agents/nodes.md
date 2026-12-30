@@ -98,6 +98,49 @@ Wok lends a task by posting its record to the node's own intake, `node src/node-
 
 Nothing starts this server by itself: the owner creates the token file on the node, sets the bind address to the node's LAN address and starts it. A worker on that node claims the lent task only because of `leasedTo` (see `src/node-affinity.js`).
 
+## Node unit templates
+
+The node's systemd units live in the repo under `systemd/user/` as templates with placeholders. Each node has its own values file (JSON) with `NODE_NAME`, `CODE_URL`, `REPO_DIR`, and `ENV_FILE`. The `MANIFEST` file maps each template to its installation destination under `~/.config/systemd/user/`.
+
+### Placeholder values
+
+- `{{NODE_NAME}}` -- the node's id (e.g. `grimm`)
+- `{{CODE_URL}}` -- the code URL or bind address
+- `{{REPO_DIR}}` -- the absolute path to the agent-manager clone
+- `{{ENV_FILE}}` -- the path to the node's environment file (e.g. `%h/.config/agent-manager/node-pull.env`)
+
+### Commands
+
+**Diff** -- show what would change without writing:
+
+```bash
+node src/node-units.js diff --values <values-file.json> --dest ~/.config/systemd/user
+```
+
+**Install** -- render templates and write them, backing up the values file first:
+
+```bash
+node src/node-units.js install --values <values-file.json> --dest ~/.config/systemd/user --yes
+```
+
+The install command writes `<values-file.json>.prev` before overwriting the values file, so a bad install can be rolled back by restoring the backup.
+
+### Testing
+
+A test verifies every template file is listed in `MANIFEST` and every `MANIFEST` entry exists:
+
+```bash
+node --test test/node-units-templates.test.js
+```
+
+### Environment variables
+
+The update system uses these environment variables:
+
+- `AGENT_MANAGER_CODE_PULL` -- `on` or `dry-run` to enable code restart
+- `AGENT_MANAGER_CODE_URL` -- the code URL for the node
+- `AGENT_MANAGER_CODE_RESTART_UNITS` -- comma-separated list of units to restart (unset means default `am-node-pull.service`)
+
 ## Bringing up the pull daemon on a node that has no GitHub access
 
 A node without GitHub access gets its clone from wok as a git bundle, and then pulls claimed tasks from wok's claim endpoint with `node src/node-pull.js --daemon` (`src/node-pull.js`, entry wiring in `src/node-pull-entry.js`).

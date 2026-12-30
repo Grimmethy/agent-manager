@@ -60,6 +60,8 @@ trap 'printf "[review-%s] SIGTERM/SIGINT received -- exiting after current tick.
 HOME_LOGS="${HOME_LOGS:-$LOG_DIR}"                                                  # HOME_LOGS where we drop per-instance log files (so each daemon writes to its own file in a common folder rather than clobbering one another). Same idea as PowerShell's $env:LocalStatePath/log/$env:InstanceID pattern.
 LOG_FILE="${HOME_LOGS}/review-runner-${INSTANCE_ID}.log"          # per-instance log file — keeps reviewer status separate from worker (so operator can grep one without seeing other loops' output mixed in). Same pattern as PowerShell's `Start-Transcript -Path $jobLog` which each daemon script opens for its own status tracking.
 source "${SCRIPT_DIR}/wake-common.sh"   # wait_for_queue_change: the idle wait (ADR-0024 S3)
+source "${SCRIPT_DIR}/lib/script-reload.sh"
+remember_loaded_scripts "${SCRIPT_DIR}/review-runner.sh" "${SCRIPT_DIR}/orc-common.sh" "${SCRIPT_DIR}/agent-manager-common.sh" "${SCRIPT_DIR}/wake-common.sh" "${SCRIPT_DIR}/lib/script-reload.sh"
 LAST_WAKE=""; WAKE_RECONCILE_HITS=0; LAST_TICK_START=0; LAST_TICK_START_MS=0
 PACKAGE_SRC_DIR="${PACKAGE_SRC_DIR:-${SCRIPT_DIR}/../src}"
 
@@ -117,21 +119,21 @@ claim_review_item() {
 }
 trap release_current_claim EXIT
 
+# The standing daemon ends itself before it takes more work when a script it loaded has changed; the watchdog starts it again at once on the new code
+# ('restarting' heartbeat, src/dead-process-check.js). A --once tick is a fresh process anyway.
+leave_if_scripts_changed() {
+  "$ONCE" && return 0
+  loaded_scripts_changed || return 0
+  printf '[review-%s] a script it loaded has changed on disk -- exiting so the watchdog starts it on the new code.\n' "$INSTANCE_ID" >&2
+  write_heartbeat_file "$INSTANCE_ID" "restarting" "${LOCAL_MODEL:-}" "" "" "$STARTED_AT"
+  exit 0
+}
+
 # Re-read a dashboard model-override for THIS instanceId once per tick (Workers tab
 # dropdown, 2026-08-18) -- exports LOCAL_MODEL for this tick so every write_heartbeat_file
 # and review-task.js call below picks it up automatically; no per-call-site change needed.
 # Reviewer is always Ornith (never Claude), unlike local-worker.sh's two lanes, so this is
 # the simpler single-model version of that script's refresh_active_model.
-# The single-flight lock key for a review: the Ollama ENDPOINT this daemon talks to (`ollama-<host>-<port>`), NOT the model name. Worker drafts lock through
-# gpu-arbiter.js keyed by that same endpoint key (localOllamaLockKey), and the lockfile name is derived from the key, so a review keyed by model name took a DIFFERENT
-# lockfile for the same GPU and never excluded a draft (2026-10-21: worker-p40 and reviewer-p40 overlapped on the P40 VM, whose llama-server was OOM-killed). The JS
-# helper is the one definition of the key; fall back to the old model key only if node cannot run it, so a failure here never blocks a review.
-review_lock_key() {
-  local key
-  key="$(node -e 'process.stdout.write(require(process.argv[1]).localOllamaLockKey())' "${PACKAGE_SRC_DIR}/lib/ollama-lock-key.js" 2>/dev/null)"
-  printf '%s' "${key:-${LOCAL_MODEL:-}}"
-}
-
 capture_base_local_model
 refresh_active_model() {
   LOCAL_MODEL="$(effective_local_model "$INSTANCE_ID")"       # the dashboard override, else the launch model: removing an override puts the reviewer back
@@ -257,6 +259,7 @@ borrow_premium_review_from_projects() {
 
 while :; do
   [[ "$STOP_REQUESTED" == 1 ]] && break                                       # a TERM/INT arrived: finish the previous tick (its approve/block move is done) and leave
+  leave_if_scripts_changed
   LAST_TICK_START="$(date +%s)"; LAST_TICK_START_MS="$(date +%s%3N)"                 # the idle wait measures its minimum gap from here and reports any review item that arrived after it (catch-up)
   # infinite iteration until script exits (or is SIGTERM'd by system). Bash doesn't have Python-style 'while True:' so uses ':' no-op as condition which always returns 0=success so loop body executes forever; same semantic effect of PowerShell's `$true` boolean we use above.
   refresh_active_model                                                          # pick up a dashboard model-override change (or its removal) before this tick does any real work.
@@ -372,6 +375,7 @@ while :; do
   for name in "${items[@]}"; do
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
     [[ "$STOP_REQUESTED" == 1 ]] && break                                     # TERM/INT during the previous item: its move is done, so stop before claiming another
+    leave_if_scripts_changed
     urgent_scope=''; [[ "${item_reason[$name]:-rest}" == premium ]] && urgent_scope=critical
     if "$did_work" && ! "$ONCE" && [[ "${item_reason[$name]:-rest}" != critical ]] && urgent_review_elsewhere "$urgent_scope"; then
       printf '[review-%s] another project holds a critical or premium review -- leaving the home list, the next tick takes it\n' "$INSTANCE_ID"
@@ -412,38 +416,11 @@ while :; do
     # queue/review/ backlog with items unreviewed since 2026-08-25.
     if "$UNDER_PRESSURE"; then if "$TICK_NODE_DRAFT_ONLY"; then printf '[review-%s] swap-only critical memory pressure: reviewing node draft %s anyway\n' "$INSTANCE_ID" "$name" >&2; else printf '[review-%s] tight memory pressure: reviewing premium item %s anyway\n' "$INSTANCE_ID" "$name" >&2; fi; fi
     printf '[review-%s] reviewing %s\n' "$INSTANCE_ID" "$name" >&2
-    # "queued" until the single-flight lock is actually held, then "working" -- see
-    # local-worker.sh's process_drafting_file for the full rationale (2026-08-19,
-    # Grimmethy: "add the distinct queued status. The current is too unclear").
-    write_heartbeat_file "$INSTANCE_ID" "queued" "${LOCAL_MODEL:-}" "$task_id" "review" "$STARTED_AT"
-
-    # Single-flight lock (agent-manager-common.sh's acquire_single_flight_lock -- see its
-    # own header), keyed by the Ollama endpoint (review_lock_key, above; was LOCAL_MODEL until 2026-10-21) -- every review now genuinely uses the local
-    # model, so this always needs to serialize against every other local GPU call the
-    # same way local-draft.js's own withLockFn does (2026-08-25, root-caused live: two
-    # different lockfiles guarding the SAME physical model/GPU never actually serialized
-    # against each other -- confirmed live via Ollama's own "timed out waiting for
-    # llama-server to start: context canceled"). Same key shape local-draft.js passes, so
-    # both sides compute the identical lockfile for the same model name.
-    #
-    # 2026-08-27, root-caused live: acquire_single_flight_lock now has a bounded wait
-    # (see its own comment) instead of blocking forever -- this checks that return code
-    # rather than calling straight through into review-task.js regardless. Confirmed
-    # live: the kernel-level lock was held by a PID that no longer existed, and three
-    # real waiters (this daemon included) sat blocked for 20+ minutes with no recovery.
-    # On a timeout, skip the real review-task.js call entirely (there's no lock to run
-    # it safely under) and synthesize a review_result the SAME infra-failure handling
-    # below already knows how to bound-retry-then-give-up on -- "timed out" matches
-    # INFRA_FAILURE_PATTERN, so this task gets exactly the same requeue-round treatment
-    # a genuinely transient Ollama timeout already gets, not a silent permanent hang.
-    if acquire_single_flight_lock "$(review_lock_key)"; then
-      write_heartbeat_file "$INSTANCE_ID" "working" "${LOCAL_MODEL:-}" "$task_id" "review" "$STARTED_AT"
-      review_result="$(node "${REVIEW_TASK_JS:-${PACKAGE_SRC_DIR}/review-task.js}" "$file" 2>>"$LOG_FILE")"
-      release_single_flight_lock
-    else
-      printf '[review-%s] single-flight lock timed out for %s -- treating as an infra failure instead of hanging further.\n' "$INSTANCE_ID" "$task_id" >&2
-      review_result="lock acquisition timed out waiting for the single-flight lock"
-    fi
+    # No lock around the review: every model call inside it takes the endpoint's lease itself (src/ollama-http.js), in class 'review'. Until 2026-12-30 the lock was held for
+    # the whole review, also while it only ran tests, and the card stood idle with the lanes waiting. A lease that is not granted in time still reads "timed out" and is
+    # requeued as an infra failure below.
+    write_heartbeat_file "$INSTANCE_ID" "working" "${LOCAL_MODEL:-}" "$task_id" "review" "$STARTED_AT"
+    review_result="$(AGENT_MANAGER_LEASE_CLASS=review node "${REVIEW_TASK_JS:-${PACKAGE_SRC_DIR}/review-task.js}" "$file" 2>>"$LOG_FILE")"
     review_succeeded="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.succeeded?"true":"false")}catch(e){console.log("false")}')"
     review_verdict="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.verdict||"")}catch(e){console.log("")}')"
 

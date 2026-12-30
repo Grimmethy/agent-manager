@@ -707,13 +707,21 @@ function planIsThin(text) {
 // principles gate accepted), else the newest non-degenerate, non-thin draftAttempts[].plan.text. An attempt's text is recorded BEFORE that
 // gate and cut at PLAN_TEXT_CAP, so it can be the rejected roll or have lost its tail; a cut plan is never reused, from either place.
 // null when there is nothing worth reusing.
+// A plan is refused when enforcePrinciples left a principles reason on the task (it sets task.needsClarification.reason). Reuses that existing field only.
+const PRINCIPLES_REFUSAL_REASONS = ['missing Principles section', 'missing P-5 visibility answer', 'missing P-4 failure-state answer'];
+function isRefusedPlanTask(task) {
+  const nc = task && task.needsClarification;
+  return !!(nc && PRINCIPLES_REFUSAL_REASONS.includes(nc.reason));
+}
+
 function bestPriorPlan(task) {
   const usable = (text) => typeof text === 'string' && !isCappedText(text) && !planIsThin(text);
-  if (task && usable(task.lastGoodPlan)) return task.lastGoodPlan;
+  const seedText = (text) => (isRefusedPlanTask(task) ? stripPrinciplesSection(text) : text);
+  if (task && usable(task.lastGoodPlan)) return seedText(task.lastGoodPlan);
   const attempts = Array.isArray(task && task.draftAttempts) ? task.draftAttempts : [];
   for (let i = attempts.length - 1; i >= 0; i--) {
     const plan = attempts[i] && attempts[i].plan;
-    if (plan && !plan.degenerate && usable(plan.text)) return plan.text;
+    if (plan && !plan.degenerate && usable(plan.text)) return seedText(plan.text);
   }
   return null;
 }
@@ -1977,6 +1985,17 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   // as a sub-task array. A miss re-asks the model ONCE through the same local call path the implement retries use, naming the uncovered items.
   // The re-ask is inline with no loop, so it adds no counter and no flag. If the re-ask still misses it is blocked below, and the existing
   // reject-retry loop (localRejectCount against MAX_LOCAL_REJECT_RETRIES) decides any further attempt. A throwing checker is advisory.
+  // Contract names on the split path (applyContractNames in src/decompose-structure-check.js): a name the SHARED CONTRACT gives to a step is added to that
+  // step's text, so a later step does not block on it. A name with no step is recorded as a finding and added to no step. A throwing helper leaves the draft as it was.
+  try {
+    const named = require('./decompose-structure-check.js').applyContractNames(task, task.implementResponse);
+    if (named) {
+      if (named.implementResponse !== task.implementResponse) task.implementResponse = named.implementResponse;
+      for (const f of named.findings) appendHistoryEvent(task, 'advisory', `contract name ${f.name}: ${f.reason} (not added to any step)`.slice(0, 500));
+    }
+  } catch (e) {
+    if (isForgePause(e)) throw e;
+  }
   let coverageMiss = null;
   try {
     const checker = require('./decompose-structure-check.js');
@@ -1992,7 +2011,11 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
         if (!retryResult.degenerate) task.implementResponse = retryResult.response;
         appendHistoryEvent(task, 'implement-retry', `coverage miss -- retried once naming the uncovered item${retryResult.degenerate ? ' (retry degenerate, original answer kept)' : ''}`);
         const retryPieces = checker.parseSubTaskArray(task.implementResponse);
-        coverageMiss = Array.isArray(retryPieces) ? checker.checkDecompositionCoverage(taskText, retryPieces) : null;
+        // The new answer does not go through the structure check again: a missing or unusable list keeps the block, it never counts as covered.
+        const unusable = Array.isArray(retryPieces) ? checker.invalidElementProblem(retryPieces) : 'no JSON array was found';
+        coverageMiss = unusable
+          ? { verdict: 'blocked', reason: `Decomposition re-ask gave no usable list (${unusable}). ${coverageMiss.reason}` }
+          : checker.checkDecompositionCoverage(taskText, retryPieces);
       }
     }
   } catch (e) {

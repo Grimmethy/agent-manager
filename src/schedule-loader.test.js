@@ -13,6 +13,18 @@ const { loadSchedule } = require('./schedule-loader.js');
 // pass their own filePath. The override test restores the value it saved.
 delete process.env.SCHEDULE_PATH;
 
+test('loader reads the real schedule.json and yields one ceo-daily-check entry on node wok at 08:00 with no weekday', () => {
+  const result = loadSchedule(path.join(__dirname, '..', 'schedule.json'));
+  assert.equal(result.ok, true, JSON.stringify(result.error || result.errors));
+  const matches = result.entries.filter((e) => e.id === 'ceo-daily-check');
+  assert.equal(matches.length, 1);
+  const [entry] = matches;
+  assert.equal(entry.node, 'wok');
+  assert.equal(entry.cadence.at.time, '08:00');
+  assert.equal('weekday' in entry.cadence.at, false);
+  assert.ok(entry.job['run-command']);
+});
+
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0413-'));
   try {

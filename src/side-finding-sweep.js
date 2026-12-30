@@ -60,6 +60,28 @@ function nextSerial(entries) {
   return max + 1;
 }
 
+// An id is bd-<sweep time>-<title slug>, so two findings with one title in one batch (ghost debt) got the same id, and every
+// reader that looks an entry up by id (findEntry) then only ever saw the first one.
+function freeId(base, taken) {
+  let id = base;
+  for (let n = 2; taken.has(id); n += 1) id = `${base}-${n}`;
+  taken.add(id);
+  return id;
+}
+
+// Entries already stored with a repeated id: a later one that still waits for its sort gets an id of its own. The first keeps the id,
+// and an entry that was already acted on is left as it is. Returns the ids in use.
+function separateRepeatedIds(entries) {
+  const taken = new Set(entries.map((e) => e && e.id));
+  const seen = new Set();
+  for (const e of entries) {
+    if (!e || !e.id) continue;
+    if (!seen.has(e.id)) seen.add(e.id);
+    else if (e.status === 'captured' && !e.suppressed) e.id = freeId(e.id, taken);
+  }
+  return taken;
+}
+
 function readInboxItems(pipelineDir) {
   const dir = inboxDir(pipelineDir);
   let names;
@@ -97,6 +119,7 @@ async function sweep({ pipelineDir, dryRun = false, now = Date.now() }) {
   const threshold = similarityThreshold();
   const nowIso = new Date(now).toISOString();
   const data = loadBrainDump(path.join(pipelineDir, 'brain-dump.json'));
+  const takenIds = separateRepeatedIds(data.entries);
   // `suppressed` entries (a human decided the finding is obsolete/invalid -- e.g. a
   // stale model-routing recommendation against a config that no longer exists) are
   // excluded from dedup matching: new similar findings no longer merge into them (and
@@ -166,7 +189,7 @@ async function sweep({ pipelineDir, dryRun = false, now = Date.now() }) {
           continue;
         }
         const entry = {
-          id: `bd-${now}-${slugify(record.title)}`,
+          id: freeId(`bd-${now}-${slugify(record.title)}`, takenIds),
           serial: nextSerial(data.entries),
           capturedAt: nowIso,
           rawText: `${record.title}\n\n${record.body}`,

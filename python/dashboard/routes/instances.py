@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 import sqlite3
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 
@@ -208,12 +210,69 @@ def api_instance_set_enabled(instance_id):
     })
 
 
+# Reviewer restart (the Restart route also takes 'reviewer' and 'reviewer-<n>'): one SIGTERM to the reviewer daemon's pid, after its pid file and
+# /proc cmdline are checked. The reviewer restarts after its current review; nothing is started here, and restart-lane.sh is not used.
+_REVIEWER_RESTART_NAME = re.compile(r"^reviewer(?:-(\d+))?$")
+_REVIEWER_RESTART_NOTE = "the reviewer restarts after its current review"
+
+
+def _send_signal(pid, sig):
+    """Send one signal to one pid. A module-level seam: the route tests replace it with a fake so no real signal is sent."""
+    os.kill(pid, sig)
+
+
+def _proc_cmdline(pid):
+    """The /proc/<pid>/cmdline of a process as one string (NULs turned into spaces), or None when the process is gone."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def _reviewer_pid_dir():
+    """The pids directory, the same one scripts/restart-lane.sh uses (AGENT_MANAGER_PID_DIR, else ~/.local/state/agent-manager/pids)."""
+    return os.environ.get("AGENT_MANAGER_PID_DIR") or os.path.join(os.path.expanduser("~"), ".local", "state", "agent-manager", "pids")
+
+
+def _restart_reviewer(name, match):
+    """Restart route for 'reviewer' / 'reviewer-<n>': read the pid file, check the pid is scripts/review-runner.sh, send one SIGTERM."""
+    n = match.group(1)
+    pid_file = os.path.join(_reviewer_pid_dir(), f"review-runner-{n}.pid" if n else "review-runner.pid")
+    try:
+        with open(pid_file, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return jsonify({"ok": False, "reviewer": name, "error": "not running"}), 200
+    try:
+        pid = int(raw)
+    except ValueError:
+        return jsonify({"ok": False, "reviewer": name, "error": f"pid file {pid_file} does not hold a pid"}), 409
+    if pid <= 0:
+        return jsonify({"ok": False, "reviewer": name, "error": f"pid file {pid_file} does not hold a pid"}), 409
+    cmdline = _proc_cmdline(pid)
+    if cmdline is None:
+        return jsonify({"ok": False, "reviewer": name, "pid": pid, "error": "not running"}), 200
+    if "scripts/review-runner.sh" not in cmdline:
+        return jsonify({"ok": False, "reviewer": name, "pid": pid, "error": f"pid {pid} is not scripts/review-runner.sh; nothing was signalled"}), 409
+    try:
+        _send_signal(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return jsonify({"ok": False, "reviewer": name, "pid": pid, "error": "not running"}), 200
+    except OSError as e:
+        return jsonify({"ok": False, "reviewer": name, "pid": pid, "error": f"could not signal pid {pid}: {e}"}), 500
+    return jsonify({"ok": True, "reviewer": name, "pid": pid, "note": _REVIEWER_RESTART_NOTE}), 200
+
+
 @instances_bp.route("/api/instances/<instance_id>/restart", methods=["POST"])
 def api_instance_restart(instance_id):
     """Planned restart of one worker lane (Workers tab Restart button; HUB1316, 2026-12-08): runs scripts/restart-lane.sh, which checks the lane's
     daemon pid really is local-worker.sh <lane>, writes the restart marker instances/<lane>.restart and sends that one pid SIGTERM. The watchdog starts
     the lane again at its next tick (no 300 s stale wait); the new pid shows on the card once its first heartbeat lands. Only defined worker lanes
     (src/lanes.js) can be restarted. 200 {"ok": true, "pid": <old pid>, ...}; 404 unknown lane; 409 {"ok": false, "error"} when the script refused."""
+    reviewer_match = _REVIEWER_RESTART_NAME.match(instance_id)
+    if reviewer_match:
+        return _restart_reviewer(instance_id, reviewer_match)
     from app import instances_dir, worker_lane_ids
     lanes = worker_lane_ids()
     if not instance_id.startswith("worker-") or instance_id not in (lanes or []):
