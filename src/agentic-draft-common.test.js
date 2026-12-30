@@ -2087,6 +2087,67 @@ test('runAgenticDraftInWorktree: a venv-copy history write that throws does not 
   });
 });
 
+// --- venv-copy history outcomes: copied, skipped (no .venv) and copy-failed, each run through runAgenticDraftInWorktree against a throwaway clone ---
+function excludeVenvInRepo(clone) {
+  // .git/info/exclude is shared by every worktree of the repo, so .venv is gitignored in the draft worktree too.
+  fs.mkdirSync(path.join(clone, '.git', 'info'), { recursive: true });
+  fs.appendFileSync(path.join(clone, '.git', 'info', 'exclude'), '.venv/\n');
+}
+
+async function venvCopyEvents(clone, taskId) {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const task = { id: taskId, history: [] };
+  await runAgenticDraftInWorktree(task, {
+    repoRoot: clone, modelLabel: 'm',
+    runInWorktree: async () => ({ response: 'RESOLUTION: no-changes-needed\nAlready covered: none' }),
+  });
+  return task.history.filter((h) => h.stage === 'venv-copy');
+}
+
+async function withVenvEnvCleared(fn) {
+  const prev = process.env.AGENT_MANAGER_DRAFT_VENV;
+  delete process.env.AGENT_MANAGER_DRAFT_VENV;
+  try { return await fn(); } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_DRAFT_VENV; else process.env.AGENT_MANAGER_DRAFT_VENV = prev;
+  }
+}
+
+test('venv-copy history: a gitignored .venv is copied and records exactly one copied=true event', async () => {
+  await withVenvEnvCleared(() => withOriginAndClone(async (clone) => {
+    excludeVenvInRepo(clone);
+    fs.mkdirSync(path.join(clone, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(clone, '.venv', 'bin', 'python'), '#!/bin/sh\n');
+    const events = await venvCopyEvents(clone, 'venv-outcome-copied');
+    assert.equal(events.length, 1, JSON.stringify(events));
+    assert.match(events[0].detail, /^copied=true already=false ms=\d+ sizeMb=(\d+|\?) reason=none$/);
+  }));
+});
+
+test('venv-copy history: a repo with no .venv records the skipped outcome with its exact reason', async () => {
+  await withVenvEnvCleared(() => withOriginAndClone(async (clone) => {
+    const events = await venvCopyEvents(clone, 'venv-outcome-skipped');
+    assert.equal(events.length, 1, JSON.stringify(events));
+    assert.equal(events[0].detail, 'copied=false already=false ms=? sizeMb=? reason=the repo has no .venv with a python');
+  }));
+});
+
+const runningAsRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+test('venv-copy history: a .venv the copy cannot read records a copy-failed outcome with the error', { skip: runningAsRoot && 'running as root: root reads a chmod 000 file, so cp cannot be made to fail' }, async () => {
+  await withVenvEnvCleared(() => withOriginAndClone(async (clone) => {
+    excludeVenvInRepo(clone);
+    fs.mkdirSync(path.join(clone, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(clone, '.venv', 'bin', 'python'), '#!/bin/sh\n');
+    const locked = path.join(clone, '.venv', 'locked');
+    fs.writeFileSync(locked, 'x');
+    fs.chmodSync(locked, 0o000);
+    try {
+      const events = await venvCopyEvents(clone, 'venv-outcome-failed');
+      assert.equal(events.length, 1, JSON.stringify(events));
+      assert.match(events[0].detail, /^copied=false already=false ms=\? sizeMb=\? reason=copy failed: .+/);
+    } finally { fs.chmodSync(locked, 0o600); }
+  }));
+});
+
 test('parseSubTaskProposals keeps a valid prerequisiteHubs array and drops an invalid one', () => {
   const out = parseSubTaskProposals('[{"title":"a","rawText":"x","prerequisiteHubs":["HUB0006","oops"]},{"title":"b","rawText":"y","prerequisiteHubs":"HUB0006"}]');
   assert.deepEqual(out[0].prerequisiteHubs, ['HUB0006']);
