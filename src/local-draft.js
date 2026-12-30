@@ -2593,7 +2593,8 @@ async function runDraftPasses(task, attempt, {
       // source's plan legitimately proposes a not-yet-real or external-repo target (see
       // the pre-critique guard's own scoping comment further below for the full
       // reasoning) -- adhoc always targets THIS repo's own files.
-      if (resolveSourceName(task) === 'adhoc' && typeof task.planResponse === 'string' && task.planResponse) {
+      // A finished patch (lib/exact-patch.js) names its own files and applies to main, so other names in the text are not judged.
+      if (resolveSourceName(task) === 'adhoc' && typeof task.planResponse === 'string' && task.planResponse && !exactPatchOf(task)) {
         const { repoRoot, grepAllowedDirs } = getConfig();
         // A stacked task builds on its chain branch tip, not the shared checkout's working tree (null for every non-stacked task).
         const guardRef = resolveGroundingRef(task, repoRoot);

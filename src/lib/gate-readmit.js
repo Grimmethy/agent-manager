@@ -24,6 +24,7 @@ const reasonOf = (task) => {
 function planTargetNoLongerBlocks(task, repoRoot, { extraRoots = [], existsAtRef = null } = {}) {
   try {
     if (!task || !repoRoot || !PLAN_TARGET_REASON_RE.test(reasonOf(task))) return false;
+    if (require('./exact-patch.js').exactPatchOf(task, repoRoot)) return true;
     const plan = task.planResponse || task.lastGoodPlan || '';
     if (!plan) return false;
     return require('../plan-target-guard.js').planTargetGuard(task, plan, repoRoot, extraRoots, existsAtRef).blocked === false;
