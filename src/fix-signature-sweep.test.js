@@ -698,3 +698,92 @@ test('a same-name copy that appears while applies() runs is not overwritten', as
   assert.equal(s.requeued.length, 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// --- fact-check-refusal-after-grounding-and-prints-repairs (2026-12-30) ------------------------------------------------------------------
+// Refusals the 2026-12-29 missing-grounding repair and 45a80f04a (recorded prints, 2026-12-24) made obsolete. The names are built at run time and the replay
+// greps a fresh empty git repo, so no file in this checkout holds them literally.
+const FC_ID = 'fact-check-refusal-after-grounding-and-prints-repairs';
+const LABEL_A = ['ZQ', 'GROUNDED', 'LIMIT'].join('_');
+const LABEL_B = ['ZQ', 'LOAD', 'OK'].join('_');
+const INVENTED_URL = ['https:', '', 'zq-nowhere.invalid', 'budget'].join('/');
+const gateRefusal = (items) => `Deterministic gate: draft cites a value that appears nowhere in its real grounding source -- ${items.join('; ')}. This fact-check flag is high-precision (almost never a false positive) and treated as disqualifying.`;
+const attempts = (call) => [{ tiers: [{ toolCalls: { calls: [{ tool: 'read_file', preview: 'src/a.js' }] } }] }, { tiers: [{ toolCalls: { calls: [call] } }] }];
+const NO_PRINTS = { tool: 'run_bash', preview: 'node --test src/a.test.js' };
+const WITH_PRINTS = { tool: 'run_bash', preview: 'node --test src/a.test.js', prints: [] };
+// kind (a): refused while the gate had no grounding source; today buildGroundingText gives the body that holds the name. Its last attempt HAS a prints list, so only (a) can select it.
+const kindA = (id, over = {}) => stuck(id, {
+  domain: 'adhoc', source: 'derived_task', priorRejectionFeedback: [], promptContext: { body: `Cap the queue with ${LABEL_A}.` },
+  implementResponse: `Set ${LABEL_A} to 3 in the queue reader.`,
+  blockedReason: gateRefusal(['ungrounded-field: ungrounded-field: grounding source is missing or empty (checked against promptContext.rawText) [resolveGrounding: adhoc task promptContext.rawText is missing or empty] in derived_task']),
+  needsClarification: { reason: 'fabricated-ungrounded-claim' }, draftAttempts: attempts(WITH_PRINTS), ...over,
+});
+// kind (b): a capital label today's gate still flags (nothing grounds it), from a build whose run_bash calls saved no prints list.
+const kindB = (id, over = {}) => stuck(id, {
+  domain: 'adhoc', source: 'manual', priorRejectionFeedback: [], promptContext: { rawText: 'Check the loader.' },
+  implementResponse: `Ran the check; it printed ${LABEL_B}.`,
+  blockedReason: gateRefusal([`ungrounded-field: ${LABEL_B} (checked against promptContext.rawText) in manual`]),
+  needsClarification: { reason: 'fabricated-ungrounded-claim' }, draftAttempts: attempts(NO_PRINTS), ...over,
+});
+async function withEmptyRepo(fn) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fixsig-repo-'));
+  require('child_process').execFileSync('git', ['init', '-q'], { cwd: root });
+  const saved = { r: process.env.AGENT_MANAGER_REPO_ROOT, p: process.env.AGENT_MANAGER_PIPELINE_DIR };
+  process.env.AGENT_MANAGER_REPO_ROOT = root; process.env.AGENT_MANAGER_PIPELINE_DIR = root;
+  try { return await fn(); } finally {
+    for (const [k, v] of [['AGENT_MANAGER_REPO_ROOT', saved.r], ['AGENT_MANAGER_PIPELINE_DIR', saved.p]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+}
+
+test('fact-check repairs entry: a refusal today\'s checkDraft with buildGroundingText no longer raises (kind a) is selected and released', () => withEmptyRepo(async () => {
+  const dir = pipeline();
+  put(dir, 'needs-clarification', kindA('fc-a'));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, entries: KNOWN_FIXED.filter((e) => e.id === FC_ID), now: NOW });
+  assert.deepEqual(s.requeued, [{ id: 'fc-a', entry: FC_ID, from: 'needs-clarification' }]);
+  assert.deepEqual(read(dir, 'derived', 'fc-a').requeuedForFixes, [FC_ID]);
+}));
+
+test('fact-check repairs entry: capital labels only, last attempt\'s run_bash calls without a prints list (kind b), is selected and released', () => withEmptyRepo(async () => {
+  const dir = pipeline();
+  put(dir, 'needs-clarification', kindB('fc-b'));
+  put(dir, 'blocked', kindB('fc-b-no-attempts', { draftAttempts: undefined }));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, entries: KNOWN_FIXED.filter((e) => e.id === FC_ID), now: NOW });
+  assert.deepEqual(s.requeued.map((r) => r.id).sort(), ['fc-b', 'fc-b-no-attempts']);
+  assert.equal(has(dir, 'adhoc', 'fc-b'), true);
+}));
+
+test('fact-check repairs entry does not select an invented non-label value, another refusal, a build that saved prints, or a malformed record', () => withEmptyRepo(async () => {
+  const e = byId[FC_ID];
+  assert.ok(e, 'the entry is listed in KNOWN_FIXED');
+  const lowerCase = kindB('fc-lower', { implementResponse: `Printed ${LABEL_B}; set zqbudget to 9.`,
+    blockedReason: gateRefusal([`ungrounded-field: ${LABEL_B} in manual`, 'ungrounded-field: zqbudget in manual']) });
+  assert.equal(e.applies(lowerCase), false, 'capital labels plus one lower-case invented name');
+  const url = kindB('fc-url', { implementResponse: `Printed ${LABEL_B}; see ${INVENTED_URL}.`,
+    blockedReason: gateRefusal([`ungrounded-field: ${LABEL_B} in manual`, `ungrounded-url: ${INVENTED_URL} in manual`]) });
+  assert.equal(e.applies(url), false, 'capital labels plus one invented URL');
+  assert.equal(e.applies(kindA('fc-other', { blockedReason: META })), false, 'a refusal of another kind');
+  assert.equal(e.applies(kindA('fc-mixed', { blockedReason: gateRefusal(['ungrounded-field: ZQ_X in derived_task', 'fabricated-commit-reference: abc1234 in derived_task']) })), false, 'another refused name in the list');
+  assert.equal(e.applies(kindB('fc-prints', { draftAttempts: attempts(WITH_PRINTS) })), false, 'the last attempt has a prints list');
+  assert.equal(e.applies(kindB('fc-garbage', { draftAttempts: 'garbage' })), false, 'draftAttempts is not a list');
+  const dir = pipeline();
+  put(dir, 'needs-clarification', lowerCase);
+  put(dir, 'needs-clarification', kindB('fc-prints', { draftAttempts: attempts(WITH_PRINTS) }));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, entries: [e], now: NOW });
+  assert.deepEqual(s.requeued, []);
+  assert.equal(has(dir, 'needs-clarification', 'fc-lower'), true);
+}));
+
+test('fact-check repairs entry: a released record refused again is not selected twice, and a replay that throws is no match', () => withEmptyRepo(async () => {
+  const e = byId[FC_ID];
+  const dir = pipeline();
+  put(dir, 'needs-clarification', kindA('fc-once'));
+  assert.equal((await sweepKnownFixedFailures({ pipelineDir: dir, entries: [e], now: NOW })).requeued.length, 1);
+  // refused again (before firstSeen, so only the once-only rule holds it back)
+  put(dir, 'needs-clarification', kindA('fc-once', { requeuedForFixes: read(dir, 'derived', 'fc-once').requeuedForFixes }));
+  fs.unlinkSync(path.join(dir, 'queue', 'derived', 'fc-once.json'));
+  const again = await sweepKnownFixedFailures({ pipelineDir: dir, entries: [e], now: new Date('2026-09-20T08:00:00Z') });
+  assert.deepEqual(again.requeued, []);
+  assert.equal(has(dir, 'needs-clarification', 'fc-once'), true);
+  const throwing = kindA('fc-throw');
+  Object.defineProperty(throwing, 'implementResponse', { get() { throw new Error('replay failed'); } });
+  assert.equal(e.applies(throwing), false);
+}));
