@@ -707,13 +707,21 @@ function planIsThin(text) {
 // principles gate accepted), else the newest non-degenerate, non-thin draftAttempts[].plan.text. An attempt's text is recorded BEFORE that
 // gate and cut at PLAN_TEXT_CAP, so it can be the rejected roll or have lost its tail; a cut plan is never reused, from either place.
 // null when there is nothing worth reusing.
+// A plan is refused when enforcePrinciples left a principles reason on the task (it sets task.needsClarification.reason). Reuses that existing field only.
+const PRINCIPLES_REFUSAL_REASONS = ['missing Principles section', 'missing P-5 visibility answer', 'missing P-4 failure-state answer'];
+function isRefusedPlanTask(task) {
+  const nc = task && task.needsClarification;
+  return !!(nc && PRINCIPLES_REFUSAL_REASONS.includes(nc.reason));
+}
+
 function bestPriorPlan(task) {
   const usable = (text) => typeof text === 'string' && !isCappedText(text) && !planIsThin(text);
-  if (task && usable(task.lastGoodPlan)) return task.lastGoodPlan;
+  const seedText = (text) => (isRefusedPlanTask(task) ? stripPrinciplesSection(text) : text);
+  if (task && usable(task.lastGoodPlan)) return seedText(task.lastGoodPlan);
   const attempts = Array.isArray(task && task.draftAttempts) ? task.draftAttempts : [];
   for (let i = attempts.length - 1; i >= 0; i--) {
     const plan = attempts[i] && attempts[i].plan;
-    if (plan && !plan.degenerate && usable(plan.text)) return plan.text;
+    if (plan && !plan.degenerate && usable(plan.text)) return seedText(plan.text);
   }
   return null;
 }
