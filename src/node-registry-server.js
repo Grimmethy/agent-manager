@@ -452,6 +452,8 @@ function createServer({
     // A busy dispatch queue lock is retried inside this request (CLAIM_LOCK_ATTEMPTS tries, CLAIM_LOCK_WAIT_MS apart); still busy, the node gets the idle answer with retryAfterSec 5.
     // Any other error reaches the catch-all (500, one log line).
     let result = null;
+    // A stamp on a task this node has already ended is taken back first, so wok's lanes can take it (src/node-stamp-release.js).
+    if (!named && dispatchNodes().includes(payload.id)) require('./node-stamp-release.js').releaseEndedStamps({ nodeId: payload.id, held, inflight, pipelineDirs, env, now: now() });
     const claimNamedFn = claimNamedOpt !== undefined ? claimNamedOpt : require('./node-claim.js').claimNamed;
     if (named && typeof claimNamedFn !== 'function') {
       console.error(`node-registry: ${payload.id} pulled task ${payload.task} but claimNamed is not available; nothing was lent`);
