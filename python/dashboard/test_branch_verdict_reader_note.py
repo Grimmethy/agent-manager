@@ -41,6 +41,11 @@ class ReaderNote(unittest.TestCase):
         first = (self.news / self.names()[0]).read_text().splitlines()[0]
         self.assertEqual(first, 'a build is ready to read: 1798518925782')
 
+    def test_a_branch_with_no_task_number_leaves_no_note(self):
+        # Other tests hold 'agent/t1' without setting HOME: that must not wake a reader round.
+        self.record('hold', WAITS, branch='agent/t1')
+        self.assertEqual(self.names(), [])
+
     def test_waits_for_a_reading_counts(self):
         self.record('hold', 'Merge code: waits for a reading by the operator and a second reader before it merges.')
         self.assertEqual(len(self.names()), 1)

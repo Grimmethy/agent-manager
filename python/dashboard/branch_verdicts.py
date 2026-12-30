@@ -160,8 +160,11 @@ def _leave_reader_note(branch, sha, reasons):
         handoff = Path(os.environ.get('HOME') or '~').expanduser() / '.local/state/agent-manager/chat-handoff'
         if not handoff.is_dir():
             return
+        # A build's branch ends in its task number. Any other name ('agent/t1' of a test that did not set HOME) gets no note.
         task = re.search(r'(\d{13}(?:-\d+)?)$', branch)
-        number = task.group(1) if task else re.sub(r'[^A-Za-z0-9._-]+', '-', branch)[-80:]
+        if not task:
+            return
+        number = task.group(1)
         news = handoff / 'news'
         news.mkdir(exist_ok=True)
         # One name per build: the chat tells each note name once, so a repaired build held again needs a new one.
