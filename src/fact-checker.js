@@ -812,16 +812,27 @@ function extractEchoMarkers(text) {
 // In an echo/printf part a word NAME, NAME:$? or NAME=$? gives NAME. A cut preview's last part is unfinished and ignored.
 const RECORDED_PART_SPLIT_RE = /&&|\|\||;|\||\n/;
 const RECORDED_PRINT_PART_RE = /^(echo|printf)\b([\s\S]*)$/;
-const RECORDED_MARKER_TOKEN_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:[:=]\$\?)?$/;
+const RECORDED_MARKER_TOKEN_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:[:=]\$\?|=)?$/;
+// 2026-12-30: a capital label printed as a whole literal string by console.log inside a node -e command (`node -e "console.log('LOAD_OK')"`).
+// Only a single quoted argument that is exactly the label counts; a concatenation or a label with other arguments does not.
+const NODE_CONSOLE_LABEL_RE = /console\.log\(\s*(['"])([A-Z][A-Z0-9]*_[A-Z0-9_]+)\1\s*\)/g;
 
 function extractRecordedPrintMarkers(command, { cut = false } = {}) {
   const out = new Set();
   if (typeof command !== 'string' || !command) return out;
+  // A node -e command is read as a whole string: splitting it on ; would cut the quoted JavaScript in half.
+  if (/\bnode\s+-e\b/.test(command)) {
+    for (const m of command.matchAll(NODE_CONSOLE_LABEL_RE)) out.add(m[2]);
+  }
   const parts = command.split(RECORDED_PART_SPLIT_RE);
   if (cut) parts.pop();
   for (const part of parts) {
-    if (/`|\$\(/.test(part)) continue;
-    const m = RECORDED_PRINT_PART_RE.exec(part.trim());
+    // Only the literal text before the first $( or backtick is read; the substitution body never counts.
+    const cutAt = part.search(/`|\$\(/);
+    let literal = cutAt < 0 ? part : part.slice(0, cutAt);
+    // A name touching the cut point (echo NAME$(...)) is not a finished word, so it is dropped.
+    if (cutAt >= 0 && /[A-Za-z0-9_]$/.test(literal)) literal = literal.replace(/\S*$/, '');
+    const m = RECORDED_PRINT_PART_RE.exec(literal.trim());
     if (!m) continue;
     for (const raw of m[2].trim().split(/\s+/)) {
       const token = raw.replace(/^["']+|["']+$/g, '');
