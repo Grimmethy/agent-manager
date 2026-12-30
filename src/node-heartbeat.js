@@ -35,7 +35,7 @@ const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
 const { countHeldTasks, inFlightTaskIds, blockedTaskIds } = require('./node-pull-entry.js');
 const { readLoadedSha } = require('./node-loaded-sha.js');
-const { okMarkerFrom } = require('./node-pull.js');
+const { okMarkerFrom, stateFileFrom } = require('./node-pull.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const GLOBAL_PAUSE_TTL_MIN = 3;
@@ -76,6 +76,22 @@ function readCodeSha(dir, deps = {}) {
     return /^[0-9a-f]{40}$/.test(out) ? out : null;
   } catch (e) {
     return null;
+  }
+}
+
+// The pull state the node-pull daemon wrote to pull.stateFile (src/node-pull.js writePullState): state, since and lastFailureReason, sent as pullState, pullSince and pullReason.
+// Synchronous and never throws: an unset key, a missing file or corrupt JSON gives 'unknown' for all three.
+function pullStateFields(env = process.env) {
+  const unknown = { pullState: 'unknown', pullSince: 'unknown', pullReason: 'unknown' };
+  try {
+    const file = stateFileFrom(env);
+    if (!file) return unknown;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return unknown;
+    const pick = (v) => (v === undefined ? 'unknown' : v);
+    return { pullState: pick(parsed.state), pullSince: pick(parsed.since), pullReason: pick(parsed.lastFailureReason) };
+  } catch (e) {
+    return unknown;
   }
 }
 
@@ -136,6 +152,7 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     duplicates_ignored,
     escalation,
     skillsSha,
+    ...pullStateFields(env),
   };
   // the pause's source (src/worker-switch.js marker.source), only while paused, so wok keeps lending cloud work under a site-traffic pause (src/node-registry.js pauseHoldsNodeWork)
   const nodePause = readPause('node', env, now);
