@@ -2627,3 +2627,14 @@ test('buildInfraErrorDetail: a failed call carrying output keeps the error text 
   assert.equal(d.result, undefined);
   assert.ok(!String(d.error).includes('partial output'));
 });
+
+test('resolveAgenticDraft(implemented): a diff over 1 MB is captured whole', () => {
+  withRealRepo((wt) => {
+    const big = `${'x'.repeat(99)}\n`.repeat(30000);
+    fs.writeFileSync(path.join(wt, 'a.txt'), big);
+    const task = { id: 'tbig', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Fill a.txt.' } };
+    const out = resolveAgenticDraft(task, { result: { response: 'Filled a.txt.\n\nRESOLUTION: implemented\n\ndone' }, worktreeDir: wt });
+    assert.equal(out.blocked, false, JSON.stringify(out).slice(0, 300));
+    assert.ok(task.rawDiff.length > 3000000);
+  });
+});
