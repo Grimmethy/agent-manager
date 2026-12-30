@@ -48,6 +48,54 @@ test('an empty answer is reported as failed with the error no answer, and escala
   assert.equal(cases[0].error, 'no answer');
 });
 
+test('an empty-string answer is failed with error no answer, for both return shapes', async () => {
+  const cases = [];
+  setEscalationSink((record) => cases.push(record));
+  const client = {
+    async callOnce(opts) {
+      if (opts.source === 'a') return '';
+      return { response: '' };
+    },
+  };
+  const statuses = await dispatchPostOp('f1', { featureId: 'f1' }, ['a', 'b'], client);
+  assert.deepEqual(statuses, {
+    a: { status: 'failed', error: 'no answer' },
+    b: { status: 'failed', error: 'no answer' },
+  });
+  assert.equal(cases.length, 2);
+});
+
+test('a whitespace-only answer is failed with error no answer, for both return shapes', async () => {
+  const cases = [];
+  setEscalationSink((record) => cases.push(record));
+  const client = {
+    async callOnce(opts) {
+      if (opts.source === 'a') return '  \n\t ';
+      return { response: '  \n\t ' };
+    },
+  };
+  const statuses = await dispatchPostOp('f1', { featureId: 'f1' }, ['a', 'b'], client);
+  assert.deepEqual(statuses, {
+    a: { status: 'failed', error: 'no answer' },
+    b: { status: 'failed', error: 'no answer' },
+  });
+  assert.equal(cases.length, 2);
+});
+
+test('each failed role is escalated once with stage dispatch, its role and the no answer error', async () => {
+  const cases = [];
+  setEscalationSink((record) => cases.push(record));
+  const client = fakeClient([], ['ceo', 'dev-manager']);
+  await dispatchPostOp('f1', { featureId: 'f1' }, ROLES, client);
+  const byRole = Object.fromEntries(cases.map((c) => [c.role, c]));
+  assert.equal(cases.length, 2);
+  assert.equal(byRole.ceo.stage, 'dispatch');
+  assert.equal(byRole.ceo.featureId, 'f1');
+  assert.equal(byRole.ceo.error, 'no answer');
+  assert.equal(byRole['dev-manager'].stage, 'dispatch');
+  assert.equal(byRole['dev-manager'].error, 'no answer');
+});
+
 test('one role erroring does not stop the other; only the failed role is escalated', async () => {
   const cases = [];
   setEscalationSink((record) => cases.push(record));
@@ -78,4 +126,21 @@ test('an escalation sink failure re-throws after every role has been processed',
     },
   );
   assert.equal(client.calls.length, 2);
+});
+
+test('when escalate throws for every failed role, all roles are processed and dispatchStatus covers all of them', async () => {
+  setEscalationSink(() => { throw new Error('sink down'); });
+  const client = fakeClient(['dev-manager'], ['ceo']);
+  await assert.rejects(
+    dispatchPostOp('f1', { featureId: 'f1' }, ROLES, client),
+    (err) => {
+      assert.match(err.message, /sink down/);
+      assert.deepEqual(Object.keys(err.dispatchStatus).sort(), [...ROLES].sort());
+      assert.equal(err.dispatchStatus.ceo.status, 'failed');
+      assert.equal(err.dispatchStatus.ceo.error, 'no answer');
+      assert.equal(err.dispatchStatus['dev-manager'].status, 'failed');
+      return true;
+    },
+  );
+  assert.equal(client.calls.length, ROLES.length);
 });

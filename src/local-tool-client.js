@@ -525,7 +525,13 @@ const MODEL = process.env.LOCAL_MODEL;
 // agentic draft) takes a 'draft' arbiter ticket per model call (2026-12-08: it used to
 // keep the plain flock inside one whole-pass draft ticket, which starved interactive turns).
 const CHAT_IS_INTERACTIVE = !!process.env.AGENT_MANAGER_PRIORITY_HOLDER;
+// A cloud lane's endpoint (provider 'cloud', src/lanes.js isCloudEndpoint) is the rented gateway, not this host's GPU: its calls skip the local lock so several
+// escalations on one rented server run at the same time. A local URL is never a cloud lane, so it keeps the lock. An unreadable lanes file -> false -> the lock is taken.
+function cloudEndpointSkipsLock() {
+  try { return require('./lanes.js').isCloudEndpoint(OLLAMA_URL, process.env); } catch { return false; }
+}
 function turnLock(instancesDir, fn) { if (/^claude[-:]/i.test(MODEL || '')) return fn();   // a Claude model has no local GPU to queue for: its turns take no local Ollama lock
+  if (cloudEndpointSkipsLock()) return fn();
   if (CHAT_IS_INTERACTIVE) {
     // lockKey = this process's Ollama ENDPOINT, the same key every worker draft on this GPU uses (draft-context.js): keyed by model name the chat never
     // shared a ticket dir or flock with the lane it is supposed to take over. The P40 lane is a different endpoint, so it is never touched.

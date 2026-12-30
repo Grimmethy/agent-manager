@@ -302,6 +302,31 @@ test('retireCopy refuses a target that is not among the copies (lookup-failed)',
   assert.deepEqual(rec.events.map((e) => e.stage), ['copy-retire-skipped']);
 });
 
+test('retireCopy adds a retired outcome to a prior counter: retired 5 becomes 6, skipped stays 2', () => {
+  const root = makeRoot();
+  put(root, 'pending/B1.json', BASE);
+  put(root, 'drafting/lane-a/B1.json', BASE + 5);
+  writeInstance(root, 'lane-a', { status: 'working', currentTaskId: 'B1' });
+  fs.writeFileSync(path.join(root, 'queue', 'retire-counter.json'), JSON.stringify({ retired: 5, skipped: 2 }));
+  const res = retireCopy(root, 'B1', { state: 'pending', lane: null }, retireOpts(root, recorder()));
+  assert.equal(res.action, 'retired');
+  assert.equal(counterOf(root).retired, 6);
+  assert.equal(counterOf(root).skipped, 2);
+});
+
+test('retireCopy adds a skipped outcome to a prior counter: skipped 2 becomes 3, retired stays 5', () => {
+  const root = makeRoot();
+  put(root, 'drafting/lane-a/B2.json', BASE);
+  put(root, 'review/lane-b/B2.json', BASE + 5);
+  writeInstance(root, 'lane-a', { status: 'working', currentTaskId: 'B2' });
+  writeInstance(root, 'lane-b', { status: 'idle', currentTaskId: null });
+  fs.writeFileSync(path.join(root, 'queue', 'retire-counter.json'), JSON.stringify({ retired: 5, skipped: 2 }));
+  const res = retireCopy(root, 'B2', { state: 'drafting', lane: 'lane-a' }, retireOpts(root, recorder()));
+  assert.equal(res.action, 'skipped');
+  assert.equal(counterOf(root).retired, 5);
+  assert.equal(counterOf(root).skipped, 3);
+});
+
 test('retireCopy refuses a lone copy and leaves it in place', () => {
   const root = makeRoot();
   const pending = put(root, 'pending/A8.json', BASE);

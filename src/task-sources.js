@@ -31,6 +31,7 @@ const { dependencyState, defaultReleaseSignals, isEmptyImplementedNoop, findMerg
 const { QUEUE_STATES, taskIdExistsInQueue, taskIdHeldOnlyByFinishedTask } = require('./queue-presence.js'); // the queue-presence cluster lives in its own leaf (roadmap P2); taskIdExistsInQueue is re-exported below
 const { nextCandidateFulfillmentTask, windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
 require('./concern-handler.js'); // CEO Concerns: registers the 'ceo_concern' source and its worker (no model-drafted diff)
+const { nextDerivedRecheckTask, defaultBranchReader } = require('./derived-recheck-source.js'); // derived_recheck: step 2 of 2, registered below
 const { applyArchDiscoveryCandidates, applyForensicsReport, applyDebriefReport, applyCapabilityDebriefReport, applySecondBrainOpportunities } = require('./apply-group-a.js');
 const { applyProductSpecOutline, OUTLINE_DOC_TITLE } = require('./product-spec-assembly.js');
 const { applyAdhocDiff } = require('./apply-adhoc-diff.js');
@@ -1566,6 +1567,22 @@ registerTaskSource('adhoc', { priority: taskPriority('adhoc', 10), next: nextAdh
 // adhoc's 10 + BOT_ADHOC_PRIORITY_PENALTY. apply/reviewGuidance mirror adhoc's for the
 // rare code path that looks this source up by its literal name.
 registerTaskSource('derived_task', { priority: taskPriority('derived_task', 48), next: nextDerivedTask, apply: applyAdhocDiff, reasoningTier: 'high', reviewGuidance: adhocReviewGuidance, reviewCompletenessQuestion: adhocReviewCompletenessQuestion, reportClass: 'housekeeping', hubOrder: DEFAULT_HUB_ORDER, dependencyRelease: DEFAULT_DEPENDENCY_RELEASE });
+// derived_recheck (step 2 of 2): re-checks old derived_task findings on a lane that lists this source in its own LANE_TASK_CLASSES, before a build lane may take them.
+// Gated per call: returns null unless the lane's LANE_TASK_CLASSES names derived_recheck (a lane without the list, and every cloud lane, never gets one).
+// listedLanesOnly: next-claimable-task.js does not let a lane without a taskClasses list claim a waiting derived_recheck task.
+function nextDerivedRecheckSource() {
+  try {
+    const classes = String(process.env.LANE_TASK_CLASSES || '').split(',').map((s) => s.trim());
+    if (!classes.includes('derived_recheck')) return null;
+    const cfg = getConfig();
+    const readFile = defaultBranchReader(process.env.AGENT_MANAGER_REPO_ROOT || cfg.repoRoot);
+    return nextDerivedRecheckTask({ queueDir: path.join(cfg.pipelineDir, 'queue'), readFile, env: process.env });
+  } catch (err) {
+    console.error(`derived_recheck: the lane list or the finding read failed (${err.message}); not offered`);
+    return null;
+  }
+}
+registerTaskSource('derived_recheck', { priority: taskPriority('derived_recheck', 48), next: nextDerivedRecheckSource, listedLanesOnly: true, reasoningTier: 'high', reportClass: 'housekeeping', hubOrder: DEFAULT_HUB_ORDER, dependencyRelease: DEFAULT_DEPENDENCY_RELEASE });
 // research_task (Brain Dump #1 follow-up, 2026-08-17): same "drop everything, personal
 // task" priority tier as adhoc. reasoningTier: 'high' keeps it on the worker-reasoning
 // lane, but research is the ONE draft path with no local implementation -- WebSearch/

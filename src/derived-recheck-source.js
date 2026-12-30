@@ -220,4 +220,12 @@ async function handleRecheckTask(task, { queueDir, readFile, ask, log = (line) =
   return outcome(findingId, verdict, shown, true, why);
 }
 
-module.exports = { name: DOMAIN, readOnly: true, nextDerivedRecheckTask, handleRecheckTask, ACTS_ENV, actsEnabled, hashCited, sameHashes, logPathFor };
+// The reader for cited files: a file's content at origin/<default branch> of repoRoot. The branch comes from detectDefaultBranch (master in this repo, main elsewhere).
+function defaultBranchReader(repoRoot) {
+  const { execFileSync } = require('child_process');
+  const { detectDefaultBranch } = require('./git-runner.js');
+  const branch = detectDefaultBranch(repoRoot);
+  return (file) => execFileSync('git', ['show', `origin/${branch}:${file}`], { cwd: repoRoot, encoding: 'utf8', timeout: 30_000 });
+}
+
+module.exports = { name: DOMAIN, readOnly: true, nextDerivedRecheckTask, handleRecheckTask, defaultBranchReader, ACTS_ENV, actsEnabled, hashCited, sameHashes, logPathFor };
