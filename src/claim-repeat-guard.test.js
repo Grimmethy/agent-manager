@@ -44,6 +44,22 @@ test('a trip moves the record to blocked with a blocked history entry and a reas
   assert.equal(notices[0].type, 'claim-repeat');
 });
 
+test('claims that ended in a rejecting review and a requeue had a result', (t) => {
+  const { pipelineDir, id } = setup(t);
+  const file = path.join(pipelineDir, 'queue', 'pending', `${id}.json`);
+  const at = (min) => new Date(T0 + min * MIN).toISOString();
+  assert.equal(noteClaim(id, { pipelineDir, env: {}, now: T0 }).trip, false);
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const rejected = (min) => [{ stage: 'draft-done', at: at(min) }, { stage: 'review-started', at: at(min) }, { stage: 'requeued', at: at(min), detail: 'review rejection -- cleared stale plan/implement state for fresh redraft' }];
+  rec.history.push(...rejected(1));
+  fs.writeFileSync(file, JSON.stringify(rec));
+  assert.equal(noteClaim(id, { pipelineDir, env: {}, now: T0 + 2 * MIN }).trip, false);
+  rec.history.push(...rejected(3));
+  fs.writeFileSync(file, JSON.stringify(rec));
+  const r = noteClaim(id, { pipelineDir, env: {}, now: T0 + 4 * MIN });
+  assert.deepEqual([r.trip, r.count], [false, 1]);
+});
+
 test('claims older than the window do not count', (t) => {
   const { pipelineDir, id } = setup(t);
   noteClaim(id, { pipelineDir, env: {}, now: T0 });

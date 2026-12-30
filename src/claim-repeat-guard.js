@@ -147,6 +147,10 @@ function finishedStamps(stamps, record) {
     } else if (FINISHED_REVIEW_STAGES.includes(stage) && reviewOpen) {
       done.add(sorted[i]);
       reviewOpen = false;
+    } else if (stage === 'requeued' && reviewOpen && /^review rejection/.test(typeof entry.detail === 'string' ? entry.detail : '')) {
+      // A review that rejected the draft and requeued it (src/reject-retry-check.js) is a completed review: the claim had a result, although the draft text is cleared.
+      done.add(sorted[i]);
+      reviewOpen = false;
     } else if (stage === 'draft-done' && hasDraftResult(record)) {
       done.add(sorted[i]);
     } else if (stage === 'blocked' && CONTINUATION_RE.test(typeof entry.detail === 'string' ? entry.detail : '')) {
