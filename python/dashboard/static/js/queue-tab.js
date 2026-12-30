@@ -10,6 +10,9 @@ var queueProjectFilter = { active: 'active', pending: 'active', done: 'active', 
 // The needs-clarification reasons handled as a design decision: an alias of the global DESIGN_DECISION_REASONS from nc-reasons.js, which must load before this script. A shared global: task-detail-modal.js reads it too.
 var QUEUE_TAB_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
 
+// The 'resumes' sentence from the last manual requeue of each task, keyed by task id. The tab re-renders after every action, so the card reads it back from here when it is drawn.
+var requeueResumes = {};
+
 // One line per task.planPathResolutions entry (step 3 of the plan-path chain). The browser cannot require the CommonJS src/plan-path-resolver.js, so this mirrors its formatPlanPathLines output: `${path} [${action}]`. An optional error entry ({kind:'error'}, from a failed git ls-files) renders as its own line. Returns [] when the field is missing or empty, so old tasks render exactly as before.
 function planPathResolutionLines(resolutions) {
   if (!Array.isArray(resolutions) || !resolutions.length) return [];
@@ -71,6 +74,12 @@ async function postTaskAction(state, id, action, confirmMessage, body, project) 
       }
       showToast(`Could not ${action} '${id}': ${errorMessage}`, 'error');
       return;
+    }
+    if (action === 'requeue') {
+      // The requeue response says where the redraft starts (routes/task.py: resumes). Keep it for the card, which the re-render below redraws.
+      const requeued = await res.json().catch(() => null);
+      const resumes = requeued && typeof requeued.resumes === 'string' ? requeued.resumes.trim() : '';
+      if (resumes) requeueResumes[id] = resumes;
     }
     if (action === 'archive') {   // an archive of a task that others wait on keeps them waiting; say which (routes/task.py answers dependents, dependentsReleased)
       const done = await res.json().catch(() => null);
@@ -455,6 +464,7 @@ async function renderQueueTab(state) {
       ${showArchiveRequeue ? `<td>
         <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Archive</button>
         <button type="button" class="secondary task-requeue-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Requeue</button>
+        ${requeueResumes[t.id] ? `<div class="requeue-resumes-line" style="font-size:12px;max-width:100%;white-space:normal;overflow-wrap:anywhere">${escapeHtml(requeueResumes[t.id])}</div>` : ''}
         ${state === 'adhoc' || state === 'pending' ? `<button type="button" class="secondary task-waits-on-btn" data-id="${escapeAttr(t.id)}">Waits on...</button>` : ''}
         ${rereviewBtn}
         ${keepBtn}
