@@ -468,6 +468,11 @@ function acquire(instancesDir, key, opts = {}) {
   }
 }
 
+// True when THIS process holds the lock of `key` now, whoever in it took it (gpu-arbiter.js, withLock of a draft pass or a sweep).
+function heldHere(instancesDir, key) {
+  return held.has(lockFilePath(instancesDir, key));
+}
+
 // Releases a lock acquired above. Safe to call more than once, with null/undefined, or
 // with an already-closed fd (best-effort, matching release_single_flight_lock()'s own
 // `|| true`). For a reentrant token this just decrements the depth; the underlying fd is
@@ -557,7 +562,7 @@ function withTaskMoveLock(instancesDir, taskId, fn) {
 // would block a live chat, or vice versa, for a resource conflict that doesn't actually
 // exist.
 module.exports = {
-  acquire, release, withLock, lockFilePath, queueDirPath,
+  acquire, release, withLock, heldHere, lockFilePath, queueDirPath,
   dropPriorityMarker, refreshPriorityMarker, removePriorityMarker, someoneIsWaiting,
   DISCUSS_MARKER_FRESH_MS, discussPriorityMaxWaitMs, withTaskMoveLock, taskMoveLockKey, queueHead,
 };
