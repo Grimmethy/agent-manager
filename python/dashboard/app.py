@@ -2300,7 +2300,7 @@ class TaskLookupConflict(ValueError):
     """A task id is present in more than one active queue location (queue state or drafting lane)."""
 
 
-def _find_task_record_anywhere(qdir, task_id):
+def _find_task_record_anywhere(qdir, task_id, queue=None):
     """(data, state) for a task id across every queue location a branch's task could be
     sitting in -- the QUEUE_STATES dirs, the manual + dated + superseded archives, and the
     per-worker drafting subfolders -- or (None, None). Same coverage as _task_state_index,
@@ -2313,6 +2313,12 @@ def _find_task_record_anywhere(qdir, task_id):
     resolution is unchanged for non-hub ids."""
     if not qdir or not task_id:
         return None, None
+    if queue is not None:
+        # Restricted lookup: only this one queue state folder. Validate before any read.
+        if queue not in QUEUE_STATES:
+            raise ValueError(f"unknown queue {queue!r}; expected one of {QUEUE_STATES}")
+        d = read_json_safe(qdir / queue / f"{task_id}.json")
+        return (d, queue) if d else (None, None)
     if _HUB_LABEL_RE.match(task_id):
         index = _hub_label_index(qdir)
         # Deduplicate: the index maps id/formerId -> hub, so the same hub can appear
