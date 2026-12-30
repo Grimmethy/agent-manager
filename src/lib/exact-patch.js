@@ -53,12 +53,19 @@ function appliesToMain(repoRoot, patch) {
   }
 }
 
+// The repo of this task on this machine: the first of these that is a git folder. A node has its own checkout (nodeRepoPath);
+// generatedForRepoRoot is the primary's path and need not exist here.
+function repoOfTask(task, repoRoot) {
+  const configured = () => { try { return require('../config.js').getConfig().repoRoot; } catch { return null; } };
+  const isRepo = (dir) => typeof dir === 'string' && dir !== '' && fs.existsSync(path.join(dir, '.git'));
+  return [repoRoot, task.nodeRepoPath, task.generatedForRepoRoot].find(isRepo) || [configured()].find(isRepo) || null;
+}
+
 // -> { line, files, patch } when the task's text carries such a patch, else null.
 function exactPatchOf(task, repoRoot) {
   const found = findDiffs(task && task.promptContext && task.promptContext.rawText);
   if (!found) return null;
-  let root = repoRoot || task.generatedForRepoRoot;
-  if (!root) { try { root = require('../config.js').getConfig().repoRoot; } catch { return null; } }
+  const root = repoOfTask(task, repoRoot);
   return root && appliesToMain(root, found.patch) ? found : null;
 }
 

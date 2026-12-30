@@ -35,6 +35,16 @@ test('a diff that applies to main is an exact patch; the checkout is not touched
   assert.strictEqual(git('status', '--porcelain'), '');
 });
 
+test("on a node the node's own checkout is used: the primary's path need not exist there", () => {
+  const onNode = { ...good(), generatedForRepoRoot: path.join(root, 'not-on-this-machine'), nodeRepoPath: root };
+  process.env.AGENT_MANAGER_REPO_ROOT = path.join(root, 'nothing-here'); // so the configured root cannot stand in
+  try {
+    assert.ok(exactPatchOf(onNode));
+    delete onNode.nodeRepoPath;
+    assert.strictEqual(exactPatchOf(onNode), null);
+  } finally { process.env.AGENT_MANAGER_REPO_ROOT = root; }
+});
+
 test('a diff that does not apply, a quoted header or a bare fence is not one', () => {
   assert.strictEqual(exactPatchOf(stale()), null);
   assert.strictEqual(exactPatchOf(task('diff --git a/src/a.js b/src/a.js')), null);
