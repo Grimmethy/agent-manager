@@ -144,3 +144,33 @@ test('when escalate throws for every failed role, all roles are processed and di
   );
   assert.equal(client.calls.length, ROLES.length);
 });
+
+test('a review cut off at the output limit is failed with output limit reached, keeps no partial text, and is escalated once', async () => {
+  const cases = [];
+  setEscalationSink((record) => cases.push(record));
+  const client = {
+    async callOnce(opts) {
+      if (opts.source === 'ceo') return { response: 'half a tabl', done_reason: 'length' };
+      return { response: `answer from ${opts.source}`, done_reason: 'stop' };
+    },
+  };
+  const statuses = await dispatchPostOp('f1', { featureId: 'f1' }, ROLES, client);
+  assert.equal(statuses.ceo.status, 'failed');
+  assert.equal(statuses.ceo.error, 'output limit reached');
+  assert.equal('answer' in statuses.ceo, false);
+  assert.equal(statuses['dev-manager'].status, 'sent');
+  assert.equal(cases.length, 1);
+  assert.equal(cases[0].role, 'ceo');
+  assert.equal(cases[0].error, 'output limit reached');
+});
+
+test('the prompt states the piece, first-try and share counts computed from the record', async () => {
+  const triesPerPiece = {};
+  for (let i = 0; i < 45; i++) triesPerPiece[`p${i}`] = i < 33 ? 1 : 2;
+  const client = fakeClient();
+  await dispatchPostOp('f1', { featureId: 'f1', triesPerPiece, firstTryPasses: 33, stalls: [] }, ['a'], client);
+  const prompt = client.calls[0].prompt;
+  assert.match(prompt, /45 pieces/);
+  assert.match(prompt, /33 first-try passes/);
+  assert.match(prompt, /73% first-try/);
+});
