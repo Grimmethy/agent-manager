@@ -20,6 +20,7 @@
 const fs = require('fs');
 const { becomeLastStep, cutLoses, cutsIntoChain, keepWhole, linkPiece, noCallerYetLine, filesOfPiece, addBeforeFiles, markSeparate } = require('./split-chain.js');
 const { parentCriteria } = require('./split-covers.js');
+const { createIntentFiles } = require('./decompose-premise-check.js');
 const { allocateHubSerial, formatHubLabel, memberId, memberTitle } = require('./hub-serial.js');
 const os = require('os');
 const path = require('path');
@@ -506,6 +507,10 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   // Steps cut from a step stay under the original request, so its chain lists all of them.
   const chainOf = (plain && parentTask.promptContext && parentTask.promptContext.decomposedFrom) || parentTaskId;
   const queued = [];
+  // Paths every surviving piece of this split says it creates. Each piece gets the others' paths as siblingFilesToCreate, so the
+  // staleness check can suppress a citation of a file a sibling creates (the decomposedFrom field is a plain chain id, not a pieces list).
+  const allCreatedByPieces = new Set();
+  subTasks.forEach((s, i) => { if (!foldTargets.has(i)) for (const f of createIntentFiles(s.rawText)) allCreatedByPieces.add(f); });
   const ownerGates = []; // pieces that wait on the owner (owner-gates.js)
   subTasks.forEach((sub, i) => {
     if (foldTargets.has(i)) return; // folded into a sibling's acceptanceCriteria instead of becoming its own no-diff-possible task
@@ -537,6 +542,10 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
       title: solo ? sub.title : plain ? `${sub.title} (step ${survivingIndices.indexOf(i) + 1} of ${survivingIndices.length})` : memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
       promptContext: { rawText: foldedText(sub.rawText, testsFoldedInto.get(i)), decomposedFrom: chainOf },
     };
+    // Paths this piece says it will create: the staleness check reads them so a citation of a not-yet-existing file is not a stale premise.
+    record.promptContext.filesToCreate = createIntentFiles(sub.rawText);
+    const ownFiles = new Set(record.promptContext.filesToCreate);
+    record.promptContext.siblingFilesToCreate = [...allCreatedByPieces].filter((f) => !ownFiles.has(f));
     if (coveredLines.has(i)) record.promptContext.acceptanceCriteria = coveredLines.get(i);
     if (testsFoldedInto.has(i)) record.foldedTestsPieces = testsFoldedInto.get(i).map((f) => String(f.title || ''));
     // Work an earlier pass of the parent already landed (agentic-draft-common.js carriedPartialDiff): the pieces describe what REMAINS on top
