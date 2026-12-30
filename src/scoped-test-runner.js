@@ -238,8 +238,19 @@ function withSandbox(fn) {
 function loadErrorEntry(file, out, err) {
   const text = String(out || '');
   const line = text.split('\n').map((l) => l.trim().replace(/^#\s*/, '')).find((l) => /^[A-Za-z]*Error: /.test(l));
-  const msg = line || (err && typeof err.message === 'string' ? err.message : String(err));
-  return `${file}: ${msg}`;
+  // Message rules: Error -> err.message; primitive -> String(value); other object -> JSON.stringify, with a fixed fallback when that fails (circular, BigInt).
+  // Never '[object Object]'.
+  const errorMessage = (v) => {
+    if (v instanceof Error) return v.message;
+    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return String(v);
+    try { const s = JSON.stringify(v); if (s !== undefined) return s; } catch { /* circular or BigInt: fall through */ }
+    return 'non-Error value thrown (not serializable)';
+  };
+  const msg = line || errorMessage(err);
+  const entry = { path: file, message: msg };
+  // change-review joins failure entries into one text line; keep that line readable ("path: message") instead of "[object Object]".
+  Object.defineProperty(entry, 'toString', { value: () => `${file}: ${msg}`, enumerable: false });
+  return entry;
 }
 
 function runNodeTests(repoRoot, files) {
