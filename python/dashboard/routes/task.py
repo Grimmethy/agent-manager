@@ -499,6 +499,34 @@ def api_task_archive(state, task_id):
         project_value = request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
         return jsonify({"error": "no queue dir for project", "project": project_value, "holdingLane": None}), 404
     
+    # A request that names the copy's state (body copyState, optional copyLane) retires exactly that copy via the
+    # Node retireCopy bridge (src/retire-copy-cli.js), before the lookup below would refuse two copies with 409.
+    copy_state = body.get("copyState")
+    if copy_state:
+        from app import SRC_DIR, _find_task_record_anywhere, TaskLookupConflict as _TaskLookupConflict
+        copy_lane = body.get("copyLane") or None
+        argv = ["node", str(SRC_DIR / "retire-copy-cli.js"), "--pipeline-dir", str(qdir.parent),
+                "--id", task_id, "--state", str(copy_state)]
+        if copy_lane:
+            argv += ["--lane", str(copy_lane)]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            abort(500, description=f"retire of '{task_id}' could not run: {exc}")
+        if proc.returncode != 0:
+            abort(500, description=f"retire of '{task_id}' failed: {proc.stderr.strip()[:300]}")
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        if result.get("action") != "retired":
+            return jsonify({"error": f"'{task_id}' copy in {copy_state} not retired: {result.get('reason')}",
+                            "reason": result.get("reason"), "holdingLane": None}), 409
+        try:
+            _remaining, remaining_state = _find_task_record_anywhere(qdir, task_id)
+        except _TaskLookupConflict as exc:
+            return jsonify({"error": str(exc), "holdingLane": None}), 409
+        return jsonify({"id": task_id, "archived": True,
+                        "retiredCopy": {"state": copy_state, "lane": copy_lane},
+                        "remaining": {"state": remaining_state}}), 200
+
     # Resolve the task's ACTUAL folder, not the one the request path claims.
     try:
         data, resolved_state = _find_task_record_anywhere(qdir, task_id)

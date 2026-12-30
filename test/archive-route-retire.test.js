@@ -1,0 +1,75 @@
+'use strict';
+// Route tests for the state-named archive path in python/dashboard/routes/task.py (api_task_archive).
+// The Flask test client runs in a Python child process; this file only builds the fixture, runs the harness and asserts on its JSON.
+// The fixture lives in a temp directory, so the real queue is never touched. No timers and no polling.
+
+const test = require('node:test');
+const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const REPO = path.resolve(__dirname, '..');
+const DASH = path.join(REPO, 'python', 'dashboard');
+const VENV_PY = path.join(REPO, '.venv', 'bin', 'python');
+const PY = fs.existsSync(VENV_PY) ? VENV_PY : 'python3';
+
+const HARNESS = [
+  'import json, sys',
+  'from pathlib import Path',
+  'from tempfile import TemporaryDirectory',
+  'from unittest import mock',
+  'sys.path.insert(0, sys.argv[1])',
+  'import app',
+  '',
+  'def run(body):',
+  '    with TemporaryDirectory() as tmp:',
+  '        q = Path(tmp) / "queue"',
+  '        for d in ["pending", "drafting/lane-a", "done/_archived_no_action"]:',
+  '            (q / d).mkdir(parents=True, exist_ok=True)',
+  '        task = {"id": "t1", "status": "pending", "history": []}',
+  '        (q / "pending" / "t1.json").write_text(json.dumps(task))',
+  '        (q / "drafting" / "lane-a" / "t1.json").write_text(json.dumps(task))',
+  '        with mock.patch.object(app, "queue_dir", return_value=q):',
+  '            resp = app.app.test_client().post("/api/task/pending/t1/archive", json=body)',
+  '        payload = resp.get_json(silent=True)',
+  '        return {',
+  '            "status": resp.status_code,',
+  '            "body": payload if payload is not None else resp.get_data(as_text=True),',
+  '            "queueCopyLeft": (q / "pending" / "t1.json").exists(),',
+  '            "draftingCopyLeft": (q / "drafting" / "lane-a" / "t1.json").exists(),',
+  '        }',
+  '',
+  'print(json.dumps({"named": run({"copyState": "pending"}), "noState": run({})}))',
+  '',
+].join('\n');
+
+function runHarness() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-route-retire-'));
+  const script = path.join(dir, 'harness.py');
+  fs.writeFileSync(script, HARNESS);
+  try {
+    const r = spawnSync(PY, [script, DASH], { cwd: REPO, encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+    assert.strictEqual(r.status, 0, `harness exited ${r.status}: ${r.stderr}`);
+    return JSON.parse(r.stdout.trim().split('\n').pop());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const out = runHarness();
+
+test('state-named archive retires the named queue copy and returns 200 with the drafting copy still live', () => {
+  assert.strictEqual(out.named.status, 200, JSON.stringify(out.named));
+  assert.strictEqual(out.named.queueCopyLeft, false, 'the named queue copy must be retired');
+  assert.strictEqual(out.named.draftingCopyLeft, true, 'the drafting copy must not be touched');
+  assert.strictEqual(out.named.body.remaining.state, 'drafting', JSON.stringify(out.named.body));
+});
+
+test('no-state archive with two live copies answers 409 TaskLookupConflict and moves no file', () => {
+  assert.strictEqual(out.noState.status, 409, JSON.stringify(out.noState));
+  assert.match(JSON.stringify(out.noState.body), /TaskLookupConflict|more than one|copies|t1/, JSON.stringify(out.noState.body));
+  assert.strictEqual(out.noState.queueCopyLeft, true, 'no file may move on a 409');
+  assert.strictEqual(out.noState.draftingCopyLeft, true, 'no file may move on a 409');
+});
