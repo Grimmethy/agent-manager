@@ -291,3 +291,10 @@ test('language check: without repoProfile option, language check is skipped', ()
   const r = runDecomposeStructureCheck({}, withPieces(pieces));
   assert.equal(r, null, 'no repoProfile means no language validation');
 });
+
+test('coverage: a list that is not a set of sub-tasks is left alone', () => {
+  const text = 'File this note.\n1. Acceptance criterion one was not run';
+  assert.equal(checkDecompositionCoverage(text, ['ghost-debt', 'unclassified']), null);
+  assert.equal(checkDecompositionCoverage(text, []), null);
+  assert.equal(checkDecompositionCoverage(text, [{ title: 'a', rawText: 'x' }]).verdict, 'blocked');
+});

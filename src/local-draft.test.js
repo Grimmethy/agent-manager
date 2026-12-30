@@ -5377,3 +5377,20 @@ test('pre-implement: pipeline_debrief with empty planResponse skips the gate', a
     assert.equal(callCount, 2, 'both plan and implement must run');
   });
 });
+
+// The one re-ask after a coverage miss: its answer is not put through the structure check again, so a list with no usable pieces must keep the block.
+const reaskCalls = (second) => {
+  const first = 'RESOLUTION: decompose\n```json\n' + JSON.stringify([{ title: 'a', rawText: 'do A', covers: [1] }, { title: 'b', rawText: 'more A', covers: [1] }]) + '\n```';
+  let n = 0;
+  return async () => { n += 1; return { response: n === 1 ? 'plan' : n === 2 ? first : second, degenerate: null, attempts: 1 }; };
+};
+for (const [label, second] of [['no rawText', 'RESOLUTION: decompose\n```json\n[{"title":"a","covers":[1]}]\n```'], ['no list', 'RESOLUTION: decompose\nDone.']]) {
+  test(`coverage re-ask that returns ${label} stays blocked`, async () => {
+    await withFixtureRepo(async (draftTask) => {
+      const task = forensicsTask(`reask-${label.replace(/ /g, '-')}`, { rawText: 'Split this.\n1. want A\n2. want B' });
+      await draftTask(task, { localCall: reaskCalls(second), withLockFn: async (dir, fn) => fn() });
+      assert.ok(task.history.some((h) => h.stage === 'implement-retry' && /coverage miss/.test(h.detail)));
+      assert.ok(task.history.some((h) => h.stage === 'blocked' && /numbered item|re-ask/.test(h.detail)));
+    });
+  });
+}
