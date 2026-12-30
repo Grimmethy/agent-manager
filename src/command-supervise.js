@@ -84,8 +84,8 @@ function readProgress(pid, fsImpl = fs, seen = new Set()) {
   return parts.length ? parts.join('+') : null;
 }
 
-// One structured reading for the supervisor: which pids the tree has, how many bytes it has written (wchar), and how many bytes its pipe readers have read (rchar of a
-// process whose standard input is a pipe). A timer's own reads are left out: a timer that reads a few bytes is not progress. -> { pids, wrote, piped } or null when nothing can be read.
+// One structured reading for the supervisor: which pids the tree has, which command lines they run, how many bytes it has written (wchar), and how many bytes its pipe readers have read (rchar of a
+// process whose standard input is a pipe). A timer's own reads are left out: a timer that reads a few bytes is not progress. -> { pids, cmds, wrote, piped, read } or null when nothing can be read.
 function readTree(pid, fsImpl = fs, seen = new Set()) {
   if (!Number.isInteger(pid) || pid <= 1 || seen.has(pid)) return null;
   seen.add(pid);
@@ -100,20 +100,24 @@ function readTree(pid, fsImpl = fs, seen = new Set()) {
   const r0 = fd0.startsWith('pipe:') && io !== null ? /^rchar:\s+(\d+)/m.exec(io) : null;
   const piped = r0 ? Number(r0[1]) : 0;
   const pids = wrote === null ? [] : [pid];
+  let cmd = '';
+  try { cmd = String(fsImpl.readFileSync(`/proc/${pid}/cmdline`, 'utf8')); } catch { cmd = ''; }
+  const cmds = cmd ? [cmd] : [];
   let total = wrote === null ? 0 : wrote;
   const rc = io === null ? null : /^rchar:\s+(\d+)/m.exec(io);
   let readTotal = rc ? Number(rc[1]) : 0;
   let pipedTotal = piped;
-  for (const k of childPids(pid, fsImpl)) { const r = readTree(k, fsImpl, seen); if (r !== null) { pids.push(...r.pids); total += r.wrote; pipedTotal += r.piped; readTotal += r.read || 0; } }
-  return pids.length ? { pids, wrote: total, piped: pipedTotal, read: readTotal } : null;
+  for (const k of childPids(pid, fsImpl)) { const r = readTree(k, fsImpl, seen); if (r !== null) { pids.push(...r.pids); cmds.push(...r.cmds); total += r.wrote; pipedTotal += r.piped; readTotal += r.read || 0; } }
+  return pids.length ? { pids, cmds, wrote: total, piped: pipedTotal, read: readTotal } : null;
 }
 
-// Did this window advance? Printed output, a different set of processes (one started or ended), a pipe reader that read more bytes, or at least WRITE_FLOOR_BYTES written since the last window.
+// Did this window advance? Printed output, a command line this run has not had before, a pipe reader that read more bytes, or at least WRITE_FLOOR_BYTES written since the last window.
+// A new process id is not enough where the command lines are known: a loop that only sleeps starts a new one every window (2026-12-30: 89 windows, never ended).
 // A few bytes moved by a process's own timer is not progress.
 function advanced(last, now) {
   if (last === null) return true;
   if (now.bytes !== last.bytes) return true;
-  if (now.pids !== last.pids) return true;
+  if (now.fresh === undefined ? now.pids !== last.pids : now.fresh) return true;
   if (now.piped > last.piped) return true;
   return now.wrote - last.wrote >= WRITE_FLOOR_BYTES;
 }
@@ -129,6 +133,7 @@ function supervise({ command, args, windowMs, out = process.stdout, err = proces
     let stuck = false;
     let timer = null;
     let windows = 0;
+    const seenCmds = new Set();
     const what = String((args || [])[(args || []).length - 1] || command).slice(0, 160);
     for (const [from, to] of [[child.stdout, out], [child.stderr, err]]) from.on('data', (d) => { bytes += d.length; to.write(d); });
     // poll-ok: no event says "this process stopped progressing"; one reading per window, only while this one child runs.
@@ -136,6 +141,10 @@ function supervise({ command, args, windowMs, out = process.stdout, err = proces
       timer = timers.set(() => {
         const r = read(child.pid);
         const now = { bytes, pids: r ? [...r.pids].sort((a, b) => a - b).join(',') : '', wrote: r ? r.wrote : 0, piped: r ? r.piped || 0 : 0 };
+        if (r && r.cmds && r.cmds.length) {
+          now.fresh = r.cmds.some((c) => !seenCmds.has(c));
+          for (const c of r.cmds) seenCmds.add(c);
+        }
         const ended = last !== null && !advanced(last, now);
         windows += 1;
         const pids = r ? r.pids : [];
