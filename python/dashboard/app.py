@@ -3701,6 +3701,7 @@ from routes.post_op import post_op_bp  # noqa: E402
 from routes.ceo_rules import ceo_rules_bp  # noqa: E402
 from routes.schedule import schedule_bp; from routes.nav_usage import nav_usage_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
+from routes.lanes_admin import lanes_admin_bp  # noqa: E402
 from routes.stranded_sources import stranded_sources_bp  # noqa: E402
 from routes.owner_holds import owner_holds_bp; from routes.work_queue import work_queue_bp; from routes.wikilink_card import wikilink_card_bp  # noqa: E402,E702 -- one line: the file's tail is size-frozen
 from routes.held_hub_actions import register_held_hub_actions  # noqa: E402
@@ -3735,6 +3736,7 @@ app.register_blueprint(post_op_bp)
 app.register_blueprint(ceo_rules_bp)
 app.register_blueprint(schedule_bp); app.register_blueprint(nav_usage_bp)
 app.register_blueprint(lane_idle_bp)
+app.register_blueprint(lanes_admin_bp)
 app.register_blueprint(stranded_sources_bp)
 app.register_blueprint(project_bp)
 app.register_blueprint(task_anywhere_1_more_bp)
