@@ -27,6 +27,66 @@ function setup(extra = {}) {
   return { dir, env, sent, reply, post, deps, run: () => runOnce({ env, now: () => T0, post, deps }) };
 }
 
+function okMarkerEnv(t, config) {
+  const cfgFile = path.join(t.dir, 'nodes.json');
+  fs.writeFileSync(cfgFile, JSON.stringify(config));
+  return { ...t.env, AGENT_MANAGER_NODES_CONFIG: cfgFile };
+}
+
+test('a successful POST writes the heartbeat.okMarker file holding the run timestamp', async () => {
+  const t = setup();
+  const marker = path.join(t.dir, 'ok-marker.json');
+  const env = okMarkerEnv(t, { heartbeat: { okMarker: marker } });
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(r.sent, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), { at: '2026-11-11T12:00:00.000Z' });
+});
+
+test('a POST that cannot be made, a non-2xx answer or a non-JSON reply writes no ok marker', async () => {
+  const t = setup();
+  const marker = path.join(t.dir, 'ok-marker.json');
+  const env = okMarkerEnv(t, { heartbeat: { okMarker: marker } });
+  const failing = async () => { throw new Error('connect ECONNREFUSED'); };
+  const unreachable = await runOnce({ env, now: () => T0, post: failing, deps: t.deps });
+  assert.equal(unreachable.sent, false);
+  t.reply.status = 500;
+  const http500 = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(http500.sent, false);
+  t.reply.status = 200;
+  t.reply.body = 'not json';
+  const badJson = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(badJson.sent, true);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('with heartbeat.okMarker unset, a successful POST writes no marker file', async () => {
+  const t = setup();
+  const env = okMarkerEnv(t, { heartbeat: {} });
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(r.sent, true);
+  assert.deepEqual(fs.readdirSync(t.dir).filter((f) => f.includes('marker')), []);
+});
+
+test('a marker write that throws is logged once, the run still reports sent true and main exits 0', async () => {
+  const t = setup();
+  const blocker = path.join(t.dir, 'blocker');
+  fs.writeFileSync(blocker, 'x');
+  const env = okMarkerEnv(t, { heartbeat: { okMarker: path.join(blocker, 'marker.json') } });
+  const logged = [];
+  const log = (s) => logged.push(s);
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: { ...t.deps, log } });
+  assert.equal(r.sent, true);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /could not write the ok marker/);
+  const out = [];
+  const code = await main(env, (s) => out.push(s), () => {}, {
+    argv: [],
+    runOnce: (o) => runOnce({ ...o, post: t.post, deps: { ...t.deps, log } }),
+  });
+  assert.equal(code, 0);
+  assert.equal(JSON.parse(out[0]).sent, true);
+});
+
 test('config reads the settings, trims them and defaults the timeout', () => {
   const c = config({ AGENT_MANAGER_NODE_ID: ' grimm ', AGENT_MANAGER_NODE_URL: ' http://x/heartbeat ', AGENT_MANAGER_NODE_TOKEN_FILE: '/t', AGENT_MANAGER_NODE_ADDRESS: ' 10.0.0.2 ' });
   assert.deepEqual(c, { id: 'grimm', url: 'http://x/heartbeat', tokenFile: '/t', address: '10.0.0.2', timeoutMs: 5000 });
