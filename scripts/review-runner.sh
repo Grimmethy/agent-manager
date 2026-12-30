@@ -501,6 +501,27 @@ while :; do
       # leftover-review pass skips it until then (no new timer or poll, ADR-0024). Deliberately NO reviewFailureCount increment, NO
       # infra-requeue round and NO block, so a quota window can never send the task to needs-clarification. This tick stops claiming.
       printf '[review-%s] review deferred on a rate limit until %s -- not counted as a failure; %s stays in review/\n' "$INSTANCE_ID" "$quota_resume" "$task_id" >&2
+    elif plan_defer="$(printf '%s' "$review_result" | node -e '
+        const qo = require(process.argv[1]);
+        const {classifyPlanLimit} = require(process.argv[2]);
+        const taskId = process.argv[3];
+        const pipelineDir = process.argv[4];
+        let text = "";
+        try { text = require("fs").readFileSync(0, "utf8"); } catch (e) {}
+        const c = classifyPlanLimit(text, Date.now());
+        if (c.kind !== "QUOTA_WAIT") process.exit(0);
+        const loc = qo.find(taskId, {pipelineDir, from: "review"});
+        if (!loc) process.exit(0);
+        const rec = loc.data;
+        rec.history = rec.history || [];
+        rec.history.push({ stage: "review-deferred", at: new Date().toISOString(), detail: "plan limit: review deferred until " + c.deferUntil + " -- not counted as a failure" });
+        qo.update(taskId, { reviewDeferUntil: c.deferUntil, history: rec.history }, { pipelineDir, from: "review" });
+        console.log(c.deferUntil);
+      ' "${PACKAGE_SRC_DIR}/queue-owner.js" "${PACKAGE_SRC_DIR}/review-quota.js" "$task_id" "$QUEUE_DIR/.." 2>>"$LOG_FILE")"; [[ -n "$plan_defer" ]]; then
+      # Ollama plan limit on a review call (HTTP 429 with error 'plan-limit' and a resetsAt) -- a TEMPORARY capacity condition (src/review-quota.js).
+      # The deferral is persisted as reviewDeferUntil (ISO) plus one history entry; the item stays in review/. Deliberately NO reviewFailureCount
+      # increment, NO infra-requeue round and NO block. No timer or poll is added here; the per-tick selection honours reviewDeferUntil.
+      printf '[review-%s] review deferred on a plan limit until %s -- not counted as a failure; %s stays in review/\n' "$INSTANCE_ID" "$plan_defer" "$task_id" >&2
     else
       # Review call itself failed (unknown domain, Ollama unreachable, etc.) -- leave the
       # file in review/ rather than lose it; it's picked up again next tick. Matches
