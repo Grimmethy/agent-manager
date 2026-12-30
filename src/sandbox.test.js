@@ -370,3 +370,29 @@ test('a .git file git did not register for this folder mounts nothing and is log
   } finally { process.stderr.write = write; }
   assert.match(said.join(''), /no git folder is mounted/);
 });
+
+test('a sandboxed command cannot change which git folder or config the host git will use for its worktree', (t) => {
+  if (!bwrapPath()) return t.skip('bwrap not available');
+  clearBwrapPathCache();
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-locked-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const main = path.join(base, 'main');
+  const workDir = path.join(base, 'wt');
+  const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  fs.mkdirSync(main);
+  git(main, 'init', '-q');
+  git(main, 'commit', '-q', '--allow-empty', '-m', 'base');
+  git(main, 'worktree', 'add', '-q', '--detach', workDir);
+  const gitDir = path.join(main, '.git', 'worktrees', 'wt');
+  const files = [path.join(workDir, '.git'), path.join(gitDir, 'commondir'), path.join(gitDir, 'gitdir')];
+  const before = files.map((f) => fs.readFileSync(f, 'utf8'));
+  // Not there when the sandbox is built: git reads it where extensions.worktreeConfig is on, so the command must not be able to create it.
+  const ownConfig = path.join(gitDir, 'config.worktree');
+  const script = files.map((f) => `(echo changed > '${f}') 2>/dev/null; rm -f '${f}' 2>/dev/null; mv '${f}' '${f}.old' 2>/dev/null`).join('; ')
+    + `; (echo changed > '${ownConfig}') 2>/dev/null; echo new > made.txt; git status --porcelain`;
+  const run = wrapWithSandbox('/bin/sh', ['-c', script], { workDir, readOnlyBinds: ['/usr', '/bin', '/lib', '/lib64'], writableBinds: [workDir] });
+  const output = execFileSync(run.command, run.args, { encoding: 'utf8' });
+  assert.deepEqual(files.map((f) => fs.readFileSync(f, 'utf8')), before);
+  assert.equal(fs.readFileSync(ownConfig, 'utf8'), '');
+  assert.match(output, /^\?\? made\.txt$/m);
+});
