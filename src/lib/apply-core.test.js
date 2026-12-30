@@ -77,6 +77,20 @@ test('coAuthorTrailer: a claude: model yields the Claude trailer', () => {
   assert.equal(coAuthorTrailer({ draftModel: 'claude:opus-x' }), 'Co-Authored-By: Claude (opus-x) <noreply@anthropic.com>');
 });
 
+test('coAuthorTrailer: a hyphen-form claude- model yields the Claude trailer with the full model name', () => {
+  assert.equal(coAuthorTrailer({ draftModel: 'claude-haiku-5-5' }), 'Co-Authored-By: Claude (claude-haiku-5-5) <noreply@anthropic.com>');
+  assert.equal(coAuthorTrailer({ draftModel: 'claude-sonnet-5-5' }), 'Co-Authored-By: Claude (claude-sonnet-5-5) <noreply@anthropic.com>');
+  assert.equal(coAuthorTrailer({ draftModel: 'claude-opus-5-5' }), 'Co-Authored-By: Claude (claude-opus-5-5) <noreply@anthropic.com>');
+});
+
+test('coAuthorTrailer: the colon-form claude:sonnet still yields Claude (sonnet)', () => {
+  assert.equal(coAuthorTrailer({ draftModel: 'claude:sonnet' }), 'Co-Authored-By: Claude (sonnet) <noreply@anthropic.com>');
+});
+
+test('coAuthorTrailer: a tagged local model such as ornith:35b keeps the Local Model line', () => {
+  assert.equal(coAuthorTrailer({ draftModel: 'ornith:35b' }), 'Co-Authored-By: Local Model (ornith:35b) <noreply@agent-manager.local>');
+});
+
 test('coAuthorTrailer: a named local model is named in the trailer', () => {
   assert.equal(coAuthorTrailer({ draftModel: 'qwen3.8:27b-q4_K_M' }), 'Co-Authored-By: Local Model (qwen3.8:27b-q4_K_M) <noreply@agent-manager.local>');
 });

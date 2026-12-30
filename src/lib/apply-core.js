@@ -41,8 +41,15 @@ function runTaskResolvedHook({ task, brainDumpPath, note }) {
 
 function coAuthorTrailer(task) {
   const draftModel = task.draftModel || '';
+  // Claude drafts come in two naming forms: 'claude:<name>' (colon form) and 'claude-<name>'
+  // (hyphen form, which the cloud lanes stamp, e.g. claude-haiku-5-5). Both name a Claude
+  // model, so both get the Claude trailer. The hyphen form keeps the whole model string,
+  // since there is no prefix to strip.
   if (draftModel.startsWith('claude:')) {
     return `Co-Authored-By: Claude (${draftModel.slice('claude:'.length)}) <noreply@anthropic.com>`;
+  }
+  if (draftModel.startsWith('claude-')) {
+    return `Co-Authored-By: Claude (${draftModel}) <noreply@anthropic.com>`;
   }
   // 2026-08-24 (Grimmethy: "Ornith is no longer the default model... reference local
   // instead") -- this used to hardcode "Ornith" as the local drafting model's identity,
