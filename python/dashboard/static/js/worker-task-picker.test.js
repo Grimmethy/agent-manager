@@ -66,3 +66,30 @@ test('the rendered picker HTML contains the task-picker Pick task button', () =>
   const html = buildTaskPickerHtml({ instanceId: 'worker-1' }, [], '', false);
   assert.match(html, /class="task-picker"[^>]*>Pick task</);
 });
+
+test('wiring with no card at all (null) does not throw and fetches nothing', () => {
+  const calls = [];
+  const fetchFn = (url) => { calls.push(url); return Promise.resolve({ items: [] }); };
+  assert.doesNotThrow(() => wirePickTaskButton(null, { instanceId: 'worker-1' }, fetchFn, () => {}));
+  assert.equal(calls.length, 0);
+});
+
+test('a Pick task button with no dataset property still gets its click listener', () => {
+  const calls = [];
+  const fetchFn = (url) => { calls.push(url); return Promise.resolve({ items: [] }); };
+  const btn = { listeners: [], addEventListener(type, fn) { if (type === 'click') this.listeners.push(fn); }, click() { this.listeners.forEach((fn) => fn()); } };
+  const card = { querySelector: (sel) => (sel === '.task-picker' ? btn : null) };
+  assert.doesNotThrow(() => wirePickTaskButton(card, { instanceId: 'worker-1' }, fetchFn, () => {}));
+  btn.click();
+  assert.deepEqual(calls, ['/api/instances/worker-1/assignable-tasks']);
+});
+
+test('wiring the same Pick task button twice and clicking once makes exactly one fetch', () => {
+  const calls = [];
+  const fetchFn = (url) => { calls.push(url); return Promise.resolve({ items: [] }); };
+  const card = fakeCard(true);
+  wirePickTaskButton(card, { instanceId: 'worker-1' }, fetchFn, () => {});
+  wirePickTaskButton(card, { instanceId: 'worker-1' }, fetchFn, () => {});
+  card.btn.click();
+  assert.deepEqual(calls, ['/api/instances/worker-1/assignable-tasks']);
+});
