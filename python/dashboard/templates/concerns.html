@@ -24,6 +24,8 @@
   .error { color: #ff8080; }
   .check { display: flex; align-items: center; gap: 8px; min-height: 44px; }
   .check input { width: 22px; min-height: 22px; }
+  .check { flex-wrap: wrap; }
+  .meta, .error { overflow-wrap: anywhere; max-width: 100%; }
 </style>
 </head>
 <body>
@@ -168,7 +170,7 @@
     input.name = 'daily';
     input.checked = c.daily === true;
     label.appendChild(input);
-    label.appendChild(document.createTextNode(' Daily check-in'));
+    label.appendChild(document.createTextNode(' Check daily'));
     input.addEventListener('change', function () {
       input.disabled = true;
       request('/api/concerns/' + encodeURIComponent(c.id) + '/act', { action: 'daily', on: input.checked })
@@ -191,9 +193,9 @@
     if (c.refileCount) bits.push('refiled ' + c.refileCount + (c.refileCount === 1 ? ' time' : ' times'));
     if (c.premium) bits.push('premium');
     box.appendChild(el('div', bits.join(' · '), 'meta'));
+    if (!CLOSED[c.state] && c.where !== 'working') box.appendChild(dailySwitch(c));
     if (c.checkin_line) box.appendChild(el('div', c.checkin_line, 'meta'));
     if (c.refusal) box.appendChild(el('div', c.refusal, 'error'));
-    if (!CLOSED[c.state] && c.where !== 'working') box.appendChild(dailySwitch(c));
     if (c.stuck) box.appendChild(el('div', c.stuck, 'error'));
     if (c.state === 'needs-owner' && c.log.length) box.appendChild(el('div', c.log[c.log.length - 1].reason));
     var details = el('details');
