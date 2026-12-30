@@ -257,11 +257,11 @@ function createTicket(instancesDir, { cls, key, model, taskId, phase }) {
 }
 
 // This pid already has its spot for this key: a place ticket (holdPlace) or a ticket it is HOLDING right now (an outer withGpu around a
-// call that takes its own per-call ticket, e.g. runPlanWithTools inside a draft pass) of equal-or-higher priority. Waiting in the queue
+// call that takes its own per-call ticket, e.g. runPlanWithTools inside a draft pass). A place counts only in an equal or higher class. Waiting in the queue
 // then would deadlock: the outer holder keeps the flock while the inner waits behind a higher-class waiter that itself waits for the flock.
 function shouldSkipWait(instancesDir, key, myRank) {
   return liveTickets(instancesDir, key).some(
-    (t) => t.pid === process.pid && (t.place || t.holding) && classRank(t.cls) <= myRank,
+    (t) => t.pid === process.pid && (t.holding || (t.place && classRank(t.cls) <= myRank)),
   );
 }
 
