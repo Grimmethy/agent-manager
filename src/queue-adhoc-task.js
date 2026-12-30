@@ -6,6 +6,8 @@ const fs = require('fs');
 const path = require('path');
 const { getConfig } = require('./config.js');
 const { writeAtomicSync } = require('./atomic-write.js');
+const { findDiffs } = require('./lib/exact-patch.js');
+const { requestLineProblem } = require('./plan-principles.js');
 
 function slugify(str) {
   return str.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '').replace(/[^a-z0-9]+/g, '-');
@@ -140,9 +142,17 @@ function resolveReplaces(ids, { pipelineDir }) {
   }
 }
 
+// A request with a patch is never planned, so a bad P- line of its own would only be seen at review, after a build: refused here instead.
+function refuseBadPatchLines(promptContext, repoRoot) {
+  if (!findDiffs(promptContext.rawText)) return;
+  const problem = requestLineProblem(promptContext.rawText, { repoRoot: repoRoot || getConfig().repoRoot });
+  if (problem) throw new Error(`queueAdhocTask: not filed, ${problem.reason}. ${problem.detail}`);
+}
+
 function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriority, premiumSetBy, project, generatedForRepoRoot, stacked, raisedFrom, featureSlug, replaces, kind, blocks, severity }, { pipelineDir, domainsPath }) {
   if (!title) throw new Error('queueAdhocTask: title is required');
   if (!promptContext) throw new Error('queueAdhocTask: promptContext is required');
+  refuseBadPatchLines(promptContext, generatedForRepoRoot);
   const cleanStacked = stacked === undefined || stacked === null ? undefined : normalizeStacked(stacked);
   const cleanRaisedFrom = raisedFrom === undefined || raisedFrom === null ? undefined : raisedFrom;
   if (cleanRaisedFrom !== undefined && (typeof cleanRaisedFrom !== 'string' || !cleanRaisedFrom.trim())) {
