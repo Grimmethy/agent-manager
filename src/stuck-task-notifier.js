@@ -236,27 +236,30 @@ async function scanOnce({ queueDirs, seenPath, notifyFn, readTask, homeDir = pro
 
 async function drain({ homeQueueDir, notifyFn, readTask, seenPath, timeoutSec = DEFAULT_TIMEOUT_SEC, waitForChangeFn }) {
   const wfc = waitForChangeFn || waitForChange;
-  const queueDirs = [homeQueueDir, ...poolQueueDirs(homeQueueDir, STATES)];
-  // Dedupe the dirs (home may appear in poolQueueDirs if it has subdirs matching STATES).
-  const uniqueDirs = [...new Set(queueDirs)];
+  // poolQueueDirs returns full paths (e.g. homeQueueDir/blocked) intended for waitForChange.
+  // scanOnce expects base directories and appends STATES itself, so we must split the two.
+  const watchDirs = [homeQueueDir, ...poolQueueDirs(homeQueueDir, STATES)];
+  const uniqueWatchDirs = [...new Set(watchDirs)];
+  // Scan dirs are the parents of the watch dirs -- the base queue directories that contain the state subdirs.
+  const scanDirs = [...new Set(uniqueWatchDirs.map((d) => path.dirname(d)))];
 
   // Initial scan (records existing entries silently if first run).
-  await scanOnce({ queueDirs: uniqueDirs, seenPath, notifyFn, readTask });
+  await scanOnce({ queueDirs: scanDirs, seenPath, notifyFn, readTask });
 
   // Loop: block on watcher, then rescan.
   while (true) {
     const result = await wfc({
-      dirs: uniqueDirs,
+      dirs: uniqueWatchDirs,
       timeoutMs: timeoutSec * 1000,
       subdirs: STATES,
     });
     if (result.reason === 'timeout' || result.reason === 'sleep') {
       // Safety net: rescan everything (a missed event or a long idle).
-      await scanOnce({ queueDirs: uniqueDirs, seenPath, notifyFn, readTask });
+      await scanOnce({ queueDirs: scanDirs, seenPath, notifyFn, readTask });
       continue;
     }
     // event or catchup: rescan the affected directory's parents.
-    await scanOnce({ queueDirs: uniqueDirs, seenPath, notifyFn, readTask });
+    await scanOnce({ queueDirs: scanDirs, seenPath, notifyFn, readTask });
   }
 }
 
