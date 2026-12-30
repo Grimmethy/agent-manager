@@ -85,7 +85,7 @@ const { extractRecordedPrintMarkers, recordedPrintMarkersForGate } = require('./
 
 test('extractRecordedPrintMarkers: a newline splits parts, so a $( on a later line does not erase an earlier line marker', () => {
   const cmd = 'echo "ALPHA_ONE"\necho "BETA_TWO" $(date)';
-  assert.deepEqual([...extractRecordedPrintMarkers(cmd)], ['ALPHA_ONE']);
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd)].sort(), ['ALPHA_ONE', 'BETA_TWO']);
 });
 
 test('extractRecordedPrintMarkers: echo and printf markers on two newline-joined lines are both read', () => {
@@ -2184,12 +2184,13 @@ test('gate: the unfinished last part of a cut preview is ignored; the finished p
   assert.ok(flags.some((d) => d.includes('FULL_OK')), 'unfinished cut part excuses nothing');
 });
 
-test('gate: a part holding a backtick or $( gives nothing; the other parts still count', () => {
-  const task = gateTask([{ tool: 'run_bash', preview: 'echo NESTED_OK $(cat f) && echo GOOD_OK' }]);
-  const draft = 'Checks: NESTED_OK and GOOD_OK pass.';
+test('gate: a label before $( is read, a name inside the substitution is not', () => {
+  const task = gateTask([{ tool: 'run_bash', preview: 'echo GOOD_OK $(echo INNER_NAME) && echo LAST_OK' }]);
+  const draft = 'Checks: GOOD_OK, LAST_OK and INNER_NAME pass.';
   const flags = gateFlagged(draft, task);
-  assert.ok(flags.some((d) => d.includes('NESTED_OK')));
+  assert.ok(flags.some((d) => d.includes('INNER_NAME')));
   assert.ok(!flags.some((d) => d.includes('GOOD_OK')));
+  assert.ok(!flags.some((d) => d.includes('LAST_OK')));
 });
 
 test('gate: a saved prints list is used in place of the preview', () => {

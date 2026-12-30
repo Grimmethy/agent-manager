@@ -812,16 +812,38 @@ function extractEchoMarkers(text) {
 // In an echo/printf part a word NAME, NAME:$? or NAME=$? gives NAME. A cut preview's last part is unfinished and ignored.
 const RECORDED_PART_SPLIT_RE = /&&|\|\||;|\||\n/;
 const RECORDED_PRINT_PART_RE = /^(echo|printf)\b([\s\S]*)$/;
-const RECORDED_MARKER_TOKEN_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:[:=]\$\?)?$/;
+const RECORDED_MARKER_TOKEN_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:[:=]\$\?|=)?$/;
+// 2026-12-30: a capital label a `node -e "..."` command prints itself (`node -e "require('./x'); console.log('LOAD_OK')"`). Read only from the quoted program of a node -e that starts a
+// command, and only from a whole statement console.log('LABEL') outside any braces: a condition, a comment, a search command or a concatenation gives nothing.
+const NODE_E_PROGRAM_RE = /(?:^|&&|\|\||[;|\n])\s*node\s+-e\s+(?:"((?:[^"\\]|\\[\s\S])*)"|'([^']*)')/g;
+const NODE_PRINT_STATEMENT_RE = /^console\.log\(\s*(\\?["'])([A-Z][A-Z0-9]*_[A-Z0-9_]+)\1\s*\)$/;
+
+function nodePrintedLabels(command) {
+  const out = [];
+  for (const m of command.matchAll(NODE_E_PROGRAM_RE)) {
+    let depth = 0;
+    for (const statement of (m[1] === undefined ? m[2] : m[1]).split(/[;\n]/)) {
+      const printed = depth === 0 && NODE_PRINT_STATEMENT_RE.exec(statement.trim());
+      if (printed) out.push(printed[2]);
+      depth += (statement.match(/[{(]/g) || []).length - (statement.match(/[})]/g) || []).length;
+    }
+  }
+  return out;
+}
 
 function extractRecordedPrintMarkers(command, { cut = false } = {}) {
   const out = new Set();
   if (typeof command !== 'string' || !command) return out;
+  for (const label of nodePrintedLabels(command)) out.add(label);
   const parts = command.split(RECORDED_PART_SPLIT_RE);
   if (cut) parts.pop();
   for (const part of parts) {
-    if (/`|\$\(/.test(part)) continue;
-    const m = RECORDED_PRINT_PART_RE.exec(part.trim());
+    // Only the literal text before the first $( or backtick is read; the substitution body never counts.
+    const cutAt = part.search(/`|\$\(/);
+    let literal = cutAt < 0 ? part : part.slice(0, cutAt);
+    // A name touching the cut point (echo NAME$(...)) is not a finished word, so it is dropped.
+    if (cutAt >= 0 && /[A-Za-z0-9_]$/.test(literal)) literal = literal.replace(/\S*$/, '');
+    const m = RECORDED_PRINT_PART_RE.exec(literal.trim());
     if (!m) continue;
     for (const raw of m[2].trim().split(/\s+/)) {
       const token = raw.replace(/^["']+|["']+$/g, '');
