@@ -374,7 +374,9 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
       return;
     }
     admittedFromRaw.set(i, admittedRaw.length);
-    admittedRaw.push(sub);
+    // A piece naming pytest for a repo without it is rewritten to unittest before it is queued (src/lib/split-runner-rewrite.js).
+    const repoRoot = parentTask && parentTask.generatedForRepoRoot;
+    admittedRaw.push(sub && typeof sub.rawText === 'string' ? { ...sub, rawText: require('./lib/split-runner-rewrite.js').withUnittestRunner(sub.rawText, repoRoot) } : sub);
   });
   // `after` indices name positions in the ORIGINAL proposal list; re-map them onto the admitted list.
   // A link to a refused piece is dropped -- that piece is never queued, so there is nothing to wait on.
