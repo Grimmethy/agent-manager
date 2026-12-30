@@ -2014,18 +2014,25 @@ test('runAgenticDraftInWorktree applies task.priorPartialDiff before the model r
   });
 });
 
-test('runAgenticDraftInWorktree: a prior diff that cannot be applied is reported to runInWorktree (applied:false) and the pass still runs', async () => {
+test('runAgenticDraftInWorktree: a prior diff that cannot be applied and cannot be reconciled blocks the task with the file and hunk named (the pass does not run)', async () => {
   const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const lc = require('./local-client.js');
+  let modelCalls = 0;
+  lc.setCallStubForTest(async () => { modelCalls++; return 'nothing useful'; });
   await withOriginAndClone(async (clone) => {
     const task = { id: 'cont-apply-2', priorPartialDiff: 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-not what is there\n+x\n', history: [] };
     let info = null;
-    await runAgenticDraftInWorktree(task, {
+    const result = await runAgenticDraftInWorktree(task, {
       repoRoot: clone,
       modelLabel: 'test-model',
       runInWorktree: async (wtDir, i) => { info = i; return { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nwhat now?' }; },
     });
-    assert.equal(info.partialDiff.applied, false);
-    assert.ok(task.history.some((h) => /could NOT be applied/.test(h.detail || '')));
+    lc.clearCallStubForTest();
+    assert.equal(info, null, 'the pass must not run when the prior diff cannot be reconciled');
+    assert.equal(result.succeeded, false);
+    assert.match(result.reason, /a\.txt/);
+    assert.match(result.reason, /@@ -/);
+    assert.equal(modelCalls, 1, 'reconcile asks the model exactly once');
   });
 });
 

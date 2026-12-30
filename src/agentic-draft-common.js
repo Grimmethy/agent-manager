@@ -710,6 +710,23 @@ function applyPartialDiff(worktreeDir, diff, options = {}) {
   }
 }
 
+const diffReconcile = require('./diff-reconcile.js');
+
+// 2026-12-30: a partial diff that no longer applies because its target changed since it was made ('patch does not apply') is reconciled once
+// against the file's current contents (diff-reconcile.js) and the reconciled diff is applied. A reconcile that cannot produce an applying diff
+// returns { applied:false, reconcileReason } so the caller blocks the task with the file and hunk named.
+async function applyPartialDiffWithReconcile(worktreeDir, diff, options = {}) {
+  const first = applyPartialDiff(worktreeDir, diff, options);
+  if (first.applied || !/patch does not apply/.test(String(first.reason || ''))) return first;
+  const { file } = diffReconcile.parseApplyFailure(first.reason);
+  if (!file) return first;
+  const r = await diffReconcile.reconcileDiff({ diffText: diff, worktree: worktreeDir, file });
+  if (!r.ok) return { applied: false, chars: first.chars, reason: first.reason, reconcileReason: r.reason };
+  const second = applyPartialDiff(worktreeDir, r.diff, options);
+  if (second.applied) return { applied: true, chars: second.chars, reconciled: true };
+  return { applied: false, chars: second.chars, reason: second.reason, reconcileReason: `reconciled diff for ${file} did not apply: ${second.reason}` };
+}
+
 function cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName) {
   try { runGit(['worktree', 'remove', '--force', worktreeDir], resolvedRepoRoot); } catch (e) { console.error('[draft-cleanup] git worktree remove', worktreeDir, e.message, e.stack); }
   try { runGit(['branch', '-D', branchName], resolvedRepoRoot); } catch (e) { console.error('[draft-cleanup] git branch -D', branchName, e.message, e.stack); }
@@ -761,7 +778,8 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
         versionToken: task.applyBranchVersion,
         branchName: task.stacked ? task.stacked.branch : `agent/${task.id}`,
       } : {};
-      partialDiff = applyPartialDiff(worktreeDir, task.priorPartialDiff, versionOptions);
+      partialDiff = await applyPartialDiffWithReconcile(worktreeDir, task.priorPartialDiff, versionOptions);
+      if (partialDiff.reconcileReason) return { succeeded: false, reason: `prior partial diff does not apply to the fresh worktree and could not be reconciled: ${partialDiff.reconcileReason}` };
       appendHistoryEvent(task, 'advisory', partialDiff.applied
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
@@ -1744,7 +1762,7 @@ function summariseInvestigation(responseText, toolCallLog) {
 module.exports = {
   GIT_ENV, GIT_TIMEOUT_MS, runGit, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
-  agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff,
+  agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff, applyPartialDiffWithReconcile,
   runAgenticDraftInWorktree, resolveAgenticDraft,
   summariseInvestigation,
   BLOCKER_TYPE_RE,
