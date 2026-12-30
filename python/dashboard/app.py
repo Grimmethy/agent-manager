@@ -3874,4 +3874,9 @@ if __name__ == "__main__":
     from reload_hold import install_gate
     install_gate()
 
-    app.run(host=host, port=port, debug=False, use_reloader=True, threaded=True, ssl_context=ssl_context)
+    # Werkzeug's stat reloader ignores test files (test_*.py anywhere under python/dashboard).
+    # Editing a test must not restart the live dashboard and cut in-flight chat turns.
+    # Every other .py file still triggers the restart as before. Werkzeug matches these
+    # patterns with fnmatch against the absolute path, so "*/test_*.py" hits only test files.
+    app.run(host=host, port=port, debug=False, use_reloader=True, threaded=True, ssl_context=ssl_context,
+            exclude_patterns=["*/test_*.py"])
