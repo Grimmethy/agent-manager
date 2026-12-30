@@ -129,3 +129,92 @@ test('a done task with no branch requeues with the same fields as before', async
   }
   assert.strictEqual(git(repo.dir, 'for-each-ref', 'refs/keep'), '');
 });
+
+// Loads a fresh copy of the requeue module with requeue-keep's writeKeepRef swapped for a stub,
+// so a keep-ref failure of a chosen step can be produced without touching git.
+function loadRequeueWithKeepRef(stub) {
+  const keep = require('../src/requeue-keep.js');
+  const original = keep.writeKeepRef;
+  const modPath = require.resolve('../src/chat-task-requeue.js');
+  keep.writeKeepRef = stub;
+  delete require.cache[modPath];
+  try {
+    return require(modPath).requeueBlockedTask;
+  } finally {
+    keep.writeKeepRef = original;
+    delete require.cache[modPath];
+  }
+}
+
+function makePipelineIn(state, record) {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'requeue-test-pipe-'));
+  const dir = path.join(pipelineDir, 'queue', state);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${record.id}.json`), JSON.stringify(record, null, 2));
+  return pipelineDir;
+}
+
+test('a keep ref read-back failure is reported as the read-back step', async () => {
+  const requeue = loadRequeueWithKeepRef(() => {
+    const err = new Error('read-back: stubbed failure');
+    err.step = 'read-back';
+    throw err;
+  });
+  const repo = makeRepo();
+  const pipe = makePipeline(doneRecord('T-5', 'agent/feature'));
+  const donePath = path.join(pipe, 'queue', 'done', 'T-5.json');
+  let called = false;
+  const res = await requeue(pipe, repo.dir, 'T-5', {
+    state: 'done',
+    deleteRemoteBranch: () => { called = true; },
+  });
+  assert.strictEqual(res.ok, false);
+  assert.match(res.error, /keep ref read-back failed/);
+  assert.strictEqual(called, false);
+  assert.strictEqual(fs.existsSync(donePath), true);
+});
+
+test('a done requeue keeps the earlier history events on the pending record', async () => {
+  const repo = makeRepo();
+  const record = doneRecord('T-6', 'agent/feature');
+  record.history.unshift({ stage: 'drafted', at: '2026-11-30T00:00:00.000Z', detail: 'first draft' });
+  const pipe = makePipeline(record);
+  const res = await requeueBlockedTask(pipe, repo.dir, 'T-6', {
+    state: 'done',
+    deleteRemoteBranch: () => {},
+  });
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  const pending = readJson(path.join(pipe, 'queue', 'pending', 'T-6.json'));
+  const stages = pending.history.map((e) => e.stage);
+  assert.ok(stages.includes('drafted'), stages.join(','));
+  assert.ok(stages.includes('applied'), stages.join(','));
+  assert.ok(stages.includes('abandoned'), stages.join(','));
+  const abandoned = pending.history.find((e) => e.stage === 'abandoned');
+  assert.match(abandoned.detail, /removal requested/);
+});
+
+test('a blocked requeue that deletes its branch keeps the earlier history events', async () => {
+  const repo = makeRepo();
+  const record = {
+    id: 'T-7', title: 'Requeue test', source: 'test', domain: 'test', status: 'blocked',
+    promptContext: { rawText: 'Files: a.txt\nChange the file.' },
+    history: [
+      { stage: 'drafted', at: '2026-11-30T00:00:00.000Z', detail: 'first draft' },
+      { stage: 'applied', at: '2026-12-01T00:00:00.000Z', detail: 'agent/feature' },
+    ],
+  };
+  const pipe = makePipelineIn('blocked', record);
+  const calls = [];
+  const res = await requeueBlockedTask(pipe, repo.dir, 'T-7', {
+    state: 'blocked',
+    force: true,
+    deleteRemoteBranch: (root, branch) => { calls.push(branch); },
+  });
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.deepStrictEqual(calls, ['agent/feature']);
+  const pending = readJson(path.join(pipe, 'queue', 'pending', 'T-7.json'));
+  const stages = pending.history.map((e) => e.stage);
+  assert.ok(stages.includes('drafted'), stages.join(','));
+  assert.ok(stages.includes('applied'), stages.join(','));
+  assert.ok(stages.includes('abandoned'), stages.join(','));
+});
