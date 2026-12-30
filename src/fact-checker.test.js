@@ -110,6 +110,84 @@ test('recordedPrintMarkersForGate: reads only the last attempt run_bash calls, t
   assert.deepEqual([...recordedPrintMarkersForGate(task)].sort(), ['NEW_ONE', 'NEW_TWO']);
 });
 
+// --- product-name gate in preValidateCitedPaths (Next.js / Node.js prose false positives) ---
+const pnPre = require('./fact-checker.js');
+function pnRepo(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fact-checker-pn-'));
+  for (const [rel, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), body);
+  }
+  return dir;
+}
+const PN_REAL = { 'src/real-file.js': '// real' };
+const fabricatedFlags = (r) => r.failures.filter((f) => f.startsWith('fabricated path:'));
+
+test('T-protect: a bare Rough.js with a real vendor/rough/Rough.js is not skipped and gets the real-path check', () => {
+  const repo = pnRepo({ 'vendor/rough/Rough.js': '// x', 'src/real-file.js': '// y' });
+  const r = pnPre.preValidateCitedPaths('Draws shapes with Rough.js. The entry point is src/real-file.js.', repo, ['src']);
+  assert.equal(r.productNameSkips.some((s) => s.token === 'Rough.js'), false);
+  const real = pnPre.resolveAgainstRepoDetailed(repo, 'Rough.js', ['src']).resolvedPath;
+  assert.equal(r.failures.includes('fabricated path: Rough.js'), !real);
+});
+
+test('T-prose: prose Next.js and Node.js with real cited files pass pre-validation and are recorded as skips', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('The page uses Next.js and Node.js. The logic lives in src/real-file.js.', repo, ['src']);
+  assert.equal(r.valid, true);
+  assert.deepEqual(r.productNameSkips.map((s) => s.token).sort(), ['Next.js', 'Node.js']);
+});
+
+test('T-dir: src/Next.js with no such file is still flagged with fabricated path:', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('Edit src/Next.js to add the route.', repo, ['src']);
+  assert.equal(r.valid, false);
+  assert.ok(fabricatedFlags(r).length > 0);
+  assert.equal(r.productNameSkips.length, 0);
+});
+
+test('T-line: Next.js:42 is never skipped by the product-name gate', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('The cited line is Next.js:42 in src/real-file.js.', repo, ['src']);
+  assert.ok(r.failures.includes('fabricated path: Next.js:42'));
+  assert.equal(r.productNameSkips.length, 0);
+});
+
+test('T-unlisted: a fabricated FooBar.js that is not in the list is still flagged', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('Hooks into FooBar.js for the setup.', repo, ['src']);
+  assert.ok(r.failures.includes('fabricated path: FooBar.js'));
+  assert.equal(r.productNameSkips.length, 0);
+});
+
+test('T-case: lowercase next.js with no file is skipped as a product name', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('Built on next.js. The logic lives in src/real-file.js.', repo, ['src']);
+  assert.equal(r.valid, true);
+  assert.deepEqual(r.productNameSkips.map((s) => s.token), ['next.js']);
+});
+
+test('T-walkfail: a walk error is not skipped and the name is flagged', () => {
+  const missing = path.join(os.tmpdir(), 'fact-checker-pn-missing-' + process.pid + '-' + Date.now());
+  const r = pnPre.preValidateCitedPaths('Uses Next.js for rendering.', missing, []);
+  assert.ok(r.failures.includes('fabricated path: Next.js'));
+  assert.equal(r.productNameSkips.length, 0);
+});
+
+test('T-export: every KNOWN_PRODUCT_NAMES entry is lowercase and ends in .js', () => {
+  assert.ok(pnPre.KNOWN_PRODUCT_NAMES.size > 0);
+  for (const name of pnPre.KNOWN_PRODUCT_NAMES) {
+    assert.equal(name, name.toLowerCase());
+    assert.ok(name.endsWith('.js'), name);
+  }
+});
+
+test('T-classifier: a draft whose only .js tokens are product names produces no fabricated path: failure', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('Built with Next.js, Node.js and Vue.js. The code is in src/real-file.js.', repo, ['src']);
+  assert.equal(fabricatedFlags(r).length, 0);
+});
+
 const { extractDiffCreateTargets, checkFilePaths, extractFilePaths, checkDraft, resolveAgainstRepo, findByBasename, extractCreateModeTargets, checkCommitClaims, extractClaimedCommits, checkGroundedValues, checkFileLineCitations, checkRevertsAPriorFix, checkCompletionClaimsInNote, getCompletionClaimDismissals, stripVendoredDiffSections } = require('./fact-checker.js');
 
 // Real git repo fixture with exactly one real commit -- needed to test checkCommitClaims
