@@ -19,6 +19,7 @@ const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { copyNodeModules, copyPythonVenv } = require('./lib/draft-sandbox.js');
 const { normalizeDiffOutput } = require('./group-b-worktree-diff.js');
 const { stageDraftChanges } = require('./lib/draft-side-effects.js');
+const { captureWorktreeDiff } = require('./lib/git-diff-capture.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { adhocDiffSubstanceProblem, adhocNoChangesClaimProblem } = require('./adhoc-diff-sanity.js');
 const { checkLeftoverReferences, makeGrepBase } = require('./lib/leftover-references.js');
@@ -1459,7 +1460,9 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
       // requires (corrupt binary patch at apply time), and for an ordinary text diff
       // fails to restore the exactly-one trailing newline `git apply` needs (the
       // original 2026-09-08 incident this shared helper exists to fix).
-      return normalizeDiffOutput(runGit(['diff', '--cached', '--full-index', '--binary'], worktreeDir)) || undefined;
+      // git writes the diff to a file: a diff over runGit's 1 MB stdout buffer fails with ENOBUFS.
+      const outFile = path.join(os.tmpdir(), `draft-diff-${process.pid}-${Date.now()}-best.patch`);
+      return normalizeDiffOutput(captureWorktreeDiff({ worktree: worktreeDir, revArgs: ['--cached', '--full-index', '--binary'], outFile, timeoutMs: GIT_TIMEOUT_MS })) || undefined;
     } catch {
       return undefined;
     }
@@ -1524,7 +1527,9 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
     if (excluded.length) appendHistoryEvent(task, 'advisory', `excluded side-effect file(s) from the captured diff: ${excluded.join(', ')}`);
     for (const name of savedTestRuns) appendHistoryEvent(task, 'advisory', `left out of the diff: ${name} (saved test run)`);
     // --full-index --binary: see group-b-worktree-diff.js's own note (2026-09-14).
-    rawDiff = runGit(['diff', '--cached', '--full-index', '--binary'], worktreeDir);
+    // git writes the diff to a file: a diff over runGit's 1 MB stdout buffer failed with ENOBUFS on every attempt.
+    const outFile = path.join(os.tmpdir(), `draft-diff-${process.pid}-${Date.now()}.patch`);
+    rawDiff = captureWorktreeDiff({ worktree: worktreeDir, revArgs: ['--cached', '--full-index', '--binary'], outFile, timeoutMs: GIT_TIMEOUT_MS });
   } catch (e) {
     return { succeeded: false, reason: `could not capture git diff from the worktree: ${e.message}`, ...meta };
   }
