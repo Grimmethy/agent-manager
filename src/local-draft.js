@@ -2038,7 +2038,7 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
     }
   } catch (e) {
     if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft, never degrade to advisory
-    coverageMiss = null;
+    // A throwing check stays advisory (coverageMiss is still null then). A miss already found is kept: a re-ask that failed to run has covered nothing.
   }
   if (coverageMiss && coverageMiss.verdict === 'blocked') {
     const blockedReason = String(coverageMiss.reason || '(no detail)').slice(0, 500);

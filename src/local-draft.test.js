@@ -5394,3 +5394,13 @@ for (const [label, second] of [['no rawText', 'RESOLUTION: decompose\n```json\n[
     });
   });
 }
+
+test('coverage re-ask whose call fails stays blocked', async () => {
+  const first = 'RESOLUTION: decompose\n```json\n' + JSON.stringify([{ title: 'a', rawText: 'do A', covers: [1] }]) + '\n```';
+  let n = 0;
+  await withFixtureRepo(async (draftTask) => {
+    const task = forensicsTask('reask-call-fails', { rawText: 'Split this.\n1. want A\n2. want B' });
+    await draftTask(task, { localCall: async () => { n += 1; if (n === 3) throw new Error('socket hang up'); return { response: n === 1 ? 'plan' : first, degenerate: null, attempts: 1 }; }, withLockFn: async (dir, fn) => fn() });
+    assert.ok(task.history.some((h) => h.stage === 'blocked' && /numbered item/.test(h.detail)));
+  });
+});
