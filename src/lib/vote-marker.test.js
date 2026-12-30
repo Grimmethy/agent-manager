@@ -46,6 +46,7 @@ test('a yes buried in a sentence is not a yes, a no still is', () => {
   }
   assert.strictEqual(pickVerdict('This draft earns a reject.', REVIEW), 'REJECT');
   assert.strictEqual(pickVerdict('**Verdict:** APPROVE', REVIEW), 'APPROVE');
+  assert.strictEqual(pickVerdict('The draft covers every requirement.\n\n**VERDICT: APPROVE**\n\nIt has tests.', REVIEW), 'APPROVE');
 });
 
 test('a JSON reply answers in its verdict field, and other words there are no vote', () => {

@@ -25,7 +25,11 @@ function pickVerdict(text, markers) {
   // A yes is never read out of a sentence ("I decline to approve"): outside a verdict line or field it must be the reply's first word.
   if (found !== markers[0]) return found;
   if (yesDenied) return null; // "Approved, but ... I cannot approve."
-  return new RegExp(`^[\\s>#*_\`"-]*(?:(?:final )?(?:verdict|answer)[\\s*_\`]*:[\\s*_\`]*)?${found}(?:d|ed)?\\b[*_\`]*[ \\t]*(?:[.,;:!\u2013\u2014-]|$)`, 'im').test(text.trim().split('\n')[0]) ? found : null;
+  const tail = `${found}(?:d|ed)?\\b[*_\`]*[ \\t]*(?:[.,;:!\u2013\u2014-]|$)`;
+  const label = '(?:final )?(?:verdict|answer)[\\s*_`]*:[\\s*_`]*';
+  if (new RegExp(`^[\\s>#*_\`"-]*(?:${label})?${tail}`, 'i').test(text.trim().split('\n')[0])) return found;
+  // A line of its own labelled "Verdict:" or "Answer:" counts wherever it stands.
+  return new RegExp(`^[ \\t>#*_\`-]*${label}${tail}`, 'im').test(text) ? found : null;
 }
 
 // The one classifier every reader uses. `markers` on the function lets the local vote ask the model for these very words.
