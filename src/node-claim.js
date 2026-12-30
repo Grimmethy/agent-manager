@@ -3,6 +3,7 @@
 // Node-side claim (multi-node plan): picks the next task this node may take from the given pipelines, leases it
 // (src/lease-ledger.js) and stamps leasedTo on wok's own record (same shape as lendTask in src/lend-task.js).
 // Event-driven: each claimNext call is one claim attempt. Nothing here polls, sets timers or spawns processes.
+// Each claimNext call first promotes this claimant's leased, dependency-resolved adhoc tasks to pending (promoteLeasedAdhoc, src/node-intake-server.js); that runs on the pull event, not a timer.
 //
 // Defaults: claimant = nodeId = AGENT_MANAGER_NODE_ID; classes absent = no class filter; settle absent = no-op;
 // readRemote = readRemoteUrl (src/remote-url.js), its result is kept on repo.remoteUrl ('' on failure).
@@ -45,6 +46,7 @@ const { countOutstandingLent, resolveNodeCap } = require('./node-cap.js');
 const { overCap, latestFreshStart } = require('./cloud-pass-cap.js');
 const { SOURCE: QUESTION_SOURCE } = require('./question.js');
 const { SOURCE: CONCERN_SOURCE } = require('./concern.js');
+const { promoteLeasedAdhoc } = require('./node-intake-server.js');
 
 // Script-handled sources that write the primary queue. A node is never offered one of these, in any dir, and the reason is recorded in skipped.
 // A node with an older checkout has no worker for them and would draft them as code changes, and their results stay on the node.
@@ -378,7 +380,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
   return null;
 }
 
-function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [], inflight = [], dispatchQueue = false, recordLookup, releaseClaims, instancesDir } = {}) {
+function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [], inflight = [], dispatchQueue = false, recordLookup, releaseClaims, instancesDir, promote = promoteLeasedAdhoc } = {}) {
   if (!claimant) return null;
   // Dispatch-queue mode (laneType 'node'): claim the first usable 'node' entry from the dispatch queue and hand the node the REAL record, its repo and a leasedTo stamp.
   // Opt-in only (the registry passes it for the nodes it is told to serve from the queue). No lease row, no expireLeases, no lendLease: the claim lives on the queue entry and the node's heartbeat
@@ -394,6 +396,11 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
   // With pipelineDirs, reclaimExpired takes each expired lease back in every dir. With none, expireLeases only marks the leases (there are no records to reclaim).
   const expired = pipelineDirs.length ? reclaimExpired({ pipelineDirs, now, env }) : expireLeases({ now, env });
   if (typeof settle === 'function') for (const row of expired) settle(row);
+
+  // Promotion: leased, dependency-resolved adhoc tasks of this claimant move to pending before the scan below, so one can be claimed in this same call. A failure never changes the claim.
+  for (const pipelineDir of pipelineDirs) {
+    try { promote(pipelineDir, claimant); } catch (e) { console.warn(`node-claim: promotion failed in ${pipelineDir}: ${e && e.message}`); }
+  }
 
   const live = listLeases(env).filter((l) => l && l.state === 'lent' && Date.parse(l.expiresAt) > now);
   const leasedIds = new Set(live.map((l) => l.taskId));
