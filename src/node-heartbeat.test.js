@@ -105,7 +105,7 @@ test('freeRamGb uses MemAvailable, falls back to os.freemem, and rounds to two p
 test('the payload has the id, state up, load, free RAM, the paused flag and the time; address only when configured', () => {
   const t = setup();
   const p = buildPayload(config(t.env), t.env, T0, t.deps);
-  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), loadedSha: null, held_total: null, held_counted: null, duplicates_ignored: null, escalation: null, skillsSha: null });
+  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), loadedSha: null, held_total: null, held_counted: null, duplicates_ignored: null, escalation: null, skillsSha: null, pullState: 'unknown', pullSince: 'unknown', pullReason: 'unknown' });
   setPause('node', { ttlMin: 5 }, t.env, T0);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 1000, t.deps).paused, true);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 10 * 60 * 1000, t.deps).paused, false, 'an expired node pause is not reported');
@@ -247,6 +247,42 @@ test('buildPayload carries codeSha, and null when it cannot be read', () => {
   const p = buildPayload(config(t.env), t.env, T0, { ...t.deps, execGit: () => { throw new Error('boom'); } });
   assert.equal(p.codeSha, null);
   assert.ok('codeSha' in p);
+});
+
+test('the payload carries pullState, pullSince and pullReason from a gave-up state file', () => {
+  const t = setup();
+  const file = path.join(t.dir, 'pull-state.json');
+  fs.writeFileSync(file, JSON.stringify({ state: 'gave-up', since: '2026-12-01T00:00:00.000Z', lastFailureReason: 'ECONNREFUSED: connect', failures: 20 }));
+  const env = okMarkerEnv(t, { pull: { stateFile: file } });
+  const p = buildPayload(config(env), env, T0, t.deps);
+  assert.equal(p.pullState, 'gave-up');
+  assert.equal(p.pullSince, '2026-12-01T00:00:00.000Z');
+  assert.equal(p.pullReason, 'ECONNREFUSED: connect');
+});
+
+test('the payload carries pullState, pullSince and pullReason from an ok state file', () => {
+  const t = setup();
+  const file = path.join(t.dir, 'pull-state.json');
+  fs.writeFileSync(file, JSON.stringify({ state: 'ok', since: '2026-12-02T00:00:00.000Z', lastFailureReason: null, failures: 0 }));
+  const env = okMarkerEnv(t, { pull: { stateFile: file } });
+  const p = buildPayload(config(env), env, T0, t.deps);
+  assert.equal(p.pullState, 'ok');
+  assert.equal(p.pullSince, '2026-12-02T00:00:00.000Z');
+  assert.equal(p.pullReason, null);
+});
+
+test('a missing state file or corrupt state JSON gives unknown for all three pull fields, and an unset key does too', () => {
+  const t = setup();
+  const missing = okMarkerEnv(t, { pull: { stateFile: path.join(t.dir, 'no-such-state.json') } });
+  const pm = buildPayload(config(missing), missing, T0, t.deps);
+  assert.deepEqual([pm.pullState, pm.pullSince, pm.pullReason], ['unknown', 'unknown', 'unknown']);
+  const corruptFile = path.join(t.dir, 'corrupt-state.json');
+  fs.writeFileSync(corruptFile, '{not json');
+  const corruptEnv = okMarkerEnv(t, { pull: { stateFile: corruptFile } });
+  const pc = buildPayload(config(corruptEnv), corruptEnv, T0, t.deps);
+  assert.deepEqual([pc.pullState, pc.pullSince, pc.pullReason], ['unknown', 'unknown', 'unknown']);
+  const pu = buildPayload(config(t.env), t.env, T0, t.deps);
+  assert.deepEqual([pu.pullState, pu.pullSince, pu.pullReason], ['unknown', 'unknown', 'unknown']);
 });
 
 test('readToken trims the file and refuses an empty one', () => {
