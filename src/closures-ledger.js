@@ -86,4 +86,63 @@ function appendHistoryEvent(pipelineDir, { taskId, evidence }) {
   return appendLine(pipelineDir, row);
 }
 
-module.exports = { getMode, appendClosure, appendHistoryEvent, FILENAME };
+const MODES = ['off', 'dry-run', 'on'];
+
+// Find the last closure row (history rows are skipped) and validate it.
+function readLastClosure(pipelineDir) {
+  let text;
+  try {
+    text = fs.readFileSync(ledgerPath(pipelineDir), 'utf8');
+  } catch {
+    return { error: 'ledger instances/closures.jsonl is missing or unreadable' };
+  }
+  const lines = text.split('\n').filter((l) => l.trim() !== '');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let row;
+    try {
+      row = JSON.parse(lines[i]);
+    } catch {
+      return { error: 'last ledger line is not valid JSON' };
+    }
+    if (row.type === 'history') continue;
+    if (row.mode !== undefined && !MODES.includes(row.mode)) {
+      return { error: `closure has invalid mode: ${row.mode}` };
+    }
+    return { row };
+  }
+  return { error: 'ledger has no closure rows' };
+}
+
+// Requeue the task named by the last closure row via the injected requeue route.
+async function reopen(pipelineDir, { requeue }) {
+  const { row, error } = readLastClosure(pipelineDir);
+  if (error) return { ok: false, error };
+  if (!row.taskId) return { ok: false, error: 'last closure has no taskId' };
+  try {
+    await requeue(row.taskId);
+    return { ok: true, taskId: row.taskId };
+  } catch (e) {
+    return { ok: false, error: `requeue failed: ${e && e.message ? e.message : e}` };
+  }
+}
+
+// CLI handler for `reopen`. The requeue route is injected by the bin (sibling task).
+async function runCli(argv, { pipelineDir, requeue, out = console.log, errOut = console.error } = {}) {
+  if (argv[0] !== 'reopen') {
+    errOut('usage: closures-ledger reopen');
+    return 2;
+  }
+  if (typeof requeue !== 'function') {
+    errOut('reopen: no requeue route configured');
+    return 2;
+  }
+  const res = await reopen(pipelineDir, { requeue });
+  if (!res.ok) {
+    errOut(`reopen: ${res.error}`);
+    return 1;
+  }
+  out(`reopened ${res.taskId}`);
+  return 0;
+}
+
+module.exports = { getMode, appendClosure, appendHistoryEvent, readLastClosure, reopen, runCli, FILENAME };
