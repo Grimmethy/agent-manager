@@ -227,3 +227,48 @@ test('a name in a clause after a negated clause is judged by its own clause: an 
   const kept = tagInventedIdentifiers(['`knownFn` returns 1; the output does not include `oldName`'], { requestText: '', isInRepo: (t) => t === 'knownFn' });
   assert.deepEqual(kept.invented, []);
 });
+
+// Runs applyNamedChangePlanSkip in a child process on a git repo with src/a.js (exports realFn), once per plan text, and returns the criteria after each pass.
+function namedSkipPasses(plans) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'invented-skip-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    fs.mkdirSync(path.join(dir, 'src'));
+    fs.writeFileSync(path.join(dir, 'src', 'a.js'), 'function realFn() {}');
+    execFileSync('git', ['-C', dir, 'add', '.']);
+    const code = `const t = { id: 'named-skip-pass', source: 'adhoc', title: 'change it', promptContext: { rawText: 'change it' }, history: [] };
+      const { applyNamedChangePlanSkip, applyPlanAcceptanceCriteria } = require(${JSON.stringify(path.join(__dirname, 'local-draft.js'))});
+      const out = [];
+      const [first, second] = JSON.parse(process.argv[1]);
+      t.planResponse = first;
+      applyPlanAcceptanceCriteria(t);
+      const a = t.acceptanceCriteria;
+      t.planResponse = second;
+      applyNamedChangePlanSkip(t, {}, (p) => p === 'src/a.js');
+      process.stdout.write('@@' + JSON.stringify([a, t.acceptanceCriteria]));`;
+    const env = { ...process.env, AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir };
+    return JSON.parse(execFileSync(process.execPath, ['-e', code, JSON.stringify(plans)], { encoding: 'utf8', env }).split('@@')[1]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const namedPlan = (c) => ['Do the step.', '', 'CRITERIA:', '- ' + c].join(NL);
+const stepPlan = (c) => ['Add the export to src/a.js.', '', 'CRITERIA:', '- ' + c].join(NL);
+
+test('a retry through the named-change skip keeps the mark an earlier pass put on a criterion', () => {
+  const [first, second] = namedSkipPasses([stepPlan('`zzFake` is exported by src/a.js'), namedPlan('`zzFake` is exported by src/a.js')]);
+  assert.match(first[0], /^\[invented identifier: /, JSON.stringify(first));
+  assert.equal(second[0], first[0], JSON.stringify(second));
+});
+
+test('a criterion that was never marked stays plain through the named-change skip', () => {
+  const [first, second] = namedSkipPasses([stepPlan('`realFn` is exported by src/a.js'), namedPlan('`realFn` is exported by src/a.js')]);
+  assert.equal(first[0], '`realFn` is exported by src/a.js');
+  assert.equal(second[0], '`realFn` is exported by src/a.js');
+});
+
+test('a carried mark is dropped when the criterion wording changes between passes', () => {
+  const [, second] = namedSkipPasses([stepPlan('`zzFake` is exported by src/a.js'), namedPlan('`realFn` is exported from src/a.js')]);
+  assert.equal(second[0], '`realFn` is exported from src/a.js', JSON.stringify(second));
+});

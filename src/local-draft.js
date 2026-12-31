@@ -1265,6 +1265,8 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   const evt = d.skip ? 'plan-skipped-named-change' : 'plan-not-skipped-named-change';
   appendHistoryEvent(task, 'plan-skip-named-change', `${evt}: reason=${d.reason} targets=${JSON.stringify(d.targets)} unmatched=${JSON.stringify(d.unmatched.map((c) => c.slice(0, 120)))} criteria=${JSON.stringify(criteria.map((c) => c.slice(0, 120)))}`);
   if (!d.skip) return false;
+  // Marks an earlier pass of this task put on a criterion (task.acceptanceCriteria, before applyPlanAcceptanceCriteria rewrites it).
+  const priorCriteria = Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria.slice() : [];
   const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
   if (refuseSkipForNewModule(task, text)) return false;
   const principles = answersForSkippedPlan(task);
@@ -1273,6 +1275,16 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   task.lastGoodPlan = planText;
   task.plan = { ...(task.plan || {}), principles };
   applyPlanAcceptanceCriteria(task);
+  // A criterion an earlier pass marked keeps its mark when its wording is unchanged (backticks ignored); changed wording gets no carried mark.
+  const priorMarks = priorCriteria.filter((p) => typeof p === 'string' && /^\[invented identifier: /.test(p));
+  if (priorMarks.length && Array.isArray(task.acceptanceCriteria)) {
+    const bare = (s) => String(s).replace(/\[invented identifier: [^\]]*\]\s*/, '').replace(/`/g, '');
+    task.acceptanceCriteria = task.acceptanceCriteria.map((n) => {
+      if (typeof n !== 'string' || /^\[invented identifier: /.test(n)) return n;
+      const carried = priorMarks.find((p) => bare(p) === bare(n));
+      return carried || n;
+    });
+  }
   recordPlan(attempt, { text: planText, seededFromPrior: false });
   appendHistoryEvent(task, 'plan-done', `skipped plan pass: named change (${criteria.length} items) -- ${d.targets.join(', ')}`);
   return true;
