@@ -152,7 +152,10 @@ function prepareFactCheck({ task, repoRoot, secondBrainDir, domainsPath, deepDiv
   const domainCfg = getDomainConfig(domainsPath, task.domain, { pipelineDir });
   const workDir = getWorkDir(domainCfg, { repoRoot, secondBrainDir });
   const repoRootForCheck = resolveRepoRootForCheck({ task, workDir, deepDiveCoveragePath });
-  const groundingText = buildGroundingText(task);
+  // The stored generation text (written by draft-context.js at generation time) wins; buildGroundingText is the fallback when none is stored.
+  const groundingText = (typeof task.generationGroundingText === 'string' && task.generationGroundingText !== '')
+    ? task.generationGroundingText
+    : buildGroundingText(task);
   const factCheckExtraRoots = resolveExtraRoots({ repoRootForCheck, workDir });
   // 2026-09-08, root-caused live: a stacked task correctly citing a sibling's real,
   // committed-but-unmerged value was hard-blocked as "cites a value that appears nowhere
