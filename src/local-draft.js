@@ -1278,8 +1278,8 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   return true;
 }
 
-// A request that carries an exact patch is not planned (lib/exact-patch.js): the patch is the plan. Only a review that refused a
-// plan for not citing a principle, which no text answers, still sends it to the plan pass.
+// A request that carries an exact patch is not planned (lib/exact-patch.js): the patch is the plan. A review that refused a
+// plan for not citing a principle, which no text answers, parks it (parkUnansweredExactPatch).
 function skipPlanForExactPatch(task, attempt) {
   if (resolveSourceName(task) !== 'adhoc' || !exactPatchOf(task) || refusedPrinciples(task).length) return false;
   const { criteria } = resolveAcceptanceCriteria(task);
@@ -1292,6 +1292,18 @@ function skipPlanForExactPatch(task, attempt) {
   recordPlan(attempt, { text: planText, seededFromPrior: false });
   appendHistoryEvent(task, 'plan-done', 'skipped plan pass: exact patch');
   return true;
+}
+
+// A refused exact patch that lacks the P-n answer is parked, not planned: a plan call cannot change the patch, and on a long
+// patch request it ends "truncated" and the patch is never built. Seen 2026-12-31, merge rule step 1.
+function parkUnansweredExactPatch(task) {
+  if (resolveSourceName(task) !== 'adhoc') return null;
+  const ids = refusedPrinciples(task);
+  if (!ids.length || !exactPatchOf(task)) return null;
+  const want = ids.map((id) => `'${id}: <answer>'`).join(' and ');
+  task.needsClarification = { reason: 'principle-answer-missing', openQuestions: `The review refused this finished patch because nothing answers ${ids.join(', ')}. A plan cannot change the patch. In your answer, start a line with ${want}; the patch is then built as it is.` };
+  appendHistoryEvent(task, 'needs-clarification', `principle-answer-missing: the exact patch is not planned; no line answers ${ids.join(', ')}`);
+  return { blocked: false, needsClarification: true };
 }
 
 // A skipped plan passed no gate, so the P- lines it carries go through it here: a bad one parks before the build, not at review after it.
@@ -1309,6 +1321,8 @@ async function runPlanPass(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt,
   runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn, orientReuseFn = decideOrientReuse,
 }) {
+  const parked = parkUnansweredExactPatch(task);
+  if (parked) return parked;
   const skipped = skipPlanForExactPatch(task, attempt) || reusePriorPlanForContinuation(task, attempt)
     || skipPlanForDeterministicChecklist(task, attempt) || applyNamedChangePlanSkip(task, attempt, fileExistsFn);
   if (skipped) return parkBadCitedLine(task) || { blocked: false };
