@@ -297,6 +297,10 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     // carries fit now (escalationFree). A heartbeat without the report drops all three, so a stale count never outlives the heartbeat that sent it.
     ...escalationFields(payload.escalation, record.concurrencyCap),
     skillsSha: codeShaOrNull(payload.skillsSha),
+    // Pull state (node-pull entry, piece 4/8): the node's last pull outcome, stored alongside lastSeen and returned by /api/nodes. Kept when the heartbeat omits it, so a 'gave-up' is remembered until the node reports a different state.
+    pullState: payload.pullState === undefined ? record.pullState : (typeof payload.pullState === 'string' ? payload.pullState.slice(0, 64) : payload.pullState),
+    pullSince: payload.pullSince === undefined ? record.pullSince : (typeof payload.pullSince === 'string' ? payload.pullSince.slice(0, 64) : payload.pullSince),
+    pullReason: payload.pullReason === undefined ? record.pullReason : (typeof payload.pullReason === 'string' ? payload.pullReason.slice(0, 512) : payload.pullReason),
   };
   const wokSha = publishedSha(env);
   if (wokSha && updated.codeSha) {
