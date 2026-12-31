@@ -100,3 +100,16 @@ test('an added .js source line is still mutated (total 1, counts add up)', { tim
   assert.equal(report.total, 1);
   assert.equal(report.killed + report.survived, report.total);
 });
+
+test('non-JS paths are not source files', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  const start = src.indexOf('function isSourceFile(');
+  assert.notEqual(start, -1, 'isSourceFile not found in the script');
+  const end = src.indexOf('\n}\n', start);
+  assert.notEqual(end, -1, 'isSourceFile end not found in the script');
+  const isSourceFile = new Function(src.slice(start, end + 3) + '\nreturn isSourceFile;')();
+  assert.equal(isSourceFile('a.md'), false);
+  assert.equal(isSourceFile('lib/x.js'), true);
+  assert.equal(isSourceFile('viewer/x.test.mjs'), false);
+  assert.equal(isSourceFile(''), false);
+});
