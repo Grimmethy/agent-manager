@@ -2711,6 +2711,8 @@ def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=N
         _annotate_hub_sibling_conflicts(repo_root, branches)
         import branch_verdicts  # lazy: keeps app.py's import block untouched
         branch_verdicts.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
+        import branch_replaced  # lazy: marks held rows whose task has a merged replacement (removes no row, writes nothing)
+        branch_replaced.mark_replaced_holds(qdir, branches)
         branches.sort(key=lambda b: b["pushedAt"])
         return branches
     except Exception as exc:

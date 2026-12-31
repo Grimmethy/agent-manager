@@ -266,13 +266,13 @@ class TestHeldHubEndToEnd(unittest.TestCase):
         try:
             client = app.app.test_client()
             self._set_hub(repo, task_a, task_b, "in-progress", "open")
-            self.assertEqual(client.get("/api/git/unmerged-branches").get_json(), [], "nothing is listed while a piece is still open")
+            self.assertEqual(client.get("/api/git/unmerged-branches").get_json()["branches"], [], "nothing is listed while a piece is still open")
             held = client.get("/api/git/held-hub-branches").get_json()
             self.assertEqual(len(held), 1)
             self.assertEqual(sorted(held[0]["branches"]), sorted([f"agent/{task_a}", f"agent/{task_b}"]))
             self.assertEqual(held[0]["waitingOn"], [task_b])
             self._set_hub(repo, task_a, task_b, "pending-merge", "built")
-            listed = sorted(b["branch"] for b in client.get("/api/git/unmerged-branches").get_json())
+            listed = sorted(b["branch"] for b in client.get("/api/git/unmerged-branches").get_json()["branches"])
             self.assertEqual(listed, sorted([f"agent/{task_a}", f"agent/{task_b}"]))
             self.assertEqual(client.get("/api/git/held-hub-branches").get_json(), [])
         finally:
@@ -353,7 +353,7 @@ class TestFalseConflictDetection(unittest.TestCase):
             # Get unmerged branches listing
             res = client.get("/api/git/unmerged-branches")
             self.assertEqual(res.status_code, 200)
-            branches = res.get_json()
+            branches = res.get_json()["branches"]
 
             # Held branches should not be in the listing
             branch_ids = {b["taskId"] for b in branches}
