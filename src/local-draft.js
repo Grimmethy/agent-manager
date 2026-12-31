@@ -1177,6 +1177,8 @@ function reusePriorPlanForContinuation(task, attempt) {
   const reuseRepoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
   const read = readPrinciples({ repoRoot: reuseRepoRoot });
   const knownIds = read && read.principles.length ? read.principles.map((p) => p.id) : undefined;
+  // A reused plan holding a bad P- line goes through the plan pass: an answer cannot replace a line inside the plan, so it would park every time.
+  if (knownIds && citedLineProblem(plan, knownIds)) return false;
   const fromPlan = parsePrinciplesSection(plan, knownIds).principles;
   const principles = mergeAnswers(fromPlan, answersForSkippedPlan(task));
   task.plan = { ...(task.plan || {}), principles };
