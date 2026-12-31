@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { add, pendingFor, pendingFile, skippedFile, skippedRows } = require('./node-refresh-pending.js');
+const { add, acknowledge, pendingFor, pendingFile, skippedFile, skippedRows } = require('./node-refresh-pending.js');
 const { runOnMerge } = require('./on-merge.js');
 
 function world(t) {
@@ -95,4 +95,32 @@ test('a failing add is a row on the merge, and the merge stays ok', async (t) =>
   assert.deepStrictEqual(row.published, { ok: true, reason: 'stub' });
   assert.strictEqual(row.published.ok, true);
   assert.strictEqual(row.pending.error, 'boom');
+});
+
+test('acknowledge removes the named repos and deletes the node key when its list is empty', (t) => {
+  const w = world(t);
+  add('repo-a', w.env);
+  add('repo-b', w.env);
+  acknowledge('node-a', ['repo-a'], w.env);
+  assert.deepStrictEqual(pendingFor('node-a', w.env), ['repo-b']);
+  acknowledge('node-a', ['repo-b'], w.env);
+  assert.deepStrictEqual(pendingFor('node-a', w.env), []);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(pendingFile(w.env), 'utf8')), { 'node-b': ['repo-a', 'repo-b'] });
+});
+
+test('acknowledge for an unknown node or an unknown repo is a no-op and does not throw', (t) => {
+  const w = world(t);
+  add('repo-a', w.env);
+  const before = fs.readFileSync(pendingFile(w.env), 'utf8');
+  assert.doesNotThrow(() => acknowledge('no-such-node', ['repo-a'], w.env));
+  assert.doesNotThrow(() => acknowledge('node-a', ['no-such-repo'], w.env));
+  assert.doesNotThrow(() => acknowledge('node-a', [], w.env));
+  assert.strictEqual(fs.readFileSync(pendingFile(w.env), 'utf8'), before);
+  assert.deepStrictEqual(pendingFor('node-a', w.env), ['repo-a']);
+});
+
+test('acknowledge with no pending file is a no-op and does not throw', (t) => {
+  const w = world(t);
+  assert.doesNotThrow(() => acknowledge('node-a', ['repo-a'], w.env));
+  assert.deepStrictEqual(pendingFor('node-a', w.env), []);
 });

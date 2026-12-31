@@ -55,4 +55,18 @@ function skippedRows(env = process.env) {
   return rows;
 }
 
-module.exports = { add, pendingFor, pendingFile, skippedFile, skippedRows };
+// Drops the repos in `repos` from the pending list of `node` (after the node refreshed them). Deletes the node key when its list becomes empty.
+// An unknown node, or repos that are not pending on it, is a no-op: nothing is written and nothing throws.
+function acknowledge(node, repos, env = process.env) {
+  const file = pendingFile(env);
+  const store = state.readJson(file, {});
+  if (!Array.isArray(store[node])) return;
+  const drop = new Set(Array.isArray(repos) ? repos : []);
+  const left = store[node].filter((repo) => !drop.has(repo));
+  if (left.length === store[node].length) return;
+  if (left.length) store[node] = left;
+  else delete store[node];
+  state.writeText(file, `${JSON.stringify(store, null, 1)}\n`);
+}
+
+module.exports = { add, acknowledge, pendingFor, pendingFile, skippedFile, skippedRows };
