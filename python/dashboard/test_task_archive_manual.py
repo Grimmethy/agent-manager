@@ -47,8 +47,9 @@ class TestManualArchiveReasonCode(unittest.TestCase):
         self.assertEqual(rec["terminalDisposition"], "abandoned")
 
     def test_null_reason_code_defaults_to_manual(self):
+        """reasonCode of null still defaults to MANUAL when a reason is provided."""
         self.put("blocked", "m-null")
-        r = self.client.post("/api/task/blocked/m-null/archive", json={"reasonCode": None})
+        r = self.client.post("/api/task/blocked/m-null/archive", json={"reason": "test", "reasonCode": None})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.archived("m-null")["reasonCode"], "MANUAL")
 

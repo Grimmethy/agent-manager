@@ -581,9 +581,14 @@ def api_task_archive(state, task_id):
         return jsonify({"error": f"an archived copy of '{src.stem}' already exists", "folder": "queue/done/_archived_no_action", "holdingLane": None}), 409
     # Record what this archive MEANS before moving it (see _stamp_manual_archive): without a disposition the task is
     # "unclassified" forever and silently blocks anything that dependsOn it.
-    # reasonCode is optional (absent or null -> 'MANUAL'); when supplied it must be a known code. Checked before any mutation.
+    # A reason is REQUIRED: either a choice from VALID_ARCHIVE_REASONS (reasonCode) or free text (reason).
+    # Without it the archive cannot convey WHY, so refuse with 400 before any mutation.
+    # reasonCode of null/None is treated as "not provided" and falls back to MANUAL.
     reason_code = body.get("reasonCode")
-    if reason_code is not None and reason_code not in VALID_ARCHIVE_REASONS:
+    reason_text = body.get("reason")
+    if (reason_code is None or reason_code == "") and not reason_text:
+        return jsonify({"error": "archive requires a reason: provide 'reasonCode' (one of: " + ", ".join(VALID_ARCHIVE_REASONS) + ") or 'reason' (free text)"}), 400
+    if reason_code is not None and reason_code != "" and reason_code not in VALID_ARCHIVE_REASONS:
         return jsonify({"error": "reasonCode must be one of: " + ", ".join(VALID_ARCHIVE_REASONS), "validReasonCodes": VALID_ARCHIVE_REASONS}), 400
     # Tasks that wait on this one: archiving stamps 'abandoned', which RELEASES them (src/dependency-release.js). A caller that does not say so (body `dependents`: 'release')
     # does not release them: the record is archived without the stamp and the answer names them. A reason that re-files the work moves them to the re-file instead (below), as before.

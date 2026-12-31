@@ -67,11 +67,11 @@ class TestArchiveQueueOnlyProject(unittest.TestCase):
         link = self.other_repo.parent.parent / "alias"
         os.symlink(self.other_repo, link)
         self.put(self.other_q, "pending", "t2")
-        r = self.client.post("/api/task/pending/t2/archive", query_string={"project": str(link)})        # registry holds the real path
+        r = self.client.post("/api/task/pending/t2/archive", query_string={"project": str(link)}, json={"reason": "test archive via symlink"})        # registry holds the real path
         self.assertEqual(r.status_code, 200)
         self.registry = [{"repoRoot": str(link), "pipelineDir": str(self.other_pipe), "label": "sub"}]     # registry holds the link
         self.put(self.other_q, "pending", "t3")
-        r = self.client.post("/api/task/pending/t3/archive", query_string={"project": str(self.other_repo)})
+        r = self.client.post("/api/task/pending/t3/archive", query_string={"project": str(self.other_repo)}, json={"reason": "test archive via realpath"})
         self.assertEqual(r.status_code, 200)
 
     def test_an_unregistered_project_is_404_and_nothing_moves(self):
@@ -89,7 +89,7 @@ class TestArchiveQueueOnlyProject(unittest.TestCase):
 
     def test_the_active_project_by_realpath_still_archives_in_the_active_queue(self):
         self.put(self.active_q, "pending", "t6")
-        r = self.client.post("/api/task/pending/t6/archive", query_string={"project": str(self.active_repo)})
+        r = self.client.post("/api/task/pending/t6/archive", query_string={"project": str(self.active_repo)}, json={"reason": "test archive via realpath"})
         self.assertEqual(r.status_code, 200)
         self.assertTrue((self.active_q / "done" / "_archived_no_action" / "t6.json").is_file())
 
