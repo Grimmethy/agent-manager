@@ -6,11 +6,9 @@
 // picks it up.
 //
 // Self-contained by design: it deliberately does NOT import other src/ modules
-// (no ./config.js, no ./task-sources.js). The pipeline dir is resolved the same
-// way src/config.js's getConfig() does (AGENT_MANAGER_PIPELINE_DIR || repo root,
-// where the repo root is the parent of this file), and callers may override it
-// via the options argument ({ pipelineDir }) -- mirroring queueAdhocTask()'s
-// { pipelineDir, ... } convention so tests can point at a scratch directory.
+// (no ./config.js, no ./task-sources.js). The caller must pass options.pipelineDir
+// (the pipeline root that contains queue/). There is no environment-variable or
+// package-root fallback; a missing or empty pipelineDir throws before any write.
 //
 // Idempotency guard: before writing, BOTH queue/awaiting-confirm/ and
 // queue/approved/ are scanned for an existing entry whose `originalTaskId`
@@ -24,11 +22,10 @@ function slugify(str) {
   return str.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '').replace(/[^a-z0-9]+/g, '-');
 }
 
-// Default pipeline dir: same resolution as src/config.js's getConfig()
-// (env override, else the repo root that contains this src/ directory).
+// The pipeline dir is always supplied by the caller; it is validated in
+// surfaceDecomposeDesignQuestion before this helper is reached.
 function resolvePipelineDir(options) {
-  if (options && options.pipelineDir) return options.pipelineDir;
-  return process.env.AGENT_MANAGER_PIPELINE_DIR || path.join(__dirname, '..');
+  return options.pipelineDir;
 }
 
 // Does `dir` contain any .json entry whose `originalTaskId` equals targetId?
@@ -67,7 +64,7 @@ function _dirContainsOriginalTaskId(dir, targetId) {
 //
 // @param {object} options
 // @param {string} options.pipelineDir  REQUIRED. The pipeline root that contains queue/.
-//   There is deliberately NO fallback to $AGENT_MANAGER_PIPELINE_DIR or the package root:
+//   There is deliberately NO fallback to an environment variable or the package root:
 //   a caller that omits it would silently write into the live queue/awaiting-confirm/.
 // @throws {TypeError} when options.pipelineDir is missing or not a non-empty string.
 function surfaceDecomposeDesignQuestion({ title, promptContext, originalTaskId, decomposeBlockedAt }, options) {
