@@ -254,7 +254,7 @@ function enqueueOnFiling(record, pipelineDir) {
 }
 
 // Flags whose empty or missing value must be refused, not skipped: a skipped one would file an ordinary task.
-const STRICT_FLAGS = ['--stacked-branch', '--stacked-seq', '--stacked-total', '--kind', '--blocks', '--severity'];
+const STRICT_FLAGS = ['--stacked-branch', '--stacked-seq', '--stacked-total', '--kind', '--blocks', '--severity', '--depends-on'];
 
 // These two take a list. Given more than once they add up (2026-12-29: only the last was kept, so a task could be built before what it needs).
 // An empty value among them stays empty, so a flag that refuses an empty value still does.
@@ -399,6 +399,10 @@ if (require.main === module) {
     const dependsOn = parsed['--depends-on']
       ? parsed['--depends-on'].split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
+    if (parsed['--depends-on'] !== undefined && (!dependsOn || dependsOn.length === 0)) {
+      console.error('queueAdhocTask: --depends-on names no task id');
+      process.exit(1);
+    }
 
     try {
       const { filePath } = queueAdhocTask(

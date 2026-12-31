@@ -37,3 +37,19 @@ test('an empty --blocks among several is still refused and files nothing', () =>
   }
   assert.equal(s.records().length, 0);
 });
+
+test('an empty --depends-on among several is refused and files nothing', () => {
+  const s = setup();
+  for (const pair of [['', 'a-2'], ['a-1', '']]) {
+    const run = spawnSync(process.execPath, [SCRIPT, ...s.args, '--depends-on', pair[0], '--depends-on', pair[1]], { env: s.env, cwd: s.dir, encoding: 'utf8' });
+    assert.notEqual(run.status, 0, `refused: ${JSON.stringify(pair)}`);
+  }
+  assert.equal(s.records().length, 0);
+});
+
+test('three or more repeated --blocks values are all kept, in order', () => {
+  const s = setup();
+  execFileSync(process.execPath, [SCRIPT, ...s.args, '--kind', 'friction', '--blocks', 'b-1', '--blocks', 'b-2', '--blocks', 'b-3', '--blocks', 'b-4'], { env: s.env, cwd: s.dir });
+  const [r] = s.records();
+  assert.deepEqual(r.blocks, ['b-1', 'b-2', 'b-3', 'b-4']);
+});
