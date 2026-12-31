@@ -30,9 +30,15 @@ function resolveGrounding(task) {
   if (!ctx || typeof ctx !== 'object') {
     fail('resolveGrounding: adhoc task has no promptContext');
   }
-  const rawText = ctx.rawText;
+  let rawText = ctx.rawText;
   if (rawText === undefined || rawText === null || rawText === '') {
-    fail('resolveGrounding: adhoc task promptContext.rawText is missing or empty');
+    // Fall back to the task's own ask. The non-adhoc branch above already threw,
+    // so this path is only reached for adhoc tasks.
+    const fallback = [task.prompt, task.spec].find((v) => typeof v === 'string' && v !== '');
+    if (fallback === undefined) {
+      fail('resolveGrounding: adhoc task promptContext.rawText is missing or empty and the task has no prompt or spec text');
+    }
+    rawText = fallback;
   }
   if (typeof rawText !== 'string') {
     fail('resolveGrounding: adhoc task promptContext.rawText must be a string');
