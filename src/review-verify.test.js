@@ -396,3 +396,73 @@ describe('verifyDiff: a covering file that runs no test is inconclusive, never p
     assert.equal(statusOf('pytest', '\x1b[33mno tests ran\x1b[0m\x1b[33m in 0.01s\x1b[0m\n').tests.couldNotRun.length, 1);
   });
 });
+
+describe('verifyDiff: un-apply failure in the differential check', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const { verifyDiff } = require('./review-verify.js');
+  const PY_DIFF = 'diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n';
+
+  it('when un-apply fails the result is inconclusive with an un-apply reason, never "already fails on main"', () => {
+    let applied = false;
+    const deps = {
+      resolvePy: () => 'python3',
+      prepare: (_repoRoot, _main, worktreeDir) => {
+        fs.mkdirSync(path.join(worktreeDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(worktreeDir, 'src', 'a.py'), 'x = 2\n');
+        fs.writeFileSync(path.join(worktreeDir, 'src', 'test_a.py'), 'import unittest\n');
+        return { ok: true };
+      },
+      relink: () => [],
+      precheck: { check: () => ({ ok: true }) },
+      applyDiff: () => { applied = true; return { applied: true }; },
+      unapplyDiff: () => { applied = false; return { applied: false, reason: 'patch does not apply in reverse' }; },
+      cleanup: () => {},
+      findTests: () => ({ js: [], py: ['src/test_a.py'] }),
+      pyProbe: () => false,
+      run: ({ bin, args }) => {
+        if (applied && bin === 'python' && (args || []).includes('unittest')) {
+          return { ran: true, exitCode: 1, timedOut: false, output: 'FAIL: test_x\nRan 1 test in 0.001s\nFAILED (failures=1)', fullOutput: 'FAIL: test_x\nRan 1 test in 0.001s\nFAILED (failures=1)', missingModules: [] };
+        }
+        return { ran: true, exitCode: 0, timedOut: false, output: 'OK\n', fullOutput: 'OK\n', missingModules: [] };
+      },
+    };
+    const r = verifyDiff({ taskId: `unapply-fail-${process.pid}`, rawDiff: PY_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps });
+    assert.equal(r.status, 'inconclusive', `unexpected status: ${r.status}`);
+    const reasonText = r.reasons.join('\n');
+    assert.ok(reasonText.includes('could not be reversed'), `reason should mention un-apply failure: ${reasonText}`);
+    assert.ok(reasonText.includes('patch does not apply'), `reason should include the un-apply reason: ${reasonText}`);
+    assert.ok(!reasonText.includes('already fail on main'), `reason must not say "already fails on main": ${reasonText}`);
+    assert.deepEqual(r.tests.failures || [], [], `tests.failures should be empty when un-apply fails: ${JSON.stringify(r.tests)}`);
+  });
+
+  it('the un-apply failure reason is truncated to 120 chars', () => {
+    let applied = false;
+    const longReason = 'x'.repeat(200);
+    const deps = {
+      resolvePy: () => 'python3',
+      prepare: (_repoRoot, _main, worktreeDir) => {
+        fs.mkdirSync(path.join(worktreeDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(worktreeDir, 'src', 'a.py'), 'x = 2\n');
+        fs.writeFileSync(path.join(worktreeDir, 'src', 'test_a.py'), 'import unittest\n');
+        return { ok: true };
+      },
+      relink: () => [],
+      precheck: { check: () => ({ ok: true }) },
+      applyDiff: () => { applied = true; return { applied: true }; },
+      unapplyDiff: () => { applied = false; return { applied: false, reason: longReason }; },
+      cleanup: () => {},
+      findTests: () => ({ js: [], py: ['src/test_a.py'] }),
+      pyProbe: () => false,
+      run: ({ bin, args }) => {
+        if (applied && bin === 'python' && (args || []).includes('unittest')) {
+          return { ran: true, exitCode: 1, timedOut: false, output: 'FAIL', fullOutput: 'FAIL', missingModules: [] };
+        }
+        return { ran: true, exitCode: 0, timedOut: false, output: 'OK\n', fullOutput: 'OK\n', missingModules: [] };
+      },
+    };
+    const r = verifyDiff({ taskId: `unapply-trunc-${process.pid}`, rawDiff: PY_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps });
+    const reasonText = r.reasons.join('\n');
+    assert.ok(reasonText.includes('x'.slice(0, 120)), `reason should include truncated un-apply reason: ${reasonText.slice(0, 200)}`);
+  });
+});

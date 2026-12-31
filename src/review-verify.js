@@ -1020,6 +1020,10 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         for (const f of failedSuites) unverifiedOrUnattributable(f, `covering ${f.s.label} tests failed, but the diff could not be reversed to check them against the base`);
         for (const x of contradictedCmds) { x.entry.outcome = 'inconclusive'; unattributable.push(`\`${x.c.text}\` failed, but the diff could not be reversed to check it against the base`); }
         if (result.tests && failedSuites.some((f) => !f.dependent)) result.tests.passed = null;
+        // Un-apply failed: the worktree still has the draft applied, so any base comparison would
+        // run the diff's code and mis-attribute a new failure as "already fails on main". Return
+        // inconclusive immediately -- never proceed with base checks from a contaminated tree.
+        return inconclusive(`the diff could not be reversed to check failures against the base: ${String((back && back.reason) || 'unknown').slice(0, 120)}`);
       } else {
         for (const f of failedSuites) {
           const unresolved = f.s.label === 'js' ? sandboxUnresolvedDependency(f.missing, repoRoot) : f.s.label === 'py' ? pythonSandboxUnresolvedDependency(f.missing, repoRoot, d.pyProbe(py, repoRoot)) : null;
