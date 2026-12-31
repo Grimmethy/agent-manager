@@ -57,6 +57,17 @@ for (const name of GETTERS) {
   }
 }
 
+const NON_FUNCTION_CASES = [['a number', 42], ['a string', 'not a function']];
+for (const name of GETTERS) {
+  for (const [label, value] of NON_FUNCTION_CASES) {
+    test(`throws naming ${name} when it is ${label}, not a function`, () => {
+      const sources = fixtureSources();
+      sources[name] = value;
+      assert.throws(() => buildPostOpRecord('feat-1', sources), new RegExp(name));
+    });
+  }
+}
+
 test('empty stalls and empty earlier fixes give a record (acceptance line 5)', () => {
   const sources = fixtureSources();
   sources.stalls = () => [];
