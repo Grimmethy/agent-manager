@@ -68,7 +68,7 @@ test('a new sha waits out the gap, then the newest master is published', async (
   const first = w.sha();
   w.move();
   const last = w.publishedAt();
-  assert.equal((await w.run({ now: last + 25 * MIN - 1000 })).action, 'publish-deferred');
+  assert.equal((await w.run({ now: last + 25 * MIN - 1 })).action, 'publish-deferred');
   assert.equal((await w.run({ now: last + 25 * MIN - 1000 })).action, 'publish-deferred');
   assert.equal(w.sha(), first);
   assert.equal(w.audit().filter((e) => e.action === 'publish-deferred').length, 1);
