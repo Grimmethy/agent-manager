@@ -173,6 +173,20 @@ function resolveShortNameFromPlan(candidates, planText, task, editSet) {
   return inList.length === 1 ? inList[0] : null;
 }
 
+// 2026-12-30: the "(new)" mark directly behind a path in the TASK text (its Files line or the task body) says the file is created, so the path check treats it as a create target, not an edit target. Read from the task only: a plan that says "(new)" cannot excuse a path the task did not name. Same mark shape as NEW_MARK_AFTER_RE in plan-target-guard.js; the path must end at a non-path character so "x/SKILL.md.bak (new)" does not excuse "x/SKILL.md".
+function taskNewMarkedPaths(task, paths) {
+  const ctx = (task && task.promptContext) || {};
+  const files = Array.isArray(ctx.files) ? ctx.files.join('\n') : String(ctx.files || '');
+  const text = String(ctx.rawText || '') + '\n' + files;
+  const marked = new Set();
+  for (const p of paths) {
+    const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp('(?:^|[^\\w./@-])' + esc + '(?![\\w./@-])[`\'"*_]*\\s*\\(new(?:\\s+file)?\\)', 'i');
+    if (re.test(text)) marked.add(p);
+  }
+  return marked;
+}
+
 function runPlanPathStage(task, planText, repoRoot) {
   const { execFileSync } = require('child_process');
   if (!Array.isArray(task.planPathResolutions)) task.planPathResolutions = [];
@@ -191,6 +205,8 @@ function runPlanPathStage(task, planText, repoRoot) {
     editOnly = Array.from(extractDeclaredTargets(task, planText, { includeCreated: false }) || []);
   } catch { all = []; editOnly = []; }
   const editSet = new Set(editOnly);
+  // 2026-12-30: a path the task marks "(new)" is a create target, so it leaves the edit set and falls into createMarkers (resolvePlanPaths reads it as create-marked before any basename match).
+  for (const p of taskNewMarkedPaths(task, all)) editSet.delete(p);
   // Create-marker fallback: extractDeclaredTargets' createTargets() misses "Create `path`" (its regex is built in a template literal, which drops the backslash in \s and \b), so scan the plan directly for create verbs as well.
   for (const m of String(planText || '').matchAll(/\b(?:create|write|generate|author)\s+(?:(?:the|a|an|new|single|plain-text|deliverable|as|file|at|named)\s+)*`?([\w./@-]+\.\w+)`?/gi)) {
     if (!all.includes(m[1])) all.push(m[1]);
