@@ -104,3 +104,65 @@ test('a guard trip notice quoting a continuation does not finish a claim', (t) =
   assert.equal(r.trip, true);
   assert.equal(r.count, 3);
 });
+
+test('limit 0 or off turns the guard off: five claims never trip', (t) => {
+  for (const v of ['0', 'off']) {
+    const { pipelineDir, id } = setup(t);
+    const env = { AGENT_MANAGER_CLAIM_REPEAT_LIMIT: v };
+    let r = null;
+    for (let k = 0; k < 5; k += 1) r = noteClaim(id, { pipelineDir, env, now: T0 + k * MIN });
+    assert.deepEqual([r.trip, r.limit], [false, 0]);
+    assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'pending', `${id}.json`)), true);
+  }
+});
+
+test('an unparseable or negative limit falls back to the default of 3', (t) => {
+  for (const v of ['abc', '-2']) {
+    const { pipelineDir, id } = setup(t);
+    const env = { AGENT_MANAGER_CLAIM_REPEAT_LIMIT: v };
+    noteClaim(id, { pipelineDir, env, now: T0 });
+    noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+    const r = noteClaim(id, { pipelineDir, env, now: T0 + 2 * MIN });
+    assert.deepEqual([r.trip, r.limit], [true, 3]);
+  }
+});
+
+test('a custom limit of 2 trips on the second unprogressed claim', (t) => {
+  const { pipelineDir, id } = setup(t);
+  const env = { AGENT_MANAGER_CLAIM_REPEAT_LIMIT: '2' };
+  assert.equal(noteClaim(id, { pipelineDir, env, now: T0 }).trip, false);
+  const r = noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+  assert.deepEqual([r.trip, r.count, r.limit], [true, 2, 2]);
+});
+
+test('the window bounds the count: claims two minutes apart do not trip a 1-minute window', (t) => {
+  const { pipelineDir, id } = setup(t);
+  const env = { AGENT_MANAGER_CLAIM_REPEAT_WINDOW_MIN: '1' };
+  noteClaim(id, { pipelineDir, env, now: T0 });
+  noteClaim(id, { pipelineDir, env, now: T0 + 2 * MIN });
+  const r = noteClaim(id, { pipelineDir, env, now: T0 + 4 * MIN });
+  assert.deepEqual([r.trip, r.count], [false, 1]);
+});
+
+test('a continuation entry without the N/M count does not finish a claim', (t) => {
+  const { pipelineDir, id } = setup(t);
+  const env = {};
+  noteClaim(id, { pipelineDir, env, now: T0 });
+  addBlocked(pipelineDir, id, 'Agentic implement pass stopped mid-work -- requeued as continuation', T0 + MIN / 2);
+  noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+  const r = noteClaim(id, { pipelineDir, env, now: T0 + 2 * MIN });
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('an approved or needs-work verdict after a review finishes its claim', (t) => {
+  for (const stage of ['approved', 'needs-work']) {
+    const { pipelineDir, id } = setup(t);
+    const env = {};
+    noteClaim(id, { pipelineDir, env, now: T0 });
+    addHistory(pipelineDir, id, 'review-started', T0 + MIN / 2);
+    addHistory(pipelineDir, id, stage, T0 + 0.75 * MIN);
+    noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+    const r = noteClaim(id, { pipelineDir, env, now: T0 + 2 * MIN });
+    assert.deepEqual([r.trip, r.count], [false, 2]);
+  }
+});
