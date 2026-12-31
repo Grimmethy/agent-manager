@@ -91,14 +91,8 @@ echo "[provision] creating GitHub repo $GH_OWNER/$NAME (private) and pushing"
 
 echo "[provision] setting up dedicated pipeline dir $PIPELINE_DIR"
 mkdir -p "$PIPELINE_DIR/queue/product-spec-requests"
-# Write the full set of standard domains (derived from task-source-registry.js) to
-# task-domains.json. If a source is added later, every new pipeline gets it automatically.
-node -e '
-const { getStandardDomains } = require("'"$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"'/src/task-domains-registry.js");
-const fs = require("fs");
-const domains = getStandardDomains();
-fs.writeFileSync(process.argv[1], JSON.stringify(domains, null, 2) + "\n");
-' "$PIPELINE_DIR/task-domains.json"
+# Make sure task-domains.json lists every standard domain (owned by ensure-task-domains.sh).
+bash "$SCRIPT_DIR/ensure-task-domains.sh" "$PIPELINE_DIR"
 cat > "$PIPELINE_DIR/.env" <<EOF
 export AGENT_MANAGER_REPO_ROOT=$REPO_DIR
 export AGENT_MANAGER_PIPELINE_DIR=$PIPELINE_DIR

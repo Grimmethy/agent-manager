@@ -59,16 +59,18 @@ mkdir -p "$PIPELINE_DIR/queue/product-spec-requests"
 # model (product_spec_outline -> product_spec_section), instead of the blind single local
 # pass, which empty-blocks on a real codebase. (product_spec also auto-detects this, but
 # the explicit field is the intended signal.)
-# Write the full set of standard domains, preserving the user's chosen workDirKind for
-# 'default' (adopted repos may be monorepos, hence 'workDirKind' is user-supplied).
+# Write the full set of standard domains (owned by ensure-task-domains.sh), then apply the
+# user's chosen workDirKind to 'default' (adopted repos may be monorepos, hence 'workDirKind'
+# is user-supplied). ensure-task-domains.sh takes no kind argument, so the kind is applied to
+# the existing default entry afterwards.
+bash "$SCRIPT_DIR/ensure-task-domains.sh" "$PIPELINE_DIR"
 node -e '
-const { getStandardDomains } = require("'"$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"'/src/task-domains-registry.js");
 const fs = require("fs");
-const domains = getStandardDomains();
-// Override the default domain workDirKind if the user supplied one.
-if (process.argv[1]) domains.default.workDirKind = process.argv[1];
-fs.writeFileSync(process.argv[2], JSON.stringify(domains, null, 2) + "\n");
-' "$WORKDIR_KIND" "$PIPELINE_DIR/task-domains.json"
+const file = process.argv[1];
+const domains = JSON.parse(fs.readFileSync(file, "utf8"));
+if (process.argv[2]) domains.default.workDirKind = process.argv[2];
+fs.writeFileSync(file, JSON.stringify(domains, null, 2) + "\n");
+' "$PIPELINE_DIR/task-domains.json" "$WORKDIR_KIND"
 cat > "$PIPELINE_DIR/.env" <<EOF
 export AGENT_MANAGER_REPO_ROOT=$REPO_DIR
 export AGENT_MANAGER_PIPELINE_DIR=$PIPELINE_DIR

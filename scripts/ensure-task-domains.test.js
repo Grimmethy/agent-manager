@@ -105,3 +105,10 @@ test('provision, adopt and register scripts all call ensure-task-domains.sh', ()
     assert.ok(text.includes('ensure-task-domains.sh'), `${name} does not call ensure-task-domains.sh`);
   }
 });
+
+test('provision and adopt no longer write task-domains.json inline (no getStandardDomains)', () => {
+  for (const name of ['provision-plugin-repo.sh', 'adopt-existing-project.sh']) {
+    const text = fs.readFileSync(path.join(ROOT, 'scripts', name), 'utf8');
+    assert.ok(!text.includes('getStandardDomains'), `${name} still contains an inline getStandardDomains block`);
+  }
+});
