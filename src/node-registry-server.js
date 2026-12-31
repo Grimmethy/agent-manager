@@ -280,8 +280,11 @@ function createServer({
         for (const taskId of released) {
           if (!blocked.includes(taskId)) clearLeasedTo(taskId, payload.id, pipelineDirs);
         }
+        // A task lent moments ago can still be listed for the old copy the node sets aside on arrival. Only an id that carries no new detail is passed over, and only for 10 minutes.
+        const justLent = new Set(listLeases(env).filter((l) => l && l.state === 'lent' && l.nodeId === payload.id && now() - Date.parse(l.leasedAt) < 600000).map((l) => l.taskId));
         for (const taskId of blocked) {
           const detailEntry = Array.isArray(payload.blockedDetails) ? payload.blockedDetails.find((d) => d && d.id === taskId) : undefined;
+          if (!detailEntry && justLent.has(taskId)) continue;
           const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
           const detail = detailEntry ? { priorPartialDiff: detailEntry.priorPartialDiff, agenticContinuationNote: detailEntry.agenticContinuationNote, agenticContinuationCount: detailEntry.agenticContinuationCount, isAgenticContinuation: detailEntry.isAgenticContinuation } : undefined;
           blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason, ...(detail ? { detail } : {}) });
@@ -460,7 +463,7 @@ function createServer({
     for (let attempt = 1; ; attempt += 1) {
       skipped.length = 0;
       try {
-        result = (named ? claimNamedFn : claim)({ ...(named ? { taskId: payload.task } : {}), nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, inflight, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+        result = (named ? claimNamedFn : claim)({ ...(named ? { taskId: payload.task } : {}), nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, inflight, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true, offerStamped: Array.isArray(payload.inflight) } : {}) });
         break;
       } catch (e) {
         if (!isBusyLock(e)) throw e;
