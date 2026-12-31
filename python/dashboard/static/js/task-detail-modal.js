@@ -240,9 +240,12 @@ function renderTaskDetailModal(task) {
     html += `<div style="margin:6px 0"><button type="button" class="secondary" id="task-hub-retire-btn">Retire hub...</button></div>`
       + `<div id="task-hub-retire-panel" style="display:none;margin:6px 0">`
       + `<input type="text" id="task-hub-retire-reason" placeholder="Why retire this hub? (required)" style="width:100%">`
+      + `<div class="meta" style="margin:4px 0">Type the hub label <code>${escapeHtml(task.hubLabel || task.id)}</code> to enable Confirm (required).</div>`
+      + `<input type="text" id="task-hub-retire-label" placeholder="Type the hub label to confirm" style="width:100%">`
+      + `<div id="task-hub-retire-label-hint" class="meta da-outcome-error" style="margin:4px 0"></div>`
       + `<div id="task-hub-retire-preview" style="margin:6px 0"></div>`
       + `<div class="meta" style="margin:4px 0">Retiring archives every unfinished sub-task. If any is in flight (review, approved or drafting) the server refuses and nothing changes.</div>`
-      + `<button type="button" class="action" id="task-hub-retire-confirm">Confirm retire</button> `
+      + `<button type="button" class="action" id="task-hub-retire-confirm" disabled>Confirm retire</button> `
       + `<div id="task-hub-retire-error" class="meta da-outcome-error" style="margin:4px 0"></div>`
       + `</div>`;
   }
@@ -418,6 +421,14 @@ function renderTaskDetailModal(task) {
     const hubRetirePreviewEl = document.getElementById('task-hub-retire-preview');
     const hubRetireConfirm = document.getElementById('task-hub-retire-confirm');
     const hubRetireError = document.getElementById('task-hub-retire-error');
+    const hubRetireLabel = document.getElementById('task-hub-retire-label');
+    const hubRetireLabelHint = document.getElementById('task-hub-retire-label-hint');
+    // The confirm gate is re-evaluated on input events only (not on click or render).
+    hubRetireLabel.oninput = () => {
+      const ok = hubRetireLabelMatches(hubRetireLabel.value, task.hubLabel, task.id);
+      hubRetireConfirm.disabled = !ok;
+      hubRetireLabelHint.textContent = (ok || !hubRetireLabel.value) ? '' : 'Label does not match yet.';
+    };
     hubRetireBtn.onclick = () => {
       const rows = hubRetirePreview(task.subTasks);
       hubRetirePreviewEl.innerHTML = rows.length
@@ -428,14 +439,25 @@ function renderTaskDetailModal(task) {
     };
     hubRetireConfirm.onclick = async () => {
       hubRetireError.textContent = '';
-      const req = hubRetireRequest(task.id, hubRetireReason.value);
+      const req = hubRetireRequest(task.id, hubRetireReason.value, { cascade: true });
       if (req.error) { hubRetireError.textContent = req.error; return; }
       hubRetireConfirm.disabled = true;
       try {
         const res = await fetch(req.url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req.body) });
         const payload = await res.json().catch(() => ({}));
         const outcome = hubRetireOutcome(res.status, payload);
-        if (outcome.close) {
+        if (res.ok && payload.cascadeRoot) {
+          // Cascade success: show exactly what was archived; the panel stays open.
+          const archived = payload.archived || [];
+          hubRetireError.innerHTML = '<div>Retired <code>' + escapeHtml(payload.cascadeRoot) + '</code>, archived ' + archived.length + ' record(s):</div>'
+            + archived.map((a) => `<div class="task-history-row"><code>${escapeHtml(a.id)}</code> ${escapeHtmlBright(a.label || '')}</div>`).join('');
+          renderQueueTab('coordinating');
+        } else if (res.status === 409) {
+          // Cascade refused: list every blocker, nothing was changed.
+          const blockers = String(payload.description || 'not retired').replace(/^not retired, nothing changed: /, '').split('; ');
+          hubRetireError.innerHTML = '<div>Not retired, nothing changed. Blockers:</div>'
+            + blockers.map((b) => `<div class="task-history-row">${escapeHtmlBright(b)}</div>`).join('');
+        } else if (outcome.close) {
           closeDetail();
           renderQueueTab('coordinating');
         } else {
@@ -444,7 +466,7 @@ function renderTaskDetailModal(task) {
       } catch (e) {
         hubRetireError.textContent = 'Retire failed: ' + e.message;
       } finally {
-        hubRetireConfirm.disabled = false;
+        hubRetireConfirm.disabled = !hubRetireLabelMatches(hubRetireLabel.value, task.hubLabel, task.id);
       }
     };
   }
