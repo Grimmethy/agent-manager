@@ -2661,3 +2661,71 @@ test('resolveAgenticDraft(implemented): a diff over 1 MB is captured whole', () 
     assert.ok(task.rawDiff.length > 3000000);
   });
 });
+
+// --- diff capture past runGit's 1 MB stdout cap (ENOBUFS regression) ------------------
+// The captured diff is written to a file by git (--output=), not read from stdout, so a
+// diff over 1 MB (1048576 bytes, the stock execFileSync maxBuffer) must still come back
+// whole and byte-identical to git's own output.
+const { normalizeDiffOutput } = require('./group-b-worktree-diff.js');
+const ONE_MB = 1024 * 1024;
+
+function bigFileContent(lineCount, multiByte) {
+  const lines = [];
+  for (let i = 0; i < lineCount; i++) {
+    lines.push(multiByte ? `row ${i} caf\u00e9 \u20ac ${'y'.repeat(90)}` : `row ${i} ${'x'.repeat(100)}`);
+  }
+  lines.push('END-MARKER');
+  return lines.join('\n') + (multiByte ? '' : '\n');
+}
+
+function captureImplementedFile(wt, file, content) {
+  fs.mkdirSync(path.join(wt, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'src', file), content);
+  const task = { id: 'tcap-' + file, source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Add src/' + file + '.' } };
+  const out = resolveAgenticDraft(task, {
+    result: { response: 'Added src/' + file + '.\n\nRESOLUTION: implemented' }, worktreeDir: wt,
+  });
+  const expected = normalizeDiffOutput(execFileSync('git', ['diff', '--cached', '--full-index', '--binary'], {
+    cwd: wt, encoding: 'utf8', maxBuffer: 64 * ONE_MB,
+  }));
+  return { task, out, expected };
+}
+
+test('diff capture: a diff under 1 MB comes back whole and equal to git diff output', () => {
+  withRealRepo((wt) => {
+    const { task, expected } = captureImplementedFile(wt, 'under.js', bigFileContent(8000, false));
+    const bytes = Buffer.byteLength(task.rawDiff, 'utf8');
+    assert.ok(bytes < ONE_MB, `expected a diff under 1 MB, got ${bytes} bytes`);
+    assert.equal(task.rawDiff, expected);
+    assert.ok(task.rawDiff.includes('END-MARKER'));
+  });
+});
+
+test('diff capture: a diff over 1 MB is captured whole and equal to git diff output', () => {
+  withRealRepo((wt) => {
+    const { task, expected } = captureImplementedFile(wt, 'over.js', bigFileContent(12000, false));
+    const bytes = Buffer.byteLength(task.rawDiff, 'utf8');
+    assert.ok(bytes > ONE_MB, `expected a diff over 1 MB, got ${bytes} bytes`);
+    assert.equal(task.rawDiff, expected);
+    assert.ok(task.rawDiff.includes('END-MARKER'));
+  });
+});
+
+test('diff capture: a diff over 1 MB does not fail as a could-not-capture ENOBUFS error', () => {
+  withRealRepo((wt) => {
+    const { out } = captureImplementedFile(wt, 'over2.js', bigFileContent(12000, false));
+    assert.ok(!(out.reason && /could not capture git diff/.test(out.reason)), String(out.reason));
+    assert.ok(!/ENOBUFS|maxBuffer/.test(String(out.reason || '')));
+  });
+});
+
+test('diff capture: an over-1 MB diff with multi-byte text and no trailing newline stays byte-identical', () => {
+  withRealRepo((wt) => {
+    const { task, expected } = captureImplementedFile(wt, 'mb.js', bigFileContent(12000, true));
+    const bytes = Buffer.byteLength(task.rawDiff, 'utf8');
+    assert.ok(bytes > ONE_MB, `expected a diff over 1 MB, got ${bytes} bytes`);
+    assert.equal(task.rawDiff, expected);
+    assert.ok(task.rawDiff.includes('caf\u00e9 \u20ac'));
+    assert.ok(task.rawDiff.includes('\\ No newline at end of file'));
+  });
+});
