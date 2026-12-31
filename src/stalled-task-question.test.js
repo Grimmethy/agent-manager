@@ -7,7 +7,87 @@ const os = require('node:os');
 const path = require('node:path');
 const queueEvents = require('./queue-events.js');
 const questionStore = require('./question.js');
-const { start } = require('./stalled-task-question.js');
+const { execFileSync } = require('child_process');
+const { start, pass } = require('./stalled-task-question.js');
+
+// A temp git repository whose only branch is master, with one commit.
+function masterRepo(root) {
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  git('init', '-q', '-b', 'master');
+  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  return { repo, sha: git('rev-parse', 'HEAD') };
+}
+
+function mergedEvent(taskId, at) { return { type: 'branch_merged', taskId, at }; }
+
+function taskStalledEvents(dir) {
+  return fs.readFileSync(queueEvents.journalPath(dir), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === 'task_stalled');
+}
+
+test('next-step: an open task whose promptContext.rawText names a file missing on the base gives one task_stalled event', () => sandbox((dir) => {
+  const { repo, sha } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { repoRoot: repo, baseBranch: 'master', readBaseSha: () => sha, log: () => {} };
+  pass(dir, deps);
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  assert.equal(pass(dir, deps), true);
+  const found = taskStalledEvents(dir).filter((e) => e.taskId === 'D1');
+  assert.equal(found.length, 1);
+  assert.match(found[0].reason, /src\/missing\.js/);
+}));
+
+test('next-step: a pipeline folder that is no git repository uses the repoRoot of its project entry', () => sandbox((dir) => {
+  const { repo } = masterRepo(dir);
+  execFileSync('git', ['-C', repo, 'update-ref', 'refs/remotes/origin/master', 'HEAD'], { stdio: 'ignore' });
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { projects: [{ pipelineDir: dir, repoRoot: repo }], log: () => {} };
+  pass(dir, deps);
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  pass(dir, deps);
+  assert.equal(taskStalledEvents(dir).filter((e) => e.taskId === 'D1').length, 1);
+}));
+
+test('next-step: the first run saves the position and appends no task_stalled event', () => sandbox((dir) => {
+  const { repo, sha } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  pass(dir, { repoRoot: repo, baseBranch: 'master', readBaseSha: () => sha, log: () => {} });
+  assert.equal(taskStalledEvents(dir).length, 0);
+  assert.ok(fs.existsSync(path.join(dir, 'queue-events', 'positions', 'next-step-check.json')));
+}));
+
+test('next-step: the same branch_merged event twice gives one event per finding', () => sandbox((dir) => {
+  const { repo, sha } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { repoRoot: repo, baseBranch: 'master', readBaseSha: () => sha, log: () => {} };
+  pass(dir, deps);
+  const ev = mergedEvent('M1', '2026-12-24T10:00:00.000Z');
+  queueEvents.append(dir, ev);
+  pass(dir, deps);
+  queueEvents.append(dir, ev);
+  pass(dir, deps);
+  assert.equal(taskStalledEvents(dir).filter((e) => e.taskId === 'D1').length, 1);
+}));
+
+test('next-step: an unreadable base gives no task_stalled event and one log line', () => sandbox((dir) => {
+  const { repo } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { repoRoot: repo, baseBranch: 'master', readBaseSha: () => null, log: () => {} };
+  pass(dir, deps);
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  pass(dir, deps);
+  assert.equal(taskStalledEvents(dir).filter((e) => e.taskId === 'D1').length, 0, 'first failure: no event');
+  pass(dir, deps);
+  const stalls = taskStalledEvents(dir).filter((e) => e.taskId === 'D1');
+  assert.equal(stalls.length, 1);
+  assert.match(stalls[0].reason, /^next step not checked: base branch cannot be read/);
+}));
 
 const STATE_ENV = 'AGENT_MANAGER_CRITICAL_STATE_DIR';
 
@@ -111,6 +191,88 @@ test('case E: a critical task opens a question and no failure case', () => sandb
   assert.equal(openQuestions(dir).length, 1);
   assert.equal(casesOf(dir).length, 0);
 }));
+// A verdict_recorded line as python/dashboard/branch_verdicts.py writes it: taskId is null and there is no reason. A test may add a reason.
+function verdict(dir, { taskId, verdict: v, source = 'deterministic', reason, sha = 'abc123' }) {
+  fs.mkdirSync(path.join(dir, 'queue-events'), { recursive: true });
+  const line = { at: new Date().toISOString(), type: 'verdict_recorded', branch: `agent/${taskId}`, taskId: null, sha, verdict: v, source, project: dir, reason };
+  fs.appendFileSync(path.join(dir, 'queue-events', 'journal.jsonl'), `${JSON.stringify(line)}\n`);
+}
+
+test('needs-work verdict on a critical task files exactly one question naming the task and the reason', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Verdict on critical task: Verdict task');
+  assert.ok(open[0].body.includes('Task: V1'));
+  assert.ok(open[0].body.includes('Reason: tests fail'));
+}));
+
+test('a verdict event without a reason takes the one recorded with the verdict, and says who judged when there is none', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putTask(dir, 'done', { id: 'V3', title: 'No record' });
+  putCritical(stateDir, ['V1', 'V3']);
+  fs.writeFileSync(path.join(dir, 'queue', 'branch-verdicts.json'), JSON.stringify({ 'agent/V1': { abc123: { verdict: 'needs-work', reasons: ['it never looks in the registered projects'] } } }));
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', source: 'chat' });
+  verdict(dir, { taskId: 'V3', verdict: 'needs-work', source: 'worker' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const body = (title) => openQuestions(dir).find((q) => q.title.endsWith(title)).body;
+  assert.ok(body('Verdict task').includes('Reason: it never looks in the registered projects'));
+  assert.ok(body('No record').includes('Reason: needs-work verdict from worker'));
+}));
+
+test('the same needs-work verdict event delivered twice files one question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 1);
+}));
+
+test('a merge verdict on a critical task files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'merge', source: 'chat' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('a needs-work verdict on a task that is not critical files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V2', title: 'Ordinary', });
+  putCritical(stateDir, ['T9']);
+  verdict(dir, { taskId: 'V2', verdict: 'needs-work', reason: 'x' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('a person hold on a critical task files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'hold', source: 'manual', reason: 'wait for sibling' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('task-text-only stall: the question says the file names stand only in the task text and names the missing path', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'TX1', title: 'Task text only', developer: 'dev-x', blockedReason: 'plan cites missing-file target(s): src/task-only-phantom.js' });
+  putCritical(stateDir, ['TX1']);
+  queueEvents.append(dir, { type: 'task_stalled', taskId: 'TX1', project: dir, stage: 'blocked', reason: 'plan cites missing-file target(s): src/task-only-phantom.js', since: null, fromTask: ['src/task-only-phantom.js'] });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const body = openQuestions(dir)[0].body;
+  assert.match(body, /stand only in the task text/);
+  assert.match(body, /src\/task-only-phantom\.js/);
+}));
+
 const positionFile = (dir) => path.join(dir, 'queue-events', 'positions', 'stalled-task-question.json');
 
 // Critical items: tasks as { type: 'task', id }, features as { type: 'feature', id }.
@@ -135,6 +297,42 @@ function putChecklist(featuresDir, slug, text) {
   fs.writeFileSync(path.join(featuresDir, slug, 'checklist.md'), text);
 }
 
+test('listed chain: a stalled task that a listed task waits on through an intermediate dependsOn opens one question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'pending', { id: 'L1', title: 'Listed', dependsOn: ['M1'] });
+  putTask(dir, 'pending', { id: 'M1', title: 'Middle', dependsOn: ['TB2'] });
+  putTask(dir, 'blocked', { id: 'TB2', title: 'Deep dependency', blockedReason: 'x' });
+  putCritical(stateDir, ['L1']);
+  stall(dir, 'TB2', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Stalled critical task: Deep dependency');
+}));
+
+test('listed chain: a stalled task that no listed dependsOn chain reaches opens no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'pending', { id: 'L2', title: 'Listed', dependsOn: ['OTHER1'] });
+  putTask(dir, 'blocked', { id: 'NC6', title: 'Unrelated', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['L2']);
+  stall(dir, 'NC6', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+  assert.equal(casesOf(dir).length, 1);
+}));
+
+test('listed chain: a listed task whose dependsOn chain ends with no match opens no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'pending', { id: 'L3', title: 'Listed', dependsOn: ['M3'] });
+  putTask(dir, 'pending', { id: 'M3', title: 'Middle', dependsOn: ['END3'] });
+  putTask(dir, 'pending', { id: 'END3', title: 'End', dependsOn: [] });
+  putTask(dir, 'blocked', { id: 'NC7', title: 'Unrelated', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['L3']);
+  stall(dir, 'NC7', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
 test('1: a listed critical task that is blocked opens exactly one question for dev-manager', () => sandbox((dir, stateDir) => {
   putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', status: 'blocked', blockedReason: 'waiting on the key', history: [{ at: '2026-12-22T10:00:00.000Z', stage: 'blocked', detail: 'worker stuck' }] });
   putTask(dir, 'pending', { id: 'C1', title: 'After', dependsOn: ['T1'] });
@@ -146,7 +344,7 @@ test('1: a listed critical task that is blocked opens exactly one question for d
   assert.equal(open.length, 1);
   assert.equal(open[0].holder, 'dev-manager');
   assert.equal(open[0].title, 'Stalled critical task: Ship the thing');
-  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true });
+  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true, folder: 'blocked', lastHistoryAt: '2026-12-22T10:00:00.000Z' });
   for (const s of ['T1', 'blocked', 'waiting on the key', 'worker stuck', 'C1', 'Stall key: T1 | blocked | waiting on the key']) {
     assert.ok(open[0].body.includes(s), `body has ${s}`);
   }
@@ -217,7 +415,7 @@ test('6: when fileQuestion throws once nothing is committed, and the next pass o
   assert.ok(fs.existsSync(positionFile(dir)), 'the next pass was committed');
 }));
 
-test('7: the question it opens carries the five stalledTask values', () => sandbox((dir, stateDir) => {
+test('7: the question it opens carries the five stalledTask values and the task snapshot (no history: lastHistoryAt null)', () => sandbox((dir, stateDir) => {
   putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', blockedReason: 'waiting on the key' });
   putCritical(stateDir, ['T1']);
   stall(dir, 'T1', 'blocked', 'waiting on the key');
@@ -225,7 +423,38 @@ test('7: the question it opens carries the five stalledTask values', () => sandb
   handle.stop();
   const open = openQuestions(dir);
   assert.equal(open.length, 1);
-  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true });
+  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true, folder: 'blocked', lastHistoryAt: null });
+}));
+
+test('a filed question keeps the task folder and the time of its last dated history entry', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'pending', { id: 'T5', title: 'Waits', history: [
+    { at: '2026-12-24T23:00:00.000Z', stage: 'claimed' },
+    { at: '2026-12-24T23:03:00.000Z', stage: 'requeued' },
+    { stage: 'note-without-time' },
+  ] });
+  putCritical(stateDir, ['T5']);
+  stall(dir, 'T5', 'pending', 'waits');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].stalledTask.folder, 'pending');
+  assert.equal(open[0].stalledTask.lastHistoryAt, '2026-12-24T23:03:00.000Z');
+}));
+
+test('a restarted question takes the new snapshot', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'T6', title: 'Ship', blockedReason: 'r1', history: [{ at: '2026-12-24T10:00:00.000Z', stage: 'blocked' }] });
+  putCritical(stateDir, ['T6']);
+  stall(dir, 'T6', 'blocked', 'r1');
+  startConsumer(dir).handle.stop();
+  fs.rmSync(path.join(dir, 'queue', 'blocked', 'T6.json'));
+  putTask(dir, 'pending', { id: 'T6', title: 'Ship', history: [{ at: '2026-12-24T10:00:00.000Z', stage: 'blocked' }, { at: '2026-12-24T11:00:00.000Z', stage: 'requeued' }] });
+  stall(dir, 'T6', 'pending', 'r2');
+  startConsumer(dir).handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].stalledTask.folder, 'pending');
+  assert.equal(open[0].stalledTask.lastHistoryAt, '2026-12-24T11:00:00.000Z');
 }));
 
 test('rule (2): a task that an open checklist item links to opens one question', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
@@ -394,4 +623,149 @@ test('stalls of two tasks leave two questions', () => sandbox((dir, stateDir) =>
   const { handle } = startConsumer(dir);
   handle.stop();
   assert.equal(openQuestions(dir).length, 2);
+}));
+
+test('a critical task that stops to ask files one question and stays in needs-clarification while it waits', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'needs-clarification', { id: 'C1', title: 'Asks first', needsClarification: { reason: 'two ways to do it', openQuestions: 'Which port should the page use?' } });
+  putCritical(stateDir, ['C1']);
+  stall(dir, 'C1', 'needs-clarification', 'two ways to do it: Which port should the page use?');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].stalledTask.stage, 'needs-clarification');
+  assert.ok(open[0].body.includes('Which port should the page use?'), 'body has the open question');
+  assert.ok(fs.existsSync(path.join(dir, 'queue', 'needs-clarification', 'C1.json')), 'the task still sits in needs-clarification');
+  const draftingDir = path.join(dir, 'queue', 'drafting');
+  if (fs.existsSync(draftingDir)) {
+    const drafted = fs.readdirSync(draftingDir).filter((n) => n.endsWith('.json'));
+    assert.ok(!drafted.includes('C1.json'), 'no lane holds C1 while the question waits');
+  }
+}));
+
+test('a system hold on a critical task files one question naming the source', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'hold', source: 'worker', reason: 'wait for sibling' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.ok(open[0].body.includes('Verdict: hold (worker)'));
+}));
+
+test('a refused needs-work verdict files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  fs.mkdirSync(path.join(dir, 'queue-events'), { recursive: true });
+  const line = { at: new Date().toISOString(), type: 'verdict_recorded', branch: 'agent/V1', taskId: null, sha: 'abc123', verdict: 'needs-work', source: 'deterministic', project: dir, reason: 'tests fail', refused: true };
+  fs.appendFileSync(path.join(dir, 'queue-events', 'journal.jsonl'), `${JSON.stringify(line)}\n`);
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('a needs-work verdict on a task that a critical task waits on files one question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putTask(dir, 'pending', { id: 'C2', title: 'Waiting critical', dependsOn: ['V1'] });
+  putCritical(stateDir, ['C2']);
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Verdict on critical task: Verdict task');
+}));
+
+test('the task_stalled journal round trip: append then drain for stalled-task-question returns the event', () => sandbox((dir) => {
+  stall(dir, 'RT1', 'blocked', 'round trip');
+  const drained = queueEvents.drain(dir, 'stalled-task-question', { fs });
+  const ev = drained.events.find((e) => e.type === 'task_stalled' && e.taskId === 'RT1');
+  assert.ok(ev, 'the drained events include the appended task_stalled');
+  assert.equal(ev.reason, 'round trip');
+  assert.equal(ev.stage, 'blocked');
+  drained.commit();
+}));
+
+// Top-feature rule: one stall of a task in blocked, with an injected setting, rank and critical verdict. Returns what was filed, logged and dismissed.
+function runTopFeature(dir, { setting, rank, critical = false }) {
+  const filed = [];
+  const logs = [];
+  putTask(dir, 'blocked', { id: 'T1', title: 'Feature task', blockedReason: 'r1' });
+  stall(dir, 'T1', 'blocked', 'r1');
+  const fakeCritical = { readCriticalList: () => [], isCritical: () => critical };
+  const fakeQuestions = {
+    listOpen: () => [],
+    fileQuestion: (q) => { filed.push(q); return { id: `Q${filed.length}` }; },
+    restall: () => ({ ok: true }),
+  };
+  const handle = start({
+    projects: [{ pipelineDir: dir }],
+    homeDir: dir,
+    watch: () => ({ close() {}, on() {} }),
+    critical: fakeCritical,
+    questions: fakeQuestions,
+    log: (m) => logs.push(m),
+    topFeatures: setting,
+    rankForTask: () => { if (rank instanceof Error) throw rank; return rank; },
+  });
+  handle.stop();
+  return { filed, logs, dismissed: dismissedCodes(dir) };
+}
+
+function dismissedCodes(dir) {
+  const file = path.join(dir, 'stalled-task-question.log.jsonl');
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).code);
+}
+
+test('top-feature: rank 3 with the setting at 10 files one question with topFeature and rank, and no critical flag', () => sandbox((dir) => {
+  const { filed } = runTopFeature(dir, { setting: '10', rank: 3 });
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.topFeature, true);
+  assert.equal(filed[0].stalledTask.rank, 3);
+  assert.equal(filed[0].stalledTask.critical, undefined);
+  assert.match(filed[0].title, /^Stalled top-feature task: /);
+}));
+
+test('top-feature: rank 40 with the setting at 10 files no question and dismisses as not-critical', () => sandbox((dir) => {
+  const { filed, dismissed } = runTopFeature(dir, { setting: '10', rank: 40 });
+  assert.equal(filed.length, 0);
+  assert.ok(dismissed.includes('not-critical'));
+}));
+
+test('top-feature: with the setting unset a rank-3 task files no question', () => sandbox((dir) => {
+  const { filed, dismissed } = runTopFeature(dir, { setting: '', rank: 3 });
+  assert.equal(filed.length, 0);
+  assert.ok(dismissed.includes('not-critical'));
+}));
+
+test('top-feature: an invalid setting files no question and is logged once', () => sandbox((dir) => {
+  const { filed, logs } = runTopFeature(dir, { setting: 'abc', rank: 3 });
+  assert.equal(filed.length, 0);
+  assert.equal(logs.filter((m) => m.includes('AGENT_MANAGER_DEV_MANAGER_TOP_FEATURES')).length, 1);
+}));
+
+test('top-feature: a null rank files no question, opens no no-next-step case, and dismisses as unreadable', () => sandbox((dir) => {
+  const failureCase = require('./failure-case.js');
+  const { filed, dismissed } = runTopFeature(dir, { setting: '10', rank: null });
+  assert.equal(filed.length, 0);
+  assert.equal(failureCase.listFailureCases(dir).length, 0);
+  assert.ok(dismissed.includes('top-feature-rank-unreadable'));
+}));
+
+test('top-feature: a thrown rank files no question, opens no no-next-step case, and dismisses as threw', () => sandbox((dir) => {
+  const failureCase = require('./failure-case.js');
+  const { filed, dismissed } = runTopFeature(dir, { setting: '10', rank: new Error('boom') });
+  assert.equal(filed.length, 0);
+  assert.equal(failureCase.listFailureCases(dir).length, 0);
+  assert.ok(dismissed.includes('top-feature-rank-threw'));
+}));
+
+test('top-feature: a critical task still files its critical question even when the rank throws', () => sandbox((dir) => {
+  const { filed } = runTopFeature(dir, { setting: '10', rank: new Error('boom'), critical: true });
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.critical, true);
+  assert.equal(filed[0].stalledTask.topFeature, undefined);
+  assert.match(filed[0].title, /^Stalled critical task: /);
 }));

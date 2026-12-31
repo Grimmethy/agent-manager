@@ -49,6 +49,7 @@
 
 const http = require('http');
 const { logPipelineEvent } = require('./pipeline-history.js');
+const { ollamaLockKey, localOllamaLockKey } = require('./lib/ollama-lock-key.js');
 
 // 2026-09-08, Second Brain [[dspy]] research applied (dspy/utils/exceptions.py's LMError
 // hierarchy -- LMTimeoutError, LMRateLimitError, ContextWindowExceededError, etc. -- each
@@ -232,8 +233,19 @@ function log429(outcome, fields) {
 
 // The class of a call that names none: 'interactive' inside a chat turn's own node child (python/dashboard/local_tool_client.py sets
 // AGENT_MANAGER_PRIORITY_HOLDER), so a caller that raised its own class never goes ahead of the owner's chat; 'direct' otherwise.
+// AGENT_MANAGER_LEASE_CLASS names the class of a whole program's calls (scripts/review-runner.sh sets 'review').
 function defaultLeaseClass(env = process.env) {
-  return env.AGENT_MANAGER_PRIORITY_HOLDER ? 'interactive' : 'direct';
+  return env.AGENT_MANAGER_PRIORITY_HOLDER ? 'interactive' : (env.AGENT_MANAGER_LEASE_CLASS || 'direct');
+}
+
+// The lease key of a call: the endpoint its URL names, so calls to two machines never wait for each other. The process's own endpoint gets the key every other lease
+// of this process uses (localOllamaLockKey), whichever of its loopback names the URL has. Until 2026-12-30 no key was passed and all calls stood in one nameless queue.
+function endpointLeaseKey(urlString, env = process.env) {
+  const place = (raw) => { const u = new URL(raw); return `${['127.0.0.1', '[::1]'].includes(u.hostname) ? 'localhost' : u.hostname}:${u.port || u.protocol}`; };
+  try {
+    if (place(urlString) === place(env.OLLAMA_URL || 'http://localhost:11434')) return localOllamaLockKey(env);
+    return ollamaLockKey(`http://${place(urlString)}`);
+  } catch { return ollamaLockKey(urlString); }
 }
 
 // A Claude model runs on no local GPU, so its call takes no GPU lease. Until 2026-12-21 every such call did: the lease key comes from a ?model= URL
@@ -254,7 +266,7 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, c
   const withGpu = require('./gpu-arbiter.js').withGpu;
   const baseCall = () => {
     if (instancesDir && needsGpuLease(bodyObj)) {
-      return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts));
+      return withGpu(instancesDir, { cls: leaseCls, model, lockKey: endpointLeaseKey(urlString), oneCall: true, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts));
     }
     return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts);
   };
@@ -279,7 +291,7 @@ async function retryOn429(call, maxAttempts, baseDelayMs) {
     } catch (err) {
       if (err && err.statusCode === 429) {
         err.rateLimitClass = classify429(err);
-        if (attempt < maxAttempts - 1) {
+        if (attempt < maxAttempts - 1 && err.rateLimitClass !== 'plan-limit') {
           lastError = err;
           log429('rate-limit-retry', { attempt: attempt + 1, class: err.rateLimitClass });
           // Fixed one-shot wait before the retry (setTimeout only, ADR-0024).
@@ -437,7 +449,7 @@ function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opt
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
   if (instancesDir && needsGpuLease(bodyObj)) {
-    return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls));
+    return withGpu(instancesDir, { cls: leaseCls, model, lockKey: endpointLeaseKey(urlString), oneCall: true, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls));
   }
   return postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls);
 }
@@ -506,4 +518,5 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
   }).finally(() => unguard());
 }
 
-module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, isServerKilled, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };
+module.exports = {  endpointLeaseKey,
+ postJson, postJsonStream, classify429, OLLAMA_ERROR_CODES, taggedError, isServerKilled, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };

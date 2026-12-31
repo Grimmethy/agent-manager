@@ -15,7 +15,7 @@
 //   - it is a CLAIM ORDER rule only (compareCritical: critical before premium and before feature rank, in both claim paths). It does not switch a
 //     lane on, change a model, or override a lane switch, a lane's allowlist, the cloud pass cap, review, apply or the merge checks.
 //   - no timer. A finished item leaves the list on the claim tick that sees it (clearIfTaskFinished): a task once its record in queue/done is
-//     merged (or archived with no action), a feature once its checklist has no open item and each of its tasks is finished that way.
+//     merged (or archived with no action), or once the end of its replaced-by chain is finished; a feature once its checklist has no open item and each of its tasks is finished that way.
 //
 // CLI: node src/critical-state.js status | set-task <task id> [--by who] [--project <name>] | set-feature <slug> [--by who] [--project <name>] | clear [<id>] [--by who]
 //      Each prints one JSON object; set exits 3 when refused. status prints { ok, critical, items, suggestions }: items = every listed item in the
@@ -28,6 +28,7 @@ const { sharedInstancesDir } = require('./instances-dir.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
 const { assertExplicitSlotDir, logSlotChange } = require('./critical-slot-guard.js');
+const { replacedById, resolveChainEnd } = require('./critical-chain.js');
 
 const FILE_NAME = 'critical-state.json';
 const AUDIT_FILE = 'critical-claim-audit.log';
@@ -59,9 +60,28 @@ const statePath = (pipelineDir) => {
 // The registered project root whose queue holds <id>.json (pending, review or adhoc), or null. Run once per slot: at set time, or at read for an old slot
 // with no `project` key. Lazy require: pool-projects.js loads its own helpers, so a top-level require here is a cycle risk.
 // Hub pieces: a task whose `hubPieceOf` field names the critical id also counts (the critical task was split, the pieces live in the same project).
+// Folders where a critical task's file can sit under its own name, checked first with a plain existence test (no record is read).
+const FILE_NAME_FOLDERS = ['pending', 'review', 'adhoc', 'approved', 'needs-clarification', 'blocked', 'coordinating', 'awaiting-confirm', 'done'];
+// The lane folders under queue/drafting (one per worker lane), or [] when the folder cannot be read.
+function draftingLaneFolders(pipelineDir) {
+  try {
+    return fs.readdirSync(path.join(pipelineDir, 'queue', 'drafting'), { withFileTypes: true })
+      .filter((e) => e.isDirectory()).map((e) => path.join('drafting', e.name));
+  } catch { return []; }
+}
+
 function lookupProject(id) {
   let projects = [];
   try { projects = require('./pool-projects.js').registeredProjects(); } catch { return null; }
+  // First pass: a task whose file is named <id>.json, in any queue folder of any project. No record file is read here.
+  for (const p of projects) {
+    for (const sub of [...FILE_NAME_FOLDERS, ...draftingLaneFolders(p.pipelineDir)]) {
+      try {
+        if (fs.existsSync(path.join(p.pipelineDir, 'queue', sub, `${id}.json`))) return p.repoRoot;
+      } catch { /* skip this dir */ }
+    }
+  }
+  // Second pass (hub pieces): the records of pending, review and adhoc, by id or hubPieceOf, as before.
   for (const p of projects) {
     for (const sub of ['pending', 'review', 'adhoc']) {
       const queueDir = path.join(p.pipelineDir, 'queue', sub);
@@ -132,6 +152,42 @@ function criticalMax() {
   return Number.isInteger(n) && n > 0 ? n : DEFAULT_MAX;
 }
 
+// The list lock: an exclusive create of <state file>.lock. The HTTP server's add or clear and a lane's claim tick each read and rewrite the whole file, so
+// without it one write can overwrite the other. It is held for one read and one write only. A lock older than LOCK_STALE_MS was left by a crashed holder.
+const LOCK_STALE_MS = 5000;
+function acquireListLock(pipelineDir) {
+  const lock = `${statePath(pipelineDir)}.lock`;
+  const create = () => {
+    const fd = fs.openSync(lock, 'wx');
+    try { fs.writeSync(fd, `${process.pid} ${Date.now()}\n`); } finally { fs.closeSync(fd); }
+    return lock;
+  };
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  try { return create(); } catch (err) {
+    if (!err || err.code !== 'EEXIST') throw err;
+    let age = 0;
+    try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch { return null; }
+    if (age < LOCK_STALE_MS) return null;
+    try { fs.unlinkSync(lock); return create(); } catch { return null; }
+  }
+}
+
+// Run fn while holding the list lock. -> { locked: true, value } or { locked: false } when another writer holds it or the lock cannot be made.
+function withListLock(pipelineDir, fn) {
+  let lock = null;
+  try { lock = acquireListLock(pipelineDir); } catch { return { locked: false }; }
+  if (!lock) return { locked: false };
+  try { return { locked: true, value: fn() }; } finally { try { fs.unlinkSync(lock); } catch { /* already gone */ } }
+}
+
+// The stored items as written: no project lookup and no write. Used under the list lock, so a write sees the list as it is now.
+function readStoredItems(pipelineDir) {
+  try {
+    const s = JSON.parse(fs.readFileSync(statePath(pipelineDir), 'utf8'));
+    return (Array.isArray(s && s.items) ? s.items : [s]).filter(isItem).map(toItem);
+  } catch { return []; }
+}
+
 function writeList(items, pipelineDir) {
   const file = statePath(pipelineDir);
   if (!items.length) {
@@ -144,7 +200,8 @@ function writeList(items, pipelineDir) {
 // -> every critical item [{ type, id, setAt, setBy, project }], in the order added; [] when there is no file, it cannot be read, or nothing in it is valid.
 // -> { items, unreadable }: items as readCriticalList; unreadable = null, or 'unreadable' when the file exists but cannot be read or parsed (only a
 // missing file is "nothing critical"). criticalTaskIsWorkable reads this so a damaged file is reported, not mistaken for an empty slot.
-function readCriticalState(pipelineDir) {
+// opts (tests only): lookup replaces lookupProject; afterScan runs between the project scan and the locked write-back.
+function readCriticalState(pipelineDir, opts = {}) {
   let stored;
   try {
     const s = JSON.parse(fs.readFileSync(statePath(pipelineDir), 'utf8'));
@@ -152,16 +209,30 @@ function readCriticalState(pipelineDir) {
   } catch (err) {
     return { items: [], unreadable: err && err.code === 'ENOENT' ? null : 'unreadable' };
   }
-  let found = false;
+  const lookup = opts.lookup || lookupProject;
+  const found = new Map();   // task id -> the project found for it, for items with no project key
   const items = stored.map((s) => {
     if (s.project !== undefined || s.type !== 'task') return toItem(s);
-    const project = lookupProject(s.id);   // an item with no project key: one lookup, written back only when found so later ticks do not scan again
+    const project = lookup(s.id);   // the slow all-project scan runs here, outside the list lock; one lookup per read, written back only when found
     if (!project) return toItem(s);
-    found = true;
+    found.set(s.id, project);
     return toItem({ ...s, project });
   });
-  if (found) {
-    try { writeList(items, pipelineDir); } catch { /* keep the answer for this read */ }
+  if (found.size) {
+    if (typeof opts.afterScan === 'function') opts.afterScan();
+    // Write back only this fill-in's own change, onto the list as it is now under the lock: an item added during the scan is kept. A busy lock skips it.
+    try {
+      withListLock(pipelineDir, () => {
+        const current = readStoredItems(pipelineDir);
+        let changed = false;
+        const next = current.map((s) => {
+          if (s.type !== 'task' || s.project !== undefined || !found.has(s.id)) return s;
+          changed = true;
+          return toItem({ ...s, project: found.get(s.id) });
+        });
+        if (changed) writeList(next, pipelineDir);
+      });
+    } catch { /* keep the answer for this read */ }
   }
   return { items, unreadable: null };
 }
@@ -197,6 +268,16 @@ function readSuggestions(pipelineDir) {
   return [...current, ...readSuggestionList(legacySuggestionsPath(pipelineDir)).filter((o) => !current.some((s) => sameItem(s, o)))];
 }
 
+// The label of the registered project whose repo root is `root`, for the audit line, so no full path is written there. Falls back to the root's
+// basename when the project has no usable label.
+function holderLabel(root) {
+  if (!root) return null;
+  let projects = [];
+  try { projects = require('./pool-projects.js').registeredProjects(); } catch { projects = []; }
+  const hit = projects.find((p) => p.repoRoot === root);
+  return hit && typeof hit.label === 'string' && hit.label.trim() ? hit.label.trim() : path.basename(root);
+}
+
 // Add one item. -> { ok: true, state } or { ok: false, refused: true|false, error }. Setting a listed item again is ok and changes nothing. A request
 // that is not the owner's is recorded as a suggestion (suggested: true); an owner's request on a full list is refused and names what is listed.
 function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()) {
@@ -224,7 +305,9 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
       if (found) state.project = found;
       if (named) {
         lookup = { scanned: true, project: found || null };
-        recordNamedMiss(pipelineDir, named, found, clean, state.setBy);
+        // The audit records the project LABEL (contract: found=<project>), not the repo root that lookupProject returns.
+        const foundLabel = holderLabel(found);
+        recordNamedMiss(pipelineDir, named, foundLabel, clean, state.setBy);
       }
     }
   }
@@ -236,29 +319,67 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
   if (list.length >= max) {
     return { ok: false, refused: true, current: list[0], items: list, error: `refused: the critical list is full (${list.length} of ${max}): ${list.map(describe).join('; ')}. Clear one first.` };
   }
-  writeList([...list, state], pipelineDir);
+  // The add itself runs under the list lock on the list as it is now, so an item added or cleared since the read above is not overwritten. A busy lock is refused.
+  const outcome = withListLock(pipelineDir, () => {
+    const current = readStoredItems(pipelineDir);
+    const listedNow = current.find((item) => sameItem(item, state));
+    if (listedNow) return { unchanged: listedNow };
+    if (current.length >= max) return { full: current };
+    writeList([...current, state], pipelineDir);
+    return { added: true, prevId: current[0] ? current[0].id : null };
+  });
+  if (!outcome.locked) return { ok: false, refused: false, error: 'critical: the critical list is busy (another writer holds its lock); try again' };
+  const r = outcome.value;
+  if (r.unchanged) return { ok: true, state: r.unchanged, unchanged: true };
+  if (r.full) return { ok: false, refused: true, current: r.full[0], items: r.full, error: `refused: the critical list is full (${r.full.length} of ${max}): ${r.full.map(describe).join('; ')}. Clear one first.` };
   // The slot is already changed on disk here; a failed log write throws to the caller on purpose. prevId = the head before, newId = the id this write set.
-  logSlotChange(pipelineDir, { pid: process.pid, prevId: list[0] ? list[0].id : null, newId: state.id, setBy: state.setBy });
+  logSlotChange(pipelineDir, { pid: process.pid, prevId: r.prevId, newId: state.id, setBy: state.setBy });
   return lookup ? { ok: true, state, ...lookup } : { ok: true, state };
 }
 
-// Remove the item with this id, or every item when no id is given. -> { ok: true, cleared: the first item removed, or null }.
-function clearCritical(pipelineDir, id) {
+// Remove the item with this id. -> { ok: true, cleared: the item removed, or null }. A call with no id is refused and changes nothing: an empty
+// selector must never wipe the list (2026-12-21 friction report: a three-item owner list was emptied this way).
+function clearCritical(pipelineDir, id, by) {
   assertExplicitSlotDir(pipelineDir);
-  const list = readCriticalList(pipelineDir);
-  const keep = id ? list.filter((item) => item.id !== id) : [];
-  const cleared = list.find((item) => !keep.includes(item)) || null;
-  if (cleared || !id) writeList(keep, pipelineDir);
+  if (!id) return { ok: false, refused: true, cleared: null, error: 'refused: clear needs an id; the critical list is not cleared without one.' };
+  const outcome = withListLock(pipelineDir, () => {
+    const list = readStoredItems(pipelineDir);   // read again under the lock
+    const keep = list.filter((item) => item.id !== id);
+    const cleared = list.find((item) => !keep.includes(item)) || null;
+    if (cleared) writeList(keep, pipelineDir);
+    return { cleared, keep };
+  });
+  if (!outcome.locked) return { ok: false, refused: false, cleared: null, error: 'critical: the critical list is busy (another writer holds its lock); try again' };
+  const { cleared, keep } = outcome.value;
   // A clear that removed nothing changes nothing and is not logged. The slot is already changed when this line runs; a failed log throws to the caller.
-  if (cleared) logSlotChange(pipelineDir, { pid: process.pid, prevId: cleared.id, newId: keep[0] ? keep[0].id : null, setBy: null });
+  if (cleared) logSlotChange(pipelineDir, { pid: process.pid, prevId: cleared.id, newId: keep[0] ? keep[0].id : null, setBy: by || null });
   return { ok: true, cleared };
+}
+
+// The open end of a task id's replaced-by chain (critical-chain.js), so a listed item whose work was replaced ranks at the replacement's place. Any id with
+// no chain, or whose chain ends finished, loops or is missing, stays the id itself.
+function openReplacementId(pipelineDir, id) {
+  if (!pipelineDir || typeof id !== 'string') return id;
+  if (!replacedById(taskRecordAnywhere(pipelineDir, id))) return id;
+  const idOf = new WeakMap();
+  const loadRecord = (rid) => {
+    const record = taskRecordAnywhere(pipelineDir, rid);
+    if (record) idOf.set(record, rid);
+    return record;
+  };
+  const isFinished = (record) => taskFinishState(pipelineDir, idOf.get(record)) === 'done';
+  const end = resolveChainEnd(id, loadRecord, isFinished);
+  return end.status === 'open' ? end.openId : id;
 }
 
 // Is this task covered? `state` = one item or the list; `ctx` = { pipelineDir (the queue the task sits in), cache (hub id -> slug) } for the feature lookup.
 function isCritical(task, state, ctx = {}) {
   if (!state || !task || typeof task !== 'object') return false;
   if (Array.isArray(state)) return state.some((item) => isCritical(task, item, ctx));
-  if (state.type === 'task') return task.id === state.id || hubIdForTask(task) === state.id || task.hubPieceOf === state.id;
+  if (state.type === 'task') {
+    const id = openReplacementId(ctx.pipelineDir, state.id);
+    return task.id === id || hubIdForTask(task) === id || task.hubPieceOf === id;
+  }
   const slug = ctx.pipelineDir ? resolveFeatureSlug(ctx.pipelineDir, task, ctx.cache) : (typeof task.featureSlug === 'string' ? task.featureSlug.trim() : null);
   return !!slug && slug === state.id;
 }
@@ -303,37 +424,45 @@ function readQueueRecord(pipelineDir, folder, id) {
   } catch { return 'unreadable'; }
 }
 
-// A claim, a lease or a hold on the record: a lane may not take the task.
-const isHeld = (record) => !!(record.claimedBy || record.leasedBy || record.leaseUntil || record.held || record.hold);
+// A record a lane may not take: lent to another node (leasedTo, src/node-affinity.js) or on an active hold of its own (hold, the same test as in
+// src/next-claimable-task.js). A claim needs no field here: claiming moves the file to queue/drafting.
+const isHeld = (record) => !!(record.leasedTo || (record.hold && record.hold.active === true && record.hold.id === record.id));
 
-// Is the critical task (slot = { type, id }, or the id string) free for a lane to take? -> { workable, reason }, reason 'workable' | 'not-workable' |
-// 'unreadable'. A copy in pending, adhoc or review that nothing holds is workable. A blocked copy is workable only when one of its dependsOn tasks is
-// in queue/pending. Anything else (blocked, done, approved, drafting, claimed, leased or held) is not workable. A damaged record is 'unreadable'.
-function criticalTaskIsWorkable(pipelineDir, slot) {
-  // A damaged critical-state file is 'unreadable' too: it cannot say what is critical, so the slot cannot be trusted as empty.
-  if (readCriticalState(pipelineDir).unreadable) return { workable: false, reason: 'unreadable' };
-  const id = typeof slot === 'string' ? slot : (slot && slot.id);
-  if (!id || typeof id !== 'string') return { workable: false, reason: 'not-workable' };
+const DEPENDENCY_FREE_FOLDERS = ['pending', 'adhoc'];
+
+// Can a lane start on this task, or on something it waits for? -> 'workable' | 'not-workable' | 'unreadable'. A copy in one of `freeFolders` that nothing
+// holds is workable when every dependsOn task is merged (task-sources.js isDependencySatisfied); otherwise, as for a blocked task named in the critical
+// list, the tasks it waits for are looked at the same way. `seen` ends a circle.
+function chainState(pipelineDir, id, { freeFolders, throughBlocked, seen, cache }) {
+  if (seen.has(id)) return 'not-workable';
+  seen.add(id);
   const copies = [];
   for (const folder of WORK_FOLDERS) {
     const record = readQueueRecord(pipelineDir, folder, id);
-    if (record === 'unreadable') return { workable: false, reason: 'unreadable' };
+    if (record === 'unreadable') return 'unreadable';
     if (record) copies.push({ folder, record });
   }
-  if (!copies.length) return { workable: false, reason: 'not-workable' };
-  if (copies.every((c) => FREE_FOLDERS.includes(c.folder) && !isHeld(c.record))) return { workable: true, reason: 'workable' };
-  if (copies.every((c) => c.folder === 'blocked' && !isHeld(c.record))) {
-    for (const c of copies) {
-      const deps = Array.isArray(c.record.dependsOn) ? c.record.dependsOn : [];
-      for (const dep of deps) {
-        if (typeof dep !== 'string') continue;
-        const pendingDep = readQueueRecord(pipelineDir, 'pending', dep);
-        if (pendingDep === 'unreadable') return { workable: false, reason: 'unreadable' };
-        if (pendingDep) return { workable: true, reason: 'workable' };
-      }
-    }
-  }
-  return { workable: false, reason: 'not-workable' };
+  if (!copies.length || copies.some((c) => isHeld(c.record))) return 'not-workable';
+  const free = copies.every((c) => freeFolders.includes(c.folder));
+  if (!free && !(throughBlocked && copies.every((c) => c.folder === 'blocked'))) return 'not-workable';
+  const deps = [...new Set(copies.flatMap((c) => (Array.isArray(c.record.dependsOn) ? c.record.dependsOn : [])))].filter((d) => typeof d === 'string');
+  // Required here: task-sources.js requires this file at its top.
+  const { isDependencySatisfied } = require('./task-sources.js');
+  const unmet = deps.filter((dep) => !isDependencySatisfied(pipelineDir, dep, cache));
+  if (free && !unmet.length) return 'workable';
+  const states = unmet.map((dep) => chainState(pipelineDir, dep, { freeFolders: DEPENDENCY_FREE_FOLDERS, throughBlocked: false, seen, cache }));
+  return states.find((s) => s === 'workable') || states.find((s) => s === 'unreadable') || 'not-workable';
+}
+
+// Is there work a lane can take for the critical task (slot = { type, id }, or the id string)? -> { workable, reason }, reason 'workable' |
+// 'not-workable' | 'unreadable'. The task itself may be in pending, adhoc or review, or blocked behind a task that is free; a damaged record, or a
+// damaged critical-state file (it cannot say what is critical), is 'unreadable'.
+function criticalTaskIsWorkable(pipelineDir, slot) {
+  if (readCriticalState(pipelineDir).unreadable) return { workable: false, reason: 'unreadable' };
+  const id = typeof slot === 'string' ? slot : (slot && slot.id);
+  if (!id || typeof id !== 'string') return { workable: false, reason: 'not-workable' };
+  const reason = chainState(pipelineDir, id, { freeFolders: FREE_FOLDERS, throughBlocked: true, seen: new Set(), cache: new Map() });
+  return { workable: reason === 'workable', reason };
 }
 
 const isOpen = (pipelineDir, id) => OPEN_FOLDERS.some((folder) => fs.existsSync(path.join(pipelineDir, 'queue', folder, `${id}.json`)));
@@ -385,19 +514,54 @@ function featureFinished(slug, queuePipelineDir) {
   return !pipelines.some((p) => hasOpenTaskOf(p, slug));
 }
 
+// A task record in any queue folder or archive month (not only the open ones), or null. Ids that are not plain names are never read.
+function taskRecordAnywhere(pipelineDir, id) {
+  if (typeof id !== 'string' || !ID_RE.test(id)) return null;
+  const done = path.join(pipelineDir, 'queue', 'done');
+  const dirs = [...OPEN_FOLDERS.map((f) => path.join(pipelineDir, 'queue', f)), done, path.join(done, '_archived_no_action')];
+  try { for (const m of fs.readdirSync(path.join(done, '_archived'))) dirs.push(path.join(done, '_archived', m)); } catch { /* none archived */ }
+  for (const dir of dirs) {
+    try {
+      const record = JSON.parse(fs.readFileSync(path.join(dir, `${id}.json`), 'utf8'));
+      if (record && typeof record === 'object' && !Array.isArray(record)) return record;
+    } catch { /* not in this folder */ }
+  }
+  return null;
+}
+
+// A listed task whose own record is not finished may have been replaced: follow its replaced-by links (critical-chain.js) and report whether the
+// chain ends in a finished record. Missing, looping and open ends are not finished.
+function replacementChainFinished(pipelineDir, id) {
+  const idOf = new WeakMap();
+  const loadRecord = (rid) => {
+    const record = taskRecordAnywhere(pipelineDir, rid);
+    if (record) idOf.set(record, rid);
+    return record;
+  };
+  // A replacement archived with no action did nothing: the listed work is still open (2026-12-28: an unmerged item left the list this way).
+  const noAction = (rid) => fs.existsSync(path.join(pipelineDir, 'queue', 'done', '_archived_no_action', `${rid}.json`));
+  const isFinished = (record) => taskFinishState(pipelineDir, idOf.get(record)) === 'done' && !noAction(idOf.get(record));
+  return resolveChainEnd(id, loadRecord, isFinished).status === 'finished';
+}
+
 // Remove every finished item from the list. A task item is looked up in the queue being claimed from, so a task of another project is removed by that
 // project's tick. Called from the claim tick with the item it holds; returns true when THAT item was removed.
 function clearIfTaskFinished(state, queuePipelineDir, statePipelineDir) {
   assertExplicitSlotDir(statePipelineDir);
   if (!state || !queuePipelineDir) return false;
   const finished = readCriticalList(statePipelineDir).filter((item) => (item.type === 'task'
-    ? taskFinishState(queuePipelineDir, item.id) === 'done'
+    ? (taskFinishState(queuePipelineDir, item.id) === 'done' || replacementChainFinished(queuePipelineDir, item.id))
     : featureFinished(item.id, queuePipelineDir)));
   if (!finished.length) return false;
-  // Read again just before writing: an item the owner added while the checks ran is kept.
-  const before = readCriticalList(statePipelineDir);
-  const after = before.filter((item) => !finished.some((f) => sameItem(f, item)));
-  writeList(after, statePipelineDir);
+  // Read again under the lock, just before writing: an item the owner added while the checks ran is kept. A busy lock removes nothing; a later tick sees it again.
+  const outcome = withListLock(statePipelineDir, () => {
+    const before = readStoredItems(statePipelineDir);
+    const after = before.filter((item) => !finished.some((f) => sameItem(f, item)));
+    if (after.length !== before.length) writeList(after, statePipelineDir);
+    return { before, after };
+  });
+  if (!outcome.locked) return false;
+  const { before, after } = outcome.value;
   // Logged only when an item actually left; the slot is already changed when this line runs, a failed log throws to the caller.
   if (after.length !== before.length) logSlotChange(statePipelineDir, { pid: process.pid, prevId: before[0] ? before[0].id : null, newId: after[0] ? after[0].id : null, setBy: null });
   return finished.some((f) => sameItem(f, state));
@@ -418,6 +582,20 @@ function recordCriticalAudit(instancesDir, entry) {
   } catch { /* best-effort */ }
 }
 
+// Display order and position for the list: 1 = the oldest setAt, then each later one. An item with no readable setAt comes last, in file order. Pure:
+// returns new objects and changes neither the stored file nor readCriticalList (the claim path keeps the stored order).
+function positionCriticalList(items) {
+  const time = (item) => { const t = Date.parse(item && item.setAt); return Number.isNaN(t) ? null : t; };
+  const indexed = items.map((item, index) => ({ item, index, t: time(item) }));
+  indexed.sort((a, b) => {
+    if (a.t === null && b.t === null) return a.index - b.index;
+    if (a.t === null) return 1;
+    if (b.t === null) return -1;
+    return (a.t - b.t) || (a.index - b.index);
+  });
+  return indexed.map((x, i) => ({ ...x.item, position: i + 1 }));
+}
+
 function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = () => new Date() } = {}) {
   const [cmd, arg] = argv;
   const byIdx = argv.indexOf('--by');
@@ -427,15 +605,21 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   const print = (o) => out(`${JSON.stringify(o)}\n`);
   if (cmd === 'status') {
     // critical = the first item (kept for consumers that only know the single slot), items = the whole list, suggestions = the non-owner requests.
-    const items = readCriticalList(pipelineDir);
+    // items come back in position order (oldest setAt first, each with position 1..N); critical = position 1, or null.
+    const items = positionCriticalList(readCriticalList(pipelineDir));
     print({ ok: true, critical: items[0] || null, items, suggestions: readSuggestions(pipelineDir) });
     return 0;
   }
   if (cmd === 'clear') {
+    // Stops before anything is read or written: without a pipeline folder the list cannot be found, and a clear would remove the item and then fail on the log write.
+    if (!pipelineDir) {
+      print({ ok: false, cleared: null, error: 'clear needs the pipeline folder: set AGENT_MANAGER_PIPELINE_DIR and run clear again. Nothing was cleared.' });
+      return 2;
+    }
     // cleared = the item removed (or null), remaining = every item still listed after the clear.
-    const r = clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined);
+    const r = clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined, setBy);
     print({ ok: r.ok, cleared: r.cleared, remaining: readCriticalList(pipelineDir) });
-    return 0;
+    return r.ok ? 0 : 3;
   }
   if (cmd === 'set-task' || cmd === 'set-feature') {
     if (projIdx >= 0 && (!project || project.startsWith('--'))) {
@@ -450,6 +634,6 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   return 2;
 }
 
-module.exports = { readCritical, readCriticalList, criticalTaskIsWorkable, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
+module.exports = { readCritical, readCriticalList, readCriticalState, positionCriticalList, criticalTaskIsWorkable, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
 
 if (require.main === module) process.exit(cli(process.argv.slice(2), { pipelineDir: process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT }));

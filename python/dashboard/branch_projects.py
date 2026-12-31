@@ -394,6 +394,42 @@ def combined_branches_with_notices(active_branches, active_root):
     return rows, pending, notices
 
 
+_remote_reader = None  # test seam: passed to remote_identity.read_origin_remote; None = real git
+
+
+def _raw_registry_entries():
+    """The registry entries that name a repoRoot, as stored (pipelineDir not defaulted)."""
+    from app import read_project_registry
+    return [e for e in read_project_registry() if isinstance(e, dict) and e.get("repoRoot")]
+
+
+def _names_pipeline_dir(real):
+    """True when the registry entry for this repo root names its own pipelineDir."""
+    return any(os.path.realpath(e["repoRoot"]) == real and bool(e.get("pipelineDir")) for e in _raw_registry_entries())
+
+
+def _partner_pipeline_dir(real, own_remote):
+    """pipelineDir of the one OTHER registry entry that names a pipelineDir and whose origin normalizes to own_remote. None when there is no such entry or
+    its origin is unreadable. Raises RuntimeError naming the labels when more than one partner matches."""
+    from remote_identity import normalize_remote, read_origin_remote
+    partners = {}  # real repo root -> (label, pipelineDir)
+    for e in _raw_registry_entries():
+        other = os.path.realpath(e["repoRoot"])
+        pdir = e.get("pipelineDir")
+        if other == real or not pdir or other in partners:
+            continue
+        if not os.path.exists(os.path.join(other, ".git")):
+            continue
+        if normalize_remote(read_origin_remote(other, _remote_reader) or "") == own_remote:
+            partners[other] = (e.get("label") or os.path.basename(other), pdir)
+    if not partners:
+        return None
+    if len(partners) > 1:
+        labels = ", ".join(sorted(label for label, _ in partners.values()))
+        raise RuntimeError(f"several registered projects share the remote {own_remote} and name a queue folder: {labels}")
+    return next(iter(partners.values()))[1]
+
+
 def resolve_scope(project_root, active_root):
     """What a branch action (merge, discard, verdict) must act on. None = the active project (also when `project_root` is absent or is the active root):
     the caller keeps its existing code path. A dict {label, repoRoot, pipelineDir, repoPath, qdir} for another registered project. An unknown project raises
@@ -406,6 +442,12 @@ def resolve_scope(project_root, active_root):
         return None
     for p in registered_projects(active_root):
         if p["repoRoot"] == real and not p["active"]:
+            if not _names_pipeline_dir(real):
+                from remote_identity import normalize_remote, read_origin_remote
+                own_remote = normalize_remote(read_origin_remote(real, _remote_reader) or "")
+                partner = _partner_pipeline_dir(real, own_remote) if own_remote else None
+                if partner:
+                    p = {**p, "pipelineDir": partner}
             return {**p, "repoPath": Path(real), "qdir": Path(p["pipelineDir"]) / "queue"}
     raise LookupError(f"'{project_root}' is not a registered project")
 

@@ -48,6 +48,7 @@ const { dispatchRelease, releaseUnheldNodeClaims } = require('./dispatch-claim.j
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
 const { REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
+const nodeRefreshPending = require('./wiki-index/node-refresh-pending.js');
 
 // A claim request carries the node's held task ids (src/node-pull-entry.js heldTaskIds, up to MAX_HELD_IDS of them), which is far over a heartbeat's size.
 const MAX_BODY_BYTES = 128 * 1024;
@@ -266,6 +267,21 @@ function createServer({
       return send(res, 400, { ok: false, error: e.message });
     }
     nodeShutdowns.delete(payload.id);
+    // Wiki refresh carry: a repo the node reports as refreshed is acknowledged only while it is still pending on that node (that is the set of known repos for it).
+    // Unknown names are dropped with one stderr line. Any failure here is one stderr line and never changes the reply.
+    let wikiField = {};
+    try {
+      const pendingNow = nodeRefreshPending.pendingFor(payload.id, env);
+      const reported = Array.isArray(payload.wikiRefreshed) ? payload.wikiRefreshed.filter((r) => typeof r === 'string') : [];
+      const known = reported.filter((r) => pendingNow.includes(r));
+      const unknown = reported.filter((r) => !known.includes(r));
+      if (unknown.length) console.error(`node-registry: ${payload.id} reported a wiki refresh for repos not pending on it, not acknowledged: ${unknown.join(', ').slice(0, 300)}`);
+      if (known.length) nodeRefreshPending.acknowledge(payload.id, known, env);
+      const wikiPending = nodeRefreshPending.pendingFor(payload.id, env);
+      if (wikiPending.length) wikiField = { wikiRefresh: wikiPending };
+    } catch (e) {
+      console.error(`node-registry: wiki refresh for ${payload.id} failed: ${String((e && e.message) || e).slice(0, 200)}`);
+    }
     await sendBehindNotices(rec);
     try {
       await sweep(env, now());
@@ -280,14 +296,20 @@ function createServer({
         for (const taskId of released) {
           if (!blocked.includes(taskId)) clearLeasedTo(taskId, payload.id, pipelineDirs);
         }
+        // A task lent moments ago can still be listed for the old copy the node sets aside on arrival. Only an id that carries no new detail is passed over, and only for 10 minutes.
+        const justLent = new Set(listLeases(env).filter((l) => l && l.state === 'lent' && l.nodeId === payload.id && now() - Date.parse(l.leasedAt) < 600000).map((l) => l.taskId));
         for (const taskId of blocked) {
-          blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason: 'blocked on the node' });
+          const detailEntry = Array.isArray(payload.blockedDetails) ? payload.blockedDetails.find((d) => d && d.id === taskId) : undefined;
+          if (!detailEntry && justLent.has(taskId)) continue;
+          const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
+          const detail = detailEntry ? { priorPartialDiff: detailEntry.priorPartialDiff, agenticContinuationNote: detailEntry.agenticContinuationNote, agenticContinuationCount: detailEntry.agenticContinuationCount, isAgenticContinuation: detailEntry.isAgenticContinuation } : undefined;
+          blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason, ...(detail ? { detail } : {}) });
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
     }
     const pause = readPause('global', env, now());
     // concurrencyCap: the node's cap from its record, so its lane feed holds carries to one lane each, up to it (escalation lanes, owner 2026-12-09).
-    return send(res, 200, withMaxHeldIds({ ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env), ...shutdownField() }));
+    return send(res, 200, withMaxHeldIds({ ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env), ...shutdownField(), ...wikiField }));
   };
 
   const handleSkillsSha = async (res, payload) => {
@@ -409,7 +431,7 @@ function createServer({
     }
     refreshPipelineDirs();
     nodeShutdowns.delete(payload.id);
-    const notLendable = () => send(res, 200, withMaxHeldIds({ ok: true, task: null, reason: 'named-task-not-lendable', retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
+    const notLendable = (reason) => send(res, 200, withMaxHeldIds({ ok: true, task: null, reason, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
     const idle = () => send(res, 200, withMaxHeldIds({ ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
     // The unusable queue entries this claim looked at (src/node-claim.js skipped). A claim that ends idle with some writes one line for them; a logger failure is logged and the idle answer still goes out.
     const skipped = [];
@@ -428,8 +450,12 @@ function createServer({
       const blocked = cleanIds(payload.blocked, MAX_BLOCKED_IDS);
       try {
         for (const taskId of releaseUnheld(payload.id, inflight, { env, now: now() })) {
-          if (blocked.includes(taskId)) blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason: 'blocked on the node' });
-          else clearLeasedTo(taskId, payload.id, pipelineDirs);
+          if (blocked.includes(taskId)) {
+            const detailEntry = Array.isArray(payload.blockedDetails) ? payload.blockedDetails.find((d) => d && d.id === taskId) : undefined;
+            const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
+            const detail = detailEntry ? { priorPartialDiff: detailEntry.priorPartialDiff, agenticContinuationNote: detailEntry.agenticContinuationNote, agenticContinuationCount: detailEntry.agenticContinuationCount, isAgenticContinuation: detailEntry.isAgenticContinuation } : undefined;
+            blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason, ...(detail ? { detail } : {}) });
+          } else clearLeasedTo(taskId, payload.id, pipelineDirs);
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
     }
@@ -439,19 +465,21 @@ function createServer({
       console.error(`node-registry: ${payload.id} closed its claim connection before the answer; nothing was lent`);
       return;
     }
-    const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, REGISTRY_MAX_HELD_IDS) : [];
+    const claimIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
+    const held = claimIds(payload.held, REGISTRY_MAX_HELD_IDS);
+    const inflight = claimIds(payload.inflight, MAX_INFLIGHT_IDS); // a stamped task in this list is not lent again (src/node-claim.js)
     // A busy dispatch queue lock is retried inside this request (CLAIM_LOCK_ATTEMPTS tries, CLAIM_LOCK_WAIT_MS apart); still busy, the node gets the idle answer with retryAfterSec 5.
     // Any other error reaches the catch-all (500, one log line).
     let result = null;
     const claimNamedFn = claimNamedOpt !== undefined ? claimNamedOpt : require('./node-claim.js').claimNamed;
     if (named && typeof claimNamedFn !== 'function') {
       console.error(`node-registry: ${payload.id} pulled task ${payload.task} but claimNamed is not available; nothing was lent`);
-      return notLendable();
+      return notLendable('named-claim-unavailable');
     }
     for (let attempt = 1; ; attempt += 1) {
       skipped.length = 0;
       try {
-        result = (named ? claimNamedFn : claim)({ ...(named ? { taskId: payload.task } : {}), nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+        result = (named ? claimNamedFn : claim)({ ...(named ? { taskId: payload.task } : {}), nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, inflight, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true, offerStamped: Array.isArray(payload.inflight) } : {}) });
         break;
       } catch (e) {
         if (!isBusyLock(e)) throw e;
@@ -460,7 +488,7 @@ function createServer({
       }
     }
     if (!result || !result.task) {
-      if (named) return notLendable();
+      if (named) return notLendable(result && result.reason ? result.reason : 'named-claim-unavailable');
       if (skipped.length > 0) logIdleSkips(skipped);
       return idle();
     }
@@ -578,4 +606,4 @@ if (require.main === module) {
   listenWithRetry(server, port, host);
 }
 
-module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs, listenWithRetry, readPipelineTasks };
+module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs, listenWithRetry, readPipelineTasks, MAX_BODY_BYTES };

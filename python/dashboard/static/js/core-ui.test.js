@@ -345,3 +345,28 @@ test('fetchJson: a different URL is unaffected by a failure on another URL', asy
   assert.deepEqual(h.calls, ['/api/a', '/api/b']);
   assert.equal(h.destructiveHits.length, 0);
 });
+
+// --- First-load wrapper (ADR-0024): a timeout is no longer retried after a timer. Fake timers: setTimeout is stubbed
+// on the vm context to record the delay, and every recorded timer is then run (the clock is advanced by 3000 ms).
+test('withFirstFetchRetry: a first-load timeout renders once and still once after fake timers advance 3000 ms', async () => {
+  const timers = [];
+  const main = { innerHTML: '', children: [], textContent: '' };
+  const ctx = vm.createContext({
+    console,
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout() {},
+    localStorage: { getItem: () => null, setItem() {} },
+    document: { getElementById: () => main, createElement: () => ({}) },
+    window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    counts: {}, activeTab: 'project', severityForTab: () => '', TAB_COUNT_SEVERITY_THRESHOLDS: {}, switchToTab() {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'core-ui.js'), 'utf8'), ctx, { filename: 'core-ui.js' });
+  let renders = 0;
+  await ctx.withFirstFetchRetry(async () => { renders += 1; throw new Error('/api/adhoc-tasks -> timed out after 8s'); });
+  assert.equal(renders, 1, 'rendered once');
+  assert.match(main.innerHTML, /Error loading data/);
+  for (const t of timers.filter((x) => x.ms <= 3000)) t.fn();   // advance fake time by 3000 ms
+  await new Promise((r) => setImmediate(r));
+  assert.equal(renders, 1, 'still once after 3000 ms');
+  assert.equal(timers.length, 0, 'no timer was scheduled');
+});

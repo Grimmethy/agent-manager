@@ -25,9 +25,12 @@ try { heldHubsOpen = localStorage.getItem(HELD_HUBS_OPEN_KEY) === '1'; } catch (
 
 // The bucket a branch falls in. A stale verdict is "unverified" -- it vouches for an older commit.
 function branchVerdictKey(b) {
+  const rv = !!(b && b.reverify && Array.isArray(b.reverify.reasons) && b.reverify.reasons.length);
+  // A clean branch past the behind limit has no verdict but carries the server's fresh-check reason (branch_reverify.Reasons.of): Needs re-verify.
+  if (rv && !b.verdict) return 'reverify';
   if (!b || b.stale || !b.verdict) return 'unverified';
   // A 'merge' verdict the server (branch_reverify.py) says cannot be trusted now (conflicts, far behind, unfinished hub piece) is not "Ready to merge".
-  if (b.verdict === 'merge' && b.reverify && Array.isArray(b.reverify.reasons) && b.reverify.reasons.length) return 'reverify';
+  if (b.verdict === 'merge' && rv) return 'reverify';
   return ['merge', 'needs-work', 'hold', 'discard'].includes(b.verdict) ? b.verdict : 'unverified';
 }
 
@@ -104,6 +107,115 @@ function branchVerdictFilterBarHtml(branches, activeKey, heldGroups = [], heldOp
     const cls = f.key === activeKey ? 'action' : 'secondary';
     return `<button class="${cls}" data-verdict-filter="${f.key}">${_bvEscape(f.label)} (${n})</button>`;
   }).join('') + heldHubsToggleHtml(heldGroups, heldOpen) + discardAllButtonHtml(branches, activeKey) + '</div>';
+}
+
+// ---- Merge verdict refusal (409) with Replace flow ----
+// Renders a 409 refusal body from the server: shows the reason, the standing verdict, its reasons,
+// a textarea for the supersede reason, and a Replace button. The button is disabled until the textarea
+// has content. Clicking it sends the POST with replaces_time and supersede_reason.
+//
+// Server contract (python/dashboard/branch_verdicts.py):
+//   409 body: { succeeded: false, reason: string, headSha: string, current: { verdict, verifiedAt, source, reasons: [] } }
+//
+// If `current` or any of its fields is missing, only the server reason is shown (no Replace button).
+function verdictRefusalHtml(body) {
+  if (!body || typeof body !== 'object') {
+    return '<div class="verdict-refusal" style="display:flex;flex-direction:column;gap:8px;padding:12px;background:var(--bg-soft);border-radius:6px"><div class="verdict-refusal-reason"></div></div>';
+  }
+  const reason = body.reason || '';
+  const current = body.current;
+  const hasCurrent = current && typeof current === 'object' && current.verifiedAt && current.source && Array.isArray(current.reasons);
+
+  let html = '<div class="verdict-refusal" style="display:flex;flex-direction:column;gap:8px;padding:12px;background:var(--bg-soft);border-radius:6px">';
+  html += `<div class="verdict-refusal-reason">${_bvEscape(reason)}</div>`;
+
+  if (hasCurrent) {
+    html += '<div class="verdict-refusal-standing" style="font-size:13px;line-height:1.5">';
+    html += `<div><strong>Standing verdict:</strong> ${_bvEscape(current.verdict || '')}</div>`;
+    html += `<div><strong>By:</strong> ${_bvEscape(current.source || '')}</div>`;
+    html += `<div><strong>At:</strong> ${_bvEscape(current.verifiedAt || '')}</div>`;
+    if (current.reasons.length) {
+      html += '<div><strong>Reasons:</strong></div><ul style="margin:4px 0 0 16px;padding:0">';
+      html += current.reasons.map((r) => `<li>${_bvEscape(r)}</li>`).join('');
+      html += '</ul>';
+    }
+    html += '</div>';
+
+    html += '<div class="verdict-refusal-reason-box" style="display:flex;flex-direction:column;gap:6px">';
+    html += '<label style="font-size:13px;font-weight:500">Why are you replacing this?</label>';
+    html += '<textarea class="verdict-refusal-reason-input" rows="3" style="width:100%;min-width:200px;padding:6px;font:inherit;border:1px solid var(--border);border-radius:4px;resize:vertical" disabled></textarea>';
+    html += '<button class="secondary" data-verdict-replace disabled style="padding:6px 12px;border-radius:4px;border:1px solid var(--border);background:var(--bg);cursor:pointer">Replace</button>';
+    html += '</div>';
+  }
+
+  html += '</div>';
+  return html;
+}
+
+// Builds the POST body for a replace verdict. The caller (the click handler) must pass the original
+// request body and the rendered 409 body. Returns the new body with replaces_time and supersede_reason added.
+function buildReplaceBody(originalBody, refusalBody) {
+  if (!originalBody || !refusalBody || !refusalBody.current) return null;
+  return {
+    ...originalBody,
+    replaces_time: refusalBody.current.verifiedAt,
+    supersede_reason: '',
+  };
+}
+
+// Sends a replace verdict POST. The click handler should call this with the textarea element and
+// the refusal body. If the trimmed reason is empty, nothing is sent. On 409 again, re-renders with
+// the new current. On network/5xx, shows an inline error and keeps the textarea value.
+function sendReplaceVerdict(textareaEl, refusalBody, branchName, onRender) {
+  const reason = textareaEl ? textareaEl.value.trim() : '';
+  if (!reason) return Promise.resolve();
+  if (!refusalBody || !refusalBody.current) return Promise.resolve();
+
+  const url = `/api/git/branches/${encodeURIComponent(branchName)}/verdict`;
+  const body = {
+    ...refusalBody._originalBody || {},
+    replaces_time: refusalBody.current.verifiedAt,
+    supersede_reason: reason,
+  };
+
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then((res) => {
+    if (res.status === 409) {
+      return res.json().then((newBody) => {
+        if (onRender && newBody && newBody.current) {
+          onRender(newBody);
+        }
+        return res;
+      });
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+    }
+    return res;
+  }).catch((err) => {
+    if (typeof document !== 'undefined' && textareaEl && textareaEl.parentElement) {
+      const errEl = document.createElement('div');
+      errEl.className = 'verdict-refusal-error';
+      errEl.style.color = 'var(--red)';
+      errEl.style.fontSize = '13px';
+      errEl.textContent = err.message || 'Request failed';
+      textareaEl.parentElement.appendChild(errEl);
+    }
+    throw err;
+  });
+}
+
+// Exports for testing
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    ...module.exports,
+    verdictRefusalHtml,
+    buildReplaceBody,
+    sendReplaceVerdict,
+  };
 }
 
 // ---- Discard all (owner request 2026-10-31) -- pure helpers; the browser wiring is wireDiscardAll below. Server: POST /api/git/branches/discard-batch.
@@ -291,4 +403,4 @@ function refreshHeldHubsPanel(main) {
   else main.insertAdjacentHTML('beforeend', html);
 }
 
-if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, formatHeldHubs, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches };
+if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, formatHeldHubs, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches, verdictRefusalHtml, buildReplaceBody, sendReplaceVerdict };

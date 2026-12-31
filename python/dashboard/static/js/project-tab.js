@@ -65,6 +65,7 @@ async function enterProjectTab() {
           Return to main after each apply (unchecked: stay on the applied branch)
         </label>
         <span class="meta" style="font-size:12px;">Which job types run is now controlled from the Job List tab. Applied work is always pushed to the remote for durability, regardless of this toggle.</span>
+        <span id="pipeline-apply-copy" class="meta" style="font-size:12px;"></span>
       </div>
       <div id="browser-panel" class="browser-panel" style="display:none"></div>
       <div id="pipeline-panel" class="worker-card"></div>
@@ -153,6 +154,20 @@ async function renderProjectOptions(select) {
   select.value = chosen ? chosen.path : '';
 }
 
+// The one-line apply-copy status in the toggles row. Text is set with textContent only, so a hand-set applyRepoRoot is shown as plain text.
+function applyCopyText(status) {
+  const root = status && status.applyRepoRoot;
+  if (typeof root === 'string' && root.trim()) return root;
+  if (status && status.applyMode === 'dedicated') return 'Apply copy: its own clone (applyMode: dedicated).';
+  return 'Apply copy: this checkout (the default). For its own copy, set applyMode to dedicated for this project in projects.json.';
+}
+
+function renderApplyCopyLine(status) {
+  const el = document.getElementById('pipeline-apply-copy');
+  if (!el) return;
+  el.textContent = applyCopyText(status);
+}
+
 // Detached plugin drains still alive after a stop (status.drains, from python/dashboard/drain_registry.py) keep the pipeline from reading as stopped: name them.
 function drainsNoteHtml(status) {
   if (!Array.isArray(status.drains) || !status.drains.length) return '';
@@ -169,6 +184,7 @@ async function refreshPipelineStatus() {
     panel.innerHTML = `<div class="row"><span>Could not check pipeline status: ${e.message}</span></div>`;
     return;
   }
+  renderApplyCopyLine(status); // before the panel guard: the toggles row is independent of #pipeline-panel
   if (!panel.isConnected) return; // the person left the Project tab while the status was loading: its page is gone, there is nothing to draw on
   if (status.running) {
     const applyLabel = status.includeApply ? (status.skipPush ? 'Apply Runner on, pushing (stays on branch)' : 'Apply Runner on, pushing') : 'Apply Runner off';

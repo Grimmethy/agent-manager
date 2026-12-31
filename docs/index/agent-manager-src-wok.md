@@ -3,7 +3,8 @@
 <!-- wiki-index:start -->
 Back to the [[doc/index/agent-manager|repo map]].
 
-## files
+## make
 
-- `src/wok/make-live.js` -- Handles merge notices by fast-forwarding the live checkout when clean and not diverged, then signaling restarts for affected core pipeline and dashboard plugins.
+- `src/wok/make-live.js` -- A JavaScript module that handles merge notices by fast-forwarding a clean, non-diverged live git checkout, and identifies plugins needing restart under src/pipeline and src/dashboard.
+- `src/wok/make-live.test.js` -- This file contains Node.js tests that check how a merge handler updates a live git checkout, covering dirty, diverged, clean, and failing checkout cases plus restart reporting.
 <!-- wiki-index:end -->

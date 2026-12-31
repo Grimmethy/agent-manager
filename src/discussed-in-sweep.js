@@ -119,12 +119,18 @@ function rebuildDiscussedIn(sessionNote, opts = {}) {
   for (const name of [...labelsByTarget.keys()].sort()) {
     const rel = index.get(name);
     if (!rel) continue;
-    const abs = path.join(root, rel);
-    const before = fs.readFileSync(abs, 'utf8');
-    const after = rebuildSection(before, [...labelsByTarget.get(name)].sort());
-    if (after !== before) {
-      writeAtomicSync(abs, after);
-      updated.push(rel);
+    try {
+      const abs = path.join(root, rel);
+      const before = fs.readFileSync(abs, 'utf8');
+      const after = rebuildSection(before, [...labelsByTarget.get(name)].sort());
+      if (after !== before) {
+        writeAtomicSync(abs, after);
+        updated.push(rel);
+      }
+    } catch (err) {
+      // One malformed or unwritable target must not abort the run; leave its file untouched.
+      console.log(`discussed-in: skipped ${rel}: ${err.message}`);
+      continue;
     }
   }
   return { status: 'rebuilt', updated };

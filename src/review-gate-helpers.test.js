@@ -2,6 +2,7 @@
 require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-gate-helpers.js: helpers the deterministic review gates use (P6.4a). review-task.js must keep exporting the same functions.
+// Invariant guards on this module (no import cycle, no literal require of review-task.js) live in src/review-gate.invariant.test.js.
 
 process.env.AGENT_MANAGER_REPO_ROOT = process.env.AGENT_MANAGER_REPO_ROOT || require('node:os').tmpdir();
 process.env.AGENT_MANAGER_PIPELINE_DIR = process.env.AGENT_MANAGER_PIPELINE_DIR || require('node:os').tmpdir();
@@ -92,20 +93,6 @@ test('validateRelocatedDraftSymbols keeps a symbol found nowhere, and forgives o
   assert.deepEqual(out.validated.map((v) => v.symbol).sort(), ['MOVED_SYMBOL', 'WINDOW_SYMBOL']);
   assert.equal(out.validated.find((v) => v.symbol === 'MOVED_SYMBOL').draftFile, 'moved.js');
   assert.deepEqual(out.remaining.map((f) => f.detail), ['NOWHERE_SYMBOL', undefined]);
-});
-
-test('the helpers module does not require review-task.js (no import cycle)', () => {
-  const { buildGraph } = require('../scripts/import-cycles.js');
-  const graph = buildGraph(path.join(__dirname, '..'));
-  assert.equal(graph.all['src/review-gate-helpers.js'].includes('src/review-task.js'), false);
-});
-
-test('scanModuleSpecifiers finds no literal require of review-task.js and no non-literal require in review-gate-helpers.js', () => {
-  const file = path.join(__dirname, 'review-gate-helpers.js');
-  const scan = scanModuleSpecifiers(fs.readFileSync(file, 'utf8'));
-  const resolved = scan.literal.filter((s) => s.startsWith('.')).map((s) => path.resolve(path.dirname(file), s));
-  assert.equal(resolved.includes(path.join(__dirname, 'review-task.js')), false);
-  assert.equal(scan.nonLiteral, 0);
 });
 
 test('scanModuleSpecifiers nine fixture cases: literal, non-literal, and masked-out', () => {

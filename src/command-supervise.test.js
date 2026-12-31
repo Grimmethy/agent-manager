@@ -109,6 +109,32 @@ test('supervise: a window with printed output does not end the run', async () =>
   assert.notEqual(await f.done, 124);
 });
 
+test('supervise: new process ids that run nothing new (a loop that only sleeps) are ended as stuck', async () => {
+  const f = fake([1, 2, 3].map((n) => ({ pids: [10, 10 + n], cmds: ['bash loop', 'sleep 30'], wrote: 0 })));
+  f.tick();
+  f.tick();
+  assert.deepEqual(f.child.kills, ['SIGKILL']);
+  f.child.emit('close', null);
+  assert.equal(await f.done, 124);
+});
+
+test('supervise: a command line the run has not had before keeps it going', async () => {
+  const f = fake(['a', 'b', 'c'].map((n, i) => ({ pids: [10, 11 + i], cmds: ['make', `cc ${n}.c`], wrote: 0 })));
+  for (let i = 0; i < 3; i += 1) f.tick();
+  assert.deepEqual(f.child.kills, []);
+  f.child.emit('close', 0);
+  assert.notEqual(await f.done, 124);
+});
+
+test('a real loop that only sleeps is ended as stuck', () => {
+  withRepo(1000, ({ draft }) => {
+    // It ends by itself after 30 s, so a broken supervisor cannot leave it running.
+    const r = draft('while [ $SECONDS -lt 30 ]; do sleep 0.7; done; echo done');
+    assert.equal(r.stoppedBecause, STUCK, JSON.stringify(r));
+    assert.equal(r.exitCode, 124);
+  });
+});
+
 test('readProgress: reads a process and its children, and refuses pid 1 and unreadable pids', () => {
   const io = 'rchar: 1\nwchar: 2\nsyscr: 9\nread_bytes: 3\nwrite_bytes: 4\n';
   // The stat files move with processor time; they are not read, so they cannot count as progress.

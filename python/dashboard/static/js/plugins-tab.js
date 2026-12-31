@@ -135,32 +135,41 @@ function wirePluginToggles(main) {
 
 // The last restart result per plugin, shown under its button after the tab re-renders (no native alert dialog).
 const pluginRestartMessages = {};
+// Plugins whose restart waits or could not be asked: their button becomes the forced restart.
+const pluginRestartNow = new Set();
+const RESTART_NOW_LABEL = 'Restart now (cuts running replies)';
 
 function wireRestartButtons(main) {
   main.querySelectorAll('[data-restart-msg-for]').forEach((el) => {
     el.textContent = pluginRestartMessages[el.dataset.restartMsgFor] || '';
   });
   main.querySelectorAll('[data-restart-for]').forEach((btn) => {
+    if (pluginRestartNow.has(btn.dataset.restartFor)) btn.textContent = RESTART_NOW_LABEL;
     btn.onclick = async () => {
       const name = btn.dataset.restartFor;
+      const now = pluginRestartNow.has(name);
       const msg = main.querySelector(`[data-restart-msg-for="${CSS.escape(name)}"]`);
       btn.disabled = true;
       btn.textContent = 'Restarting...';
       if (msg) msg.textContent = '';
       try {
-        const r = await fetch('/api/plugins/' + encodeURIComponent(name) + '/restart', {
+        const r = await fetch('/api/plugins/' + encodeURIComponent(name) + '/restart' + (now ? '?force=true' : ''), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
         });
         const body = await r.json().catch(() => ({}));
+        if (body.waiting || body.error === 'not-asked') pluginRestartNow.add(name);
+        else pluginRestartNow.delete(name);
         if (!r.ok) throw new Error(body.description || body.error || 'Error ' + r.status);
-        pluginRestartMessages[name] = 'restarted: pid ' + (body.pid || '?') + (body.health ? ', healthy' : ', not answering yet');
+        pluginRestartMessages[name] = body.waiting
+          ? 'waiting for ' + (body.working || []).length + ' running chat(s); it restarts by itself. Until then nothing new starts, and typed messages are kept.'
+          : 'restarted: pid ' + (body.pid || '?') + (body.health ? ', healthy' : ', not answering') + (body.startRetried ? ' (started a second time)' : '');
         await renderPluginsTab();
       } catch (e) {
         pluginRestartMessages[name] = 'restart failed: ' + e.message;
         if (msg) msg.textContent = pluginRestartMessages[name];
         btn.disabled = false;
-        btn.textContent = btn.dataset.restartLabel || 'Restart';
+        btn.textContent = pluginRestartNow.has(name) ? RESTART_NOW_LABEL : btn.dataset.restartLabel || 'Restart';
       }
     };
   });

@@ -341,7 +341,7 @@ register_node() {
   
   # Wait for first heartbeat (skip if SKIP_HEARTBEAT_WAIT is set, e.g. for testing)
   if [[ "${SKIP_HEARTBEAT_WAIT:-}" != "1" ]]; then
-    local heartbeat_script="${NODE_HEARTBEAT_SCRIPT:-node $REPO_DIR/src/node-heartbeat.js --node-id $NODE_ID --pipeline-dir $PIPELINE_DIR}"
+    local heartbeat_script="${NODE_HEARTBEAT_SCRIPT:-node $REPO_DIR/src/node-heartbeat.js --require-reply --node-id $NODE_ID --pipeline-dir $PIPELINE_DIR}"
     if ! wait_for_heartbeat "$NODE_ID" "$start_timeout" "$heartbeat_script"; then
       return 1
     fi

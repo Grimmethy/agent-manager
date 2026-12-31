@@ -43,6 +43,23 @@ async function run(s, { post, extra, now } = {}) {
 const ok = async () => ({ status: 200 });
 const REC = (id) => ({ id, title: 'T', rawDiff: 'diff --git a b', implementResponse: 'did it', leasedTo: 'grimm', localVotes: [1], history: [2], apiToken: 'x' });
 
+test('a record with nodeReview is packaged as pkg.nodeReview with none on pkg.record; a record without it is sent unchanged', async () => {
+  const s = setup();
+  const NR = { taskId: 'a', diffSha: 'a'.repeat(64), claims: { verdict: 'approved' }, derivedFacts: {} };
+  put(s, 'a.json', { ...REC('a'), nodeReview: NR });
+  put(s, 'b.json', REC('b'));
+  const seen = [];
+  const post = async (url, headers, body) => { seen.push(JSON.parse(body)); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.deepEqual(r.result, { sent: 2, failed: 0, refused: 0, remaining: 0 });
+  const withNr = seen.find((p) => p.taskId === 'a');
+  assert.deepEqual(withNr.nodeReview, NR);
+  assert.equal('nodeReview' in withNr.record, false);
+  const without = seen.find((p) => p.taskId === 'b');
+  assert.equal('nodeReview' in without, false);
+  assert.equal('nodeReview' in without.record, false);
+});
+
 test('flag returns the value after a flag and nothing for an absent, last or flag-followed flag', () => {
   assert.equal(flag(['--url', 'u'], '--url'), 'u');
   assert.equal(flag(['--url'], '--url'), undefined);
@@ -162,13 +179,76 @@ test('an undrafted record stays in the outbox unsent and is never posted, while 
   put(s, 'a-undrafted.json', { ...REC('a'), implementResponse: '   ' });
   put(s, 'b.json', REC('b'));
   const posted = [];
-  const post = async (url, headers, body) => { posted.push(JSON.parse(body).taskId); return { status: 200 }; };
+  const post = async (url, headers, body) => { if (url.endsWith('/package')) posted.push(JSON.parse(body).taskId); return { status: 200 }; };
   const r = await run(s, { post });
   assert.equal(r.code, 0);
   assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 1 });
   assert.deepEqual(posted, ['b']);
   assert.deepEqual(fs.readdirSync(s.outbox), ['a-undrafted.json']);
   assert.match(r.errs.join(''), /a-undrafted\.json/);
+});
+
+test('a plan-stage question with no draft is sent as a stop carrying the question and the record id', async () => {
+  const s = setup();
+  put(s, 'q.json', { id: 'HUB8-01-x', title: 'T', needsClarification: { reason: 'design-decision', openQuestions: 'Which endpoint should the route use?' }, leasedTo: 'grimm' });
+  const seen = [];
+  const post = async (url, headers, body) => { seen.push(JSON.parse(body)); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 0 });
+  assert.equal(seen[0].taskId, 'HUB8-01-x');
+  assert.equal(seen[0].record.id, 'HUB8-01-x');
+  assert.equal(seen[0].record.needsClarification.openQuestions, 'Which endpoint should the route use?');
+  assert.equal(seen[0].record.needsClarification.reason, 'design-decision');
+  assert.deepEqual(fs.readdirSync(s.sent), ['q.json']);
+});
+
+test('a draft with a question is sent with its draft as before', async () => {
+  const s = setup();
+  put(s, 'd.json', { ...REC('d'), needsClarification: { reason: 'design-decision', openQuestions: 'Q?' } });
+  const seen = [];
+  const post = async (url, headers, body) => { seen.push(JSON.parse(body)); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 0 });
+  assert.equal(seen[0].record.implementResponse, 'did it');
+  assert.equal(seen[0].record.rawDiff, 'diff --git a b');
+});
+
+test('a record with neither a draft nor a question is not sent, is reported once, and a second run sends no second report', async () => {
+  const s = setup();
+  put(s, 'e.json', { id: 'HUB8-02-x', title: 'T' });
+  const urls = [];
+  const post = async (url) => { urls.push(url); return { status: 200 }; };
+  const first = await run(s, { post });
+  assert.equal(first.code, 0);
+  assert.deepEqual(first.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(fs.readdirSync(s.outbox), ['e.json']);
+  const second = await run(s, { post });
+  assert.equal(second.code, 0);
+  assert.deepEqual(second.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(urls.filter((u) => u.endsWith('/package')), []);
+  assert.equal(urls.filter((u) => u.endsWith('/undeliverable')).length, 1);
+  const history = fs.readFileSync(path.join(s.dir, 'queue', 'node-undeliverable', 'history.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(history.length, 1);
+  const entry = JSON.parse(history[0]);
+  assert.equal(entry.task, 'HUB8-02-x');
+  assert.equal(entry.reason, 'no-draft-no-question');
+  assert.equal(entry.noticeSent, true);
+});
+
+test('a report that cannot be delivered is posted again on the next run with no second history line', async () => {
+  const s = setup();
+  put(s, 'e.json', { id: 'HUB8-03-x', title: 'T' });
+  let down = true;
+  const post = async (url) => { if (url.endsWith('/undeliverable') && down) throw new Error('down'); return { status: 200 }; };
+  await run(s, { post });
+  const file = path.join(s.dir, 'queue', 'node-undeliverable', 'history.jsonl');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8').trim()).noticeSent, false);
+  down = false;
+  await run(s, { post });
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1);
+  assert.equal(JSON.parse(lines[0]).noticeSent, true);
 });
 
 test('a 400 whose refile into node-refused fails leaves the record in the outbox and counts it failed, not refused, exit 3', async () => {
@@ -570,7 +650,7 @@ test('a run in which the only record is undrafted exits 0 and sends nothing', as
   const s = setup();
   put(s, 'nodraft.json', { id: 'nodraft', title: 'T' });
   let posts = 0;
-  const r = await run(s, { post: async () => { posts += 1; return { status: 200 }; } });
+  const r = await run(s, { post: async (url) => { if (url.endsWith('/package')) posts += 1; return { status: 200 }; } });
   assert.equal(r.code, 0);
   assert.equal(posts, 0);
   assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
@@ -610,8 +690,68 @@ test('a run with only skipped no-draft leftovers exits 0 and sends nothing', asy
   put(s, 'a.json', { ...REC('a'), implementResponse: '' });
   put(s, 'b.json', { ...REC('b'), implementResponse: '   ' });
   let posts = 0;
-  const r = await run(s, { post: async () => { posts += 1; return { status: 200 }; } });
+  const r = await run(s, { post: async (url) => { if (url.endsWith('/package')) posts += 1; return { status: 200 }; } });
   assert.equal(r.code, 0);
   assert.equal(posts, 0);
   assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 2 });
+});
+
+// Runs main with a stubbed sendPackage (no network) and the given readWorkLog; returns the packages it was asked to send.
+async function runWithLog(s, { readWorkLog, env = {} }) {
+  const sent = [];
+  const errs = [];
+  const deps = { post: ok, sendPackage: async (pkg) => { sent.push(pkg); return { ok: true, status: 200, body: '' }; } };
+  if (readWorkLog) deps.readWorkLog = readWorkLog;
+  const code = await main(argvFor(s), env, deps, () => {}, (e) => errs.push(e));
+  return { code, sent, errs };
+}
+
+test('a work log that cannot be read is reported once and the record is sent without a workLog', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const r = await runWithLog(s, { readWorkLog: () => { throw new Error('unreadable'); } });
+  assert.equal(r.code, 0);
+  assert.equal(r.errs.filter((e) => e.startsWith('work log not sent a: ')).length, 1);
+  assert.equal(r.errs.join('').match(/work log not sent/g).length, 1);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].workLog, undefined);
+});
+
+test('only the tiers of the latest attempt go in the package', async () => {
+  const s = setup();
+  put(s, 'a.json', { ...REC('a'), history: [{ stage: 'draft-started', at: '2026-12-20T10:00:00.000Z' }] });
+  const doc = { taskId: 'a', tiers: [
+    { at: '2026-12-20T09:00:00.000Z', calls: [{ resultPreview: 'old attempt' }] },
+    { at: '2026-12-20T11:00:00.000Z', calls: [{ resultPreview: 'new attempt' }] },
+  ] };
+  const r = await runWithLog(s, { readWorkLog: () => doc });
+  assert.equal(r.code, 0);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].workLog.tiers.length, 1);
+  assert.equal(r.sent[0].workLog.tiers[0].calls[0].resultPreview, 'new attempt');
+});
+
+test('a work log over the body limit loses its oldest calls first, and the record is still sent', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const tiers = [0, 1, 2, 3, 4].map((i) => ({ at: `2026-12-20T0${i + 1}:00:00.000Z`, calls: [{ resultPreview: `${i}:` + 'x'.repeat(1000000) }] }));
+  const r = await runWithLog(s, { readWorkLog: () => ({ taskId: 'a', tiers }) });
+  assert.equal(r.code, 0);
+  assert.equal(r.sent.length, 1);
+  const kept = r.sent[0].workLog.tiers.flatMap((t) => t.calls.map((c) => c.resultPreview.slice(0, 2)));
+  assert.deepEqual(kept, ['1:', '2:', '3:', '4:']);
+  assert.ok(Buffer.byteLength(JSON.stringify(r.sent[0])) <= 4 * 1024 * 1024);
+  assert.equal(r.errs.filter((e) => e === 'work log not sent a: shortened to fit the body limit\n').length, 1);
+});
+
+test('with an empty environment and no pipeline option, the log beside the outbox is sent', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const dir = path.join(s.dir, 'queue', 'worklogs');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'a.json'), JSON.stringify({ taskId: 'a', tiers: [{ at: '2026-12-20T10:00:00.000Z', calls: [{ resultPreview: 'ran it' }] }] }));
+  const r = await runWithLog(s, { env: {} });
+  assert.equal(r.code, 0);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].workLog.tiers[0].calls[0].resultPreview, 'ran it');
 });

@@ -30,4 +30,10 @@ function jaccardSimilarity(a, b) {
   return inter / (a.size + b.size - inter);
 }
 
-module.exports = { normalizeTokens, jaccardSimilarity, distinctivePhrases, sharesDistinctivePhrase, STOPWORDS };
+// Exact list of distinctive phrases shared by two strings (for audit records). Works whether distinctivePhrases returns an array or a Set.
+function sharedDistinctivePhrases(a, b) {
+  const left = new Set(distinctivePhrases(a));
+  return [...new Set(distinctivePhrases(b))].filter((p) => left.has(p));
+}
+
+module.exports = { normalizeTokens, jaccardSimilarity, distinctivePhrases, sharesDistinctivePhrase, sharedDistinctivePhrases, STOPWORDS };

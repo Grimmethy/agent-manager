@@ -139,6 +139,45 @@ test('mode off does nothing at all, not even state', async () => {
   assert.equal(fs.existsSync(path.join(w.pipelineDir, 'queue', STATE_FILE)), false);
 });
 
+test('a second sighting just before SETTLE_MS is not requeued; one at exactly SETTLE_MS is', async () => {
+  const w = conflictWorld();
+  const calls = [];
+  const requeue = async (...a) => { calls.push(a); return { ok: true }; };
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const early = await run(w, t0 + SETTLE_MS - 1, { requeue });
+  assert.equal(early.settling.length, 1); assert.equal(early.requeued.length, 0); assert.equal(calls.length, 0);
+  const exact = await run(w, t0 + SETTLE_MS, { requeue });
+  assert.equal(exact.requeued.length, 1); assert.equal(calls.length, 1);
+});
+
+test('a changed head sha restarts the settle window: the sighting after the change is a new first sighting', async () => {
+  const w = conflictWorld();
+  const calls = [];
+  const requeue = async (...a) => { calls.push(a); return { ok: true }; };
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO-branch2\nthree\n', 'origin/agent/t1');
+  const moved = await run(w, t0 + SETTLE_MS, { requeue });
+  assert.equal(moved.observed.length, 1); assert.equal(moved.requeued.length, 0); assert.equal(calls.length, 0);
+  const later = await run(w, t0 + 2 * SETTLE_MS, { requeue });
+  assert.equal(later.requeued.length, 1); assert.equal(calls.length, 1);
+});
+
+test('a task that conflicts again after its one redraft stays in done/, is reported exhausted, and gets no requeue call', async () => {
+  const w = conflictWorld();
+  const t = readTask(w.pipelineDir, 't1');
+  t.promptContext.priorVerdict = { verdict: 'needs-work', kind: 'main-moved', attempt: 1, reasons: ['x'] };
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'done', 't1.json'), JSON.stringify(t));
+  const calls = [];
+  const requeue = async (...a) => { calls.push(a); return { ok: true }; };
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS, { requeue });
+  assert.equal(s.exhausted.length, 1); assert.equal(s.requeued.length, 0); assert.equal(calls.length, 0);
+  assert.equal(readTask(w.pipelineDir, 't1').id, 't1');
+});
+
 test('a head sha that moved restarts the settling clock', async () => {
   const w = conflictWorld();
   const t0 = Date.now();
@@ -590,4 +629,30 @@ test('journal mode: a merge event calls the wiki index handler in its own proces
   const out = await run(w, t0 + MIN, {});
   assert.deepEqual(calls, [[w.repo, w.pipelineDir, true]]);
   assert.equal(out.observed.length, 1, 'the sweep went on');
+});
+
+test('indexDir: a second run reads only the record it acts on, gives the same result as without the index, and finds a record changed to the wanted state', async () => {
+  const w = makeWorld();
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO-branch\nthree\n');
+  w.commitOnBranch('agent/t2', 'a.txt', 'one\nTWO-t2\nthree\n');
+  putTask(w.pipelineDir, 't1', 'agent/t1');
+  for (let i = 0; i < 10; i += 1) putTask(w.pipelineDir, `filler-${i}`, 'agent/none', { terminalDisposition: 'merged' });
+  w.commitOnMain('a.txt', 'one\nTWO-main\nthree\n');
+  const indexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'conflict-readmit-index-'));
+  const env = { AGENT_MANAGER_QUEUE_EVENTS: 'off' };
+  const requeue = async () => ({ ok: true });
+  const t0 = Date.now();
+  await run(w, t0, { requeue, indexDir, env });
+  const reads = [];
+  const counting = { ...fs, readFileSync: (p, ...rest) => { reads.push(path.basename(String(p))); return fs.readFileSync(p, ...rest); } };
+  const s2 = await run(w, t0 + 60 * 1000, { requeue, indexDir, env, fsImpl: counting });
+  assert.equal(reads.filter((n) => n.startsWith('filler-')).length, 0);
+  assert.ok(reads.includes('t1.json'));
+  assert.deepEqual(s2.settling, [{ id: 't1', branch: 'agent/t1' }]);
+  const plain = await run(w, t0 + 120 * 1000, { requeue, env });
+  assert.deepEqual(plain.settling, s2.settling);
+  assert.equal(plain.errors, 0);
+  putTask(w.pipelineDir, 'filler-3', 'agent/t2');
+  const s3 = await run(w, t0 + 180 * 1000, { requeue, indexDir, env });
+  assert.ok(s3.observed.some((o) => o.id === 'filler-3' && o.branch === 'agent/t2'));
 });

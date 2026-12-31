@@ -48,9 +48,12 @@ function realDir(dir) {
   try { return fs.realpathSync(dir); } catch (_) { return dir; }
 }
 
+function cacheIdFor(dir) {
+  return crypto.createHash('sha1').update(realDir(dir)).digest('hex').slice(0, 12);
+}
+
 function cacheFileFor(dir) {
-  const id = crypto.createHash('sha1').update(realDir(dir)).digest('hex').slice(0, 12);
-  return path.join(cacheRoot(), `${id}.json`);
+  return path.join(cacheRoot(), `${cacheIdFor(dir)}.json`);
 }
 
 function emptyState(dir) {
@@ -113,7 +116,8 @@ function openQueueCache(dir, opts = {}) {
     let dirStat;
     try { dirStat = fs.statSync(dir); } catch (_) { namesMemo = []; return []; }
     const t = now();
-    const trusted = state.dirMtimeMs === dirStat.mtimeMs
+    const trusted = !opts.forceFull
+      && state.dirMtimeMs === dirStat.mtimeMs
       && t - state.checkedAtMs < REVALIDATE_MS
       && state.checkedAtMs - state.dirMtimeMs > RACY_MS;
     if (trusted) {
@@ -262,4 +266,4 @@ function readQueueSnapshot(snapshotFile) {
   }
 }
 
-module.exports = { openQueueCache, readTaskCached, cacheFileFor, REVALIDATE_MS, RACY_MS, buildQueueSnapshot, readQueueSnapshot, SCAN_DIRS, SNAPSHOT_TTL_MS };
+module.exports = { openQueueCache, readTaskCached, cacheFileFor, cacheIdFor, cacheRoot, REVALIDATE_MS, RACY_MS, buildQueueSnapshot, readQueueSnapshot, SCAN_DIRS, SNAPSHOT_TTL_MS };

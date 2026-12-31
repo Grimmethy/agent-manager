@@ -419,6 +419,90 @@ test('a stop-shaped record for an unleased task returns 409: nothing is stored o
   } finally { await srv.close(); }
 });
 
+// --- filings (kind 'filing'): a node asks the primary to queue a task; duplicates are dismissed, a missing title is refused ---
+
+const filing = (over = {}) => ({ kind: 'filing', nodeId: 'grimm', title: 'Fix the widget spin', description: 'The widget spins forever when the queue is empty and nothing reports why.', ...over });
+const adhocDir = (s) => path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'queue', 'adhoc');
+function withDomains(s) {
+  fs.mkdirSync(s.env.AGENT_MANAGER_PIPELINE_DIR, { recursive: true });
+  fs.writeFileSync(path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'task-domains.json'), JSON.stringify({ adhoc: {} }));
+  return s;
+}
+
+test('a second identical filing is dismissed: the matched id comes back and no second task is created', async () => {
+  const s = withDomains(setup());
+  const srv = await start(s);
+  try {
+    const first = await call(srv.port, { token: s.token, body: filing() });
+    assert.equal(first.status, 200);
+    assert.equal(first.json.ok, true);
+    const id = first.json.taskId;
+    assert.equal(fs.readdirSync(adhocDir(s)).length, 1);
+    const second = await call(srv.port, { token: s.token, body: filing() });
+    assert.equal(second.status, 200);
+    assert.equal(second.json.taskId, id);
+    assert.equal(second.json.dismissedAsDuplicateOf, id);
+    assert.equal(fs.readdirSync(adhocDir(s)).length, 1);
+  } finally { await srv.close(); }
+});
+
+test('a filing keeps its description on the queued task and a record premium provenance marks the task premium', async () => {
+  const s = withDomains(setup());
+  const srv = await start(s);
+  const records = () => fs.readdirSync(adhocDir(s)).map((f) => JSON.parse(fs.readFileSync(path.join(adhocDir(s), f), 'utf8')));
+  try {
+    const plain = await call(srv.port, { token: s.token, body: filing({ description: 'Spins forever on empty queues.' }) });
+    assert.equal(plain.status, 200);
+    const plainRec = records().find((r) => r.title === 'Fix the widget spin');
+    assert.ok(plainRec);
+    assert.equal(plainRec.promptContext.rawText, 'Spins forever on empty queues.');
+    assert.equal(plainRec.promptContext.raisedFrom, 'node:grimm');
+    const premium = await call(srv.port, { token: s.token, body: filing({ title: 'Rotate the agent logs weekly', description: 'Rotate logs weekly.', record: { premiumSetBy: 'chat-queue' } }) });
+    assert.equal(premium.status, 200);
+    const premiumRec = records().find((r) => r.title === 'Rotate the agent logs weekly');
+    assert.ok(premiumRec);
+    assert.equal(premiumRec.promptContext.rawText, 'Rotate logs weekly.');
+    assert.equal(premiumRec.premiumPriority, true);
+    assert.equal(premiumRec.premiumSetBy, 'chat-queue');
+  } finally { await srv.close(); }
+});
+
+test('a filing whose title matches a live pending task (ignoring case and surrounding space) is dismissed with that id and queues nothing', async () => {
+  const s = withDomains(setup());
+  const pending = path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'queue', 'pending');
+  fs.mkdirSync(pending, { recursive: true });
+  fs.writeFileSync(path.join(pending, 'HUB1-07-p.json'), JSON.stringify({ id: 'HUB1-07-p', title: '  Fix The Widget Spin  ' }));
+  const srv = await start(s);
+  try {
+    const r = await call(srv.port, { token: s.token, body: filing({ title: 'fix the widget spin' }) });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.dismissedAsDuplicateOf, 'HUB1-07-p');
+    assert.equal(r.json.taskId, 'HUB1-07-p');
+    assert.equal(fs.existsSync(adhocDir(s)), false);
+  } finally { await srv.close(); }
+});
+
+test('a filing with no title is a 400 and queues nothing', async () => {
+  const s = setup();
+  const srv = await start(s);
+  try {
+    const r = await call(srv.port, { token: s.token, body: filing({ title: '   ' }) });
+    assert.equal(r.status, 400);
+    assert.equal(fs.existsSync(adhocDir(s)), false);
+  } finally { await srv.close(); }
+});
+
+test('a version 2 package without kind and without a lease is still a 409', async () => {
+  const s = setup();
+  const srv = await start(s);
+  try {
+    const pkg = buildRecordPackage({ record: DRAFT_RECORD, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+    assert.equal(pkg.kind, 'record');
+    const r = await call(srv.port, { token: s.token, body: pkg });
+    assert.equal(r.status, 409);
+  } finally { await srv.close(); }
+});
+
 // GET /code/latest: the list wok published, read-only and token checked.
 const PUBLISHED = [{ repo: 'agent-manager', sha: 'd'.repeat(40), bundle: 'agent-manager-dddddddd.bundle', branch: 'master' }];
 const publishDir = (s) => path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'code-publish');
@@ -635,6 +719,79 @@ test('an unreadable dispatch queue file never fails the intake: the draft is sti
       assert.equal(fs.existsSync(reviewFile(s)), true);
     } finally { await srv.close(); }
   });
+});
+
+// --- a draft's work log is stored with the draft and counts as the current attempt's evidence ---
+
+const { readWorkLog } = require('./work-log.js');
+// get-grounding-source.js reads AGENT_MANAGER_REPO_ROOT when it loads, so give it a temp root first.
+if (!process.env.AGENT_MANAGER_REPO_ROOT) process.env.AGENT_MANAGER_REPO_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'intake-repo-root-'));
+const { tiersOfCurrentAttempt, extractRecordedToolOutput } = require('./get-grounding-source.js');
+
+function workLogWith(stdout, extra = {}) {
+  return { tiers: [{ tier: 'node-agentic', stage: 'implement', toolCallLog: [{ tool: 'run_bash', result: { exitCode: 0, stdout } }] }], ...extra };
+}
+
+function draftWithLog(s, workLog) {
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  seedOriginal(s, 'pending');
+  return { ...buildRecordPackage({ record: DRAFT, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) }), workLog };
+}
+
+test('a work log with a printed label is stored, and the label appears in the evidence get-grounding-source builds for the current attempt', async () => {
+  const s = setup();
+  const label = `LABEL-${crypto.randomUUID()}`;
+  const pkg = draftWithLog(s, workLogWith(`tests ok ${label}`));
+  const srv = await start(s);
+  try {
+    assert.equal((await call(srv.port, { token: s.token, body: pkg })).status, 200);
+    const doc = readWorkLog('HUB1-05-x', s.env.AGENT_MANAGER_PIPELINE_DIR);
+    assert.ok(doc, 'the work log is stored');
+    const draft = JSON.parse(fs.readFileSync(reviewFile(s), 'utf8'));
+    const current = tiersOfCurrentAttempt(doc.tiers, draft.history);
+    const evidence = extractRecordedToolOutput([{ tiers: current }]).join('\n');
+    assert.ok(evidence.includes(label), 'the label is in the evidence');
+  } finally { await srv.close(); }
+});
+
+test('a work log for another task is not stored, the draft is, and the history line says why', async () => {
+  const s = setup();
+  const pkg = draftWithLog(s, workLogWith('x', { taskId: 'HUB9-09-y' }));
+  const srv = await start(s);
+  try {
+    assert.equal((await call(srv.port, { token: s.token, body: pkg })).status, 200);
+    assert.equal(readWorkLog('HUB1-05-x', s.env.AGENT_MANAGER_PIPELINE_DIR), null);
+    const draft = JSON.parse(fs.readFileSync(reviewFile(s), 'utf8'));
+    assert.equal(draft.status, 'needs-review');
+    assert.equal(draft.history[draft.history.length - 1].detail, 'drafted on grimm; work log not stored: it is for another task');
+  } finally { await srv.close(); }
+});
+
+test('a work log that mergeNodeWorkLog refuses leaves the draft stored with the reason in the history line', async () => {
+  const s = setup();
+  const pkg = draftWithLog(s, { tiers: 'nope' });
+  const srv = await start(s);
+  try {
+    assert.equal((await call(srv.port, { token: s.token, body: pkg })).status, 200);
+    assert.equal(readWorkLog('HUB1-05-x', s.env.AGENT_MANAGER_PIPELINE_DIR), null);
+    const draft = JSON.parse(fs.readFileSync(reviewFile(s), 'utf8'));
+    assert.equal(draft.status, 'needs-review');
+    assert.equal(draft.history[draft.history.length - 1].detail, 'drafted on grimm; work log not stored: malformed workLog: tiers must be an array');
+  } finally { await srv.close(); }
+});
+
+test('a secret-looking field inside the work log is not in the stored work log or the draft', async () => {
+  const s = setup();
+  const secret = `SECRET-${crypto.randomUUID()}`;
+  const pkg = draftWithLog(s, workLogWith('ok', { authToken: secret, tiers: [{ tier: 'node-agentic', stage: 'implement', authToken: secret, toolCallLog: [] }] }));
+  const srv = await start(s);
+  try {
+    assert.equal((await call(srv.port, { token: s.token, body: pkg })).status, 200);
+    const doc = readWorkLog('HUB1-05-x', s.env.AGENT_MANAGER_PIPELINE_DIR);
+    assert.ok(doc, 'the work log is stored');
+    assert.equal(JSON.stringify(doc).includes(secret), false);
+    assert.equal(fs.readFileSync(reviewFile(s), 'utf8').includes(secret), false);
+  } finally { await srv.close(); }
 });
 
 // --- the receive side reads the same resolver as the claim side (src/node-pipeline-dirs.js): a registered pipeline the list does not name is still searched ---

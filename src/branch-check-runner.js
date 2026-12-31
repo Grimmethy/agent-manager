@@ -41,7 +41,7 @@ function defaultExec(file, args, { cwd, env, timeoutMs, isolate = false } = {}) 
 
 // Code from an unmerged branch runs with the owner's privileges: give it only what a test run needs, with HOME inside the scratch directory.
 function childEnv(dir) {
-  return { PATH: process.env.PATH || '', LANG: process.env.LANG || 'C.UTF-8', TMPDIR: dir, HOME: dir };
+  return { PATH: process.env.PATH || '', LANG: process.env.LANG || 'C.UTF-8', TMPDIR: dir, HOME: dir, OLLAMA_URL: 'http://127.0.0.1:9' };
 }
 
 // The lines of a test run's output that name what broke (TAP `not ok`, the spec reporter's cross, unittest's FAIL and ERROR lines), first, because the tail of a

@@ -131,3 +131,30 @@ test('the common formerly unclassified failure texts get their own causes', () =
   for (const [text, cause] of cases) assert.strictEqual(classify(text), cause, text);
   assert.strictEqual(classify('zzqx unmatched text'), 'unclassified');
 });
+
+test('the six stuck-record categories each match their own text', () => {
+  assert.strictEqual(classify('the task is blocked on a human'), 'blocked');
+  assert.strictEqual(classify('the owner says needs clarification before work'), 'needs-clarification');
+  assert.strictEqual(classify('the task was parked by the owner'), 'parked');
+  assert.strictEqual(classify('the run stalled after twenty minutes'), 'stalled');
+  assert.strictEqual(classify('ledger row for t7 is done'), 'done-pointing ledger row');
+});
+
+test('drain-failing-every-run: only when runs is a non-empty array and every run failed', () => {
+  const D = 'drain-failing-every-run';
+  assert.strictEqual(classify(undefined, { runs: [{ ok: false }, { ok: false }] }), D);
+  assert.strictEqual(classify('', { runs: [{ ok: false }] }), D);
+  assert.strictEqual(classify(undefined, { runs: [{ ok: false }, { ok: true }] }), 'no-reason-given');
+  assert.strictEqual(classify(undefined, { runs: [] }), 'no-reason-given');
+  assert.strictEqual(classify(undefined, { runs: 'x' }), 'no-reason-given');
+  assert.strictEqual(classify(undefined, { runs: { ok: false } }), 'no-reason-given');
+  assert.strictEqual(classify(undefined, { runs: [null, { ok: false }] }), 'no-reason-given');
+  assert.notStrictEqual(classify(undefined, undefined), D);
+  assert.notStrictEqual(classify(undefined, null), D);
+});
+
+test('an existing category still wins over an appended blocked; empty input gives no-reason-given', () => {
+  assert.strictEqual(classify('plan pass degenerate truncated blocked'), classify('plan pass degenerate truncated'));
+  assert.strictEqual(classify('plan pass degenerate truncated blocked'), 'plan-truncated');
+  assert.strictEqual(classify('', {}), 'no-reason-given');
+});

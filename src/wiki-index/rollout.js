@@ -16,20 +16,23 @@ const state = require('./state.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
 
+// The files of one repo whose model call failed (src/wiki-index/on-merge.js row.failedFiles); 0 when the run described no file.
+const failedFilesOf = (row) => (row && Number.isInteger(row.failedFiles) && row.failedFiles > 0 ? row.failedFiles : 0);
+
 async function indexRepo(repo, env, options) {
   if (repo.copy) {
     const page = forkPage(repo.repoRoot, { env });
-    return page.ok ? { kind: 'copy', ok: true } : { kind: 'copy', ok: false, reason: page.reason };
+    return page.ok ? { kind: 'copy', ok: true, failedFiles: 0 } : { kind: 'copy', ok: false, failedFiles: 0, reason: page.reason };
   }
   const run = await onBranchMerged(repo.repoRoot, { env, call: options.call, repos: options.all, pipelineDir: repo.pipelineDir, force: true });
-  if (run.action !== 'ran') return { kind: 'own', ok: true, note: run.action };
+  if (run.action !== 'ran') return { kind: 'own', ok: true, failedFiles: 0, note: run.action };
   const last = run.rows[run.rows.length - 1];
-  const out = { kind: 'own', ok: last.clean, pages: last.changed, mapWritten: last.mapWritten, published: last.published && last.published.action, reach: last.reach };
+  const out = { kind: 'own', ok: last.clean, failedFiles: failedFilesOf(last), pages: last.changed, mapWritten: last.mapWritten, published: last.published && last.published.action, reach: last.reach };
   return last.clean ? out : { ...out, reason: last.problems.join('; ') };
 }
 
 // options: { env?, repos? (else the projects list), only? [folders], call?, onRow?(row) }
-// -> { ok, mode, rows: [{ name, kind, ok, reason? }], reason? }
+// -> { ok, mode, rows: [{ name, kind, ok, failedFiles, reason? }], reason? }  failedFiles: the repo's files whose model call failed
 async function rollout(options = {}) {
   const base = options.env || process.env;
   const mode = state.rolloutMode(base);
@@ -51,12 +54,12 @@ async function rollout(options = {}) {
     if (only && !only.has(state.realOf(repo.repoRoot))) continue;
     let row;
     // Pages and counts are kept by folder name, so a second folder of the same name would write over the first.
-    if (taken && state.realOf(taken) !== state.realOf(repo.repoRoot)) row = { kind: 'own', ok: false, reason: 'its folder name is used by another registered repo' };
+    if (taken && state.realOf(taken) !== state.realOf(repo.repoRoot)) row = { kind: 'own', ok: false, failedFiles: 0, reason: 'its folder name is used by another registered repo' };
     else {
       try {
         row = await indexRepo(repo, env, { call: options.call, all });
       } catch (e) {
-        row = { kind: repo.copy ? 'copy' : 'own', ok: false, reason: String((e && e.message) || e).slice(0, 300) };
+        row = { kind: repo.copy ? 'copy' : 'own', ok: false, failedFiles: 0, reason: String((e && e.message) || e).slice(0, 300) };
       }
     }
     row = { name, ...row };
@@ -76,7 +79,7 @@ module.exports = { rollout };
 if (require.main === module) {
   rollout({ only: process.argv.slice(2).map((p) => path.resolve(p)), onRow: (row) => process.stdout.write(`${JSON.stringify(row)}\n`) })
     .then((r) => {
-      process.stdout.write(`${JSON.stringify({ ok: r.ok, mode: r.mode, repos: r.rows.length, failed: r.rows.filter((x) => !x.ok).map((x) => x.name), reason: r.reason })}\n`);
+      process.stdout.write(`${JSON.stringify({ ok: r.ok, mode: r.mode, repos: r.rows.length, failed: r.rows.filter((x) => !x.ok).map((x) => x.name), failedFiles: r.rows.reduce((n, x) => n + failedFilesOf(x), 0), reason: r.reason })}\n`);
       process.exitCode = r.ok ? 0 : 1;
     })
     .catch((e) => { console.error(e.message); process.exitCode = 1; });

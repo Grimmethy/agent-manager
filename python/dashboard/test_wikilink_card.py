@@ -29,6 +29,29 @@ setImmediate(() => {
 """
 
 
+def _script_of(page):
+    return page.split("<script>")[1].split("</script>")[0]
+
+
+def _page(client):
+    return _script_of(client.get("/wikilink-card").get_data(as_text=True))
+
+
+def _draw(script, **data):
+    answer = {"ok": True, "folders": [], "callers": [], "batch": None, **data}
+    done = subprocess.run([shutil.which("node"), "-e", _DRAW], input=json.dumps([script, answer]), capture_output=True, text=True, check=True)
+    drawn = json.loads(done.stdout)
+    return drawn["card"], [(text, cls) for text, cls in drawn["rows"]]
+
+
+CHECKED_FOLDER = {"folder": "F", "state": "checked", "dangling": 0, "ambiguous": 0, "unresolved": 0, "at": "2026-12-01T10:00:00Z"}
+UNKNOWN_FOLDER = {"folder": "G", "state": "weird"}
+ISLAND_REPOS = [
+    {"name": "bad", "state": "checked", "files": 9, "reachable": 7, "islands": 2, "brokenLinks": [], "since": "T1"},
+    {"name": "fine", "state": "checked", "files": 9, "reachable": 9, "islands": 0, "brokenLinks": [], "since": "T1"},
+]
+
+
 class WikilinkCardRoutes(unittest.TestCase):
     def setUp(self):
         app = Flask(__name__, template_folder=str(Path(wikilink_card.__file__).resolve().parents[1] / "templates"))
@@ -138,6 +161,65 @@ class WikilinkCardRoutes(unittest.TestCase):
                 self.assertEqual(self.client.post("/api/wikilink-card/batch", json=body).status_code, 400)
             self.assertEqual(self.client.post("/api/wikilink-card/batch", data="id=b1").status_code, 400)
         self.assertEqual(self.calls, [])
+
+    def test_a_skipped_copy_shows_its_node_repo_and_reason(self):
+        skipped = [{"nodeId": "n1", "repo": "alpha", "reason": "dirty checkout"}]
+        card, rows = self._drawn(repos=[], skipped=skipped)
+        self.assertEqual(card, "card attention")
+        line = [r for r in rows if r.startswith("Skipped:")]
+        self.assertEqual(line, ["Skipped: node n1, repo alpha: dirty checkout"])
+
+    def test_a_skipped_reason_is_shown_as_text_not_markup(self):
+        skipped = [{"nodeId": "n1", "repo": "alpha", "reason": "<script>x</script>"}]
+        _, rows = self._drawn(repos=[], skipped=skipped)
+        self.assertIn("Skipped: node n1, repo alpha: <script>x</script>", rows)
+        page = self.client.get("/wikilink-card").get_data(as_text=True)
+        self.assertNotIn("innerHTML", page)
+
+    def test_no_skipped_rows_draws_no_skipped_line(self):
+        for extra in ({}, {"skipped": []}):
+            _, rows = self._drawn(repos=[], **extra)
+            self.assertEqual([r for r in rows if r.startswith("Skipped:")], [])
+
+    def test_a_checked_folder_shows_its_time_in_local_time_not_raw(self):
+        _, pairs = _draw(_page(self.client), folders=[CHECKED_FOLDER])
+        checked = [text for text, _ in pairs if text.startswith("Checked ")]
+        self.assertEqual(len(checked), 1)
+        self.assertNotIn("2026-12-01T10", checked[0])
+
+    def test_islands_are_marked_bad_only_when_there_are_some(self):
+        _, pairs = _draw(_page(self.client), repos=ISLAND_REPOS)
+        self.assertEqual([c for t, c in pairs if t == "9 files, 7 reachable, 2 islands"], ["bad"])
+        self.assertEqual([c for t, c in pairs if t == "9 files, 9 reachable, 0 islands"], [""])
+
+    def test_an_unknown_folder_state_is_said_in_a_bad_row(self):
+        _, pairs = _draw(_page(self.client), folders=[UNKNOWN_FOLDER])
+        self.assertIn(("Unchecked: no readable check record yet", "bad"), pairs)
+
+    def test_each_removed_behaviour_is_caught(self):
+        script = _page(self.client)
+
+        def shows_local_date(pairs):
+            return any(text.startswith("Checked ") and "2026-12-01T10" not in text for text, _ in pairs)
+
+        def marks_islands(pairs):
+            return [c for t, c in pairs if t == "9 files, 7 reachable, 2 islands"] == ["bad"] and [c for t, c in pairs if t == "9 files, 9 reachable, 0 islands"] == [""]
+
+        def says_unknown(pairs):
+            return ("Unchecked: no readable check record yet", "bad") in pairs
+
+        mutants = [
+            ("new Date(t).toLocaleString()", "text", {"folders": [CHECKED_FOLDER]}, shows_local_date),
+            ("r.islands ? 'bad' : undefined", "undefined", {"repos": ISLAND_REPOS}, marks_islands),
+            ("    } else {\n      box.appendChild(el('div', 'Unchecked: no readable check record yet', 'bad'));\n    }", "    }", {"folders": [UNKNOWN_FOLDER]}, says_unknown),
+        ]
+        for old, new, answer, holds in mutants:
+            with self.subTest(old=old):
+                self.assertEqual(script.count(old), 1)
+                _, pairs = _draw(script, **answer)
+                self.assertTrue(holds(pairs))
+                _, mutated = _draw(script.replace(old, new, 1), **answer)
+                self.assertFalse(holds(mutated))
 
     def test_the_dashboard_registers_the_routes(self):
         source = (Path(wikilink_card.__file__).resolve().parents[1] / "app.py").read_text()

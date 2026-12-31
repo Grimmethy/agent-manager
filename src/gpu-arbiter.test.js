@@ -28,8 +28,8 @@ function spawnChild(args, opts) {
   return cp;
 }
 afterEach(() => { for (const cp of children) cp.kill('SIGKILL'); });   // only processes this file started itself
-function child(js) {
-  return spawnChild( ['-e', `const arb = require(${JSON.stringify(MOD)}); ${js}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+function child(js, env = {}, stdin = 'ignore') {
+  return spawnChild( ['-e', `const arb = require(${JSON.stringify(MOD)}); ${js}`], { stdio: [stdin, 'pipe', 'pipe'], env: { ...process.env, ...env } });
 }
 function waitExit(cp) {
   return new Promise((res) => {
@@ -238,6 +238,47 @@ test('liveTickets sweeps a ticket whose pid is dead', async () => {
     JSON.stringify({ pid: 999999, cls: 'draft', holding: true }));
   assert.deepEqual(arb.liveTickets(inst, 'm'), []);
   assert.equal(fs.existsSync(path.join(dir, '0000000000000001.999999.dead.json')), false);
+});
+
+// 2026-12-30: a program held the flock without a live ticket, and its own model call queued behind a review that waited for that same flock.
+test('a call inside a lock this process holds without a ticket goes ahead of a higher class that waits for that lock', async () => {
+  const dir = tmpInst();
+  const cp = child(`
+    const sfl = require(${JSON.stringify(require.resolve('./single-flight-lock.js'))});
+    const dir = ${JSON.stringify(dir)};
+    sfl.withLock(dir, async () => {
+      console.log('outer');
+      await new Promise((r) => process.stdin.once('data', r));
+      const h = arb.acquire(dir, { cls: 'direct', lockKey: 'k', oneCall: true });
+      console.log('inner');
+      h.release();
+      console.log('still held ' + sfl.heldHere(dir, 'k'));
+    }, 'k').then(() => { console.log('after ' + sfl.heldHere(dir, 'k')); process.exit(0); }, (e) => { console.log(e.message); process.exit(1); });
+  `, { SINGLE_FLIGHT_LOCK_TIMEOUT_SECS: '3' }, 'pipe');
+  const done = waitExit(cp);
+  await new Promise((r) => cp.stdout.once('data', r));
+  // the waiting review: a live ticket of another process, kept fresh
+  const tdir = path.join(dir, '.gpu-tickets.k');
+  fs.mkdirSync(tdir, { recursive: true });
+  const other = spawnChild(['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(tdir, `0000000000000001.${other.pid}.abcd1234.json`), JSON.stringify({ pid: other.pid, cls: 'review', holding: false }));
+  cp.stdin.write('go');
+  const { code, out } = await done;
+  assert.equal(out, 'outer\ninner\nstill held true\nafter false\n');
+  assert.equal(code, 0);
+});
+
+test('heldHere is per key and false for a lock another process holds', async () => {
+  const sfl = require('./single-flight-lock.js');
+  const dir = tmpInst();
+  const cp = child(`const sfl = require(${JSON.stringify(require.resolve('./single-flight-lock.js'))}); sfl.acquire(${JSON.stringify(dir)}, 'k'); console.log('held'); setInterval(() => {}, 1000);`);
+  await new Promise((r) => cp.stdout.once('data', r));
+  assert.equal(sfl.heldHere(dir, 'k'), false);
+  const h = sfl.acquire(dir, 'other');
+  assert.equal(sfl.heldHere(dir, 'other'), true);
+  assert.equal(sfl.heldHere(dir, 'k'), false);
+  sfl.release(h);
+  assert.equal(sfl.heldHere(dir, 'other'), false);
 });
 
 test('classRank: unknown class falls back to the default (draft)', () => {
@@ -474,7 +515,9 @@ test('unloadLane: unloads exactly the lane model on the lane endpoint with keep_
     assert.equal(ok, true);
     assert.equal(r.calls.length, 1);
     assert.equal(r.calls[0].url, 'http://100.96.112.78:11434/api/generate');
-    assert.deepEqual(r.calls[0].body, { model: 'qwen3-vl:8b-instruct', keep_alive: 0 });
+    assert.deepEqual(Object.keys(r.calls[0].body), ['model', 'keep_alive']);
+  assert.equal(r.calls[0].body.model, 'qwen3-vl:8b-instruct');
+  assert.equal(r.calls[0].body.keep_alive, 0);
   }
 });
 
@@ -509,13 +552,27 @@ test('unloadLane: the real HTTP call is refused inside a test run, so no test or
   assert.match(lines[0], /refused inside a test run/);
 });
 
-test('only the arbiter (and the existing reasoning bench) sends a model unload: no other module posts keep_alive 0', () => {
-  const dir = __dirname;
-  const senders = fs.readdirSync(dir)
+// Code-level senders of a model unload: non-test .js files in `dir` with a zero keep_alive value on a line that is code.
+// Comment-only lines (// , /*, *) are skipped, so documentation that quotes the call is not read as a sender.
+function unloadSenders(dir) {
+  const pat = /keep_alive['"]?\s*:\s*0\b/;
+  return fs.readdirSync(dir)
     .filter((f) => f.endsWith('.js') && !f.endsWith('.test.js'))
-    .filter((f) => /keep_alive['"]?\s*:\s*0\b/.test(fs.readFileSync(path.join(dir, f), 'utf8')))
+    .filter((f) => fs.readFileSync(path.join(dir, f), 'utf8').split('\n')
+      .some((line) => { const t = line.trim(); return !/^(\/\/|\/\*|\*)/.test(t) && pat.test(line); }))
     .sort();
-  assert.deepEqual(senders, ['gpu-arbiter.js', 'reasoning-bench.js']);
+}
+
+test('only the arbiter sends a model unload: no other module posts keep_alive 0 in code', () => {
+  assert.deepEqual(unloadSenders(__dirname), ['gpu-arbiter.js']);
+});
+
+test('unloadSenders: a comment-only mention is not a sender; a code-level unload outside the list is', () => {
+  const dir = tmpInst();
+  const unload = 'keep_' + 'alive: 0';
+  fs.writeFileSync(path.join(dir, 'doc-only.js'), `// posts {model, ${unload}} to Ollama\n/* ${unload} */\n * ${unload}\n`);
+  fs.writeFileSync(path.join(dir, 'rogue.js'), `const body = { model: 'm', ${unload} };\n`);
+  assert.deepEqual(unloadSenders(dir), ['rogue.js']);
 });
 
 test('acquire() passes its class rank to the flock queue, so the lock honours the same class order', () => {

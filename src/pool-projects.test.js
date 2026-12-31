@@ -57,6 +57,49 @@ test('orderPoolPipes breaks ties by original index and puts a missing facts entr
   assert.deepEqual(orderPoolPipes(['n', 'c'], { c: { critical: true } }), ['c', 'n']);
 });
 
+test('orderPoolPipes keeps original index order for tied lastPass and orders untied values by value', () => {
+  const facts = { p3: { lastPass: 5 }, p1: { lastPass: 5 }, p2: { lastPass: 2 }, p0: { lastPass: 5 } };
+  assert.deepEqual(orderPoolPipes(['p3', 'p1', 'p2', 'p0'], facts), ['p2', 'p3', 'p1', 'p0']);
+});
+
+test('orderPoolPipes parses ISO strings, sorts unparseable strings last, and ignores non-string Date objects', () => {
+  const facts = {
+    a: { lastPass: '2026-01-02T00:00:00Z' },
+    b: { lastPass: 'not a date' },
+    c: { lastPass: '2026-01-01T00:00:00Z' },
+  };
+  assert.deepEqual(orderPoolPipes(['a', 'b', 'c'], facts), ['c', 'a', 'b']);
+  const dateFacts = { x: { lastPass: new Date('2026-01-01T00:00:00Z') }, y: { lastPass: '2026-02-01T00:00:00Z' }, z: {} };
+  assert.deepEqual(orderPoolPipes(['z', 'y', 'x'], dateFacts), ['y', 'z', 'x']);
+});
+
+test('premiumMayRunUnderPressure allows only tight pressure with a premium review waiting, and the kill switch forces false', () => {
+  const { premiumMayRunUnderPressure } = require('./pool-projects.js');
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: true, env: {} }), true);
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: false, env: {} }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'critical', hasPremiumReview: true, env: {} }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'ok', hasPremiumReview: true, env: {} }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: true, env: { AGENT_MANAGER_PREMIUM_REVIEW_UNDER_TIGHT: 'false' } }), false);
+  assert.equal(premiumMayRunUnderPressure({ state: 'tight', hasPremiumReview: true, env: { AGENT_MANAGER_PREMIUM_REVIEW_UNDER_TIGHT: 'FALSE' } }), false);
+});
+
+test('stalledReviews reports a review record only once it is at least minAgeMs old (the boundary is inclusive)', () => {
+  const { stalledReviews } = require('./pool-projects.js');
+  const fx = fixture([{ name: 'a', pool: true }]);
+  const reviewDir = path.join(fx.list[0].pipelineDir, 'queue', 'review');
+  fs.mkdirSync(reviewDir, { recursive: true });
+  const minAgeMs = 600000;
+  const now = new Date('2026-12-01T12:00:00Z');
+  const ages = { 'young.json': minAgeMs - 1000, 'exact.json': minAgeMs, 'old.json': minAgeMs + 1000 };
+  for (const [name, ageMs] of Object.entries(ages)) {
+    const when = new Date(now.getTime() - ageMs);
+    fs.writeFileSync(path.join(reviewDir, name), '{}');
+    fs.utimesSync(path.join(reviewDir, name), when, when);
+  }
+  const got = stalledReviews({ projectsPath: fx.projectsPath, now, minAgeMs }).map((r) => r.file).sort();
+  assert.deepEqual(got, ['exact.json', 'old.json']);
+});
+
 test('orderPoolPipes does not mutate its inputs and rejects a non-array', () => {
   const pipes = ['b', 'a'];
   const facts = { a: { critical: true, lastPass: 3 }, b: { critical: true, lastPass: 1 } };
@@ -68,6 +111,51 @@ test('orderPoolPipes does not mutate its inputs and rejects a non-array', () => 
   assert.equal(JSON.stringify(pipes), pipesBefore);
   assert.equal(JSON.stringify(facts), factsBefore);
   assert.throws(() => orderPoolPipes('not-an-array', {}), TypeError);
+});
+
+test('orderPoolPipes orders several tied lastPass values by index, and sorts string dates by parsed time with unparseable ones last', () => {
+  const facts = { q1: { lastPass: 5 }, q2: { lastPass: 2 }, q3: { lastPass: 5 }, q4: { lastPass: 2 } };
+  assert.deepEqual(orderPoolPipes(['q1', 'q2', 'q3', 'q4'], facts), ['q2', 'q4', 'q1', 'q3']);
+  const dated = { a: { lastPass: '2026-01-02T00:00:00Z' }, b: { lastPass: '2026-01-01T00:00:00Z' }, c: { lastPass: 'not a date' }, d: {}, e: { lastPass: 'garbage' } };
+  assert.deepEqual(orderPoolPipes(['a', 'b', 'c', 'd', 'e'], dated), ['b', 'a', 'c', 'd', 'e']);
+});
+
+test('stalledReviews: a record is listed at exactly the age threshold, a non-positive claim owner does not protect it, and a live owner does', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stall-threshold-'));
+  const home = path.join(root, 'home-pipeline');
+  const dir = path.join(home, 'queue', 'review');
+  fs.mkdirSync(dir, { recursive: true });
+  const now = new Date('2026-09-20T12:00:00Z');
+  const min = 10 * 60 * 1000;
+  const mk = (name, ageMs) => { const f = path.join(dir, name); fs.writeFileSync(f, '{}'); const t = new Date(now.getTime() - ageMs); fs.utimesSync(f, t, t); };
+  mk('below.json', min - 1000); mk('exact.json', min); mk('above.json', min + 1000);
+  const projectsPath = path.join(root, 'nope.json');
+  const names = (extra = {}) => stalledReviews({ homePipelineDir: home, projectsPath, now, ...extra }).map((x) => x.file).sort();
+  assert.deepEqual(names(), ['above.json', 'exact.json']);
+  const claimDir = path.join(root, 'claims');
+  fs.mkdirSync(path.join(claimDir, 'exact.json.d'), { recursive: true });
+  fs.writeFileSync(path.join(claimDir, 'exact.json.d', 'owner'), '0 zero-owner\n');
+  fs.mkdirSync(path.join(claimDir, 'above.json.d'), { recursive: true });
+  fs.writeFileSync(path.join(claimDir, 'above.json.d', 'owner'), `${process.pid} live\n`);
+  assert.deepEqual(names({ claimDir }), ['exact.json']);
+});
+
+test('a project found empty stays skipped while its queue signature is unchanged, is revisited at the reconcile window, and comes back once a task lands', () => {
+  const { markEmpty } = require('./pool-projects.js');
+  const fx = fixture([{ name: 'active' }, { name: 'a', pool: true }]);
+  const active = { repoRoot: fx.list[0].repoRoot, pipelineDir: fx.list[0].pipelineDir };
+  const pipe = fx.list[1].pipelineDir;
+  const pendingDir = path.join(pipe, 'queue', 'pending');
+  fs.mkdirSync(pendingDir, { recursive: true });
+  const past = new Date('2026-09-01T00:00:00Z');
+  fs.utimesSync(pendingDir, past, past);   // a fixed old mtime, so the later write is a real, distinct change to the signature
+  const t0 = new Date('2026-09-20T10:00:00Z');
+  markEmpty(pipe, { now: t0, file: fx.stateFile, ttlMs: 0 });   // flat timer off: only the queue signature can hold it
+  const list = (now) => poolProjects({ projectsPath: fx.projectsPath, stateFile: fx.stateFile, active, now }).map((p) => p.label);
+  assert.deepEqual(list(new Date(t0.getTime() + 1000)), [], 'unchanged queue: still backed off');
+  assert.deepEqual(list(new Date(t0.getTime() + 31 * 60 * 1000)), ['a'], 'past the 30 min reconcile window: visited again');
+  fs.writeFileSync(path.join(pipe, 'queue', 'pending', 'new-task.json'), '{}');
+  assert.deepEqual(list(new Date(t0.getTime() + 2000)), ['a'], 'a task landed in the queue: visited again');
 });
 
 // The CLI tests run pool-projects.js from a temp copy of the package. Every module it loads must be in the copy, including the ones under src/lib:
@@ -148,13 +236,13 @@ test('poolEnvFor sets the project paths, PINS the lane\'s home instances dir, an
   assert.ok(args.includes('-u') && args.includes('AGENT_MANAGER_APPLY_REPO_ROOT') && args.includes(`AGENT_MANAGER_INSTANCES_DIR=${home}`));
 });
 
-test('AGENT_MANAGER_APPLY_MODE is set only for applyMode exactly dedicated; every other value or none clears it', () => {
+test('AGENT_MANAGER_APPLY_MODE is set only for applyMode exactly dedicated or in-place; every other value or none clears it', () => {
   const base = { repoRoot: '/r', pipelineDir: '/p', domainsPath: '/d', label: 'x' };
   const home = '/home/instances';
   const dedicated = poolEnvFor({ ...base, applyMode: 'dedicated' }, home);
   assert.equal(dedicated.set.AGENT_MANAGER_APPLY_MODE, 'dedicated');
   assert.ok(!dedicated.unset.includes('AGENT_MANAGER_APPLY_MODE'));
-  for (const applyMode of ['in-place', 'Dedicated', ' dedicated', '']) {
+  for (const applyMode of ['IN-PLACE', 'Dedicated', ' dedicated', '']) {
     const e = poolEnvFor({ ...base, applyMode }, home);
     assert.ok(!('AGENT_MANAGER_APPLY_MODE' in e.set), `set for applyMode ${JSON.stringify(applyMode)}`);
     assert.ok(e.unset.includes('AGENT_MANAGER_APPLY_MODE'), `unset for applyMode ${JSON.stringify(applyMode)}`);
@@ -163,8 +251,10 @@ test('AGENT_MANAGER_APPLY_MODE is set only for applyMode exactly dedicated; ever
   assert.ok(!('AGENT_MANAGER_APPLY_MODE' in none.set));
   assert.ok(none.unset.includes('AGENT_MANAGER_APPLY_MODE'));
   assert.ok(poolEnvArgs({ ...base, applyMode: 'dedicated' }, home).includes('AGENT_MANAGER_APPLY_MODE=dedicated'));
-  const off = poolEnvArgs({ ...base, applyMode: 'in-place' }, home);
-  assert.ok(off.some((t, i) => t === '-u' && off[i + 1] === 'AGENT_MANAGER_APPLY_MODE'));
+  const inPlace = poolEnvFor({ ...base, applyMode: 'in-place' }, home);
+  assert.equal(inPlace.set.AGENT_MANAGER_APPLY_MODE, 'in-place');
+  assert.ok(!inPlace.unset.includes('AGENT_MANAGER_APPLY_MODE'));
+  assert.ok(poolEnvArgs({ ...base, applyMode: 'in-place' }, home).includes('AGENT_MANAGER_APPLY_MODE=in-place'));
 });
 
 test('sharedInstancesDir follows the pipeline dir by default and is pinned by AGENT_MANAGER_INSTANCES_DIR', () => {
@@ -331,6 +421,29 @@ test('premiumProjects: premium-holding registered projects only, least-recently-
     assert.deepEqual(list(), []);
     assert.deepEqual(poolProjects({ projectsPath: fx.projectsPath, stateFile: fx.stateFile, active }).map((p) => p.label), ['a'], 'idle borrowing is not affected by the premium switch');
   } finally { delete process.env.AGENT_MANAGER_PREMIUM_REACH; }
+});
+
+test('CLI --premium-projects reviewer: with only AGENT_MANAGER_PIPELINE_DIR set, a draft claimed by a live owner in the HOME instances dir is not free; a dead owner leaves it free', () => {
+  const fx = fixture([{ name: 'active' }, { name: 'plain', grepDirs: 'src' }]);
+  const [act, plain] = fx.list;
+  writeTask(plain.pipelineDir, 'review', 'r1', { id: 'r1', premiumPriority: true });
+  const claim = path.join(act.pipelineDir, 'instances', 'review-claims', 'r1.json.d');
+  fs.mkdirSync(claim, { recursive: true });
+  const env = { ...process.env, AGENT_MANAGER_REPO_ROOT: act.repoRoot, AGENT_MANAGER_PIPELINE_DIR: act.pipelineDir, AGENT_MANAGER_POOL_STATE_PATH: fx.stateFile };
+  delete env.AGENT_MANAGER_INSTANCES_DIR;
+  delete env.AGENT_MANAGER_PREMIUM_REACH;
+  const dir = path.join(fx.root, 'pkg');
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  for (const f of ['pool-projects.js', 'pipeline-history.js', 'hub-prerequisites.js', 'queue-cache.js', 'dependency-release.js', 'silent-noop.js', 'review-unclaimed.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));
+  copyLib(dir);
+  fs.copyFileSync(fx.projectsPath, path.join(dir, 'projects.json'));
+  const cli = path.join(dir, 'src', 'pool-projects.js');
+  const premium = () => execFileSync('node', [cli, '--premium-projects', 'reviewer'], { env, encoding: 'utf8' }).trim();
+  const deadPid = require('child_process').spawnSync('node', ['-e', ''], { encoding: 'utf8' }).pid;
+  fs.writeFileSync(path.join(claim, 'owner'), `${process.pid} live\n`);
+  assert.equal(premium(), '', 'a live claim in the home instances dir takes the only premium draft');
+  fs.writeFileSync(path.join(claim, 'owner'), `${deadPid} dead\n`);
+  assert.equal(premium(), plain.pipelineDir, 'a dead owner leaves the draft free');
 });
 
 test('CLI: --env-args resolves a non-pool project, --has-premium exits 0/1, --premium-projects lists, --mark-premium writes one home history event', () => {
@@ -780,4 +893,74 @@ test('the stalled note keeps one claim per record: a fresh claim blocks a second
   fs.rmSync(path.join(w.other, 'queue', 'review', 'b.json'));
   noteStalledReviews({ ...base, reason: '4', now: new Date(Date.now() + 62 * 60000) });
   assert.equal(fs.readdirSync(claims).length, 1, 'the claim of the record that left review/ is removed');
+});
+
+// Reviewer premium lookup skips a draft with a LIVE review claim in the home instances dir (src/review-unclaimed.js rule); a dead claim still counts.
+const DEAD_PID = 2147483646;
+function writeClaim(instancesDir, name, pid) {
+  const d = path.join(instancesDir, 'review-claims', `${name}.d`);
+  fs.rmSync(d, { recursive: true, force: true });
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'owner'), `${pid} other-reviewer\n`);
+}
+
+test('reviewer hasPremium: a premium review with a live claim is not counted; no claim or a dead claim is', () => {
+  const { hasPremium } = require('./pool-projects.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rev-claim-'));
+  const pipe = path.join(root, 'pipe');
+  const inst = path.join(root, 'instances');
+  fs.mkdirSync(path.join(pipe, 'queue', 'review'), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'review', 'HUB1-01.json'), JSON.stringify({ premiumPriority: true }));
+  try {
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), true, 'no claim');
+    writeClaim(inst, 'HUB1-01.json', process.pid);
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), false, 'live claim');
+    writeClaim(inst, 'HUB1-01.json', DEAD_PID);
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), true, 'dead claim');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('reviewer hasPremium: one claimed and one unclaimed premium review in a project is true; both claimed is false', () => {
+  const { hasPremium } = require('./pool-projects.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rev-mix-'));
+  const pipe = path.join(root, 'pipe');
+  const inst = path.join(root, 'instances');
+  fs.mkdirSync(path.join(pipe, 'queue', 'review'), { recursive: true });
+  for (const n of ['mix-a.json', 'mix-b.json']) fs.writeFileSync(path.join(pipe, 'queue', 'review', n), JSON.stringify({ premiumPriority: true }));
+  try {
+    writeClaim(inst, 'mix-a.json', process.pid);
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), true, 'one unclaimed');
+    writeClaim(inst, 'mix-b.json', process.pid);
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), false, 'both claimed');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('reviewer premiumProjects leaves out a project whose only premium review is live-claimed, and lists one whose claim is dead', () => {
+  const { premiumProjects } = require('./pool-projects.js');
+  const fx = fixture([{ name: 'active' }, { name: 'live' }, { name: 'dead' }]);
+  const active = { repoRoot: fx.list[0].repoRoot, pipelineDir: fx.list[0].pipelineDir };
+  const inst = path.join(fx.root, 'instances');
+  fs.mkdirSync(path.join(fx.list[1].pipelineDir, 'queue', 'review'), { recursive: true });
+  fs.writeFileSync(path.join(fx.list[1].pipelineDir, 'queue', 'review', 'live-1.json'), JSON.stringify({ premiumPriority: true }));
+  fs.mkdirSync(path.join(fx.list[2].pipelineDir, 'queue', 'review'), { recursive: true });
+  fs.writeFileSync(path.join(fx.list[2].pipelineDir, 'queue', 'review', 'dead-1.json'), JSON.stringify({ premiumPriority: true }));
+  writeClaim(inst, 'live-1.json', process.pid);
+  writeClaim(inst, 'dead-1.json', DEAD_PID);
+  const labels = premiumProjects({ role: 'reviewer', projectsPath: fx.projectsPath, stateFile: fx.stateFile, active, now: new Date(), instancesDir: inst }).map((p) => p.label);
+  assert.deepEqual(labels, ['dead']);
+});
+
+test('worker hasPremium gives the same answer with and without a review claim directory', () => {
+  const { hasPremium } = require('./pool-projects.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-claim-'));
+  const pipe = path.join(root, 'pipe');
+  const inst = path.join(root, 'instances');
+  fs.mkdirSync(path.join(pipe, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'pending', 'w-1.json'), JSON.stringify({ premiumPriority: true }));
+  try {
+    const without = hasPremium(pipe, { role: 'worker', instancesDir: inst });
+    writeClaim(inst, 'w-1.json', process.pid);
+    assert.equal(hasPremium(pipe, { role: 'worker', instancesDir: inst }), without);
+    assert.equal(without, true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

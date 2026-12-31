@@ -63,6 +63,131 @@ test('printed-and-read marker: a name read back but never printed stays flagged'
   assert.ok(hit);
   assert.equal(hit.type, 'ungrounded-field');
 });
+test('printed-and-read marker: a print and its read on the SAME added line is still flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+printf "SAME_LINE_KEY %s" 3 | grep SAME_LINE_KEY'].join('\n');
+  assert.ok(markerFieldFlags(draft).includes('SAME_LINE_KEY'));
+});
+
+test('printed-and-read marker: a read on an earlier added line than the print is not flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+const m = /REVERSED_KEY/.exec(out);', '+printf "REVERSED_KEY %s" 3'].join('\n');
+  assert.ok(!markerFieldFlags(draft).includes('REVERSED_KEY'));
+});
+
+test('printed-and-read marker: an exemption for one name does not cover another name in the same draft', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+printf "PRINTED_ONLY_KEY %s" 3', '+const m = /OTHER_READ_KEY/.exec(out);'].join('\n');
+  const flags = markerFieldFlags(draft);
+  assert.ok(flags.includes('PRINTED_ONLY_KEY'));
+  assert.ok(flags.includes('OTHER_READ_KEY'));
+});
+
+// --- printed-marker reader: newline splits shell parts, cut previews, last-attempt gate reader ---
+const { extractRecordedPrintMarkers, recordedPrintMarkersForGate } = require('./fact-checker.js');
+
+test('extractRecordedPrintMarkers: a newline splits parts, so a $( on a later line does not erase an earlier line marker', () => {
+  const cmd = 'echo "ALPHA_ONE"\necho "BETA_TWO" $(date)';
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd)].sort(), ['ALPHA_ONE', 'BETA_TWO']);
+});
+
+test('extractRecordedPrintMarkers: echo and printf markers on two newline-joined lines are both read', () => {
+  const cmd = 'echo "ALPHA_ONE"\nprintf "BETA_TWO %s\\n" 3';
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd)].sort(), ['ALPHA_ONE', 'BETA_TWO']);
+});
+
+test('extractRecordedPrintMarkers: a cut preview ignores its unfinished last part', () => {
+  const cmd = 'echo "ALPHA_ONE"\necho "BETA_TW';
+  assert.deepEqual([...extractRecordedPrintMarkers(cmd, { cut: true })], ['ALPHA_ONE']);
+});
+
+test('recordedPrintMarkersForGate: reads only the last attempt run_bash calls, the prints list first, and never read_file calls', () => {
+  const task = { draftAttempts: [
+    { tiers: [{ toolCalls: { calls: [{ tool: 'run_bash', prints: ['OLD_ONE'] }] } }] },
+    { tiers: [{ toolCalls: { calls: [
+      { tool: 'run_bash', prints: ['NEW_ONE', 'NEW_ONE'] },
+      { tool: 'run_bash', preview: 'echo "NEW_TWO"\necho "NEW_ONE"' },
+      { tool: 'read_file', preview: 'echo "READ_ONLY_X"' },
+    ] } }] },
+  ] };
+  assert.deepEqual([...recordedPrintMarkersForGate(task)].sort(), ['NEW_ONE', 'NEW_TWO']);
+});
+
+// --- product-name gate in preValidateCitedPaths (Next.js / Node.js prose false positives) ---
+const pnPre = require('./fact-checker.js');
+function pnRepo(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fact-checker-pn-'));
+  for (const [rel, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), body);
+  }
+  return dir;
+}
+const PN_REAL = { 'src/real-file.js': '// real' };
+const fabricatedFlags = (r) => r.failures.filter((f) => f.startsWith('fabricated path:'));
+
+test('T-protect: a bare Rough.js with a real vendor/rough/Rough.js is not skipped and gets the real-path check', () => {
+  const repo = pnRepo({ 'vendor/rough/Rough.js': '// x', 'src/real-file.js': '// y' });
+  const r = pnPre.preValidateCitedPaths('Draws shapes with Rough.js. The entry point is src/real-file.js.', repo, ['src']);
+  assert.equal(r.productNameSkips.some((s) => s.token === 'Rough.js'), false);
+  const real = pnPre.resolveAgainstRepoDetailed(repo, 'Rough.js', ['src']).resolvedPath;
+  assert.equal(r.failures.includes('fabricated path: Rough.js'), !real);
+});
+
+test('T-prose: prose Next.js and Node.js with real cited files pass pre-validation and are recorded as skips', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('The page uses Next.js and Node.js. The logic lives in src/real-file.js.', repo, ['src']);
+  assert.equal(r.valid, true);
+  assert.deepEqual(r.productNameSkips.map((s) => s.token).sort(), ['Next.js', 'Node.js']);
+});
+
+test('T-dir: src/Next.js with no such file is still flagged with fabricated path:', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('Edit src/Next.js to add the route.', repo, ['src']);
+  assert.equal(r.valid, false);
+  assert.ok(fabricatedFlags(r).length > 0);
+  assert.equal(r.productNameSkips.length, 0);
+});
+
+test('T-line: Next.js:42 is never skipped by the product-name gate', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('The cited line is Next.js:42 in src/real-file.js.', repo, ['src']);
+  assert.ok(r.failures.includes('fabricated path: Next.js:42'));
+  assert.equal(r.productNameSkips.length, 0);
+});
+
+test('T-unlisted: a fabricated FooBar.js that is not in the list is still flagged', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('Hooks into FooBar.js for the setup.', repo, ['src']);
+  assert.ok(r.failures.includes('fabricated path: FooBar.js'));
+  assert.equal(r.productNameSkips.length, 0);
+});
+
+test('T-case: lowercase next.js with no file is skipped as a product name', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('Built on next.js. The logic lives in src/real-file.js.', repo, ['src']);
+  assert.equal(r.valid, true);
+  assert.deepEqual(r.productNameSkips.map((s) => s.token), ['next.js']);
+});
+
+test('T-walkfail: a walk error is not skipped and the name is flagged', () => {
+  const missing = path.join(os.tmpdir(), 'fact-checker-pn-missing-' + process.pid + '-' + Date.now());
+  const r = pnPre.preValidateCitedPaths('Uses Next.js for rendering.', missing, []);
+  assert.ok(r.failures.includes('fabricated path: Next.js'));
+  assert.equal(r.productNameSkips.length, 0);
+});
+
+test('T-export: every KNOWN_PRODUCT_NAMES entry is lowercase and ends in .js', () => {
+  assert.ok(pnPre.KNOWN_PRODUCT_NAMES.size > 0);
+  for (const name of pnPre.KNOWN_PRODUCT_NAMES) {
+    assert.equal(name, name.toLowerCase());
+    assert.ok(name.endsWith('.js'), name);
+  }
+});
+
+test('T-classifier: a draft whose only .js tokens are product names produces no fabricated path: failure', () => {
+  const repo = pnRepo(PN_REAL);
+  const r = pnPre.preValidateCitedPaths('Built with Next.js, Node.js and Vue.js. The code is in src/real-file.js.', repo, ['src']);
+  assert.equal(fabricatedFlags(r).length, 0);
+});
+
 const { extractDiffCreateTargets, checkFilePaths, extractFilePaths, checkDraft, resolveAgainstRepo, findByBasename, extractCreateModeTargets, checkCommitClaims, extractClaimedCommits, checkGroundedValues, checkFileLineCitations, checkRevertsAPriorFix, checkCompletionClaimsInNote, getCompletionClaimDismissals, stripVendoredDiffSections } = require('./fact-checker.js');
 
 // Real git repo fixture with exactly one real commit -- needed to test checkCommitClaims
@@ -145,6 +270,28 @@ test('checkFilePaths tries multiple extraRoots in order, not just the first', ()
 
 test('extractFilePaths does not truncate a file:line token to its bare path', () => {
   assert.deepEqual(extractFilePaths('see src/agentic-draft-common.js:310 for detail'), []);
+});
+
+test('extractFilePaths drops the a/ and b/ prefixes from a created file\'s diff header, leaving one path', () => {
+  const diff = ['diff --git a/src/new.test.js b/src/new.test.js', 'new file mode 100644', '--- /dev/null', '+++ b/src/new.test.js'].join('\n');
+  assert.deepEqual(extractFilePaths(diff), ['src/new.test.js']);
+  assert.deepEqual(checkFilePaths(diff, makeRepo(), ['src']).map((c) => c.claimedPath), ['src/new.test.js']);
+});
+
+test('a diff that modifies a missing file gives one missing path, with no a/ or b/ prefix', () => {
+  const repoRoot = makeRepo();
+  const diff = ['diff --git a/src/missing.js b/src/missing.js', '--- a/src/missing.js', '+++ b/src/missing.js', '@@ -1 +1 @@', '-x', '+y'].join('\n');
+  const checks = checkFilePaths(diff, repoRoot, ['src']);
+  assert.deepEqual(checks.filter((c) => !c.exists).map((c) => c.claimedPath), ['src/missing.js']);
+});
+
+test('ordinary prose naming a/real.js still resolves an existing a/real.js', () => {
+  const repoRoot = makeRepo();
+  fs.mkdirSync(path.join(repoRoot, 'a'), { recursive: true });
+  fs.writeFileSync(path.join(repoRoot, 'a', 'real.js'), '// x');
+  const [check] = checkFilePaths('See a/real.js for details.', repoRoot, ['src']);
+  assert.equal(check.claimedPath, 'a/real.js');
+  assert.equal(check.exists, true);
 });
 
 test('extractFilePaths still extracts a bare path with no line suffix', () => {
@@ -947,6 +1094,61 @@ test('checkGroundedValues does not flag a URL that exists literally elsewhere in
 
   const flags = checkGroundedValues(draftText, sourceText, dir);
   assert.deepEqual(brief(flags), []);
+});
+
+// checkGroundedValues: a code assigned by the draft's own diff (SAW 2026-12-26, FF-6) --------
+// e.code = 'LEDGER_MISSING' defines the code; reading it (e.code === ...) does not.
+
+test('a code the draft assigns with e.code = NAME in an added line is not flagged (FF-6)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/src/merge-batch-replay.js b/src/merge-batch-replay.js',
+    '--- a/src/merge-batch-replay.js',
+    '+++ b/src/merge-batch-replay.js',
+    '@@ -1,0 +1,4 @@',
+    "+  e.code = 'LEDGER_MISSING';",
+    "+  if (e.code === 'LEDGER_MISSING') return null;",
+  ].join('\n');
+  assert.deepEqual(brief(checkGroundedValues(draftText, 'unrelated grounding material')), []);
+});
+
+test('a name only compared with e.code === NAME stays flagged', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/src/merge-batch-replay.js b/src/merge-batch-replay.js',
+    '@@ -1,0 +1,1 @@',
+    "+if (e.code === 'NEVER_DEFINED') return null;",
+  ].join('\n');
+  assert.deepEqual(brief(checkGroundedValues(draftText, 'unrelated grounding material')), [{ type: 'ungrounded-field', detail: 'NEVER_DEFINED' }]);
+});
+
+test('a name in a comment or in prose stays flagged', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/src/merge-batch-replay.js b/src/merge-batch-replay.js',
+    '@@ -1,0 +1,2 @@',
+    "+// e.code = 'COMMENT_ONLY_CODE'",
+    "+const msg = \"set e.code = 'PROSE_ONLY_CODE' here\";",
+  ].join('\n');
+  const flags = brief(checkGroundedValues(draftText, 'unrelated grounding material'));
+  assert.ok(flags.some((f) => f.detail === 'COMMENT_ONLY_CODE'));
+  assert.ok(flags.some((f) => f.detail === 'PROSE_ONLY_CODE'));
+});
+
+test('a removed or unchanged line that assigns e.code = NAME does not define the code', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/src/merge-batch-replay.js b/src/merge-batch-replay.js',
+    '--- a/src/merge-batch-replay.js',
+    '+++ b/src/merge-batch-replay.js',
+    '@@ -1,2 +1,2 @@',
+    "-  e.code = 'REMOVED_CODE';",
+    "   e.code = 'CONTEXT_CODE';",
+    "+if (x === 'REMOVED_CODE' || x === 'CONTEXT_CODE') return null;",
+  ].join('\n');
+  const details = brief(checkGroundedValues(draftText, 'unrelated grounding material')).map((f) => f.detail);
+  assert.ok(details.includes('REMOVED_CODE'));
+  assert.ok(details.includes('CONTEXT_CODE'));
 });
 
 // checkGroundedValues: IP literal URLs are never exempt as "named service" -----------
@@ -2060,12 +2262,13 @@ test('gate: the unfinished last part of a cut preview is ignored; the finished p
   assert.ok(flags.some((d) => d.includes('FULL_OK')), 'unfinished cut part excuses nothing');
 });
 
-test('gate: a part holding a backtick or $( gives nothing; the other parts still count', () => {
-  const task = gateTask([{ tool: 'run_bash', preview: 'echo NESTED_OK $(cat f) && echo GOOD_OK' }]);
-  const draft = 'Checks: NESTED_OK and GOOD_OK pass.';
+test('gate: a label before $( is read, a name inside the substitution is not', () => {
+  const task = gateTask([{ tool: 'run_bash', preview: 'echo GOOD_OK $(echo INNER_NAME) && echo LAST_OK' }]);
+  const draft = 'Checks: GOOD_OK, LAST_OK and INNER_NAME pass.';
   const flags = gateFlagged(draft, task);
-  assert.ok(flags.some((d) => d.includes('NESTED_OK')));
+  assert.ok(flags.some((d) => d.includes('INNER_NAME')));
   assert.ok(!flags.some((d) => d.includes('GOOD_OK')));
+  assert.ok(!flags.some((d) => d.includes('LAST_OK')));
 });
 
 test('gate: a saved prints list is used in place of the preview', () => {
@@ -2077,4 +2280,64 @@ test('gate: a saved prints list is used in place of the preview', () => {
 test('gate: a record without commands is still refused; a missing task is still refused', () => {
   assert.ok(gateFlagged(GATE_DRAFT, { draftAttempts: [{ tiers: [{}] }] }).some((d) => d.includes('COMPILE_OK')));
   assert.ok(gateFlagged(GATE_DRAFT, undefined).some((d) => d.includes('COMPILE_OK')));
+});
+
+test('gate: a two-line command that echoes one word and greps MADE_UP leaves MADE_UP refused (newline is not read as an echo argument)', () => {
+  const { summariseToolCalls } = require('./draft-attempt-record.js');
+  const log = [{ tool: 'run_bash', args: { command: 'echo start\ngrep -rn MADE_UP src' }, result: {} }];
+  const task = gateTask(summariseToolCalls(log).calls);
+  const draft = 'The grep shows MADE_UP is present in src.';
+  assert.ok(gateFlagged(draft, task).some((d) => d.includes('MADE_UP')));
+});
+
+test('gate: a two-line command that echoes COMPILE_OK excuses COMPILE_OK', () => {
+  const { summariseToolCalls } = require('./draft-attempt-record.js');
+  const log = [{ tool: 'run_bash', args: { command: 'echo start\necho COMPILE_OK' }, result: {} }];
+  const task = gateTask(summariseToolCalls(log).calls);
+  assert.ok(!gateFlagged(GATE_DRAFT, task).some((d) => d.includes('COMPILE_OK')));
+});
+
+// --- diff header prefix handling (a/ and b/) and create targets for new files ---
+const NEW_CREATE_DIFF = [
+  'diff --git a/src/new-module.js b/src/new-module.js',
+  'new file mode 100644',
+  '--- /dev/null',
+  '+++ b/src/new-module.js',
+  '@@ -0,0 +1 @@',
+  '+module.exports = 1;',
+].join('\n');
+
+test('extractFilePaths on a diff creating a new file returns the bare path once, with no a/ or b/ forms', () => {
+  assert.deepEqual(extractFilePaths(NEW_CREATE_DIFF), ['src/new-module.js']);
+});
+
+test('extractFilePaths leaves ordinary prose a/real.js unchanged', () => {
+  assert.deepEqual(extractFilePaths('See a/real.js for details.'), ['a/real.js']);
+});
+
+test('extractFilePaths lists a modified file once, with no a/ or b/ prefix', () => {
+  const diff = ['diff --git a/src/mod.js b/src/mod.js', '--- a/src/mod.js', '+++ b/src/mod.js', '@@ -1 +1 @@', '-x', '+y'].join('\n');
+  assert.deepEqual(extractFilePaths(diff), ['src/mod.js']);
+});
+
+test('extractDiffCreateTargets finds a path created by a diff --git header with new file mode', () => {
+  assert.ok(extractDiffCreateTargets(NEW_CREATE_DIFF).has('src/new-module.js'));
+});
+
+test('extractDiffCreateTargets finds a path created by a --- /dev/null and +++ b/ pair with no diff --git header', () => {
+  const diff = ['--- /dev/null', '+++ b/src/bare-new.js', '@@ -0,0 +1 @@', '+x'].join('\n');
+  assert.deepEqual([...extractDiffCreateTargets(diff)], ['src/bare-new.js']);
+});
+
+test('extractDiffCreateTargets ignores modified and deleted files', () => {
+  const diff = [
+    'diff --git a/src/mod.js b/src/mod.js', '--- a/src/mod.js', '+++ b/src/mod.js', '@@ -1 +1 @@', '-x', '+y',
+    'diff --git a/src/gone.js b/src/gone.js', 'deleted file mode 100644', '--- a/src/gone.js', '+++ /dev/null', '@@ -1 +0,0 @@', '-z',
+  ].join('\n');
+  assert.equal(extractDiffCreateTargets(diff).size, 0);
+});
+
+test('checkFilePaths on a diff that creates a file reports the bare path once, with no a/ or b/ form', () => {
+  const checks = checkFilePaths(NEW_CREATE_DIFF, makeRepo(), ['src']);
+  assert.deepEqual(checks.map((c) => c.claimedPath), ['src/new-module.js']);
 });

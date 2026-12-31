@@ -9,11 +9,10 @@ const assert = require('node:assert/strict');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { execFileSync } = require('child_process');
 const { runBashTool, rustToolchainBin, sandboxShellEnv } = require('./local-tool-fs-tools.js');
+const { bwrapPath } = require('./sandbox.js');
 
-let hasBwrap = false;
-try { execFileSync('which', ['bwrap'], { stdio: 'pipe' }); hasBwrap = true; } catch (e) { /* skip below */ }
+let hasBwrap = Boolean(bwrapPath());
 
 // A folder runBashTool can work in. The sandbox mounts its own /dev over the host's, so a folder under /dev (TMPDIR in /dev/shm) is not
 // there inside it: use /tmp in that case.
@@ -78,7 +77,7 @@ test('rustToolchainBin picks the newest complete toolchain by version number', (
 
 test('sandboxShellEnv adds the toolchain and linker only when a toolchain exists', () => {
   const none = sandboxShellEnv(path.join(os.tmpdir(), 'no-such-lib-dir'));
-  assert.deepEqual(none, { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' });
+  assert.deepEqual(none, { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', OLLAMA_URL: 'http://127.0.0.1:9' });
   const lib = fakeLib({ 'rust-1.91': ['cargo', 'rustc'] });
   const env = sandboxShellEnv(lib);
   assert.equal(env.PATH, `/usr/local/bin:/usr/bin:/bin:${path.join(lib, 'rust-1.91', 'bin')}`);

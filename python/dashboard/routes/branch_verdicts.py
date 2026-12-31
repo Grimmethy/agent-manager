@@ -44,6 +44,7 @@ def api_git_record_branch_verdict(branch):
         return jsonify({"succeeded": False, "reason": err}), 400
 
     # Only branches this process itself lists are accepted -- same gate as the merge/discard endpoints (another project: its cached list).
+    parked_now = None  # the parked record of this branch, read only on the unlisted path below; a listed branch never removes a parked copy
     listed_head = None  # the listed head a claimed sha did not match
     if scope:
         real, match = branch_projects.find_or_refresh_other_project_branch(scope, branch)
@@ -69,12 +70,29 @@ def api_git_record_branch_verdict(branch):
             replaces = {"replaces_time": body.get("replaces_time"), "supersede_reason": body.get("supersede_reason")}
             try:
                 bv.check_supersede(qdir, branch, head_sha, verdict, source, **replaces)
+                parked_now = bvp.parked_for_supersede(qdir, branch)
+            except bv.VerdictStoreCorruptError as e:
+                return jsonify({"succeeded": False, "reason": str(e)}), 500
             except bv.VerdictSupersedeRefused as e:
                 return jsonify({"succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()}), 409
-            bvp.store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, **replaces,
-                                      _scan_status=branch_projects.scan_status(), _project=scope.get("label") if scope else None)
-            return jsonify({"succeeded": True, "recorded": False, "pending": True, "headSha": head_sha,
-                            "reason": "branch is on origin but not yet listed after refresh; verdict parked until it appears"}), 200
+            # An automatic verdict does not replace a person's parked verdict for the same commit.
+            if (source not in bv.HUMAN_SOURCES and parked_now and parked_now.get("headSha") == head_sha
+                    and parked_now.get("source") in bv.HUMAN_SOURCES):
+                return jsonify({"succeeded": False, "reason": "a person's parked verdict stands for this commit; an automatic verdict does not replace it", "headSha": head_sha}), 409
+            # A verdict already saved for this head is read by the merge gate at once: a person's verdict other than merge must be saved over it, not parked.
+            saved = (bv.load_verdicts(qdir).get(branch) or {}).get(head_sha)
+            if (claimed and claimed == head_sha) or (saved and verdict != "merge" and source in bv.HUMAN_SOURCES):
+                # Save through the shared path below, with the same refusals as a listed branch.
+                match = {"branch": branch, "headSha": head_sha, "mainBranch": "master", "taskId": None, "hub": None}
+            else:
+                try:
+                    bvp.store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, **replaces,
+                                              _scan_status=branch_projects.scan_status(), _project=scope.get("label") if scope else None)
+                except OSError as e:
+                    # A write failure is not a listing refusal: report the real cause, not the 404 below.
+                    return jsonify({"succeeded": False, "reason": f"could not write the pending verdict for '{branch}': {e}"}), 500
+                return jsonify({"succeeded": True, "recorded": False, "pending": True, "headSha": head_sha,
+                                "reason": "branch is on origin but not yet listed after refresh; verdict parked until it appears"}), 200
         except (RuntimeError, OSError):
             if listed_head:
                 # Listed, but origin did not answer: the claimed sha is still not the known head.
@@ -89,6 +107,16 @@ def api_git_record_branch_verdict(branch):
     if claimed and claimed != head_sha:
         return jsonify({"succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": head_sha}), 409
 
+    # An automatic verdict does not replace a person's parked verdict for the same commit on a listed branch either. A person's own verdict does not read the parked file here.
+    if source not in bv.HUMAN_SOURCES:
+        import branch_verdicts_pending as bvp
+        try:
+            parked_listed = bvp.parked_for_supersede(qdir, branch)
+        except bv.VerdictStoreCorruptError as e:
+            return jsonify({"succeeded": False, "reason": str(e)}), 500
+        if parked_listed and parked_listed.get("headSha") == head_sha and parked_listed.get("source") in bv.HUMAN_SOURCES:
+            return jsonify({"succeeded": False, "reason": "a person's parked verdict stands for this commit; an automatic verdict does not replace it", "headSha": head_sha}), 409
+
     prior = (bv.load_verdicts(qdir).get(branch) or {}).get(head_sha)
     try:
         record, written = bv.record_verdict(qdir, branch, head_sha, verdict, reasons, source,
@@ -98,16 +126,23 @@ def api_git_record_branch_verdict(branch):
         return jsonify({"succeeded": False, "reason": str(e)}), 500
     except bv.VerdictSupersedeRefused as e:
         return jsonify({"succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()}), 409
+    except OSError as e:
+        return jsonify({"succeeded": False, "reason": f"could not record the verdict for '{branch}': {e}"}), 500
     except ValueError as e:
         return jsonify({"succeeded": False, "reason": str(e)}), 400
     if written:
         task_ids, hub_id = bv.resolve_owner(repo_root, match.get("mainBranch") or "master", branch, _run_git, qdir,
                                             get_hub_data_provider().hub_for_branch, match.get("taskId"))
-        bv.write_task_log(qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, verdict, bv.history_reasons(reasons, verdict, prior, body.get("supersede_reason")), source, head_sha)
+        bv.write_task_log(qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, record["verdict"], bv.history_reasons(record["reasons"], record["verdict"], prior, body.get("supersede_reason")), source, head_sha)
+    # Drop the parked copy only when this save answered it: parked_now is set only on the unlisted path, and the copy on disk must still be the one read.
+    if parked_now and parked_now.get("headSha") == head_sha:
+        import branch_verdicts_pending as bvp
+        if bvp.get_pending_verdict(qdir, branch) == parked_now:
+            bvp.remove_pending_verdict(qdir, branch)
     # Every project's verdict patches its cached row in place (the home project's list is app's own cache, another project's is branch_projects'). A refused patch
     # is logged and the verdict stays recorded; only an exception drops the cards so the next list recomputes them.
     try:
-        err = branch_projects.patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record)
+        err = branch_projects.patch_verdict_cache(scope, branch, record["verdict"], record["reasons"], head_sha, record)
         if err:
             import logging
             logging.getLogger("branch-verdicts").warning(f"Failed to patch verdict cache for {branch}: {err}")
@@ -148,6 +183,7 @@ def api_git_record_branch_verdicts_batch():
         return jsonify({"results": []}), 200
 
     results = []
+    listed = None  # the last good list, read at most once per request
     touched_active = False  # an ACTIVE-project verdict was recorded or stored as pending: its cached cards must be dropped once, after the loop
     for item in items:
         if not isinstance(item, dict):
@@ -185,10 +221,18 @@ def api_git_record_branch_verdicts_batch():
             continue
 
         # Check if the branch exists in the cached list
+        parked_now = None  # set only on the unlisted direct save below
+        listed_head = None  # the listed head a claimed sha did not match
         if scope:
             real, match = branch_projects.find_or_refresh_other_project_branch(scope, branch)
         else:
-            match = next((b for b in list_unmerged_branches(force=False) if b["branch"] == branch), None)
+            # The last good list, read once per request (as in the single route above): a merge drops the list, and rebuilding it here made one save wait for minutes.
+            if listed is None:
+                listed = list_unmerged_branches(stale_ok=True)
+            match = next((b for b in listed if b["branch"] == branch), None)
+            if match and claimed_sha and claimed_sha != match.get("headSha"):
+                listed_head = match.get("headSha")
+                match = None  # the list may be older than a fresh push: the pending path below answers from origin's real head
 
         if not match:
             # Check if the branch exists on origin
@@ -202,15 +246,38 @@ def api_git_record_branch_verdicts_batch():
                 replaces = {"replaces_time": item.get("replaces_time"), "supersede_reason": item.get("supersede_reason")}
                 try:
                     bv.check_supersede(item_qdir, branch, head_sha, verdict, source, **replaces)
+                    parked = bvp.parked_for_supersede(item_qdir, branch)
+                except bv.VerdictStoreCorruptError as e:
+                    results.append({"branch": branch, "succeeded": False, "reason": str(e), "status": 500})
+                    continue
                 except bv.VerdictSupersedeRefused as e:
                     results.append({"branch": branch, "succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()})
                     continue
-                bvp.store_pending_verdict(item_qdir, branch, head_sha, verdict, reasons, source, **replaces,
-                                          _scan_status=branch_projects.scan_status(), _project=scope.get("label") if scope else None)
-                touched_active = touched_active or not scope
-                results.append({"branch": branch, "succeeded": True, "pending": True, "headSha": head_sha})
-                continue
+                # Same rule as the single route: an automatic verdict does not replace a person's parked verdict for the same commit.
+                if (source not in bv.HUMAN_SOURCES and parked and parked.get("headSha") == head_sha
+                        and parked.get("source") in bv.HUMAN_SOURCES):
+                    results.append({"branch": branch, "succeeded": False, "reason": "a person's parked verdict stands for this commit; an automatic verdict does not replace it", "headSha": head_sha})
+                    continue
+                saved = (bv.load_verdicts(item_qdir).get(branch) or {}).get(head_sha)
+                if saved and verdict != "merge" and source in bv.HUMAN_SOURCES:
+                    # Same rule as the single route: a person's verdict is saved over a saved one at once.
+                    parked_now = bvp.get_pending_verdict(item_qdir, branch)
+                    match = {"branch": branch, "headSha": head_sha, "mainBranch": "master", "taskId": None, "hub": None}
+                else:
+                    try:
+                        bvp.store_pending_verdict(item_qdir, branch, head_sha, verdict, reasons, source, **replaces,
+                                                  _scan_status=branch_projects.scan_status(), _project=scope.get("label") if scope else None)
+                    except OSError as e:
+                        # A write failure is not a listing refusal: report the real cause, not the 404 text below.
+                        results.append({"branch": branch, "succeeded": False, "reason": f"could not write the pending verdict for '{branch}': {e}", "status": 500})
+                        continue
+                    touched_active = touched_active or not scope
+                    results.append({"branch": branch, "succeeded": True, "pending": True, "headSha": head_sha})
+                    continue
             except (RuntimeError, OSError):
+                if listed_head:
+                    results.append({"branch": branch, "succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": listed_head})
+                    continue
                 results.append({"branch": branch, "succeeded": False, "reason": f"'{branch}' is not a currently-listed, pushed-but-unmerged agent/* branch"})
                 continue
 
@@ -218,6 +285,18 @@ def api_git_record_branch_verdicts_batch():
         head_sha = match.get("headSha") or _run_git(["rev-parse", f"origin/{branch}"], item_repo_root).strip()
         if claimed_sha and claimed_sha != head_sha:
             results.append({"branch": branch, "succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": head_sha})
+            continue
+
+        # A person's parked verdict for the same commit is not replaced by an automatic one. A person's own verdict does not read the parked file here.
+        import branch_verdicts_pending as bvp
+        try:
+            parked_listed = None if source in bv.HUMAN_SOURCES else bvp.parked_for_supersede(item_qdir, branch)
+        except bv.VerdictStoreCorruptError as e:
+            results.append({"branch": branch, "succeeded": False, "reason": str(e), "status": 500})
+            continue
+        if (parked_listed and parked_listed.get("headSha") == head_sha
+                and parked_listed.get("source") in bv.HUMAN_SOURCES):
+            results.append({"branch": branch, "succeeded": False, "reason": "a person's parked verdict stands for this commit; an automatic verdict does not replace it", "headSha": head_sha})
             continue
 
         # Record the verdict
@@ -231,17 +310,24 @@ def api_git_record_branch_verdicts_batch():
         except bv.VerdictSupersedeRefused as e:
             results.append({"branch": branch, "succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()})
             continue
+        except OSError as e:
+            results.append({"branch": branch, "succeeded": False, "reason": f"could not record the verdict for '{branch}': {e}", "status": 500})
+            continue
         except ValueError as e:
             results.append({"branch": branch, "succeeded": False, "reason": str(e)})
             continue
         if written:
             task_ids, hub_id = bv.resolve_owner(item_repo_root, match.get("mainBranch") or "master", branch, _run_git, item_qdir,
                                                 get_hub_data_provider().hub_for_branch, match.get("taskId"))
-            bv.write_task_log(item_qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, verdict, bv.history_reasons(reasons, verdict, prior, item.get("supersede_reason")), source, head_sha)
+            bv.write_task_log(item_qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, record["verdict"], bv.history_reasons(record["reasons"], record["verdict"], prior, item.get("supersede_reason")), source, head_sha)
+
+        if parked_now and parked_now.get("headSha") == head_sha:
+            if bvp.get_pending_verdict(item_qdir, branch) == parked_now:
+                bvp.remove_pending_verdict(item_qdir, branch)
 
         # Patch the cache for non-active projects
         if scope:
-            cache_err = branch_projects.patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record)
+            cache_err = branch_projects.patch_verdict_cache(scope, branch, record["verdict"], record["reasons"], head_sha, record)
             if cache_err:
                 import logging
                 logging.getLogger("branch-verdicts").warning(f"Failed to patch verdict cache for {branch}: {cache_err}")

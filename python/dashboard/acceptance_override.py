@@ -6,10 +6,16 @@ list on the TOP-LEVEL field acceptanceCriteriaReplaced (never inside promptConte
 the grounding and plan prompts print), and appends one history line. Validation runs
 first; nothing is written on a 400.
 """
+import json
 from datetime import datetime, timezone
+from pathlib import Path
 
-MAX_LINES = 8
-MAX_LINE_CHARS = 240
+# The form limits are shared with src/manager-action.js and src/question-handler.js: read them from the repo's rules file.
+RULES_PATH = Path(__file__).resolve().parents[2] / "src" / "acceptance-form-rules.json"
+with RULES_PATH.open(encoding="utf-8") as _rules_file:
+    _RULES = json.load(_rules_file)
+MAX_LINES = _RULES["maxLines"]
+MAX_LINE_CHARS = _RULES["maxLineChars"]
 SET_ASIDE_FIELDS = (
     "lastGoodPlan",
     "planResponse",

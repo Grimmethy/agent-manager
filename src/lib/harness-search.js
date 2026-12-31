@@ -157,8 +157,20 @@ function searchDidNotRun(results) {
   return `${errors.length} of ${results.length} results errored, mostly "${top[0]}"`;
 }
 
+// Broadened grounding query (HUB1339 3/3): a stored zero-hit record means the plan's own QUERY: lines found nothing, so the requeue search drops
+// them and searches on the task's title and id tokens instead. Plain words only -- no filters, no numeric cap, no retry loop.
+function broadenedQueries(task) {
+  const tokens = `${task.title || ''} ${task.id || ''}`.split(/[^A-Za-z0-9]+/).filter((t) => t.length >= 3);
+  const unique = [...new Set(tokens)];
+  return unique.length ? [unique.join(' ')] : [];
+}
+
 async function runHarnessSearch(kind, task, { projectSearchFetch, archImportFetch, roots, isOnlineFn }) {
-  const queries = parseHarnessQueries(task.planResponse);
+  const { STRATEGY_INITIAL, STRATEGY_BROADENED } = require('../empty-grounding.js');
+  const broadened = !!task.emptyGrounding;
+  const strategy = broadened ? STRATEGY_BROADENED : STRATEGY_INITIAL;
+  const queries = broadened ? broadenedQueries(task) : parseHarnessQueries(task.planResponse);
+  task.promptContext.searchStrategy = strategy;
   if (kind === 'projectSearch') {
     let searchResults = [];
     if (queries.length > 0) {

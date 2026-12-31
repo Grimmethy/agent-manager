@@ -32,8 +32,10 @@ const { resolveGroundingRef } = require('./stacked-grounding.js');
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const GIT_TIMEOUT_MS = 60_000;
 
+const { registerDraftWorktree, draftGitCall } = require('./lib/draft-git.js');
 function runGit(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS });
+  const call = draftGitCall(args, cwd, GIT_ENV);
+  return execFileSync('git', call.args, { cwd, encoding: 'utf8', env: call.env, timeout: GIT_TIMEOUT_MS });
 }
 
 // 2026-09-08, root-caused live (autodecomp-...-04-system-and-project-js, applied via
@@ -112,6 +114,7 @@ function captureGroupBDiffInWorktree({ repoRoot, pipelineDir, implementResponse,
 
   runGit(['fetch', 'origin', groundingBranch], repoRoot);
   runGit(['worktree', 'add', worktreeDir, '-b', branchName, `origin/${groundingBranch}`], repoRoot);
+  if (!registerDraftWorktree(repoRoot, worktreeDir)) throw new Error('the new worktree is not listed by the repository');
 
   try {
     if (task) task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim();

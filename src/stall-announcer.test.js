@@ -39,6 +39,60 @@ function writeRecord(p, stage, name, rec) {
 
 const quiet = () => {};
 
+// One needs-clarification record through a started announcer; returns the reason of the one task_stalled event.
+function clarificationReason(rec) {
+  const p = mkPipeline();
+  const fw = fakeWatch();
+  const s = start({ projects: [{ pipelineDir: p }], watch: fw.watch, log: quiet });
+  writeRecord(p, 'needs-clarification', 'T-NC.json', Object.assign({ taskId: 'T-NC' }, rec));
+  fw.fire(p, 'needs-clarification', 'T-NC.json');
+  const evs = stallsOf(p);
+  s.stop();
+  assert.equal(evs.length, 1);
+  return evs[0].reason;
+}
+
+test('needs-clarification: reason and openQuestions give "reason: openQuestions"', () => {
+  assert.equal(
+    clarificationReason({ needsClarification: { reason: 'ambiguous-scope', openQuestions: 'Which branch should this land on?' } }),
+    'ambiguous-scope: Which branch should this land on?',
+  );
+});
+
+test('needs-clarification: reason and openQuestions are cut to 1000 characters', () => {
+  const r = clarificationReason({ needsClarification: { reason: 'kind', openQuestions: 'q'.repeat(3000) } });
+  assert.equal(r.length, 1000);
+  assert.ok(r.startsWith('kind: qqq'));
+});
+
+test('needs-clarification: openQuestions as a list gives every string in the reason', () => {
+  const r = clarificationReason({ needsClarification: { reason: 'ambiguous-scope', openQuestions: ['Which branch should this land on?', 'Who signs off?'] } });
+  assert.equal(r, 'ambiguous-scope: Which branch should this land on?; Who signs off?');
+});
+
+test('needs-clarification: a list with no usable string behaves as if openQuestions were missing', () => {
+  assert.equal(
+    clarificationReason({ needsClarification: { reason: 'kind', openQuestions: ['', '   ', 3] } }),
+    clarificationReason({ needsClarification: { reason: 'kind' } }),
+  );
+});
+
+test('needs-clarification: only a question gives that text', () => {
+  assert.equal(clarificationReason({ needsClarification: { question: 'Only the question?' } }), 'Only the question?');
+});
+
+test('needs-clarification: no usable text gives "no reason recorded"', () => {
+  assert.equal(clarificationReason({ needsClarification: {} }), 'no reason recorded');
+  assert.equal(clarificationReason({}), 'no reason recorded');
+});
+
+test('needs-clarification: no usable text with a last history detail gives "no reason recorded: <detail>"', () => {
+  assert.equal(
+    clarificationReason({ needsClarification: { reason: '', openQuestions: '' }, history: [{ detail: 'first' }, { detail: 'asked the owner' }] }),
+    'no reason recorded: asked the owner',
+  );
+});
+
 test('a record moved into queue/blocked gives exactly one task_stalled event with its blockedReason', () => {
   const p = mkPipeline();
   const fw = fakeWatch();
@@ -157,4 +211,59 @@ test('a real fs.watch on queue/blocked announces a record moved in', async () =>
   const evs = stallsOf(p);
   assert.equal(evs.length, 1);
   assert.equal(evs[0].taskId, 'T-REAL');
+});
+
+test('a half-written record is announced only once it is readable', () => {
+  const p = mkPipeline();
+  const fw = fakeWatch();
+  const s = start({ projects: [{ pipelineDir: p }], watch: fw.watch, log: quiet });
+  fs.writeFileSync(path.join(p, 'queue', 'needs-clarification', 'T-HALF.json'), '{"taskId":');
+  fw.fire(p, 'needs-clarification', 'T-HALF.json');
+  assert.equal(stallsOf(p).length, 0);
+  writeRecord(p, 'needs-clarification', 'T-HALF.json', { taskId: 'T-HALF', needsClarification: 'Done now?' });
+  fw.fire(p, 'needs-clarification', 'T-HALF.json');
+  const evs = stallsOf(p);
+  assert.equal(evs.length, 1);
+  assert.equal(evs[0].reason, 'Done now?');
+  s.stop();
+});
+
+test('at start, a record newer than the newest task_stalled event is announced and an older one is not', () => {
+  const p = mkPipeline();
+  const stall = '2020-01-01T00:00:00.000Z';
+  const journal = queueEvents.journalPath(p);
+  fs.mkdirSync(path.dirname(journal), { recursive: true });
+  fs.writeFileSync(journal, JSON.stringify({ type: 'task_stalled', taskId: 'T-OLD', project: p, stage: 'blocked', reason: 'old', at: stall }) + '\n');
+  writeRecord(p, 'blocked', 'T-OLDREC.json', { taskId: 'T-OLDREC', blockedReason: 'older than the stall' });
+  writeRecord(p, 'blocked', 'T-NEWREC.json', { taskId: 'T-NEWREC', blockedReason: 'newer than the stall' });
+  fs.utimesSync(path.join(p, 'queue', 'blocked', 'T-OLDREC.json'), new Date('2019-06-01T00:00:00Z'), new Date('2019-06-01T00:00:00Z'));
+  fs.utimesSync(path.join(p, 'queue', 'blocked', 'T-NEWREC.json'), new Date('2021-01-01T00:00:00Z'), new Date('2021-01-01T00:00:00Z'));
+  const s = start({ projects: [{ pipelineDir: p }], watch: fakeWatch().watch, log: quiet });
+  const ids = stallsOf(p).map((e) => e.taskId).filter((id) => id !== 'T-OLD');
+  assert.deepEqual(ids, ['T-NEWREC']);
+  s.stop();
+});
+
+test('a blocked record with a long blockedReason is cut to 1000 characters', () => {
+  const p = mkPipeline();
+  const fw = fakeWatch();
+  const s = start({ projects: [{ pipelineDir: p }], watch: fw.watch, log: quiet });
+  writeRecord(p, 'blocked', 'T-LONG.json', { taskId: 'T-LONG', blockedReason: 'b'.repeat(3000) });
+  fw.fire(p, 'blocked', 'T-LONG.json');
+  const evs = stallsOf(p);
+  assert.equal(evs.length, 1);
+  assert.equal(evs[0].reason, 'b'.repeat(1000));
+  s.stop();
+});
+
+test('a blocked record with no blockedReason gives "no reason recorded" with its last history detail', () => {
+  const p = mkPipeline();
+  const fw = fakeWatch();
+  const s = start({ projects: [{ pipelineDir: p }], watch: fw.watch, log: quiet });
+  writeRecord(p, 'blocked', 'T-NOREASON.json', { taskId: 'T-NOREASON', history: [{ detail: 'first' }, { detail: 'verifier failed' }] });
+  fw.fire(p, 'blocked', 'T-NOREASON.json');
+  const evs = stallsOf(p);
+  assert.equal(evs.length, 1);
+  assert.equal(evs[0].reason, 'no reason recorded: verifier failed');
+  s.stop();
 });

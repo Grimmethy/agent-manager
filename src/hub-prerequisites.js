@@ -23,11 +23,22 @@ function validPrerequisiteHubs(value) {
   return out.length ? out : undefined;
 }
 
+// When a task began to wait, in ms (NaN when nothing says so). A split step or a queued request can have no createdAt, and its hold would then
+// never run out: its oldest history entry says it instead, or else the time at the end of its id (…-1798525202218 or …-1798525202218-1).
+function waitingSince(task) {
+  const created = Date.parse(task.createdAt);
+  if (Number.isFinite(created)) return created;
+  const seen = (Array.isArray(task.history) ? task.history : []).map((h) => Date.parse(h && h.at)).filter(Number.isFinite);
+  const stamp = /-(\d{13})(?:-\d+)*$/.exec(String(task.id || ''));
+  if (stamp) seen.push(Number(stamp[1]));
+  return seen.length ? Math.min(...seen) : NaN;
+}
+
 // task: the candidate (prerequisiteHubs, createdAt, parentHub). -> labels still waiting on a merge.
 function unmetPrerequisiteHubs(pipelineDir, task, nowMs = Date.now()) {
   const labels = validPrerequisiteHubs(task && task.prerequisiteHubs);
   if (!labels) return [];
-  const created = Date.parse(task.createdAt);
+  const created = waitingSince(task);
   if (Number.isFinite(created) && nowMs - created > HOLD_MAX_MS) return [];
   const own = task && typeof task.parentHub === 'string' ? task.parentHub : (task.promptContext && task.promptContext.decomposedFrom) || null;
   const dir = path.join(pipelineDir, 'queue', 'coordinating');

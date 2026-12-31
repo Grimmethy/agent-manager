@@ -281,3 +281,100 @@ test('httpPost keeps at most 300 characters of the reply body', async () => {
     assert.equal(r.body.length, 300);
   } finally { await new Promise((r) => { server.close(r); server.closeAllConnections(); }); }
 });
+
+// Production-shape work log: tiers[].calls[].resultPreview, as src/work-log.js writes it.
+function wlTier(at, calls) { return { tier: 'draft', at, turnsUsed: 1, callCount: calls.length, calls }; }
+function wlCall(n, preview, args = {}) { return { n, tool: 'run_bash', args, resultBytes: preview.length, resultPreview: preview }; }
+const WL_REC = { id: 'HUB5-01-x', title: 'T', rawDiff: 'diff --git a b', history: [{ stage: 'draft-started', at: '2026-12-26T10:00:00Z' }] };
+
+test('buildRecordPackage without workLog has no workLog key and no skipped list', () => {
+  const pkg = buildRecordPackage({ record: WL_REC, nodeId: 'grimm', now: T0 });
+  assert.equal('workLog' in pkg, false);
+  assert.equal(pkg.workLogSkipped, undefined);
+  assert.deepEqual(Object.keys(pkg), ['version', 'kind', 'taskId', 'nodeId', 'record', 'builtAt']);
+});
+
+test('work log: only tiers at or after the latest draft-started are sent, compared as parsed times', () => {
+  const log = { taskId: 'HUB5-01-x', tiers: [
+    wlTier('2026-12-26T09:59:59.999Z', [wlCall(1, 'older one ms before')]),
+    wlTier('2026-12-26T10:00:00Z', [wlCall(2, 'exact start')]),
+    wlTier('2026-12-26T10:30:00+02:00', [wlCall(3, 'offset, 08:30Z, older')]),
+    wlTier('2026-12-26T09:00:00-02:00', [wlCall(4, 'offset, 11:00Z, current')]),
+  ] };
+  const pkg = buildRecordPackage({ record: WL_REC, nodeId: 'grimm', now: T0, workLog: log });
+  assert.deepEqual(pkg.workLog.tiers.map((t) => t.at), ['2026-12-26T10:00:00Z', '2026-12-26T09:00:00-02:00']);
+  assert.deepEqual(pkg.workLog.tiers.map((t) => t.calls[0].resultPreview), ['exact start', 'offset, 11:00Z, current']);
+  assert.deepEqual(pkg.workLogSkipped.map((s) => s.reason), ['older attempt', 'older attempt']);
+  assert.equal(log.tiers.length, 4, 'the input work log is not modified');
+  assert.equal(log.tiers[1].calls.length, 1);
+});
+
+test('work log: the cutoff is the latest of several draft-started events', () => {
+  const rec = { ...WL_REC, history: [{ stage: 'draft-started', at: '2026-12-26T08:00:00Z' }, { stage: 'draft-started', at: '2026-12-26T11:00:00Z' }] };
+  const log = { taskId: 'HUB5-01-x', tiers: [wlTier('2026-12-26T10:00:00Z', [wlCall(1, 'before latest')]), wlTier('2026-12-26T11:30:00Z', [wlCall(2, 'after latest')])] };
+  const pkg = buildRecordPackage({ record: rec, nodeId: 'grimm', now: T0, workLog: log });
+  assert.deepEqual(pkg.workLog.tiers.map((t) => t.calls[0].resultPreview), ['after latest']);
+});
+
+test('work log: with no draft-started event every tier is kept', () => {
+  const rec = { id: 'HUB5-02-x', title: 'T', rawDiff: 'd', history: [] };
+  const log = { taskId: 'HUB5-02-x', tiers: [wlTier('2026-12-26T09:00:00Z', [wlCall(1, 'a')]), wlTier('2026-12-26T10:00:00Z', [wlCall(2, 'b')])] };
+  const pkg = buildRecordPackage({ record: rec, nodeId: 'grimm', now: T0, workLog: log });
+  assert.equal(pkg.workLog.tiers.length, 2);
+  assert.equal(pkg.workLogSkipped.length, 0);
+});
+
+test('work log: a tier whose calls is not a list is left out and the other tiers are sent', () => {
+  const log = { taskId: 'HUB5-01-x', tiers: [
+    { tier: 'draft', at: '2026-12-26T10:00:00Z', calls: 'not a list' },
+    wlTier('2026-12-26T10:05:00Z', [wlCall(1, 'good')]),
+  ] };
+  const pkg = buildRecordPackage({ record: WL_REC, nodeId: 'grimm', now: T0, workLog: log });
+  assert.deepEqual(pkg.workLog.tiers.map((t) => t.calls[0].resultPreview), ['good']);
+  assert.deepEqual(pkg.workLogSkipped.map((s) => s.reason), ['calls not a list']);
+});
+
+test('work log: a secret-looking key in a tool call is scrubbed before the package is serialized', () => {
+  const log = { taskId: 'HUB5-01-x', tiers: [wlTier('2026-12-26T10:00:00Z', [wlCall(1, 'ran ok', { apiToken: 'sekrit-value-123' })])] };
+  const pkg = buildRecordPackage({ record: WL_REC, nodeId: 'grimm', now: T0, workLog: log });
+  assert.equal(JSON.stringify(pkg).includes('sekrit-value-123'), false);
+  assert.equal(pkg.workLog.tiers[0].calls[0].resultPreview, 'ran ok');
+});
+
+test('work log: an oversize log loses its oldest calls first and the record is still sent whole', () => {
+  const { MAX_BODY_BYTES } = require('./package-intake-server.js');
+  const big = 'x'.repeat(200000);
+  const log = { taskId: 'HUB5-01-x', tiers: [
+    wlTier('2026-12-26T10:00:00Z', Array.from({ length: 10 }, (_, i) => wlCall(i + 1, big))),
+    wlTier('2026-12-26T10:01:00Z', Array.from({ length: 10 }, (_, i) => wlCall(i + 11, big))),
+    wlTier('2026-12-26T10:02:00Z', Array.from({ length: 10 }, (_, i) => wlCall(i + 21, big))),
+  ] };
+  const pkg = buildRecordPackage({ record: WL_REC, nodeId: 'grimm', now: T0, workLog: log });
+  assert.ok(Buffer.byteLength(JSON.stringify(pkg)) <= MAX_BODY_BYTES);
+  assert.equal(pkg.record.id, 'HUB5-01-x');
+  assert.equal(pkg.workLog.tiers[0].calls.length, 0, 'the oldest tier is emptied first');
+  assert.equal(pkg.workLog.tiers[1].calls.length, 10);
+  assert.equal(pkg.workLog.tiers[2].calls.length, 10);
+  assert.equal(pkg.workLogSkipped.length, 10);
+  assert.ok(pkg.workLogSkipped.every((s) => s.reason === 'size'));
+});
+
+test('work log: a secret inside a resultPreview string is redacted before sending', () => {
+  const log = { taskId: 'HUB5-01-x', tiers: [wlTier('2026-12-26T10:00:00Z', [wlCall(1, 'env: apiToken=sekrit-value-123 and Authorization: Bearer abc.DEF-456 done')])] };
+  const pkg = buildRecordPackage({ record: WL_REC, nodeId: 'grimm', now: T0, workLog: log });
+  const wire = JSON.stringify(pkg);
+  assert.equal(wire.includes('sekrit-value-123'), false);
+  assert.equal(wire.includes('abc.DEF-456'), false);
+  assert.equal(pkg.workLog.tiers[0].calls[0].resultPreview, 'env: apiToken=[redacted] and Authorization: Bearer [redacted] done');
+});
+
+test('work log: the workLog is removed when every call is dropped, and the record is still sent', () => {
+  const { MAX_BODY_BYTES } = require('./package-intake-server.js');
+  const huge = 'y'.repeat(MAX_BODY_BYTES + 10);
+  const rec = { id: 'HUB5-03-x', title: 'T', rawDiff: 'd', history: [{ stage: 'draft-started', at: '2026-12-26T10:00:00Z' }] };
+  const log = { taskId: 'HUB5-03-x', tiers: [wlTier('2026-12-26T10:00:00Z', [wlCall(1, huge)])] };
+  const pkg = buildRecordPackage({ record: rec, nodeId: 'grimm', now: T0, workLog: log });
+  assert.equal('workLog' in pkg, false);
+  assert.equal(pkg.record.id, 'HUB5-03-x');
+  assert.equal(pkg.workLogSkipped.length, 1);
+});

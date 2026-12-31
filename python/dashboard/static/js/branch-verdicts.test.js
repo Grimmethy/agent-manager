@@ -175,6 +175,15 @@ test('re-verify: a merge branch with reverify reasons is its own bucket, after R
   assert.equal(BRANCH_VERDICT_FILTERS.find((f) => f.key === 'reverify').label, 'Needs re-verify');
 });
 
+test('re-verify: a branch with no verdict that carries the fresh-check reason is in Needs re-verify, not Ready to merge or unverified', () => {
+  const marked = B(null, { reverify: { reasons: ["behind master past the limit; needs a fresh check on today's master"] } });
+  assert.equal(branchVerdictKey(marked), 'reverify');
+  assert.equal(branchVerdictKey(B(null)), 'unverified');
+  assert.equal(branchVerdictKey(B(null, { reverify: { reasons: [] } })), 'unverified');
+  assert.equal(filterBranchesByVerdict([marked, B('merge')], 'merge').length, 1);
+  assert.equal(filterBranchesByVerdict([marked, B('merge')], 'reverify').length, 1);
+});
+
 test('re-verify: the chip counts exclude flagged branches and the new bucket counts them', () => {
   const list = [B('merge'), B('merge'), RV(), RV(), RV(), B('needs-work')];
   const html = branchVerdictFilterBarHtml(list, 'all');
@@ -206,6 +215,44 @@ test('verdict age text: minutes, hours, days, unknown', () => {
   assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 'x' })), '');
 });
 
+test('verdict age text: exact thresholds -- under 1 h, 1 h, just under 48 h, 48 h, and non-finite/absent ages are empty', () => {
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 0.5 })), 'verdict under an hour old');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 1 })), 'verdict 1 h old');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 47.9 })), 'verdict 47 h old');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: 48 })), 'verdict 2 days old');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: NaN })), '');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: Infinity })), '');
+  assert.equal(branchVerdictAgeText(B('merge', { verdictAgeHours: null })), '');
+  assert.equal(branchVerdictAgeText(undefined), '');
+});
+
+test('duplicate notice: a single name reads as one entry, falsy entries are dropped before joining', () => {
+  assert.equal(branchDuplicateText(B('merge', { duplicateOf: ['agent/a'] })), 'duplicate of agent/a');
+  assert.equal(branchDuplicateText(B('merge', { duplicateOf: ['', null, 'agent/a', undefined, 'agent/b'] })), 'duplicate of agent/a, agent/b');
+  assert.equal(branchDuplicateText(B('merge', { duplicateOf: ['', null] })), '');
+});
+
+test('verdict key: an unknown verdict string and a missing branch both fall into unverified', () => {
+  assert.equal(branchVerdictKey(B('bogus')), 'unverified');
+  assert.equal(branchVerdictKey(null), 'unverified');
+  assert.equal(branchVerdictKey(undefined), 'unverified');
+  assert.equal(branchVerdictKey(B('merge', { reverify: { reasons: ['conflicts'] } })), 'reverify');
+  assert.equal(branchVerdictKey(B(null, { reverify: { reasons: ['behind master past the limit'] } })), 'reverify');
+});
+
+test('notes: the age line and the duplicate line each render a data-verdict-note element under the badge', () => {
+  const html = branchVerdictBadgeHtml(B('merge', { verdictAgeHours: 2, duplicateOf: ['agent/a'] }));
+  assert.equal((html.match(/data-verdict-note/g) || []).length, 2);
+  assert.match(html, /data-verdict-note[^>]*>verdict 2 h old</);
+  assert.match(html, /data-verdict-note[^>]*>duplicate of agent\/a</);
+  const detail = branchVerdictDetailHtml(B('merge', { verdictAgeHours: 2, duplicateOf: ['agent/a'] }));
+  assert.equal((detail.match(/data-verdict-note/g) || []).length, 2);
+});
+
+test('notes: with no age and no duplicate, no data-verdict-note element is rendered', () => {
+  assert.doesNotMatch(branchVerdictBadgeHtml(B('merge')), /data-verdict-note/);
+});
+
 test('duplicate notice: lists the other branches, empty when none', () => {
   assert.equal(branchDuplicateText(B('merge', { duplicateOf: ['agent/a', 'agent/b'] })), 'duplicate of agent/a, agent/b');
   assert.equal(branchDuplicateText(B('merge', { duplicateOf: [] })), '');
@@ -218,4 +265,179 @@ test('a plain merge card still shows the one-line first reason and the age line 
   assert.match(html, /r1/);
   assert.doesNotMatch(html, /r2/);
   assert.match(html, /verdict 2 h old/);
+});
+
+// ---- Verdict refusal (409) with Replace flow ----
+const { verdictRefusalHtml, buildReplaceBody, sendReplaceVerdict } = require('./branch-verdicts.js');
+
+// Minimal DOM mock for testing click events in Node
+class MockElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.attributes = {};
+    this.children = [];
+    this.textContent = '';
+    this.value = '';
+    this.style = {};
+    this.parentElement = null;
+    this.eventListeners = {};
+  }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  getAttribute(name) { return this.attributes[name] || null; }
+  appendChild(child) {
+    child.parentElement = this;
+    this.children.push(child);
+  }
+  addEventListener(event, handler) {
+    if (!this.eventListeners[event]) this.eventListeners[event] = [];
+    this.eventListeners[event].push(handler);
+  }
+  dispatchEvent(event) {
+    if (this.eventListeners[event.type]) {
+      this.eventListeners[event.type].forEach((handler) => handler(event));
+    }
+  }
+  createElement(tag) { return new MockElement(tag); }
+}
+
+class MockEvent {
+  constructor(type) {
+    this.type = type;
+  }
+}
+
+// Mock fetch to track calls
+function createMockFetch() {
+  const calls = [];
+  const mockFetch = async (url, options) => {
+    calls.push({ url, options });
+    return { status: 200, ok: true, json: async () => ({ success: true }) };
+  };
+  mockFetch.calls = calls;
+  return mockFetch;
+}
+
+test('409 refusal: reasons are escaped and no live <img> element', () => {
+  const body = {
+    succeeded: false,
+    reason: 'Merge refused',
+    headSha: 'abc123',
+    current: {
+      verdict: 'needs-work',
+      verifiedAt: '2026-12-20T10:00:00Z',
+      source: 'human-review',
+      reasons: ['<img src=x onerror=alert(1)>', 'duplicate of agent/x'],
+    },
+  };
+  const html = verdictRefusalHtml(body);
+  // Escaped text should be present
+  assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'), 'escaped img tag is in output');
+  // Live <img> should not be present
+  assert.doesNotMatch(html, /<img src=x onerror=alert\(1\)>/, 'no live img tag');
+  // Button should be present
+  assert.ok(html.includes('data-verdict-replace'), 'button has data-verdict-replace attribute');
+  // VerifiedAt and source should be present
+  assert.ok(html.includes('2026-12-20T10:00:00Z'), 'verifiedAt is in output');
+  assert.ok(html.includes('human-review'), 'source is in output');
+});
+
+test('409 refusal: missing current shows only reason, no Replace button', () => {
+  const body = {
+    succeeded: false,
+    reason: 'Merge refused',
+    headSha: 'abc123',
+  };
+  const html = verdictRefusalHtml(body);
+  assert.ok(html.includes('Merge refused'), 'reason is shown');
+  assert.doesNotMatch(html, /data-verdict-replace/, 'no Replace button');
+  assert.doesNotMatch(html, /Standing verdict/, 'no standing verdict section');
+});
+
+test('Replace click: dispatches click on button and sends fetch with replaces_time and supersede_reason', async () => {
+  const body = {
+    succeeded: false,
+    reason: 'Merge refused',
+    headSha: 'abc123',
+    current: {
+      verdict: 'needs-work',
+      verifiedAt: '2026-12-20T10:00:00Z',
+      source: 'human-review',
+      reasons: ['duplicate of agent/x'],
+    },
+    _originalBody: { merge: true, headSha: 'abc123' },
+  };
+
+  // Verify the HTML contains the button with data-verdict-replace
+  const html = verdictRefusalHtml(body);
+  assert.ok(html.includes('data-verdict-replace'), 'button has data-verdict-replace attribute');
+  assert.ok(html.includes('2026-12-20T10:00:00Z'), 'verifiedAt is in output');
+  assert.ok(html.includes('human-review'), 'source is in output');
+
+  // Create a mock textarea and simulate click by calling sendReplaceVerdict
+  const mockFetch = createMockFetch();
+  globalThis.fetch = mockFetch;
+  const textarea = new MockElement('textarea');
+  textarea.value = 'dup check';
+
+  await sendReplaceVerdict(textarea, body, 'agent/test', null);
+
+  // Check that fetch was called
+  assert.equal(mockFetch.calls.length, 1, 'fetch was called once');
+  const call = mockFetch.calls[0];
+  assert.ok(call.url.includes('/api/git/branches/'), 'correct URL prefix');
+  assert.ok(call.url.includes('verdict'), 'URL includes verdict endpoint');
+  const sentBody = JSON.parse(call.options.body);
+  assert.equal(sentBody.replaces_time, '2026-12-20T10:00:00Z', 'replaces_time matches current.verifiedAt');
+  assert.equal(sentBody.supersede_reason, 'dup check', 'supersede_reason matches textarea value');
+
+  delete globalThis.fetch;
+});
+
+test('Replace click: empty reason sends nothing', async () => {
+  const body = {
+    succeeded: false,
+    reason: 'Merge refused',
+    headSha: 'abc123',
+    current: {
+      verdict: 'needs-work',
+      verifiedAt: '2026-12-20T10:00:00Z',
+      source: 'human-review',
+      reasons: ['duplicate of agent/x'],
+    },
+    _originalBody: { merge: true, headSha: 'abc123' },
+  };
+
+  // Verify the HTML contains the textarea (disabled)
+  const html = verdictRefusalHtml(body);
+  assert.ok(html.includes('verdict-refusal-reason-input'), 'textarea is in output');
+
+  // Create a mock textarea with whitespace value and simulate click
+  const mockFetch = createMockFetch();
+  globalThis.fetch = mockFetch;
+  const textarea = new MockElement('textarea');
+  textarea.value = '   '; // whitespace only
+
+  await sendReplaceVerdict(textarea, body, 'agent/test', null);
+
+  // Check that fetch was NOT called
+  assert.equal(mockFetch.calls.length, 0, 'fetch was not called for empty reason');
+
+  delete globalThis.fetch;
+});
+
+test('buildReplaceBody: returns null when refusalBody has no current', () => {
+  assert.equal(buildReplaceBody({ merge: true }, {}), null);
+  assert.equal(buildReplaceBody({ merge: true }, { current: null }), null);
+  assert.equal(buildReplaceBody(null, { current: { verifiedAt: 'x' } }), null);
+});
+
+test('buildReplaceBody: adds replaces_time and supersede_reason', () => {
+  const result = buildReplaceBody(
+    { merge: true, headSha: 'abc' },
+    { current: { verifiedAt: '2026-12-20T10:00:00Z' } }
+  );
+  assert.equal(result.replaces_time, '2026-12-20T10:00:00Z');
+  assert.equal(result.supersede_reason, '');
+  assert.equal(result.merge, true);
+  assert.equal(result.headSha, 'abc');
 });

@@ -27,6 +27,135 @@ const write = (dir, state, task) => fs.writeFileSync(
 const at = (dir, ...seg) => path.join(dir, 'queue', ...seg);
 const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const exists = (p) => fs.existsSync(p);
+const { pickCriticalReview } = require('./critical-review-pick.js');
+
+// --- kind, blocks and severity survive a requeue (friction fields, step 2 of 3) ---------------
+
+test('requeueBlockedTask: a requeued blocked record keeps kind, blocks and severity', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'k1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [],
+    kind: 'friction', blocks: ['HUB0001', 'HUB0002'], severity: 'red' });
+  const result = await requeueBlockedTask(dir, dir, 'k1', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'k1.json'));
+  assert.equal(moved.kind, 'friction');
+  assert.deepEqual(moved.blocks, ['HUB0001', 'HUB0002']);
+  assert.equal(moved.severity, 'red');
+});
+
+test('requeueBlockedTask: a blocked record without kind, blocks or severity gains none of those keys', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'k2', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 'k2', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'k2.json'));
+  for (const key of ['kind', 'blocks', 'severity']) assert.equal(key in moved, false, `${key} must not be added`);
+});
+
+test('requeueBlockedTask: a blocked record with an empty blocks array keeps it as an empty array', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'k3', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [], blocks: [] });
+  const result = await requeueBlockedTask(dir, dir, 'k3', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'k3.json'));
+  assert.deepEqual(moved.blocks, []);
+  assert.equal('kind' in moved, false, 'kind must not be added');
+});
+
+test('pickCriticalReview: a review whose blocks names a critical item is selected', () => {
+  const home = makePipeline();
+  const proj = makePipeline();
+  fs.mkdirSync(at(proj, 'review'), { recursive: true });
+  write(proj, 'review', { id: 'repair-1', title: 'repair', blocks: ['HUB0042'], history: [] });
+  const instances = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-task-requeue-inst-'));
+  const pick = pickCriticalReview(home, instances, {
+    list: [{ id: 'HUB0042' }], projects: [{ pipelineDir: proj }], now: Date.now(), alive: () => false,
+  });
+  assert.ok(pick, 'the repair is picked');
+  assert.equal(pick.name, 'repair-1.json');
+  assert.equal(pick.pipelineDir, proj);
+});
+
+// --- sibling check helper follows ---------------------------------------------------------
+
+// --- requeueBlockedTask typed feedback (ordinary blocked task) ---------------------------
+
+test('requeueBlockedTask: an ordinary blocked task with feedback keeps the text in priorRejectionFeedback and the requeued history entry', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 'f1', { state: 'blocked', feedback: 'use the existing helper' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'f1.json'));
+  assert.deepEqual(moved.priorRejectionFeedback, ['use the existing helper']);
+  const entry = moved.history.find((h) => h.stage === 'requeued');
+  assert.equal(entry.requeueFeedback, 'use the existing helper');
+});
+
+test('requeueBlockedTask: typed feedback is appended to an earlier priorRejectionFeedback list', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f2', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [], priorRejectionFeedback: ['earlier note'] });
+  const result = await requeueBlockedTask(dir, dir, 'f2', { state: 'blocked', feedback: 'new note' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'f2.json'));
+  assert.deepEqual(moved.priorRejectionFeedback, ['earlier note', 'new note']);
+});
+
+test('requeueBlockedTask: an ordinary blocked task without feedback gets no priorRejectionFeedback (record unchanged)', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f3', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 'f3', { state: 'blocked' });
+  assert.equal(result.ok, true);
+  const moved = read(at(dir, 'pending', 'f3.json'));
+  assert.equal('priorRejectionFeedback' in moved, false);
+  const entry = moved.history.find((h) => h.stage === 'requeued');
+  assert.equal('requeueFeedback' in entry, false);
+});
+
+// --- sibling check on requeue via Chat (a failing check is retried once, then refused) ----------
+
+function withStubbedSiblingCheck(stub, run) {
+  const shared = require('./lib/shared-branch.js');
+  const original = shared.liveSiblingsOnBranch;
+  const chatPath = require.resolve('./chat-task-requeue.js');
+  shared.liveSiblingsOnBranch = stub;
+  delete require.cache[chatPath];
+  try {
+    return run(require('./chat-task-requeue.js'));
+  } finally {
+    shared.liveSiblingsOnBranch = original;
+    delete require.cache[chatPath];
+  }
+}
+
+test('requeueBlockedTask (Chat): a sibling check that fails twice answers ok:false, moves nothing and deletes no branch', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'c1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/c1-branch' }] });
+  const calls = [];
+  const result = await withStubbedSiblingCheck(
+    (args) => { calls.push(args); return { siblings: [], error: 'timed out after 20s' }; },
+    (chat) => chat.requeueBlockedTask(dir, dir, 'c1', { state: 'blocked' }),
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.error, /timed out after 20s/);
+  assert.equal(calls.length, 2, 'the check is retried exactly once');
+  assert.equal(exists(at(dir, 'blocked', 'c1.json')), true, 'the record stays in blocked/');
+  assert.equal(exists(at(dir, 'pending', 'c1.json')), false, 'nothing is moved to pending/');
+});
+
+test('requeueBlockedTask (Chat): a sibling check that fails once and then finds no siblings goes on as today', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'c2', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/c2-branch' }] });
+  const answers = [{ siblings: [], error: 'timed out after 20s' }, { siblings: [] }];
+  const result = await withStubbedSiblingCheck(
+    () => answers.shift(),
+    (chat) => chat.requeueBlockedTask(dir, dir, 'c2', { state: 'blocked' }),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(exists(at(dir, 'pending', 'c2.json')), true);
+  assert.equal(exists(at(dir, 'blocked', 'c2.json')), false);
+});
 
 // --- answerNeedsClarification -----------------------------------------------------------
 
@@ -306,6 +435,42 @@ test('requeueBlockedTask: repeated-blocker match without force refuses; with for
   const forced = await requeueBlockedTask(dir, dir, 't6', { state: 'blocked', force: true });
   assert.equal(forced.ok, true);
   assert.equal(exists(at(dir, 'pending', 't6.json')), true);
+});
+
+test('requeueBlockedTask (done/): a branch-backed done record keeps headCommit, priorPartialDiff and the refs/keep ref before the remote delete', async () => {
+  const dir = makePipeline();
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-keep-bare-'));
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+  fs.writeFileSync(path.join(dir, 'README.md'), 'x\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: dir });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+  execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: dir });
+  execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: dir });
+  execFileSync('git', ['checkout', '-q', '-b', 'agent/t14-fix'], { cwd: dir });
+  fs.writeFileSync(path.join(dir, 'feature.txt'), 'work\n');
+  execFileSync('git', ['add', 'feature.txt'], { cwd: dir });
+  execFileSync('git', ['commit', '-q', '-m', 'work'], { cwd: dir });
+  execFileSync('git', ['push', '-q', 'origin', 'agent/t14-fix'], { cwd: dir });
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+  write(dir, 'done', {
+    id: 't14', domain: 'core', source: 'adhoc', title: 'x', promptContext: {}, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'y', detail: 'agent/t14-fix' }],
+  });
+  const deleted = [];
+  const result = await requeueBlockedTask(dir, dir, 't14', {
+    state: 'done', deleteRemoteBranch: (root, branch) => { deleted.push(branch); },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(deleted, ['agent/t14-fix']);
+  const moved = read(at(dir, 'pending', 't14.json'));
+  assert.equal(moved.headCommit, head);
+  assert.equal(typeof moved.priorPartialDiff, 'string');
+  assert.equal(moved.keepRef, 'refs/keep/t14');
+  const resolved = execFileSync('git', ['rev-parse', 'refs/keep/t14'], { cwd: dir, encoding: 'utf8' }).trim();
+  assert.equal(resolved, head);
 });
 
 test('requeueBlockedTask: done -> pending and archived (_archived_no_action) -> pending both resolve the right source', async () => {

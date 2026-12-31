@@ -389,7 +389,8 @@ const CLASSIFIERS = [
     name: 'plan-pass-degenerate',
     classify(task) {
       if (/plan pass degenerate/i.test(String(task.blockedReason || ''))) {
-        return { category: 'plan-quality', faultSide: 'model', retryable: false };
+        // A failure that was just sent up to a larger lane is not a blind retry: another model gets it (local-draft.js 'lane-escalated').
+        return { category: 'plan-quality', faultSide: 'model', retryable: justEscalated(task) };
       }
       return null;
     },
@@ -437,6 +438,13 @@ function signatureForTask(task) {
 // carry one (unlike external-dependency, which is always pre-stamped at draft time).
 function findClassifier(name) {
   return CLASSIFIERS.find((c) => c.name === name) || null;
+}
+
+// True when the newest block was followed by a move to a larger lane, so the next attempt runs on a model that has not tried yet.
+function justEscalated(task) {
+  if (!Array.isArray(task.avoidLanes) || task.avoidLanes.length === 0) return false;
+  const stages = (Array.isArray(task.history) ? task.history : []).map((h) => h && (h.stage || h.status));
+  return stages.lastIndexOf('lane-escalated') > stages.lastIndexOf('blocked');
 }
 
 // 2026-11-22 (HUB0822 · 2/3): exported for direct use by plan-pass routing logic

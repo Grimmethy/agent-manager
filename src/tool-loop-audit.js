@@ -174,6 +174,19 @@ function buildToolOutcomeEntries(ctx, calls) {
   return out;
 }
 
+// Worker-infra-fault tag (HUB1288 3/3). classify is injected (infra-fault-detector.js's classifySession) so this module needs no require of it.
+// A worker-infra-fault is a worker failure, not a task failure: the record is tagged BLOCKER-TYPE=worker-infra-fault, marked
+// countsAgainstRetryBudget=false, and carries a workerHealthAlert for the worker owner. Malformed telemetry throws from classify and is not swallowed.
+function tagWorkerInfraFault(record, classify) {
+  const classification = classify(record);
+  if (classification !== 'worker-infra-fault') return classification;
+  record.blockerType = 'worker-infra-fault';
+  record.blockerTag = 'BLOCKER-TYPE=worker-infra-fault';
+  record.countsAgainstRetryBudget = false;
+  record.workerHealthAlert = { kind: 'worker-infra-fault', toolFailureReason: record.toolSessionTelemetry.toolFailureReason };
+  return classification;
+}
+
 function readToolLoopAudit(pipelineDir, { since, type } = {}) {
   if (!pipelineDir) return [];
   let raw;
@@ -238,7 +251,7 @@ function readSummary(pipelineDir, { windowDays = DEFAULT_WINDOW_DAYS, now = Date
 module.exports = {
   AUDIT_FILENAME, CUT_OFF_TOOL_CALL_RE, isAuditEnabled, auditPath, logToolLoopEvent,
   classifyTurnEnd, classifyToolOutcome, buildTurnEndEntry, buildEmptyAttemptEntry, buildToolOutcomeEntries,
-  readToolLoopAudit, buildSummary, readSummary,
+  readToolLoopAudit, buildSummary, readSummary, tagWorkerInfraFault,
 };
 
 if (require.main === module) {

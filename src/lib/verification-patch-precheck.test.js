@@ -144,3 +144,25 @@ test('clean diff against current base applies without blocked signature', () => 
   assert.equal(r.kind, 'ok');
   assert.doesNotMatch(r.detail, /does not apply/);
 });
+
+// A stacked piece's new file is judged against its hub branch: what the live checkout holds does not count (HUB0856-05, 2026-12-30).
+const NEW_FILE_DIFF = ['diff --git a/added.js b/added.js', 'new file mode 100644', '--- /dev/null', '+++ b/added.js', '@@ -0,0 +1 @@', '+x', ''].join('\n');
+
+test('a new file is accepted when the base branch lacks it, though the live checkout has that name', () => {
+  const { worktree } = createGitRepo('base\n');
+  execFileSync('git', ['branch', 'hub'], { cwd: worktree, stdio: 'pipe' });
+  fs.writeFileSync(path.join(worktree, 'added.js'), 'main has its own\n');
+  assert.equal(precheckPatch({ diff: NEW_FILE_DIFF, worktree, baseRef: 'hub' }).kind, 'ok');
+});
+
+test('a new file is refused when the base branch already has it, though the live checkout does not', () => {
+  const { worktree } = createGitRepo('base\n', 'added.js');
+  execFileSync('git', ['branch', 'hub'], { cwd: worktree, stdio: 'pipe' });
+  fs.rmSync(path.join(worktree, 'added.js'));
+  assert.equal(precheckPatch({ diff: NEW_FILE_DIFF, worktree, baseRef: 'hub' }).kind, 'patch-apply-failed');
+});
+
+test('a new file with an unreadable base ref is still checked against the worktree', () => {
+  const { worktree } = createGitRepo('base\n');
+  assert.equal(precheckPatch({ diff: NEW_FILE_DIFF, worktree, baseRef: 'no-such-ref' }).kind, 'ok');
+});

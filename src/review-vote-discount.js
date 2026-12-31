@@ -132,10 +132,38 @@ function splitNoCodeOnly(text) {
   return SPLIT_NO_CODE.some((re) => re.test(t));
 }
 
+// Objections other than the named-identifier claim itself (the claim's own wording is removed first). A vote with one of these is not discounted.
+const OTHER_OBJECTION = /\b(?:wrong|bug|incorrect|broken|breaks?|fails?|failed|missing|omits?|omitted|unsafe|regress\w*|crash\w*|drops?|dropped|lost|corrupt\w*|migration)\b/i;
+
+function hasOtherObjection(text) {
+  let rest = String(text || '');
+  for (const re of CLAIMS) rest = rest.replace(re, ' ');
+  return OTHER_OBJECTION.test(rest);
+}
+
+const { parseAbsenceClaim, lookupName, hasRecordedFound } = require('./review-claim-lookup.js');
+
+// 5. absence-claim: the vote says a named function, class, method or constant "has no such" / "does not exist" in a file. The lookup reads that file on disk
+//    with the lines the diff adds to it. A declaration found there returns declaration-found; a repeat of an earlier found claim in opts.history returns
+//    repeat-claim; not-found, unreadable, no file named, or any throw returns null so the REJECT counts. No model call is made.
+function absenceDiscount(text, diffText, opts) {
+  try {
+    const claim = parseAbsenceClaim(text);
+    if (!claim || !claim.name || !claim.file) return null;
+    const found = lookupName({ name: claim.name, file: claim.file, repoRoot: opts.repoRoot, diff: diffText });
+    if (found.status !== 'found') return null;
+    if (hasRecordedFound(opts.history, claim.name, claim.file)) return `repeat-claim: ${claim.name} in ${claim.file} was already found (${found.kind} at line ${found.line})`;
+    return `declaration-found: ${claim.name} ${claim.file}:${found.line} (${found.kind})`;
+  } catch (_) {
+    return null;
+  }
+}
+
 function discountReason(text, diffText, opts = {}) {
   if (withdrawn(text)) return 'withdrawn: the vote retracts its own objection';
   const names = claimedNames(text);
-  if (names.length && String(diffText || '').trim() && names.every((nm) => declaredBeforeUse(nm, diffText))) {
+  const onlyUndeclared = names.length > 0 && String(diffText || '').trim() !== '' && !hasOtherObjection(text);
+  if (onlyUndeclared && names.every((nm) => declaredBeforeUse(nm, diffText))) {
     return `undeclared-claim: ${names.join(', ')} declared in the diff before use`;
   }
   const files = claimedMissingFiles(text);
@@ -145,6 +173,8 @@ function discountReason(text, diffText, opts = {}) {
     if (files.every((f) => created.has(f) || exists(f))) return `missing-file-claim: ${files.join(', ')} created by the diff or present in the repo`;
   }
   if (opts && opts.isSplit === true && splitNoCodeOnly(text)) return 'split-no-code: the only objection is that a split draft has no code or diff';
+  const absence = absenceDiscount(text, diffText, opts || {});
+  if (absence) return absence;
   return null;
 }
 

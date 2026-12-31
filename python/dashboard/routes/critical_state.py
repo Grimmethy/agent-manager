@@ -95,14 +95,14 @@ def set_critical(body, run=None):
     return {"ok": False, "error": str(data.get("error") or err or "not set")}, 400
 
 
-def clear(ident, run=None):
+def clear(ident, run=None, by=None):
     """Remove the item with this id from the list, or every item when ident is None.
 
     The JS side answers {ok, cleared} where cleared is the removed item or null
     (for an id not on the list). Returns (payload, 200) on success, (payload,
     500) when the JS command fails or answers unexpectedly.
     """
-    args = ("clear", ident) if ident else ("clear",)
+    args = ["clear"] + ([ident] if ident else []) + (["--by", by] if by else [])
     data, code, err = _answer(run, *args)
     if data is None or code != 0 or data.get("ok") is not True:
         return {"ok": False, "error": err or "clear failed"}, 500
@@ -129,7 +129,7 @@ def api_critical_clear():
     ident = body.get("id")
     ident = ident.strip() if isinstance(ident, str) else ""
     by = body.get("by")
-    by = by.strip()[:80] if isinstance(by, str) and by.strip() else "unset"
+    by = by.strip()[:80] if isinstance(by, str) and by.strip() else None
     if ident:
         if not ID_RE.fullmatch(ident):
             return jsonify({"ok": False, "error": "id is needed: a task id or a feature slug"}), 400
@@ -138,6 +138,6 @@ def api_critical_clear():
         mode, target = "all", None
     else:
         return jsonify({"ok": False, "error": NO_TARGET}), 400
-    payload, code = clear(target)
-    logger.info("critical clear mode=%s target=%s by=%s result=%s", mode, target or "all", by, "ok" if code == 200 else "error")
+    payload, code = clear(target, by=by)
+    logger.info("critical clear mode=%s target=%s by=%s result=%s", mode, target or "all", by or "unset", "ok" if code == 200 else "error")
     return jsonify(payload), code

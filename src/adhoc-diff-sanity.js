@@ -442,12 +442,12 @@ function criteriaDocTargets(rawText, planText) {
 // Rule 7 of extractDeclaredTargets: "create|write|generate [the|a ... file] [at] <path>" or "deliverable is ... <path>" in a sentence that is not itself a restriction.
 function createTargets(text) {
   const out = [];
-  const PATH = '`?([\w./@-]+\.\w+)`?(?!\\()';
+  const PATH = '`?([\\w./@-]+\\.\\w+)`?(?!\\()';
   for (const frag of String(text || '').split(/(?<=[.!?;])\s+|\n+/)) {
     if (RESTRICTION_SENTENCE_RE.test(frag) || IMPERATIVE_PROHIBITION_RE.test(frag)) continue;
-    const a = new RegExp(`^[\s\\d.)*>#-]*(?:create|write|generate|author)\s+(?:the\s+|a\s+|an\s+|new\s+|single\s+|plain-text\s+|deliverable\s+|as\s+)*(?:file\s+)?(?:at\s+|named\s+)?${PATH}`, 'i').exec(frag);
+    const a = new RegExp(`^[\\s\\d.)*>#-]*(?:create|write|generate|author)\\s+(?:the\\s+|a\\s+|an\\s+|new\\s+|single\\s+|plain-text\\s+|deliverable\\s+|as\\s+)*(?:file\\s+)?(?:at\\s+|named\\s+)?${PATH}`, 'i').exec(frag);
     if (a) out.push(a[1]);
-    const b = new RegExp(`\bdeliverable\s+is\s+(?:exactly\s+)?(?:the\s+|one\s+)?(?:\w+\s+){0,3}?(?:file\s+)?${PATH}`, 'i').exec(frag);
+    const b = new RegExp(`\\bdeliverable\\s+is\\s+(?:exactly\\s+)?(?:the\\s+|one\\s+)?(?:\\w+\\s+){0,3}?(?:file\\s+)?${PATH}`, 'i').exec(frag);
     if (b) out.push(b[1]);
   }
   return out;
@@ -745,7 +745,9 @@ function adhocDiffSubstanceProblem(task, rawDiff, summary = '') {
     // 2. An imperative verb aimed at a code path
     // 3. A declared target that is a code file
     // 4. A declared target that doesn't match the diff (task says create X, diff creates Y)
-    const hasCodeInFilesLine = extractDeclaredFiles(rawText) && extractDeclaredFiles(rawText).some((p) => !isDocPath(p));
+    // A Files: list may also stand inside a line ("Add a health check. Files: python/dashboard/app.py, docs/x.md."), where extractDeclaredFiles does not look.
+    const inlineFiles = [...rawText.matchAll(/(?<=[.!?]\s)Files:\s+([^\n]+?)(?=\.\s|\.?$)/gm)].flatMap((m) => m[1].split(/,\s*|\s+/)).map((p) => p.replace(/^[`'"(]+|[`'").,;:]+$/g, '')).filter((p) => /^[\w./-]+\.\w+$/.test(p));
+    const hasCodeInFilesLine = (extractDeclaredFiles(rawText) || inlineFiles).some((p) => !isDocPath(p));
     const hasCodeImperative = scanForCodeSignals(rawText).tripping.some(opensWithImperative);
     const allTargets = extractDeclaredTargets(task, planText, { includeCreated: true });
     const hasCodeTarget = allTargets.length > 0 && allTargets.some((t) => !isDocPath(t));

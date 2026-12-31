@@ -112,18 +112,20 @@ function applyNodeBlock({ pipelineDirs, taskId, nodeId, reason = '', detail } = 
   const dirs = (pipelineDirs || []).filter(Boolean);
   if (!detail || typeof detail !== 'object') {
     const text = reason ? `${nodeId}: ${reason}` : String(nodeId);
-    return clearLeasedToInDirs(dirs, taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail: text });
+    return clearLeasedToInDirs(dirs, taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail: text }, (record) => { record.isAgenticContinuation = false; });
   }
   const text = detail.reason ? `${nodeId}: ${detail.reason}` : String(nodeId);
+  // Only a strictly true flag makes this a continuation; any other value is a real block.
+  const continued = detail.isAgenticContinuation === true;
   // Written in the same write that clears leasedTo; only ever reached for a record leased to nodeId.
   const mutate = (record) => {
     // An empty priorPartialDiff never replaces a filled one.
     if (!isEmptyValue(detail.priorPartialDiff)) record.priorPartialDiff = detail.priorPartialDiff;
     if (detail.agenticContinuationNote !== undefined) record.agenticContinuationNote = detail.agenticContinuationNote;
     if (detail.agenticContinuationCount !== undefined) record.agenticContinuationCount = detail.agenticContinuationCount;
-    if (detail.isAgenticContinuation !== undefined) record.isAgenticContinuation = detail.isAgenticContinuation;
+    record.isAgenticContinuation = continued;
   };
-  return clearLeasedToInDirs(dirs, taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail: text }, mutate);
+  return clearLeasedToInDirs(dirs, taskId, nodeId, { stage: continued ? `node-continued ${nodeId}` : `node-blocked ${nodeId}`, detail: text }, mutate);
 }
 
 function isEmptyValue(v) { return v === undefined || v === null || v === ''; }

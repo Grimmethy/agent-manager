@@ -840,6 +840,135 @@ test('nextDeepDiveTask excludes an already-onboarded project whose relevantToPro
   assert.equal(nextDeepDiveTask(), null, 'a community from a project onboarded for a different consumer must never be offered here');
 });
 
+test('nextDeepDiveTask queues only the community with local files, records the empty one as no-local-files, and does not re-check it', () => {
+  const dir = makeDeepDiveFixtureRepo();
+  const tag = path.basename(dir);
+  fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
+  const clonePath = path.join(dir, 'clones', 'someproject');
+  fs.mkdirSync(path.join(clonePath, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(clonePath, 'src', 'a.js'), 'module.exports = 1;\n');
+  fs.writeFileSync(path.join(clonePath, '.deep-dive-graph.json'), JSON.stringify({
+    nodes: [
+      { id: 'n1', community: 1, source_file: 'src/a.js' },
+      { id: 'n2', community: 0, source_file: null },
+    ],
+    links: [{ source: 'n1', target: 'n2' }],
+  }));
+  fs.writeFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, JSON.stringify({
+    projects: {
+      someproject: {
+        sourceUrl: 'https://github.com/x/someproject',
+        clonePath,
+        relevantToProject: tag,
+        communities: [
+          { id: 0, name: 'no-files', lastReviewedAt: null, actionItemCount: null },
+          { id: 1, name: 'with-files', lastReviewedAt: null, actionItemCount: null },
+        ],
+      },
+    },
+  }));
+  const { nextDeepDiveTask } = freshTaskSources(dir);
+  const first = nextDeepDiveTask();
+  assert.ok(first, 'the community with local files must still be queued');
+  assert.equal(first.promptContext.communityId, 1);
+  assert.ok(first.promptContext.files.length > 0, 'promptContext.files must be non-empty');
+  const cov = JSON.parse(fs.readFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, 'utf8'));
+  const empty = cov.projects.someproject.communities.find((c) => c.id === 0);
+  assert.equal(empty.skipReason, 'no-local-files', 'the empty community must be recorded with reason no-local-files');
+  const second = nextDeepDiveTask();
+  assert.ok(!second || second.promptContext.communityId !== 0, 'the no-local-files community must not be returned on the next call');
+});
+
+// Strengthens the no-local-files stop (the candidates loop skips a community whose skipReason is
+// 'no-local-files', and the file-resolution loop sets that skipReason when a community has no
+// readable local file). Each test below kills a different mutant of that stop.
+
+test('nextDeepDiveTask never offers a community already marked no-local-files, even when its files exist on disk', () => {
+  const dir = makeDeepDiveFixtureRepo();
+  const tag = path.basename(dir);
+  fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
+  const clonePath = path.join(dir, 'clones', 'someproject');
+  fs.mkdirSync(path.join(clonePath, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(clonePath, 'src', 'a.js'), 'module.exports = 1;\n');
+  fs.writeFileSync(path.join(clonePath, 'src', 'b.js'), 'module.exports = 2;\n');
+  fs.writeFileSync(path.join(clonePath, '.deep-dive-graph.json'), JSON.stringify({
+    nodes: [
+      { id: 'n1', community: 0, source_file: 'src/a.js' },
+      { id: 'n2', community: 1, source_file: 'src/b.js' },
+    ],
+    links: [],
+  }));
+  fs.writeFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, JSON.stringify({
+    projects: {
+      someproject: {
+        sourceUrl: 'https://github.com/x/someproject',
+        clonePath,
+        relevantToProject: tag,
+        communities: [
+          // Listed first so a mutant that ignores the mark would offer it ahead of the sibling.
+          { id: 0, name: 'marked-but-has-files', lastReviewedAt: null, actionItemCount: null, skipReason: 'no-local-files' },
+          { id: 1, name: 'unmarked', lastReviewedAt: null, actionItemCount: null },
+        ],
+      },
+    },
+  }));
+  const { nextDeepDiveTask } = freshTaskSources(dir);
+  const task = nextDeepDiveTask();
+  assert.ok(task, 'the unmarked sibling community must still be queued');
+  assert.equal(task.promptContext.communityId, 1, 'the marked community must be skipped even though its file is readable');
+});
+
+test('nextDeepDiveTask returns null when the only community is marked no-local-files (mark alone is enough to stop it)', () => {
+  const dir = makeDeepDiveFixtureRepo();
+  const tag = path.basename(dir);
+  fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
+  const clonePath = path.join(dir, 'clones', 'someproject');
+  fs.mkdirSync(path.join(clonePath, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(clonePath, 'src', 'a.js'), 'module.exports = 1;\n');
+  fs.writeFileSync(path.join(clonePath, '.deep-dive-graph.json'), JSON.stringify({
+    nodes: [{ id: 'n1', community: 0, source_file: 'src/a.js' }],
+    links: [],
+  }));
+  fs.writeFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, JSON.stringify({
+    projects: {
+      someproject: {
+        sourceUrl: 'https://github.com/x/someproject',
+        clonePath,
+        relevantToProject: tag,
+        communities: [{ id: 0, name: 'marked', lastReviewedAt: null, actionItemCount: null, skipReason: 'no-local-files' }],
+      },
+    },
+  }));
+  const { nextDeepDiveTask } = freshTaskSources(dir);
+  assert.equal(nextDeepDiveTask(), null, 'a marked community must never be returned, even on its own');
+});
+
+test('nextDeepDiveTask records a community whose nodes carry no source_file as no-local-files and returns null', () => {
+  const dir = makeDeepDiveFixtureRepo();
+  const tag = path.basename(dir);
+  fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
+  const clonePath = path.join(dir, 'clones', 'someproject');
+  fs.mkdirSync(clonePath, { recursive: true });
+  fs.writeFileSync(path.join(clonePath, '.deep-dive-graph.json'), JSON.stringify({
+    nodes: [{ id: 'n1', community: 0, source_file: null }],
+    links: [],
+  }));
+  fs.writeFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, JSON.stringify({
+    projects: {
+      someproject: {
+        sourceUrl: 'https://github.com/x/someproject',
+        clonePath,
+        relevantToProject: tag,
+        communities: [{ id: 0, name: 'no-source-files', lastReviewedAt: null, actionItemCount: null }],
+      },
+    },
+  }));
+  const { nextDeepDiveTask } = freshTaskSources(dir);
+  assert.equal(nextDeepDiveTask(), null, 'an ungroundable community must never produce a task');
+  const cov = JSON.parse(fs.readFileSync(process.env.AGENT_MANAGER_DEEP_DIVE_COVERAGE_PATH, 'utf8'));
+  assert.equal(cov.projects.someproject.communities[0].skipReason, 'no-local-files', 'the skip must be persisted to the coverage file');
+});
+
 test('nextDeepDiveTask excludes an already-onboarded project with NO relevantToProject at all (legacy, predates the scoping fix)', () => {
   const dir = makeDeepDiveFixtureRepo();
   fs.writeFileSync(process.env.AGENT_MANAGER_PROJECT_SEARCH_INDEX_PATH, fixtureIndexMd([]));
@@ -1600,7 +1729,8 @@ test('nextAdhocTask keeps a dependent blocked when the archived predecessor has 
 // review pass. This is a coarser safety net alongside dependsOn: it uses the hub's own
 // subTasks ORDER, so it catches an undeclared or wrongly-satisfied dependency the same
 // way, without requiring a human to get every dependsOn edge right by hand.
-test('nextAdhocTask skips a hub child while an EARLIER-ordered sibling in the same hub is not yet merged, even with no dependsOn declared', () => {
+// Changed contract (HUB0409, e1be5cc53, 2026-11-15): a hub child is held only by the siblings it depends on, no longer by its place in the list.
+test('nextAdhocTask skips a hub child while an earlier sibling it depends on is not yet merged, and claims it when it names none', () => {
   const dir = makeAdhocFixtureRepo();
   writeHubFile(dir, {
     id: 'hub-fact-checker',
@@ -1617,11 +1747,17 @@ test('nextAdhocTask skips a hub child while an EARLIER-ordered sibling in the sa
     id: 'adhoc-update-fact-checker-tests-2',
     title: 'Update and add fact-checker tests',
     parentHub: 'hub-fact-checker',
-    // No dependsOn at all -- the hub-order check must still hold this candidate.
+    dependsOn: ['adhoc-guard-review-gate-1'],
   });
+  assert.equal(freshTaskSources(dir).nextAdhocTask(), null);
 
-  const { nextAdhocTask } = freshTaskSources(dir);
-  assert.equal(nextAdhocTask(), null);
+  writeAdhocFile(dir, 'update-tests.json', {
+    id: 'adhoc-update-fact-checker-tests-2',
+    title: 'Update and add fact-checker tests',
+    parentHub: 'hub-fact-checker',
+  });
+  const task = freshTaskSources(dir).nextAdhocTask();
+  assert.equal(task && task.id, 'adhoc-update-fact-checker-tests-2');
 });
 
 test('nextAdhocTask claims a hub child once every EARLIER-ordered sibling has actually merged', () => {
@@ -1710,7 +1846,7 @@ test('nextAdhocTask skips past a hub-sequence-blocked candidate to claim a later
     ],
   });
   // Older mtime -- would be picked first if not for the sequencing hold.
-  writeAdhocFile(dir, 'a-blocked.json', { id: 'adhoc-sequence-blocked', title: 'blocked by hub order', parentHub: 'hub-1' });
+  writeAdhocFile(dir, 'a-blocked.json', { id: 'adhoc-sequence-blocked', title: 'blocked by an earlier sibling', parentHub: 'hub-1', dependsOn: ['adhoc-earlier-unmerged'] });
   writeAdhocFile(dir, 'b-ready.json', { id: 'adhoc-unrelated-ready', title: 'no hub link, ready to go' });
 
   const { nextAdhocTask } = freshTaskSources(dir);
@@ -3984,10 +4120,10 @@ test('nextAdhocTask: the critical task or feature goes before premium; with noth
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
     critical.setCritical({ type: 'task', id: 'plain-critical', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'plain-critical');
-    critical.clearCritical(dir);
+    for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id);
     critical.setCritical({ type: 'feature', id: 'feature-a', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'feature-piece');
-    critical.clearCritical(dir);
+    for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
   });
 });
@@ -4003,7 +4139,7 @@ test('nextAdhocTask: a task covered only by the second critical item goes before
     assert.equal(critical.readCriticalList(dir).length, 2);
     try {
       assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'second-critical');
-    } finally { critical.clearCritical(dir); }
+    } finally { for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id); }
   });
 });
 
@@ -4016,7 +4152,7 @@ test('nextAdhocTask: a task covered by the first critical item goes before one c
     assert.equal(critical.setCritical({ type: 'task', id: 'x-second', setBy: 'operator-ui' }, dir).ok, true);
     try {
       assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'y-first');
-    } finally { critical.clearCritical(dir); }
+    } finally { for (const item of critical.readCriticalList(dir)) critical.clearCritical(dir, item.id); }
   });
 });
 
