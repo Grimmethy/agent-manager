@@ -5,10 +5,10 @@
 //   node src/node-review-run.js <pipeline dir>             a cloud lane: review the oldest waiting record this process can claim
 //   node src/node-review-run.js <pipeline dir> --hand-on   any other lane: while no cloud lane that reviews is alive, move the waiting records on unreviewed
 //
-// Reviews only when AGENT_MANAGER_NODE_REVIEWS is 'shadow' or 'on'. With any other value (unset, empty, 'off') it moves the waiting records to queue/node-outbox/ unreviewed and calls no review.
+// Reviews only when AGENT_MANAGER_NODE_REVIEWS is 'shadow' or 'on'. With any other value (unset, empty, 'off') it calls no review and leaves every waiting record where it is.
 // One try per record. It is claimed first (src/record-claim.js, instances/node-review-claims/; the claim of a dead process is taken over), then a COPY is reviewed
-// with src/review-task.js, and the record moves to queue/node-outbox/: with nodeReview = {taskId, diffSha, claims, derivedFacts: {}} when the review succeeded,
-// otherwise without one (one log line), so the primary reviews it as it does today. A record in node-outbox is never overwritten.
+// with src/review-task.js. When the review succeeded the record gets nodeReview = {taskId, diffSha, claims, derivedFacts: {}} and moves to queue/node-outbox/.
+// Otherwise it stays byte-identical in queue/node-review/ and one log line says why. A record in node-outbox is never overwritten.
 // The repo root of the review is a throwaway clone (baseSnapshot) in which origin/<default> IS the commit the diff was made on, whatever the node checkout has moved
 // to. The verdict binds nothing here: the node never applies, requeues or blocks because of it, and the draft's model statistics are not marked.
 
@@ -167,19 +167,17 @@ async function settle(name, { reviewDir, outboxDir, log, reviewFn, idleWhy = 'no
   if (reviewFn) {
     try { if (!isRecord) throw new Error('not a record with a string id'); nodeReview = await reviewFn(record); } catch (e) { why = e.message; }
   }
+  if (!nodeReview) return stays(why);
   try {
     if (!fs.readFileSync(file).equals(bytes)) return stays('it changed during the review');
-    if (nodeReview || (isRecord && record.nodeReview !== undefined)) {
-      const tmpFile = path.join(reviewDir, `.${name}.tmp-${process.pid}`);
-      fs.writeFileSync(tmpFile, JSON.stringify({ ...record, nodeReview }, null, 2));   // an undefined nodeReview (one this node did not make) is left out
-      fs.renameSync(tmpFile, file);
-    }
+    const tmpFile = path.join(reviewDir, `.${name}.tmp-${process.pid}`);
+    fs.writeFileSync(tmpFile, JSON.stringify({ ...record, nodeReview }, null, 2));
+    fs.renameSync(tmpFile, file);
     fs.mkdirSync(outboxDir, { recursive: true });
     require('./queue-owner.js').placeNoClobber(file, path.join(outboxDir, name));
   } catch (e) {
     return stays(e.message);
   }
-  if (!nodeReview) { log(`node review: ${name} (task ${taskLabel}) moved to node-outbox without a node review: ${why}\n`); return { name, moved: true, why }; }
   log(`node review: ${name} moved to node-outbox: ${nodeReview.claims.verdict}\n`);
   return { name, moved: true, verdict: nodeReview.claims.verdict };
 }

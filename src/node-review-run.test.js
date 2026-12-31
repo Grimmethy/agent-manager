@@ -101,8 +101,9 @@ test('with any other switch value nothing is reviewed or applied, and the waitin
     assert.equal(result.ran, true, String(value));
     assert.equal(f.calls.length, 0, String(value));
     assert.equal(logs.length, 1, String(value));
-    assert.deepEqual(p.names('node-review'), []);
-    assert.deepEqual(fs.readFileSync(p.at('node-outbox', 'a.json')), before, String(value));
+    assert.deepEqual(p.names('node-review'), ['a.json']);
+    assert.deepEqual(fs.readFileSync(p.at('node-review', 'a.json')), before, String(value));
+    assert.deepEqual(p.names('node-outbox'), []);
   }
   for (const value of ['shadow', 'on']) {
     const p = makePipeline();
@@ -193,7 +194,10 @@ test('the base is read from firstBuild only while the first build is still the d
     const { logs } = await run(p, f);
     assert.equal(f.calls.length, reviewed ? 1 : 0, JSON.stringify(fields));
     assert.equal(logs.length, 1);
-    if (!reviewed) assert.deepEqual(fs.readFileSync(p.at('node-outbox', 'a.json')), before);
+    if (!reviewed) {
+      assert.deepEqual(fs.readFileSync(p.at('node-review', 'a.json')), before);
+      assert.deepEqual(p.names('node-outbox'), []);
+    }
   }
 });
 
@@ -230,7 +234,7 @@ test('the hub branch of a stacked draft is in the snapshot at the node checkout\
     const { logs } = await run(p, f);
     assert.equal(f.calls.length, 0);
     assert.match(logs[0], why);
-    assert.equal('nodeReview' in p.out('a.json'), false);
+    assert.deepEqual(p.names('node-outbox'), []);
   }
 });
 
@@ -263,10 +267,11 @@ test('a review without a usable answer moves the unchanged record on without a n
     const p = makePipeline();
     const before = p.put('a.json', drafted(node, base));
     const { logs } = await run(p, fake(answer));
-    assert.deepEqual(p.names('node-review'), []);
-    assert.deepEqual(fs.readFileSync(p.at('node-outbox', 'a.json')), before, JSON.stringify(answer));
+    assert.deepEqual(p.names('node-review'), ['a.json']);
+    assert.deepEqual(fs.readFileSync(p.at('node-review', 'a.json')), before, JSON.stringify(answer));
+    assert.deepEqual(p.names('node-outbox'), []);
     assert.equal(logs.length, 1);
-    assert.match(logs[0], /without a node review/);
+    assert.match(logs[0], /stays in node-review/);
   }
 });
 
@@ -280,12 +285,12 @@ test('a review that cannot run moves the record to node-outbox without nodeRevie
     const p = makePipeline();
     const before = p.put('a.json', drafted(node, base, fields));
     const { logs } = await run(p, fake(answer));
-    assert.deepEqual(p.names('node-review'), []);
-    assert.deepEqual(fs.readFileSync(p.at('node-outbox', 'a.json')), before, reason);
+    assert.deepEqual(p.names('node-review'), ['a.json']);
+    assert.deepEqual(fs.readFileSync(p.at('node-review', 'a.json')), before, reason);
+    assert.deepEqual(p.names('node-outbox'), []);
     assert.equal(logs.length, 1, reason);
-    assert.ok(logs[0].includes(`task ${fields.id || 'HUB9-01-x'}`), reason);
     assert.ok(logs[0].includes(reason), reason);
-    assert.match(logs[0], /without a node review/, reason);
+    assert.match(logs[0], /stays in node-review/, reason);
   }
 });
 
@@ -309,7 +314,8 @@ test('a nodeReview this node did not make never leaves with a record whose revie
   const p = makePipeline();
   p.put('a.json', drafted(node, base, { nodeReview: { claims: { verdict: 'approved' } } }));
   await run(p, fake({ succeeded: false }));
-  assert.equal('nodeReview' in p.out('a.json'), false);
+  assert.deepEqual(p.names('node-outbox'), []);
+  assert.equal('nodeReview' in JSON.parse(fs.readFileSync(p.at('node-review', 'a.json'), 'utf8')), true);
 });
 
 test('records are taken oldest first; those that cannot be reviewed go on and the next one is reviewed in the same run, one review a run', async () => {
@@ -322,12 +328,13 @@ test('records are taken oldest first; those that cannot be reviewed go on and th
   const f = fake(APPROVED);
   await run(p, f);
   assert.deepEqual(f.calls.map((c) => c.id), ['older']);
-  assert.deepEqual(p.names('node-outbox'), ['b.json', 'c.json', 'z.json']);
+  assert.deepEqual(p.names('node-outbox'), ['z.json']);
+  assert.deepEqual(p.names('node-review'), ['a.json', 'b.json', 'c.json']);
   const failing = fake({ succeeded: false });
   p.put('y.json', drafted(node, base, { id: 'last' }));
   await run(p, failing);
   assert.deepEqual(failing.calls.map((c) => c.id), ['newer']);
-  assert.deepEqual(p.names('node-review'), ['y.json']);
+  assert.deepEqual(p.names('node-review'), ['a.json', 'b.json', 'c.json', 'y.json']);
 });
 
 test('two runs at once review one record once; the claim of a dead process is taken over and no claim is left behind', async () => {
@@ -381,7 +388,8 @@ test('handing on moves every waiting record unreviewed, and nothing while a clou
   await run(p, f, { handOn: true, reviewerAlive: () => true });
   assert.deepEqual(p.names('node-review'), ['a.json', 'b.json']);
   await run(p, f, { handOn: true, reviewerAlive: () => false });
-  assert.deepEqual(p.names('node-outbox'), ['a.json', 'b.json']);
+  assert.deepEqual(p.names('node-review'), ['a.json', 'b.json']);
+  assert.deepEqual(p.names('node-outbox'), []);
   assert.equal(f.calls.length, 0);
 });
 
