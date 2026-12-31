@@ -1032,6 +1032,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
           let baseTimedOut = false;
           let allPreexisting = false;
           let basePassed = false;        // the file passed on the base run: only then is a failure with the diff eligible for the one re-run
+          let basePreexistingNames = [];  // the test names that also fail on the base run (an old failure in the same file)
           if (baseFiles.length) {
             const b = runOne(f.s.bin, f.s.buildArgs(baseFiles), TEST_TIMEOUT_MS, { tolerateTimeout: !!f.dependent, cwd: f.s.cwd });
             if (b.ran && b.timedOut) baseTimedOut = true;
@@ -1039,6 +1040,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             if (!b.ran || b.timedOut) attributable = null;                       // cannot tell -- do not block
             else if (b.exitCode !== 0) {
               const baseNames = f.s.parse(b.fullOutput || b.output);
+              basePreexistingNames = baseNames;
               const fresh = f.names.filter((n) => !baseNames.includes(n));
               result.tests.preexisting = [...(result.tests.preexisting || []), ...f.names.filter((n) => baseNames.includes(n)).map((n) => cutText(n, MAX_OUTPUT_CHARS))];
               attributable = (baseNames.length && fresh.length) ? fresh : null;   // base fails with no nameable test = a whole-suite/env failure: not the diff's doing
@@ -1049,15 +1051,27 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             }
           }
           if (attributable && (attributable.length || !baseFiles.length)) {
-            if (basePassed) {
-              // One re-run WITH the diff before a failure counts (a timing test under load). A second pass is inconclusive, never a pass and never a failure.
+            {
+              // One re-run WITH the diff before a failure counts (a timing test under load), whatever the base did: a file that also fails on the base (an old
+              // failure beside the flaky test), a test file the diff adds, and a file that passes on the base alike. A second run that clears every failure this
+              // run named is inconclusive, never a pass and never a failure; a repeat of one of them still blocks.
               let again = null;
               const re = d.applyDiff(worktreeDir, rawDiff);
               if (re && re.applied) {
                 try { again = runOne(f.s.bin, f.s.buildArgs(f.s.files), TEST_TIMEOUT_MS, { cwd: f.s.cwd }); }
                 finally { d.unapplyDiff(worktreeDir, rawDiff); }
               }
-              if (again && again.ran && !again.timedOut && again.exitCode === 0) {
+              if (!again || !again.ran) {
+                unverifiedOrUnattributable(f, `covering ${f.s.label} tests failed, and the second run could not start, so the failure is not decided here`);
+                continue;
+              }
+              if (again.timedOut) {
+                unverifiedOrUnattributable(f, `covering ${f.s.label} tests failed, and the second run timed out, so the failure is not decided here`);
+                continue;
+              }
+              const againNames = again.exitCode === 0 ? [] : f.s.parse(again.fullOutput || again.output || '');
+              const cleared = again.exitCode === 0 || (againNames.length > 0 && !attributable.some((n) => againNames.includes(n)) && againNames.every((n) => basePreexistingNames.includes(n)));
+              if (cleared) {
                 flakyRetried = true;
                 result.reasons.push('failed once, passed on a second run');
                 continue;
@@ -1081,6 +1095,17 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
           const targets = commandTargets(x.c);
           if (targets.some((t) => !fs.existsSync(path.join(worktreeDir, t)))) { failures.push(`\`${x.c.text}\` exited ${x.entry.exitCode} but the draft claimed PASS`); continue; }
           const b = runOne(x.c.bin, x.c.args, COMMAND_TIMEOUT_MS);
+          if (b.ran && !b.timedOut && b.exitCode === 0) {
+            // A claimed command that passes on the base but fails with the diff gets one re-run WITH the diff before it counts (a flaky command).
+            let again = null;
+            const re = d.applyDiff(worktreeDir, rawDiff);
+            if (re && re.applied) {
+              try { again = runOne(x.c.bin, x.c.args, COMMAND_TIMEOUT_MS); }
+              finally { d.unapplyDiff(worktreeDir, rawDiff); }
+            }
+            if (!again || !again.ran || again.timedOut) { x.entry.outcome = 'inconclusive'; x.entry.detail = ''; unattributable.push(`\`${x.c.text}\` could not be re-run with the diff, so it says nothing about the diff`); continue; }
+            if (again.exitCode === 0) { x.entry.outcome = 'inconclusive'; x.entry.detail = ''; flakyRetried = true; result.reasons.push('failed once, passed on a second run'); continue; }
+          }
           if (b.ran && !b.timedOut && b.exitCode === 0) failures.push(`\`${x.c.text}\` exited ${x.entry.exitCode} but the draft claimed PASS`);
           else { x.entry.outcome = 'inconclusive'; x.entry.detail = ''; unattributable.push(`\`${x.c.text}\` also fails on ${mainBranch} in the review sandbox, so it says nothing about the diff`); }
         }

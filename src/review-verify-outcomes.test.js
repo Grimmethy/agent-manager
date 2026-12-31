@@ -108,6 +108,97 @@ test('the scratch worktree is cleaned up once when it was prepared', () => {
   assert.equal(cleanups.length, 1);
 });
 
+// Second-run cases: the three the reviewer used to skip (an old failure in the same file, a test file the draft adds, a claimed command) and the hang and
+// cannot-start endings. The covering run is scripted per call: withDiff(n) answers the n-th run made while the diff is applied.
+let secondRunSeq = 0;
+const passOut = () => ({ ran: true, exitCode: 0, timedOut: false, output: 'ok 1 - parses input\n', fullOutput: 'ok 1 - parses input\n', missingModules: [] });
+const failOut = (out) => ({ ran: true, exitCode: 1, timedOut: false, output: out, fullOutput: out, missingModules: [] });
+function runScripted({ base = () => passOut(), withDiff, noTestFile = false, findTests = null, acceptanceResults = [] }) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { deps } = makeDeps('pass');
+  let applied = false;
+  let diffRuns = 0;
+  const prepare = deps.prepare;
+  deps.prepare = (repoRoot, mainBranch, worktreeDir) => {
+    const r = prepare(repoRoot, mainBranch, worktreeDir);
+    if (noTestFile) fs.rmSync(path.join(worktreeDir, TEST_FILE), { force: true });
+    return r;
+  };
+  deps.applyDiff = () => { applied = true; return { applied: true }; };
+  deps.unapplyDiff = () => { applied = false; return { applied: true }; };
+  if (findTests) deps.findTests = findTests;
+  deps.run = ({ args }) => {
+    if (args[0] === '--check') return passOut();
+    if (!applied) return base(args);
+    diffRuns += 1;
+    return withDiff(diffRuns, args);
+  };
+  secondRunSeq += 1;
+  return verifyDiff({ taskId: `second-run-${secondRunSeq}-${process.pid}`, rawDiff: RAW_DIFF, acceptanceResults, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps });
+}
+const OLD_FAILURE = 'not ok 1 - old failing test\n';
+const FLAKY_AND_OLD = 'not ok 1 - old failing test\nnot ok 2 - parses input\n';
+const FLAKY = 'not ok 1 - parses input\n';
+const HANG = { ran: true, exitCode: null, timedOut: true, output: '', fullOutput: '', missingModules: [] };
+
+test('second run, case (i) old failure in the same file: fails once, passes on the second run -> inconclusive', () => {
+  const r = runScripted({ base: () => failOut(OLD_FAILURE), withDiff: (n) => (n === 1 ? failOut(FLAKY_AND_OLD) : failOut(OLD_FAILURE)) });
+  assert.equal(r.status, 'inconclusive');
+  assert.ok(r.reasons.includes('failed once, passed on a second run'), `reasons: ${JSON.stringify(r.reasons)}`);
+});
+
+test('second run, case (i) old failure in the same file: fails on both runs -> failed', () => {
+  const r = runScripted({ base: () => failOut(OLD_FAILURE), withDiff: () => failOut(FLAKY_AND_OLD) });
+  assert.equal(r.status, 'failed');
+});
+
+test('second run, case (ii) test file the draft adds: fails once, passes on the second run -> inconclusive', () => {
+  const r = runScripted({ noTestFile: true, withDiff: (n) => (n === 1 ? failOut(FLAKY) : passOut()) });
+  assert.equal(r.status, 'inconclusive');
+  assert.ok(r.reasons.includes('failed once, passed on a second run'), `reasons: ${JSON.stringify(r.reasons)}`);
+});
+
+test('second run, case (ii) test file the draft adds: fails on both runs -> failed', () => {
+  const r = runScripted({ noTestFile: true, withDiff: () => failOut(FLAKY) });
+  assert.equal(r.status, 'failed');
+});
+
+test('second run, case (iii) claimed command: passes on the base, fails once with the diff, passes on the second run -> inconclusive', () => {
+  const r = runScripted({
+    findTests: () => ({ js: [], py: [] }),
+    acceptanceResults: [{ criterion: 'c1', check: 'run `node --test src/a.test.js`', pass: true }],
+    withDiff: (n) => (n === 1 ? failOut(FLAKY) : passOut()),
+  });
+  assert.equal(r.status, 'inconclusive');
+  assert.ok(r.reasons.includes('failed once, passed on a second run'), `reasons: ${JSON.stringify(r.reasons)}`);
+});
+
+test('second run, case (iii) claimed command: fails on both runs with the diff -> failed', () => {
+  const r = runScripted({
+    findTests: () => ({ js: [], py: [] }),
+    acceptanceResults: [{ criterion: 'c1', check: 'run `node --test src/a.test.js`', pass: true }],
+    withDiff: () => failOut(FLAKY),
+  });
+  assert.equal(r.status, 'failed');
+});
+
+test('second run hangs past the time limit -> inconclusive, the draft goes to the vote', () => {
+  const r = runScripted({ withDiff: (n) => (n === 1 ? failOut(FLAKY) : HANG) });
+  assert.equal(r.status, 'inconclusive');
+  assert.notEqual(r.status, 'failed');
+});
+
+test('second run cannot start -> inconclusive with the reason, no third attempt', () => {
+  let calls = 0;
+  const r = runScripted({
+    withDiff: (n) => { calls = n; return n === 1 ? failOut(FLAKY) : { ran: false, reason: 'bwrap sandbox unavailable' }; },
+  });
+  assert.equal(r.status, 'inconclusive');
+  assert.equal(calls, 2);
+  assert.ok(r.reasons.some((x) => /could not start/.test(x)), `reasons: ${JSON.stringify(r.reasons)}`);
+});
+
 test('an errored run is inconclusive and never classed as a verification failure', () => {
   const { r } = runFull('throw', 'errclass');
   assert.equal(r.status, 'inconclusive');
