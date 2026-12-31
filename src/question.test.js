@@ -39,6 +39,32 @@ const ask = (box, extra = {}) => questions.fileQuestion({
   ...extra,
 }, box.opts);
 
+const STALL = { id: 'ff-6', project: 'p', stage: 'review', reason: 'did NOT finish in the review budget', critical: true, folder: 'review', lastHistoryAt: '2026-12-01T10:00:00.000Z' };
+
+test('a stalled-task question whose quoted review text says review budget is not filed as money', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'Design question for ff-6', body: 'did NOT finish in the review budget; the review budget ran out', stalledTask: STALL });
+  assert.notStrictEqual(r.question.kind, 'money');
+});
+
+test('a question whose own words ask about paying for a service is still money', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'Hosting', body: 'Should we pay $20 a month for the hosting service?' });
+  assert.strictEqual(r.question.kind, 'money');
+});
+
+test('a kind passed in by the filer on a stalled-task question is kept', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'Design question for ff-6', body: 'review budget', kind: 'scope', stalledTask: STALL });
+  assert.strictEqual(r.question.kind, 'scope');
+});
+
+test('a stalled-task question whose asker words are about money is still money', () => {
+  const box = sandbox();
+  const r = ask(box, { title: 'Should we pay for the review budget', body: 'did NOT finish in the review budget', stalledTask: STALL });
+  assert.strictEqual(r.question.kind, 'money');
+});
+
 const ledgerFile = (box) => path.join(box.dir, 'instances', 'question-answers.ndjson');
 const ledgerLines = (box) => (fs.existsSync(ledgerFile(box)) ? fs.readFileSync(ledgerFile(box), 'utf8').split('\n').filter((l) => l.trim()) : []);
 

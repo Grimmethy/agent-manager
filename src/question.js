@@ -284,8 +284,11 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask, entry, kind 
   // A role with no line in src/chain.json falls back to the ceo silently; the gap is recorded on this same write.
   if (!hasManagerLine(from)) appendHistoryEvent(record, 'chain-gap', `no manager line for ${from}; routed to ${holder}`);
   // The filed kind: a given owner-only kind stands; else the words' owner-only kind; else the given kind, or the kind the words give.
-  const said = classifyQuestion(`${text(title)} ${text(body)}`);
-  record.question.kind = ownerOnly(filedKind) ? filedKind : ownerOnly(said) ? said : filedKind || said;
+  // A stalled-task question's body is the pipeline's own record text (its stall reason), so only the title is the asker's words.
+  const said = classifyQuestion(stalledTask ? text(title) : `${text(title)} ${text(body)}`);
+  // On a stalled-task question the words are the title only, so a kind the filer passed stands over them.
+  const wordsWin = ownerOnly(said) && !(stalledTask && filedKind);
+  record.question.kind = ownerOnly(filedKind) ? filedKind : wordsWin ? said : filedKind || said;
   if (slugOk) record.question.entry = asked;
   // Filed anyway with no entry; the history says why the entry was not found.
   if (resolution && !resolution.entry) appendHistoryEvent(record, 'entry-not-resolved', `entry: not resolved (${resolution.reason})`.slice(0, 200));
