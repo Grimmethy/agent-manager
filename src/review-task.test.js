@@ -2361,6 +2361,25 @@ test('with no executed-verification result the prompt is exactly what it was bef
   for (const junk of [undefined, null, {}, { status: 'weird' }, 'passed', 42]) assert.equal(formatExecutedVerificationSection(junk), '', String(junk));
 });
 
+test('a passed test file and an unfinished dependent file are each stated on their own line, and the unfinished line does not say the passed file did not finish', () => {
+  const { formatExecutedVerificationSection } = require('./review-task.js');
+  const section = formatExecutedVerificationSection({
+    status: 'passed', reasons: [], commands: [],
+    tests: { ran: ['test/test_context_panel_watcher.py'], passed: true, failures: [], passedFiles: ['test/test_context_panel_watcher.py'], dependentsUnverified: ['test_chat_edits_enforcement.py'] },
+  });
+  assert.ok(section.includes('Covering test files that ran to completion and PASSED (1): test/test_context_panel_watcher.py. Every file listed on this line ran to completion.'), 'passed line states every listed file finished');
+  assert.ok(section.includes('Dependent test files (they only import a changed module) that did NOT finish in the review budget, so they are unverified -- NOT a failure and not a reason to reject on their own: test_chat_edits_enforcement.py. Only the files named on this line did not finish.'), 'unfinished line states only its own files did not finish');
+});
+
+test('a file that did not finish within the per-run cap is stated with the only-named-files sentence', () => {
+  const { formatExecutedVerificationSection } = require('./review-task.js');
+  const section = formatExecutedVerificationSection({
+    status: 'passed', reasons: [], commands: [],
+    tests: { ran: ['b.test.js'], passed: true, failures: [], passedFiles: [], timedOutFiles: ['b.test.js'] },
+  });
+  assert.ok(section.includes('that did NOT finish within the review\'s per-run cap, so the REST of their tests are unverified -- not a failure and not a reason to reject by itself: b.test.js. Only the files named on this line did not finish.'), 'timed-out line states only its own files did not finish');
+});
+
 test('the section stays small: file, test-name and reason lists are capped', () => {
   const { formatExecutedVerificationSection } = require('./review-task.js');
   const section = formatExecutedVerificationSection({
