@@ -498,6 +498,117 @@ test('end to end: the real client against the real intake registers a heartbeat 
   }
 });
 
+test('unreachable node: the pending record stays in node-refresh-pending.json and the next heartbeat reply carries it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-heartbeat-pending-'));
+  const shared = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: path.join(dir, 'nodes'), WIKI_INDEX_STATE_DIR: path.join(dir, 'wiki'), AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'wok-switch') };
+  const { token } = registerNode({ id: 'grimm', address: '127.0.0.1', cores: 4 }, shared);
+  const pending = require('./wiki-index/node-refresh-pending.js');
+  pending.add('wiki-repo', shared);
+  const tokenFile = path.join(dir, 'token');
+  fs.writeFileSync(tokenFile, token);
+  const server = createServer({ env: shared, now: () => Date.now(), sweep: async () => {} });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const nodeEnv = { ...shared, AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_NODE_URL: `http://127.0.0.1:${server.address().port}/heartbeat`, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile };
+  try {
+    const unreachable = async () => { throw new Error('connect ECONNREFUSED'); };
+    const lost = await runOnce({ env: nodeEnv, post: unreachable });
+    assert.equal(lost.sent, false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(pending.pendingFile(shared), 'utf8')), { grimm: ['wiki-repo'] });
+    const next = await runOnce({ env: nodeEnv });
+    assert.equal(next.sent, true);
+    assert.deepEqual(next.wikiRefresh, ['wiki-repo']);
+    assert.deepEqual(pending.pendingFor('grimm', shared), ['wiki-repo']);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+async function wikiRig() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-heartbeat-wiki-'));
+  const shared = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: path.join(dir, 'nodes'), WIKI_INDEX_STATE_DIR: path.join(dir, 'wiki'), AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'wok-switch') };
+  const { token } = registerNode({ id: 'grimm', address: '127.0.0.1', cores: 4 }, shared);
+  const pending = require('./wiki-index/node-refresh-pending.js');
+  pending.add('wiki-repo', shared);
+  const tokenFile = path.join(dir, 'token');
+  fs.writeFileSync(tokenFile, token);
+  const server = createServer({ env: shared, now: () => Date.now(), sweep: async () => {} });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}/heartbeat`;
+  const nodeEnv = { ...shared, AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_NODE_URL: url, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile };
+  return { shared, pending, token, url, nodeEnv, close: () => new Promise((r) => server.close(r)) };
+}
+
+// One heartbeat POST, built by buildPayload and sent as the node would send it, with the given wikiRefreshed list.
+function postHeartbeat(rig, wikiRefreshed) {
+  const payload = buildPayload(config(rig.nodeEnv), rig.nodeEnv, Date.now(), {});
+  payload.wikiRefreshed = wikiRefreshed;
+  const body = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const req = http.request(new URL(rig.url), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${rig.token}`, 'Content-Length': Buffer.byteLength(body) } }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, text }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+// Captures console.error lines while fn runs.
+async function captureErrors(fn) {
+  const errs = [];
+  const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  try { await fn(); } finally { console.error = orig; }
+  return errs;
+}
+
+test('wiki refresh: the reply carries wikiRefresh only while the node has pending repos', async () => {
+  const rig = await wikiRig();
+  try {
+    const first = await runOnce({ env: rig.nodeEnv });
+    assert.deepEqual(first.wikiRefresh, ['wiki-repo']);
+    rig.pending.acknowledge('grimm', ['wiki-repo'], rig.shared);
+    const second = await runOnce({ env: rig.nodeEnv });
+    assert.equal(second.sent, true);
+    assert.equal(second.wikiRefresh, undefined);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('wiki refresh: a repo reported in wikiRefreshed that is not pending is not acknowledged, and is one stderr line; the reply still goes out', async () => {
+  const rig = await wikiRig();
+  try {
+    let res;
+    const errs = await captureErrors(async () => { res = await postHeartbeat(rig, ['wiki-repo', 'no-such-repo']); });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.text).ok, true);
+    assert.deepEqual(rig.pending.pendingFor('grimm', rig.shared), []);
+    assert.equal(errs.length, 1);
+    assert.match(errs[0], /no-such-repo/);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('wiki refresh: when acknowledge throws, the reply still goes out and it is one stderr line', async () => {
+  const rig = await wikiRig();
+  const original = rig.pending.acknowledge;
+  rig.pending.acknowledge = () => { throw new Error('disk full'); };
+  try {
+    let res;
+    const errs = await captureErrors(async () => { res = await postHeartbeat(rig, ['wiki-repo']); });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.text).ok, true);
+    assert.equal(errs.length, 1);
+    assert.match(errs[0], /wiki refresh for grimm failed: disk full/);
+  } finally {
+    rig.pending.acknowledge = original;
+    await rig.close();
+  }
+});
+
 test('applyReply ignores a missing reply', () => {
   const t = setup();
   assert.equal(applyReply(null, t.env, T0), 'none');
@@ -611,4 +722,37 @@ test('with the lane feed on, the run asks the gateways for a plan-limit marker b
   assert.equal(asked, 1, 'lane feed off: the gateways are not asked');
   await runOnce({ env, now: () => T0, post: t.post, deps: { ...deps, gatewaysPlanLimit: async () => { throw new Error('boom'); } } });
   assert.equal(t.sent.at(-1).body.escalation.planLimit, null);
+});
+
+test('wiki refresh: a pulled repo is kept while the POST cannot be made, sent as wikiRefreshed, and not sent again once a POST is answered', async () => {
+  const { wikiRefreshAfterHeartbeat: pullWiki } = require('./node-heartbeat.js');
+  const r = gitRepos();
+  const t = setup();
+  const env = { ...t.env, AGENT_MANAGER_WIKI_CLONES_DIR: path.dirname(r.clone) };
+  const repo = path.basename(r.clone);
+  r.push('wiki page\n');
+  const before = r.head(r.clone);
+  const errs = [];
+  await pullWiki({ sent: true, wikiRefresh: [repo] }, env, (s) => errs.push(s));
+  assert.notEqual(r.head(r.clone), before, 'the clean copy moved');
+  assert.deepEqual(errs, []);
+  const failing = async () => { throw new Error('connect ECONNREFUSED'); };
+  const lost = await runOnce({ env, now: () => T0, post: failing, deps: t.deps });
+  assert.equal(lost.sent, false);
+  await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.deepEqual(t.sent[0].body.wikiRefreshed, [repo], 'the repo is sent again after the failed POST');
+  await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(t.sent[1].body.wikiRefreshed, undefined, 'answered: not sent again');
+  fs.rmSync(r.root, { recursive: true, force: true });
+});
+
+test('wiki refresh: a repo that cannot be pulled is one stderr line and is not kept; an unset clones dir is one line', async () => {
+  const { wikiRefreshAfterHeartbeat: pullWiki } = require('./node-heartbeat.js');
+  const errs = [];
+  await pullWiki({ sent: true, wikiRefresh: ['no-such-repo-xyz'] }, { AGENT_MANAGER_WIKI_CLONES_DIR: os.tmpdir() }, (s) => errs.push(s));
+  assert.equal(errs.length, 1);
+  assert.match(errs[0], /^wiki refresh no-such-repo-xyz: /);
+  const errs2 = [];
+  await pullWiki({ sent: true, wikiRefresh: ['x'] }, {}, (s) => errs2.push(s));
+  assert.equal(errs2.length, 1);
 });
