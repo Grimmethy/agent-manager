@@ -1,0 +1,22 @@
+# Agent Manager queue watchdog as a systemd USER service. Installed by scripts/watchdog-service.sh start (which fills in @REPO@).
+# Restart=on-failure: a kill for lack of memory is a failure, so the service manager starts it again; a clean stop is not restarted.
+# The restart limit is the service manager's own default; no start-limit or restart-delay is set here.
+# KillMode=process and OOMPolicy=continue: when the watchdog ends, the background jobs it started keep running.
+[Unit]
+Description=Agent Manager queue watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+EnvironmentFile=-@REPO@/agent-manager.env
+ExecStart=/usr/bin/env bash @REPO@/scripts/queue-watcher.sh watchdog
+ExecStartPost=/usr/bin/env bash @REPO@/scripts/watchdog-service.sh record-pid
+ExecStopPost=/usr/bin/env bash @REPO@/scripts/watchdog-service.sh on-end
+Restart=on-failure
+KillMode=process
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target
