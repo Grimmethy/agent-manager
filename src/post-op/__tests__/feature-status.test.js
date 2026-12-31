@@ -25,7 +25,7 @@ const run = (w) => writeFeatureStatus({ env: w.env, repos: [] });
 // Subscribes a listener for the rest of the test and returns the list it fills.
 function listen(t) {
   const seen = [];
-  t.after(subscribeFeatureCompleted((slug) => seen.push(slug)));
+  t.after(subscribeFeatureCompleted((payload) => seen.push(payload.featureId)));
   return seen;
 }
 
