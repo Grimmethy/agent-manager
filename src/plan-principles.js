@@ -450,12 +450,14 @@ const NO_ANSWER_RE = /^P-\d+\s*:\s*(<[^>]*>|n\/?a|not applicable|todo|tbd)?[\s.]
 function requestLines(rawText) {
   const older = [];
   const decided = [];
-  let fenced = false;
+  let fence = null;   // indent of the line that opened the code block; a deeper ``` inside it (a diff's context line) does not close it
   let answered = false;
   for (const l of String(rawText || '').split('\n')) {
-    if (/^\s*```/.test(l)) fenced = !fenced;
-    if (fenced) continue;
-    if (/^HUMAN DESIGN DECISION\b/.test(l)) answered = true;
+    // An answer is appended under this heading at column 0, which no diff line can start with: it is never inside a block left open above it.
+    if (/^HUMAN DESIGN DECISION\b/.test(l)) { answered = true; fence = null; }
+    const mark = /^(\s*)```/.exec(l);
+    if (fence !== null) { if (mark && mark[1].length <= fence) fence = null; continue; }
+    if (mark) { fence = mark[1].length; continue; }
     if (/^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l)) (answered ? decided : older).push(l);
   }
   return [...decided.reverse(), ...older];

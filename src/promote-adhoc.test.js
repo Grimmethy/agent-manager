@@ -174,3 +174,29 @@ test('a second promoteAdhocTask call for the same id returns null and leaves exa
   assert.deepEqual(names, ['once.json']);
   assert.ok(!fs.existsSync(file(sb, 'adhoc', 'once.json')));
 });
+
+test('a task refused by the seeding gate stays in adhoc/, writes no pending file, and exits 1', () => {
+  const sb = sandbox();
+  add(sb, 'adhoc', 'gated', { dependsOn: ['not-finished'] });
+  const r = promote(sb, 'gated');
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.ok(fs.existsSync(file(sb, 'adhoc', 'gated.json')), 'gated stays in adhoc/');
+  assert.equal(fs.readdirSync(file(sb, 'pending')).length, 0, 'no file in pending/');
+});
+
+test('a promoted task carries generatedForRepoRoot equal to the AGENT_MANAGER_REPO_ROOT of the run', () => {
+  const sb = sandbox();
+  add(sb, 'adhoc', 'rooted');
+  assert.equal(promote(sb, 'rooted').status, 0);
+  const rec = JSON.parse(fs.readFileSync(file(sb, 'pending', 'rooted.json'), 'utf8'));
+  assert.equal(rec.generatedForRepoRoot, sb.env.AGENT_MANAGER_REPO_ROOT);
+});
+
+test('with two ready tasks in adhoc/, promoting one by id leaves the other in adhoc/', () => {
+  const sb = sandbox();
+  add(sb, 'adhoc', 'first');
+  add(sb, 'adhoc', 'second');
+  assert.equal(promote(sb, 'second').status, 0);
+  assert.ok(fs.existsSync(file(sb, 'adhoc', 'first.json')), 'first stays in adhoc/');
+  assert.ok(!fs.existsSync(file(sb, 'pending', 'first.json')), 'first is not in pending/');
+});
