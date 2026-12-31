@@ -74,11 +74,41 @@ test('a lane without a taskClasses list: an adhoc premium task still counts (sam
   assert.equal(got, true);
 });
 
+test('an unreadable lane registry: the stderr warning names the bare error message', () => {
+  const fx = fixture();
+  putTask(fx.pipe, 'adhoc', 'a1', { id: 'a1', source: 'adhoc', premiumPriority: true });
+  const orig = process.stderr.write;
+  let captured = '';
+  process.stderr.write = (chunk) => { captured += String(chunk); return true; };
+  try {
+    withLaneById(() => { throw new Error('registry unreadable'); }, () =>
+      P.hasPremium(fx.pipe, { role: 'worker', lane: LIMITED.id, instancesDir: fx.instancesDir }));
+  } finally { process.stderr.write = orig; }
+  assert.match(captured, /taskClasses \(registry unreadable\)/);
+});
+
 test('an unreadable lane registry: the lane counts as having no list (adhoc premium still counts)', () => {
   const fx = fixture();
   putTask(fx.pipe, 'adhoc', 'a1', { id: 'a1', source: 'adhoc', premiumPriority: true });
   const got = withLaneById(() => { throw new Error('registry unreadable'); }, () =>
     P.hasPremium(fx.pipe, { role: 'worker', lane: LIMITED.id, instancesDir: fx.instancesDir }));
+  assert.equal(got, true);
+});
+
+test('a reviewer role with a ui_conformance-limited lane still counts a premium review draft (no lane list for a reviewer)', () => {
+  const fx = fixture();
+  fs.mkdirSync(path.join(fx.pipe, 'queue', 'review'), { recursive: true });
+  putTask(fx.pipe, 'review', 'r1', { id: 'r1', source: 'adhoc', premiumPriority: true });
+  const got = withLaneById(() => LIMITED, () =>
+    P.hasPremium(fx.pipe, { role: 'reviewer', lane: LIMITED.id, instancesDir: fx.instancesDir }));
+  assert.equal(got, true);
+});
+
+test('a worker with no lane gets no lane list: an adhoc premium task still counts (hasPremium true)', () => {
+  const fx = fixture();
+  putTask(fx.pipe, 'adhoc', 'a1', { id: 'a1', source: 'adhoc', premiumPriority: true });
+  const got = withLaneById(() => LIMITED, () =>
+    P.hasPremium(fx.pipe, { role: 'worker', lane: null, instancesDir: fx.instancesDir }));
   assert.equal(got, true);
 });
 
