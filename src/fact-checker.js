@@ -966,17 +966,26 @@ const REPO_GREP_TIMEOUT_MS = 15_000;
 // Detailed form of the non-ref git-grep check. Same command and timeout as before, but
 // reports the outcome instead of collapsing every failure to false. 'match' = exit 0,
 // 'no-match' = exit 1, 'git-error' = any other throw (timeout, bad cwd, git missing).
-function grepLiteralInRepoDetail(value, repoRoot) {
-  const { execFileSync } = require('child_process');
+const REPO_GREP_RETRY_TIMEOUT_MS = 90_000;
+let longGrepRetriesLeft = 5;   // per process: a draft naming many invented values must not hold a reviewer for hours
+function grepLiteralInRepoDetail(value, repoRoot, run = require('child_process').execFileSync) {
+  const grep = (timeout) => run('git', ['grep', '-q', '-F', '-e', value], { cwd: repoRoot, timeout, stdio: 'ignore' });
   try {
-    execFileSync('git', ['grep', '-q', '-F', '-e', value], {
-      cwd: repoRoot, timeout: REPO_GREP_TIMEOUT_MS, stdio: 'ignore',
-    });
+    try {
+      grep(REPO_GREP_TIMEOUT_MS);
+    } catch (err) {
+      // A lookup that ran out of time has not shown that the value is absent: ask once more with longer to answer.
+      if (err.code !== 'ETIMEDOUT' || longGrepRetriesLeft <= 0) throw err;
+      longGrepRetriesLeft -= 1;
+      console.error(`[fact-check] git grep for ${value} in ${repoRoot} gave no answer in ${REPO_GREP_TIMEOUT_MS / 1000}s -- asking again`);
+      grep(REPO_GREP_RETRY_TIMEOUT_MS);
+    }
     return { found: true, outcome: 'match', errorCode: null, exitStatus: 0, signal: null };
   } catch (err) {
     if (err.status === 1 && !err.signal) {
       return { found: false, outcome: 'no-match', errorCode: null, exitStatus: 1, signal: null };
     }
+    console.error(`[fact-check] git grep for ${value} in ${repoRoot} failed (${err.code || 'exit ' + err.status}) -- not found is unproven`);
     return {
       found: false,
       outcome: 'git-error',
