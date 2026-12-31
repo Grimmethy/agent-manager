@@ -69,6 +69,28 @@ function exactPatchOf(task, repoRoot) {
   return root && appliesToMain(root, found.patch) ? found : null;
 }
 
+// A finished patch is applied, never retyped by a model. -> { sha } when `git apply` put it in worktreeDir, else null (a model builds).
+// The text is untrusted: git apply itself refuses a path outside the tree, under .git, or through a link; a patch that makes or
+// changes a link or a submodule is refused here. One that was refused after it was applied is not applied again.
+function applyExactPatch(task, worktreeDir) {
+  const found = exactPatchOf(task, worktreeDir);
+  if (!found || /^(?:new file mode|new mode|index \S+) (?:120000|160000)$/m.test(found.patch)) return null;
+  const sha = require('crypto').createHash('sha1').update(found.patch).digest('hex').slice(0, 12);
+  const history = task.history || [];
+  const last = history.map((e) => String(e.detail || '').includes('exact patch ' + sha)).lastIndexOf(true);
+  if (last >= 0 && history.slice(last).some((e) => e.stage === 'blocked')) return null;
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  try {
+    execFileSync('git', ['-C', worktreeDir, 'apply', '--whitespace=nowarn', '-'], { env, input: found.patch, stdio: ['pipe', 'ignore', 'ignore'], timeout: 60000 });
+  } catch {
+    return null;
+  }
+  return { sha };
+}
+
 // -> { forbidden, line }: the task may not be split, by its own words or because it carries an exact patch.
 function splitForbidden(task) {
   const said = detectNoSplitDirective(task && task.promptContext && task.promptContext.rawText);
@@ -87,4 +109,4 @@ function exactPatchCriteria(patch) {
   return lines;
 }
 
-module.exports = { findDiffs, appliesToMain, exactPatchOf, splitForbidden, exactPatchCriteria };
+module.exports = { findDiffs, appliesToMain, exactPatchOf, applyExactPatch, splitForbidden, exactPatchCriteria };
