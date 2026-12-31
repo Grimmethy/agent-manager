@@ -254,6 +254,9 @@ function start(opts = {}) {
   const homeDir = opts.homeDir || process.env.AGENT_MANAGER_PIPELINE_DIR || path.join(__dirname, '..');
   const folders = [];
   const seenPipelines = new Set();
+  // Settling of filed questions runs after the pass (the checks are async); one attempt per event.
+  const pendingSettles = new Set();
+  const settleAttempted = new Set();
   // The rank reader: feature-rank.js rankForTask unless a test injects one (opts.rankForTask).
   const rankOf = opts.rankForTask || rankForTask;
   let topFeatureSettingLogged = false;
@@ -448,6 +451,90 @@ function start(opts = {}) {
     return matches[0] || null;
   }
 
+  // The open question file that no lane holds, as { file, record }; null when it is gone or a lane holds it (a file in drafting/).
+  function readUnclaimedQuestion(id) {
+    const queue = path.join(homeDir, 'queue');
+    let lanes = [];
+    try { lanes = fs.readdirSync(path.join(queue, 'drafting')); } catch { lanes = []; }
+    for (const lane of lanes) {
+      if (fs.existsSync(path.join(queue, 'drafting', lane, `${id}.json`))) return null;
+    }
+    for (const dir of ['adhoc', 'pending', 'questions']) {
+      const file = path.join(queue, dir, `${id}.json`);
+      const r = readTask(fs, file);
+      if (r.rec && r.rec.question) return { file, record: r.rec };
+    }
+    return null;
+  }
+
+  // The same nothing-to-do check handleQuestion (src/question-handler.js) makes: answered, held by the owner, or no longer waiting.
+  function nothingToDo(record) {
+    const q = record.question;
+    return q.state === 'answered' || q.holder === 'owner' || q.state !== 'waiting';
+  }
+
+  // After a question is filed or restarted: the moved-on check, then the plain rules. A settled question is saved where its new state belongs.
+  // One attempt per event: any failure is logged and the question is left waiting for a lane, unchanged on disk.
+  async function settleFiled(pipelineDir, ev, id) {
+    const key = `${pipelineDir}|${JSON.stringify(ev)}`;
+    if (settleAttempted.has(key)) return;
+    settleAttempted.add(key);
+    const open = readUnclaimedQuestion(id);
+    if (!open || nothingToDo(open.record)) return;
+    const record = open.record;
+    const stalled = record.question.stalledTask;
+    if (!stalled) return;
+    let failed = null;
+    try {
+      const handler = require('./question-handler.js');
+      const takeIt = opts.takeAction || require('./manager-action.js').takeAction;
+      const ctx = {
+        pipelineDir: homeDir,
+        projects,
+        takeAction: async (...args) => {
+          let r;
+          try { r = await takeIt(...args); } catch (e) { failed = (e && e.message) || String(e); throw e; }
+          if ((!r || r.ok !== true) && !(r && r.movedOn === true)) failed = (r && r.reason) || 'refused';
+          return r;
+        },
+        ...(opts.find ? { find: opts.find } : {}),
+        ...(opts.actionRoutes ? { actionRoutes: opts.actionRoutes } : {}),
+        ...(opts.ruleFacts ? { ruleFacts: opts.ruleFacts } : {}),
+      };
+      const out = {};
+      let result = await handler.settleMovedOn(record.question, record, ctx, out);
+      if (result === 'pending') {
+        const same = (a, b) => Boolean(a) && Boolean(b) && path.resolve(a) === path.resolve(b);
+        const project = projects.find((p) => p && (same(p.pipelineDir, stalled.project) || same(p.repoRoot, stalled.project)));
+        if (!project) return;
+        result = await handler.settleStalledByRule(record, stalled, ctx, project);
+      }
+      if (failed !== null) {
+        log(`stalled-task-question: ${id} for ${stalled.id}: the rule action failed (${failed}); the question waits for a lane`);
+        return;
+      }
+      if (result !== 'closed') return;
+    } catch (e) {
+      log(`stalled-task-question: ${id} for ${stalled.id}: settling failed (${(e && e.message) || e}); the question waits for a lane`);
+      return;
+    }
+    // A lane may have claimed it while the checks ran: then the lane's copy stands.
+    const again = readUnclaimedQuestion(id);
+    if (!again || nothingToDo(again.record)) {
+      log(`stalled-task-question: ${id} was claimed or answered while it was settled; left as the lane has it`);
+      return;
+    }
+    (questions.place || questionStore.place)(homeDir, record, open.file, { pipelineDir: homeDir });
+  }
+
+  function settleSoon(pipelineDir, ev, id) {
+    if (typeof id !== 'string' || !id) return;
+    const p = settleFiled(pipelineDir, ev, id)
+      .catch((e) => log(`stalled-task-question: ${id}: settling failed (${(e && e.message) || e}); the question waits for a lane`))
+      .then(() => { pendingSettles.delete(p); });
+    pendingSettles.add(p);
+  }
+
   // Handles one task_stalled event. true = asked or dismissed; false = not handled, so the pass is not committed.
   function handleStall(pipelineDir, ev, scope) {
     const taskId = typeof ev.taskId === 'string' ? ev.taskId : '';
@@ -512,14 +599,16 @@ function start(opts = {}) {
         log(`stalled-task-question: ${waiting.id} for ${taskId} not restarted: ${r && r.reason ? r.reason : 'no result'}`);
         return false;
       }
+      settleSoon(pipelineDir, ev, waiting.id);
       return true;
     }
-    questions.fileQuestion({
+    const filedQuestion = questions.fileQuestion({
       fromRole: 'overseer',
       title: `${top ? 'Stalled top-feature task' : 'Stalled critical task'}: ${record.title || taskId}`,
       body,
       stalledTask,
     }, { pipelineDir: homeDir, stalledTask: { id: taskId, project: pipelineDir } });
+    settleSoon(pipelineDir, ev, filedQuestion && filedQuestion.id);
     return true;
   }
 
@@ -636,6 +725,8 @@ function start(opts = {}) {
 
   return {
     folders,
+    // Resolves when every settle started so far has finished (for tests and a clean stop).
+    async settled() { while (pendingSettles.size) await Promise.all([...pendingSettles]); },
     stop() { for (const f of folders) closeWatcher(f); },
   };
 }
