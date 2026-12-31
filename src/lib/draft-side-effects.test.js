@@ -234,3 +234,18 @@ test('stageDraftChanges stages only onlyPaths when it is a non-empty array, and 
   stageDraftChanges({ worktreeDir: '/fake', runGit: c.runGit, task, onlyPaths: ['src/App.tsx'] });
   assert.equal(c.calls[0], 'add -A -- src/App.tsx');
 });
+
+// A task that asks for a lock file change keeps it (hexgrid 1798667149368); a mention that says to leave it alone does not.
+test('stageDraftChanges keeps a lock file the task asks to change, and still drops one it only says to leave alone', () => {
+  const files = { 'Cargo.lock': { content: 'x' }, 'crates/js/Cargo.lock': { content: 'x', added: true }, 'package-lock.json': { content: '{}' } };
+  const run = (rawText) => stageDraftChanges({ worktreeDir: '/fake', runGit: fakeGitObj(files).runGit, task: { title: 'Repair the web wrapper', promptContext: { rawText } } });
+  assert.deepEqual(run('WANTED: the root Cargo.lock exactly as on main; crates/js/Cargo.lock added.').excluded, ['package-lock.json']);
+  assert.deepEqual(run('Fix the parser. Do not change Cargo.lock.\nLeave the Cargo.lock files alone.').excluded, Object.keys(files));
+  assert.deepEqual(run('Fix the parser.').excluded, Object.keys(files));
+});
+
+test('stageDraftChanges never keeps a lock file under node_modules, or node_modules itself, because the text names it', () => {
+  const files = { 'node_modules/x/yarn.lock': { content: 'x' }, 'node_modules/x/index.js': { content: 'x' } };
+  const out = stageDraftChanges({ worktreeDir: '/fake', runGit: fakeGitObj(files).runGit, task: { title: 'Update yarn.lock', promptContext: { rawText: 'index.js reads yarn.lock' } } });
+  assert.deepEqual(out.excluded, Object.keys(files));
+});

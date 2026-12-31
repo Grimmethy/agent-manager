@@ -17,8 +17,10 @@
 
 const path = require('path');
 
+const LOCKFILE_SOURCE = String.raw`(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Pipfile\.lock|poetry\.lock|Cargo\.lock|composer\.lock|Gemfile\.lock)$`;
+const LOCKFILE_RE = new RegExp(LOCKFILE_SOURCE);
 const SIDE_EFFECT_PATH_RE = new RegExp([
-  String.raw`(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Pipfile\.lock|poetry\.lock|Cargo\.lock|composer\.lock|Gemfile\.lock)$`,
+  LOCKFILE_SOURCE,
   String.raw`(?:^|/)node_modules/`,
   String.raw`(?:^|/)__pycache__/`,
   String.raw`\.py[co]$`,
@@ -45,6 +47,15 @@ function taskWantsDependencyChange(task) {
   return DEPENDENCY_INTENT_RE.test(`${(task && task.title) || ''}\n${pc.rawText || ''}`);
 }
 
+// A lock file is the task's own change when a sentence of the task names it and does not say to leave it alone
+// (hexgrid 1798667149368: the whole change was two Cargo.lock files, and both were dropped, so the draft read as no diff).
+const LEAVE_ALONE_RE = /\b(?:not|never|don't|leave|untouched|unchanged|without)\b/i;
+function taskAsksForLockfile(text, p) {
+  if (!LOCKFILE_RE.test(p) || /(?:^|\/)node_modules\//.test(p)) return false;
+  const base = path.basename(p);
+  return text.split(/(?<=[.;!?])\s+|\n/).some((s) => s.includes(base) && !LEAVE_ALONE_RE.test(s));
+}
+
 // runGit(args, cwd) -> stdout, the same helper the capture sites already use.
 // Returns { excluded: [paths], savedTestRuns: [paths] }. Never throws for the unstage step: a failure to unstage one path must not
 // lose the whole diff, so it is skipped and reported by omission.
@@ -67,6 +78,7 @@ function stageDraftChanges({ worktreeDir, runGit, task, onlyPaths }) {
   const savedTestRuns = [];
   for (const p of staged) {
     if (SIDE_EFFECT_PATH_RE.test(p)) {
+      if (taskAsksForLockfile(named, p)) continue;
       try {
         runGit(['reset', '-q', 'HEAD', '--', p], worktreeDir);
         excluded.push(p);
