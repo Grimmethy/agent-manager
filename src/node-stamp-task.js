@@ -16,7 +16,7 @@
 
 const nodeFs = require('fs');
 const path = require('path');
-const { loadNodes } = require('./node-registry');
+const { loadNodes, readNodeRecord } = require('./node-registry');
 const { leaseFor } = require('./lease-ledger');
 const { isDependencySatisfied } = require('./task-sources');
 const { SOURCE: QUESTION_SOURCE } = require('./question');
@@ -73,6 +73,9 @@ function stampTaskForNode(opts = {}) {
   const nowMs = (opts.now || Date.now)();
   const depMet = opts.isDependencyMet || isDependencySatisfied;
   if (!Object.prototype.hasOwnProperty.call(loadNodes(env), nodeId)) throw new Error(`node '${nodeId}' is not registered`);
+  const nodeRecord = readNodeRecord(nodeId, env);
+  if (nodeRecord && nodeRecord.pullState === 'gave-up') throw new Error(`node '${nodeId}' has stopped pulling: gave up since ${nodeRecord.pullSince}, reason: ${nodeRecord.pullReason}`);
+  const pullUnknown = !nodeRecord || nodeRecord.pullState === undefined || nodeRecord.pullState === 'unknown';
   const found = locate(fs, pipelineDir, taskId);
   if (!found) throw new Error(`'${taskId}' is not in queue/pending or queue/adhoc`);
   const { file, folder, task } = found;
@@ -87,7 +90,9 @@ function stampTaskForNode(opts = {}) {
   task.history = Array.isArray(task.history) ? task.history : [];
   task.history.push({ stage: 'operator-assigned', at: stampedAt, detail: `stamped for node ${nodeId}; only that node's pull claims it${opts.carryModel ? `; a carry on ${opts.carryModel}` : ''}` });
   writeAtomic(fs, file, task);
-  return opts.carryModel ? { taskId, nodeId, folder, stampedAt, carryModel: opts.carryModel } : { taskId, nodeId, folder, stampedAt };
+  const result = opts.carryModel ? { taskId, nodeId, folder, stampedAt, carryModel: opts.carryModel } : { taskId, nodeId, folder, stampedAt };
+  if (pullUnknown) result.warning = `node '${nodeId}' pull state is unknown; stamped anyway`;
+  return result;
 }
 
 function unstampTask(opts = {}) {
