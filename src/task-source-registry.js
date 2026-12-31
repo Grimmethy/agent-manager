@@ -86,7 +86,7 @@ const registry = {};
 const sourceAliases = {};
 
 /** task.domain string -> registry name (e.g. 'adhoc' -> 'adhoc'). Filled via registerDomainAlias(). */
-const domainAliases = Object.create(null);
+const domainAliases = {};
 
 /** Unresolved-task drops, keyed by task id + raw source + raw domain. */
 const unresolvedDrops = new Map();
@@ -297,7 +297,10 @@ function getUnresolvedSources() {
  * @returns {string} The registry name to look up.
  */
 function resolveSourceName(task) {
-  const resolved = (task.domain !== undefined && domainAliases[task.domain]) || sourceAliases[task.source] || task.source;
+  const domainHit = task.domain !== undefined && Object.hasOwn(domainAliases, task.domain) ? domainAliases[task.domain] : undefined;
+  const sourceHit = Object.hasOwn(sourceAliases, task.source) ? sourceAliases[task.source] : undefined;
+  // A source alias that targets 'adhoc' wins over a non-adhoc domain alias (source:'manual' is adhoc-shaped whatever domain it carries).
+  const resolved = (sourceHit === 'adhoc' ? sourceHit : (domainHit || sourceHit)) || task.source;
   if (registry[resolved] === undefined && Object.keys(registry).length > 0) {
     const key = JSON.stringify([task.id ?? null, task.source ?? null, task.domain ?? null]);
     const rec = unresolvedDrops.get(key);
