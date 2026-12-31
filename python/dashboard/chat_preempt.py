@@ -384,7 +384,7 @@ def _age_gated_lane_target(lane, inst_dir, qdir, locks, pids_dir, age_gated_lane
         try:
             tdata = read_json_safe(tf) or {}
             cdt = parse_hb_timestamp(tdata.get("claimedAt"))
-            started_epoch = cdt.timestamp() if cdt else tf.stat().st_mtime
+            started_epoch = min(cdt.timestamp() if cdt else tf.stat().st_mtime, time.time())
         except OSError:
             pass
     return hb, task_id, kill_pid, started_epoch
