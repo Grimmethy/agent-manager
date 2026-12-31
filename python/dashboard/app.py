@@ -2555,6 +2555,10 @@ def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_
     if repo_root and isinstance(branches, list):
         # The other project's parked verdicts drain here, once its list is built (idempotent: a drained verdict is never recorded twice).
         drain_parked_for_project({"repo_root": str(repo_root), "qdir": Path(pipeline_dir or repo_root) / "queue"}, branches)
+    if isinstance(branches, list):
+        # One read of checker-queue.json for the whole list: attach checkerAhead.
+        import checker_queue
+        branches = checker_queue.attach_checker_ahead(branches)
     return branches
 
 
