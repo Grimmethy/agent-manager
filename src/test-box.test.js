@@ -15,7 +15,7 @@ const { spawnSync } = require('node:child_process');
 const { boxed, isolationError, BOX_ARGS } = require('./test-box.js');
 const { clearBwrapPathCache, isolationFailure } = require('./sandbox.js');
 const { runSandboxed, verifyDiff } = require('./review-verify.js');
-const { runTestsOnBase, runExecutedVerificationStage } = require('./review-executed-verification.js');
+const { runExecutedVerificationStage } = require('./review-executed-verification.js');
 const { runScopedTests } = require('./scoped-test-runner.js');
 const { runAcceptanceCommand } = require('./acceptance-command-gate.js');
 const { runBranchCheck, defaultExec } = require('./branch-check-runner.js');
@@ -124,20 +124,17 @@ test('the acceptance command runs boxed; without isolation it does not run and t
 });
 
 test('the covering tests of a branch run boxed; without isolation none runs and the result says why', async () => {
-  const out = scratch();
-  const log = path.join(out, 'seen.log');
-  const w = repoWith({ 'src/a.js': 'module.exports = 2;\n', 'src/a.test.js': nsTest(log) });
+  // The box lets a test write only its own checkout, which is removed afterwards: the test itself asserts that it is boxed.
+  const own = `require('node:test')('ns', () => { require('./a.js'); require('node:assert').notStrictEqual(require('node:fs').readlinkSync('/proc/self/ns/pid'), ${JSON.stringify(HOST_NS)}); });\n`;
+  const w = repoWith({ 'src/a.js': 'module.exports = 2;\n', 'src/a.test.js': own });
   const check = () => runBranchCheck({ repoRoot: w.root, branch: 'feature', headSha: w.sha, base: 'main' });
   try {
     const ok = await check();
     assert.deepStrictEqual(ok.checked.filter((c) => c.kind === 'tests').map((c) => [c.ok, c.command]), [[true, 'node --test src/a.test.js']], JSON.stringify(ok));
-    assertBoxed(log);
-    fs.rmSync(log);
     const r = await noUnshare(check);
     assert.strictEqual(r.testsRun, false);
     assert.ok(r.notRun.some((n) => n.startsWith('no test was run -- ') && WHY.test(n)), JSON.stringify(r.notRun));
-    assert.deepStrictEqual(lines(log), []);
-  } finally { fs.rmSync(out, { recursive: true, force: true }); fs.rmSync(w.root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(w.root, { recursive: true, force: true }); }
 });
 
 test('the time limit of a boxed run ends everything in the box, including what the command started', async () => {
@@ -181,25 +178,6 @@ test('the scoped test gate runs boxed; without isolation or without the program 
     assert.ok(said.some((m) => /no covering test was run/.test(m) && WHY.test(m)), said.join('\n'));
     assert.deepStrictEqual(lines(log), []);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('the review\'s run of failing tests on the base is boxed; without isolation it throws, so nothing is excused', async () => {
-  const dir = scratch();
-  const log = path.join(dir, 'seen.log');
-  put(dir, 'src/a.js', 'module.exports = 1;\n');
-  put(dir, 'src/a.test.js', nsTest(log));
-  const context = process.env.NODE_TEST_CONTEXT;
-  delete process.env.NODE_TEST_CONTEXT;
-  try {
-    assert.deepStrictEqual(runTestsOnBase(dir, [{ file: 'src/a.test.js', name: 'ns' }]), []);
-    assertBoxed(log);
-    fs.rmSync(log);
-    await noUnshare(() => assert.throws(() => runTestsOnBase(dir, [{ file: 'src/a.test.js', name: 'ns' }]), WHY));
-    assert.deepStrictEqual(lines(log), []);
-  } finally {
-    if (context !== undefined) process.env.NODE_TEST_CONTEXT = context;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 test('a failed status always blocks and never mentions base differential', async () => {

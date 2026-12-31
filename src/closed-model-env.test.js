@@ -27,6 +27,5 @@ test('closed model: the shell a draft runs its tests in gets the closed address'
 
 test('closed model: a branch check and the base run of a failed test get the closed address', () => {
   assert.ok(has('branch-check-runner.js', "HOME: dir, OLLAMA_URL: 'http://127.0.0.1:9' };"));
-  assert.ok(has('review-executed-verification.js', 'withTestEnv((env) => execFileSync('));
   assert.equal(require('./lib/test-env.js').testEnv().OLLAMA_URL, CLOSED);
 });

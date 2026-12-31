@@ -11,7 +11,7 @@
 // apply is blocked with the reason.
 
 const { execFileSync } = require('child_process');
-const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
+const { boxed, isolationError, didNotStart, BOXED_SPAWN, STARTED } = require('./test-box.js');
 const { withTestEnv } = require('./lib/test-env.js');
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -34,11 +34,17 @@ function runAcceptanceCommand({ repoRoot, command, exec = realExec, timeoutMs = 
   const unboxable = isolationError(timeoutMs);
   if (unboxable) return { ok: false, checks: [{ name: 'acceptance', status: 'fail', detail: `the acceptance command was not run -- ${unboxable}` }] };
   try {
-    const at = boxed('bash', ['-lc', cmd]);
-    const out = withTestEnv((env) => exec(at.cmd, at.args, { cwd: repoRoot, env, timeout: timeoutMs, ...BOXED_SPAWN }));
+    const out = withTestEnv((env) => {
+      const at = boxed('bash', ['-lc', cmd], { cwd: repoRoot, env });
+      return exec(at.cmd, at.args, { cwd: repoRoot, env, timeout: timeoutMs, stdio: ['ignore', 'pipe', 'pipe'], ...BOXED_SPAWN });
+    });
     return { ok: true, checks: [{ name: 'acceptance', status: 'pass', detail: String(out || '').trim().slice(-1500) }] };
   } catch (e) {
-    const detail = String(e.stdout || e.stderr || e.message || e).slice(-1500);
+    const errout = String(e.stderr || '').replace(`${STARTED}\n`, '');
+    const said = String(e.stdout || errout || e.message || e).slice(-1500);
+    // Only an exit status counts: a run that hit the time limit or was killed has none, and did start.
+    const noBox = typeof e.status === 'number' && didNotStart(e.stderr);
+    const detail = noBox ? `the acceptance command was not run -- the sandbox did not start: ${said}` : said;
     return { ok: false, checks: [{ name: 'acceptance', status: 'fail', detail }] };
   }
 }

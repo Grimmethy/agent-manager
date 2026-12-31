@@ -146,7 +146,7 @@ function sandboxUserFiles(dir = path.join(os.homedir(), '.local/state/agent-mana
 // read access to the shared main .git and write access to the worktree-local gitdir --
 // without that, git inside the sandbox errors "not a git repository" or fails to refresh
 // the worktree's index/HEAD (adhoc-brain-dump-bd-1788863683714 acceptance criterion 4).
-function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env = {}, userFilesDir }) {
+function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env = {}, userFilesDir, inheritEnv = false }) {
   const wt = linkedWorktreeBinds(workDir, writableBinds);
   const callerWritable = writableBinds;
   readOnlyBinds = [...readOnlyBinds, ...wt.readOnlyBinds];
@@ -201,8 +201,8 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
     // explicit --setenv below would then just be adding to whatever secrets already sat
     // in the calling process's env, not replacing them. Cleared first so the sandboxed
     // child's env is exactly and only what's passed here, nothing inherited.
-    '--clearenv',
-    '--setenv', 'HOME', '/tmp/sandbox-home',
+    // inheritEnv (src/test-box.js): the caller's spawn environment is the run's own short list and passes through, so no value is put on a command line.
+    ...(inheritEnv ? [] : ['--clearenv', '--setenv', 'HOME', '/tmp/sandbox-home']),
   );
   for (const [key, value] of Object.entries(env)) {
     if (value != null) args.push('--setenv', key, String(value));

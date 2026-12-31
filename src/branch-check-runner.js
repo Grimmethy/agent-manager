@@ -17,7 +17,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { DEFAULT_HARNESSES } = require('./branch-check-harness.js');
-const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
+const { boxed, isolationError, didNotStart, BOXED_SPAWN, STARTED } = require('./test-box.js');
 
 const DEFAULT_TIMEOUT_MS = 240000;
 const DEFAULT_BUDGET_MS = 600000;
@@ -28,13 +28,15 @@ const SUMMARY_TAIL_CHARS = 600;
 // The only process runner: no command line is ever parsed by a shell. Resolves { code, stdout, stderr, timedOut }; never rejects.
 // `isolate` (every test command: it runs the branch's code) runs it boxed (src/test-box.js).
 function defaultExec(file, args, { cwd, env, timeoutMs, isolate = false } = {}) {
-  const at = isolate ? boxed(file, args) : { cmd: file, args };
+  const at = isolate ? boxed(file, args, { cwd, env }) : { cmd: file, args };
   return new Promise((resolve) => {
-    execFile(at.cmd, at.args, { cwd, env, timeout: timeoutMs, maxBuffer: MAX_BUFFER, encoding: 'utf8', ...(isolate ? BOXED_SPAWN : {}) }, (err, stdout, stderr) => {
+    execFile(at.cmd, at.args, { cwd, env, timeout: timeoutMs, maxBuffer: MAX_BUFFER, encoding: 'utf8', ...(isolate ? BOXED_SPAWN : {}) }, (err, stdout, errout) => {
+      const noBox = isolate && !!err && !err.killed && didNotStart(errout);
+      const stderr = isolate ? String(errout || '').replace(`${STARTED}\n`, '') : errout;
       if (!err) return resolve({ code: 0, stdout: stdout || '', stderr: stderr || '', timedOut: false });
       const timedOut = !!err.killed;
       const code = typeof err.code === 'number' ? err.code : -1;
-      resolve({ code, stdout: stdout || '', stderr: (stderr || '') || (typeof err.code === 'string' ? `${err.code}: ${err.message}` : ''), timedOut });
+      resolve({ code, stdout: stdout || '', stderr: (stderr || '') || (typeof err.code === 'string' ? `${err.code}: ${err.message}` : ''), timedOut, ...(noBox ? { noBox } : {}) });
     });
   });
 }
@@ -214,6 +216,7 @@ async function runBranchCheck(opts = {}) {
         const remaining = budgetMs - (clock() - started);
         if (remaining <= 0) { result.notRun.push(`skipped, the ${Math.round(budgetMs / 1000)} s check budget is used up: ${c.what}`); continue; }
         const run = await exec(c.file, c.args, { cwd: c.cwd || dir, env: { ...env, ...(c.env || {}) }, timeoutMs: Math.min(timeoutMs, remaining), isolate: true });
+        if (run.noBox) { result.notRun.push(`${c.what}: the sandbox did not start: ${tail(run.stderr, 200)}`); continue; }
         const command = [c.file, ...(c.args || [])].join(' ');
         result.checked.push({
           kind: 'tests', what: c.what, command, ok: run.code === 0 && !run.timedOut,

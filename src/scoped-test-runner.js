@@ -32,7 +32,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
+const { boxed, isolationError, didNotStart, BOXED_SPAWN } = require('./test-box.js');
 const { testEnv } = require('./lib/test-env.js');
 
 // Caps keep this "scoped" in fact, not just in name -- a hot shared utility (imported
@@ -203,10 +203,15 @@ function withSandbox(fn) {
 
 // Every suite here runs code a draft wrote, so it runs boxed (src/test-box.js). A missing program is then the box shell's exit 127.
 function execBoxed(bin, args, opts) {
-  const at = boxed(bin, args);
-  return execFileSync(at.cmd, at.args, { ...opts, ...BOXED_SPAWN });
+  const at = boxed(bin, args, opts);
+  try {
+    return execFileSync(at.cmd, at.args, { ...opts, ...BOXED_SPAWN });
+  } catch (e) {
+    if (didNotStart(e.stderr)) console.error(`[scoped-test-runner] the sandbox did not start, no result: ${String(e.stderr || e.message).trim().slice(-200)}`);
+    throw e;
+  }
 }
-const couldNotStart = (e) => e.code === 'ENOENT' || e.status === 127;
+const couldNotStart = (e) => e.code === 'ENOENT' || e.status === 127 || didNotStart(e.stderr);
 
 // A timeout is NOT a failure -- confirmed live: src/local-draft.test.js's own header
 // documents it can legitimately wait on a real `flock` for up to 600s under GPU-lane
