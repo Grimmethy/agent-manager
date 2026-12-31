@@ -16,10 +16,10 @@ function setup() {
   return { root, repos, registry: path.join(root, "projects.json") };
 }
 
-function run(t) {
+function run(t, repos = t.repos) {
   return spawnSync("bash", [SCRIPT, "--registry-only"], {
     encoding: "utf8",
-    env: { ...process.env, AGENT_MANAGER_PROJECTS_REGISTRY_PATH: t.registry, AGENT_MANAGER_NODE_REPOS_DIR: t.repos },
+    env: { ...process.env, AGENT_MANAGER_PROJECTS_REGISTRY_PATH: t.registry, AGENT_MANAGER_NODE_REPOS_DIR: repos },
   });
 }
 
@@ -61,6 +61,18 @@ test("an unparseable registry exits non-zero, names the file and is left unchang
   assert.notEqual(r.status, 0);
   assert.ok(r.stderr.includes(t.registry), r.stderr);
   assert.equal(fs.readFileSync(t.registry, "utf8"), "{not json");
+});
+
+test("a repos path that is not a directory exits 0, says so and writes no registry", () => {
+  for (const kind of ["missing", "file"]) {
+    const t = setup();
+    const target = path.join(t.root, kind === "file" ? "not-a-dir" : "no-such-dir");
+    if (kind === "file") fs.writeFileSync(target, "x");
+    const r = run(t, target);
+    assert.equal(r.status, 0, `${kind}: ${r.stderr}`);
+    assert.ok(r.stderr.includes("is not a directory"), `${kind}: ${r.stderr}`);
+    assert.equal(fs.existsSync(t.registry), false, `${kind}: registry was created`);
+  }
 });
 
 test("no temp file is left next to the registry after success or failure", () => {
