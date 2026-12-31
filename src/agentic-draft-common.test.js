@@ -111,6 +111,49 @@ test('detectMissingTargetReport returns null for ordinary text with none of the 
   assert.equal(detectMissingTargetReport('network timeout reading the remote'), null);
 });
 
+// Each signal pattern in MISSING_TARGET_SIGNALS gets a sample that matches it. Short samples
+// make the excerpt window cover the whole text, so the return value is the trimmed sample.
+const MISSING_TARGET_SAMPLES = [
+  ['does not exist in any repo I can access', 'the file does not exist in any repo I can access'],
+  ['is misdirected to the wrong repository', 'the task is misdirected to the wrong repository'],
+  ['requested branch does not exist in this repository', 'the requested branch does not exist in this repository'],
+  ['target code not found', 'the target code was not found'],
+  ['file absent from checkout', 'the file is absent from checkout'],
+  ['branch does not exist ... repository', 'branch foo does not exist in the repository'],
+  ['code not present in repo', 'the code is not present in this repo'],
+  ['repository does not contain', 'the repository does not contain it'],
+  ['no matching file in this repo', 'no matching file found in this repo'],
+  ['requested path not found in', 'the requested path was not found in the tree'],
+  ['target X does not exist', 'target widget does not exist'],
+  ['the X branch does not exist', 'the foo branch does not exist'],
+  ['not registered as an accessible root', 'books is not registered as an accessible root'],
+  ['is not accessible from this session', 'the repo is not accessible from this session'],
+  ['list_roots returned only the primary root', 'list_roots returned only the primary root'],
+  ['is not an accessible repo', 'books is not an accessible repo'],
+  ['refusing to read:', 'refusing to read: secrets.txt'],
+  ['call list_roots', 'call list_roots to find the repo'],
+];
+
+for (const [label, sample] of MISSING_TARGET_SAMPLES) {
+  test(`detectMissingTargetReport flags a signal phrase (${label})`, () => {
+    assert.equal(detectMissingTargetReport(sample), sample);
+  });
+}
+
+test('detectMissingTargetReport returns a ~50-char lead-in and ~150-char tail around the match', () => {
+  const summary = 'x'.repeat(60) + 'call list_roots' + ' ' + 'y'.repeat(200);
+  const start = 60 - 50;
+  const end = 60 + 'call list_roots'.length + 150;
+  assert.equal(detectMissingTargetReport(summary), summary.slice(start, end).trim());
+  assert.equal(detectMissingTargetReport(summary).length, 50 + 'call list_roots'.length + 150);
+});
+
+test('detectMissingTargetReport returns null for non-string and empty input', () => {
+  assert.equal(detectMissingTargetReport(''), null);
+  assert.equal(detectMissingTargetReport(undefined), null);
+  assert.equal(detectMissingTargetReport(42), null);
+});
+
 test('groundedOnlyBlock renders a GROUNDED-ONLY block for a relative path', () => {
   const out = groundedOnlyBlock(['src/a.js']);
   assert.ok(out.includes('GROUNDED-ONLY'));
