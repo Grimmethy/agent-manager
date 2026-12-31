@@ -1163,6 +1163,18 @@ function resolveDecomposeMany(ctx) {
 // extracted verbatim from resolveAgenticDraft (HUB0080 3/3) so every branch is a named,
 // independently testable helper. `resolution` is fixed here: the dispatch above only
 // routes into this function for that exact verb.
+// A failed last tool call whose failure is a sandbox spawn (exitCode null, or stderr naming ETIMEDOUT/bwrap/EAGAIN): returns its stderr text, else ''.
+function sandboxSpawnFailureText(toolCallLog) {
+  const log = Array.isArray(toolCallLog) ? toolCallLog : [];
+  const last = log[log.length - 1];
+  if (!toolCallFailed(last)) return '';
+  const r = last.result;
+  if (!(r && typeof r === 'object' && !Array.isArray(r))) return '';
+  const stderr = typeof r.stderr === 'string' ? r.stderr : '';
+  if (r.exitCode === null || /spawnSync .* ETIMEDOUT|\bbwrap\b|\bEAGAIN\b/.test(stderr)) return stderr.trim() || 'sandbox spawn failed with no stderr text';
+  return '';
+}
+
 function resolveNeedsHuman(ctx) {
   const { task, result, summary, meta, bestEffortDiff } = ctx;
   const resolution = 'needs-human-decision';
@@ -1377,6 +1389,33 @@ function resolveNeedsHuman(ctx) {
         blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: infra-error with partial work landed -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
         ...meta,
         capturedDiff,
+      };
+    }
+    // A sandbox spawn failure on the last call, with no partial work: requeue it (sharing the continuation counter), and
+    // once the limit is reached hand off to a person with the stderr text attached. No new timer or state is added.
+    const sandboxFailure = sandboxSpawnFailureText((result && result.toolCallLog) || []);
+    if (sandboxFailure && !capturedDiff) {
+      task.infraErrorSandboxFailure = sandboxFailure;
+      if (continuations < MAX_AGENTIC_CONTINUATIONS) {
+        task.agenticContinuationCount = continuations + 1;
+        task.retryableDraftBlock = true;
+        const requeueReason = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call (${sandboxFailure.slice(0, 300)}) with no partial work -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`;
+        appendHistoryEvent(task, 'blocked', requeueReason);
+        return { succeeded: true, blocked: true, blockedReason: requeueReason, ...meta, capturedDiff: undefined };
+      }
+      const handoffReason = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call, still failing after ${continuations} continuation(s); stderr: ${sandboxFailure.slice(0, 400)}`;
+      task.blockedStage = 'needs-clarification';
+      task.blockedReason = handoffReason;
+      appendHistoryEvent(task, 'blocked', handoffReason);
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedStage: 'needs-clarification',
+        blockedReason: handoffReason,
+        ...meta,
+        capturedDiff: undefined,
+        needsClarification: true,
+        infraErrorSandboxFailure: sandboxFailure,
       };
     }
     task.infraErrorRetry = true;
@@ -1806,6 +1845,7 @@ function summariseInvestigation(responseText, toolCallLog) {
 }
 
 module.exports = {
+  resolveNeedsHuman,
   GIT_ENV, GIT_TIMEOUT_MS, runGit, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
   agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff, applyPartialDiffWithReconcile,
