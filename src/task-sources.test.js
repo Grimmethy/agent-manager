@@ -3500,6 +3500,7 @@ function runFeederCli(dir, nodeId) {
     AGENT_MANAGER_PIPELINE_DIR: dir,
   };
   if (nodeId === undefined) delete env.AGENT_MANAGER_NODE_ID; else env.AGENT_MANAGER_NODE_ID = nodeId;
+  delete env.AGENT_MANAGER_BRAIN_DUMP_PATH; // isolate the feeder from any inherited brain-dump file
   const res = spawnSync(process.execPath, [path.join(__dirname, 'task-sources.js')], { env, encoding: 'utf8', cwd: dir, timeout: 60000 });
   return { stdout: res.stdout || '', stderr: res.stderr || '', status: res.status };
 }
@@ -4339,4 +4340,56 @@ test('nextBrainDumpSortTask with only machine-filed entries takes the oldest and
   const task = nextBrainDumpSortTask();
   assert.equal(task.id, 'brain-dump-sort-bd-1');
   assert.equal('ownerCaptured' in task, false);
+});
+
+// --- HUB0804 3/4: node pending gate and unleased generation skip (folded tests a-f) ---
+function writeAdhocTask(dir, name, body) {
+  const adir = path.join(dir, 'queue', 'adhoc');
+  fs.mkdirSync(adir, { recursive: true });
+  fs.writeFileSync(path.join(adir, `${name}.json`), JSON.stringify(body));
+}
+
+test('HUB0804 3/4 (a): grimm node: an unleased pending file does not block generation', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-a-'));
+  writePendingTask(dir, 'unleased-1', { id: 'unleased-1', source: 'deep_dive' });
+  const out = runFeederCli(dir, 'grimm');
+  assert.doesNotMatch(out.stdout, /pending\/ already has work queued/);
+});
+
+test('HUB0804 3/4 (b): grimm node: a pending file leased to grimm blocks generation', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-b-'));
+  writePendingTask(dir, 'mine-1', { id: 'mine-1', source: 'deep_dive', leasedTo: 'grimm' });
+  const out = runFeederCli(dir, 'grimm');
+  assert.match(out.stdout, /pending\/ already has work queued/);
+});
+
+test('HUB0804 3/4 (c): wok: an unleased pending file blocks generation as before', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-c-'));
+  writePendingTask(dir, 'unleased-1', { id: 'unleased-1', source: 'deep_dive' });
+  const out = runFeederCli(dir, undefined);
+  assert.match(out.stdout, /pending\/ already has work queued/);
+});
+
+test('HUB0804 3/4 (d): the unclaimable count line reports the exact count', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-d-'));
+  writePendingTask(dir, 'elsewhere-1', { id: 'elsewhere-1', source: 'deep_dive', leasedTo: 'some-other-node' });
+  writePendingTask(dir, 'elsewhere-2', { id: 'elsewhere-2', source: 'deep_dive', leasedTo: 'some-other-node' });
+  const out = runFeederCli(dir, 'nodeA');
+  assert.match(out.stdout + out.stderr, /pending: ignoring 2 unclaimable file\(s\) for node nodeA: /);
+});
+
+test('HUB0804 3/4 (e): a malformed pending file blocks generation on a node', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-e-'));
+  writePendingTask(dir, 'broken-1', '{not valid json');
+  const out = runFeederCli(dir, 'grimm');
+  assert.match(out.stdout, /pending\/ already has work queued/);
+});
+
+test('HUB0804 3/4 (f): an unleased generation on a node is skipped and not written to pending/', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-f-'));
+  writeAdhocTask(dir, 'adhoc-1', { id: 'adhoc-1', title: 'unleased adhoc', source: 'manual' });
+  const out = runFeederCli(dir, 'nodeA');
+  assert.match(out.stdout + out.stderr, /generation skipped: adhoc-1 \(source manual\) is unleased on node nodeA; 1 skipped this process/);
+  assert.equal(fs.existsSync(path.join(dir, 'queue', 'pending', 'adhoc-1.json')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'queue', 'adhoc', 'adhoc-1.json')), true, 'the adhoc source file must stay in place');
 });

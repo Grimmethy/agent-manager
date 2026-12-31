@@ -37,6 +37,11 @@ const { applyProductSpecOutline, OUTLINE_DOC_TITLE } = require('./product-spec-a
 const { applyAdhocDiff } = require('./apply-adhoc-diff.js');
 const { isOnline } = require('./connectivity-check.js');
 const { appendHistoryEvent } = require('./task-history.js');
+
+// Node-only: unleased generated tasks this process refused to write to pending/ (a node cannot claim them).
+let skippedUnclaimableGen = 0;
+// The unleased-pending report runs once per process (feeder startup).
+let unleasedReportRan = false;
 const { DEFAULT_HUB_ORDER } = require('./hub-priority.js');
 const { unmetPrerequisiteHubs } = require('./hub-prerequisites.js');
 const derivedGate = require('./derived-gate.js');
@@ -3196,6 +3201,11 @@ if (require.main === module) {
       inFlightFiles.push(...require('./pending-in-flight.js').claimablePendingFiles(pendingFiles));
     }
   }
+  // One-time unleased-pending report at feeder startup (read-only; logs files older than 24h with no leasedTo).
+  if (!unleasedReportRan) {
+    unleasedReportRan = true;
+    try { require('./unleased-pending-report.js').listUnleasedOld(pendingDir); } catch (err) { console.warn('[unleased-pending-report] failed:', err && err.message); }
+  }
   const instancesDir = sharedInstancesDir(pipelineDir);
   const alreadyPending = generationThrottled(inFlightFiles.length, instancesDir);
 
@@ -3334,6 +3344,17 @@ if (require.main === module) {
       console.log(`${task.id} is already queued, not writing it again`);
     } else {
       require('./node-generated-lease.js').applyGeneratedLease(task);
+      // On a node (AGENT_MANAGER_NODE_ID set, not the ledger owner), an unleased task is one this node can never claim:
+      // do not write it. The task is not persisted, and the skip is recorded on the task object and logged. Returning here
+      // also keeps the adhoc/research source file in place (its unlink below is never reached).
+      const { workerNode: nodeOf, LEDGER_OWNER: ledgerOwner } = require('./node-affinity.js');
+      const generatingNode = process.env.AGENT_MANAGER_NODE_ID ? nodeOf(process.env.AGENT_MANAGER_NODE_ID) : null;
+      if (generatingNode && generatingNode !== ledgerOwner && !task.leasedTo) {
+        skippedUnclaimableGen++;
+        appendHistoryEvent(task, 'skipped-unclaimable', `source ${task.source}, finding key ${task.id}: node ${generatingNode} cannot claim it unleased, not written`);
+        console.log(`generation skipped: ${task.id} (source ${task.source}) is unleased on node ${generatingNode}; ${skippedUnclaimableGen} skipped this process`);
+        return { unclaimableIgnored, skippedUnclaimableGen };
+      }
       const file = writeTask(task);
       console.log(`queued: ${file}`);
       if (task.source === 'pipeline_self_audit') markPipelineSelfAuditReported(task);
