@@ -103,3 +103,50 @@ test('a liveRecordFor throw is logged and the given record is used', () => {
     `expected a logged lookup failure, got: ${JSON.stringify(warnings)}`,
   );
 });
+
+test('live approved record saying approved overrides a blocked given record: task is NOT blocked', () => {
+  const pipelineDir = freshPipeline();
+  // The approved live record says approved; the given task says blocked.
+  // The live record wins: verdict is approved, so the blocked gate does NOT fire.
+  writeLiveRecord(pipelineDir, 'approved', 'lr-live-approved-1', 'approved');
+  const result = runApply(givenTask('lr-live-approved-1', 'blocked'), pipelineDir);
+  // The verdict gate must not have returned blocked -- the result is either a success
+  // (succeeded:true) or a different failure (e.g. no artifact). The key assertion is
+  // that result.status is NOT 'blocked' with a review-block reason.
+  assert.notEqual(result.status, 'blocked', 'expected the verdict gate to let this pass when the approved live record says approved');
+  assert.ok(
+    !(result.reason && result.reason.includes('review blocked this draft')),
+    `expected no review-block reason, got: ${result.reason}`,
+  );
+});
+
+test('live approved record saying blocked overrides an approved given record: task IS blocked', () => {
+  const pipelineDir = freshPipeline();
+  // The approved live record says blocked; the given task says approved.
+  // The live record wins: verdict is blocked, so the blocked gate fires.
+  writeLiveRecord(pipelineDir, 'approved', 'lr-live-blocked-1', 'blocked');
+  const result = runApply(givenTask('lr-live-blocked-1', 'approved'), pipelineDir);
+  assert.equal(result.status, 'blocked');
+  assert.match(result.reason, /approved blocked/);
+});
+
+test('no review verdict in either record: task is NOT blocked', () => {
+  const pipelineDir = freshPipeline();
+  // The approved live record has only 'applied' in history (no approved/blocked verdict).
+  // newestReviewVerdict returns null, so the blocked gate does NOT fire.
+  const dir = path.join(pipelineDir, 'queue', 'approved');
+  fs.mkdirSync(dir, { recursive: true });
+  const record = {
+    id: 'lr-no-verdict-1',
+    domain: 'adhoc',
+    source: 'adhoc',
+    history: [{ stage: 'applied', at: new Date().toISOString(), detail: 'already applied' }],
+  };
+  fs.writeFileSync(path.join(dir, 'lr-no-verdict-1.json'), JSON.stringify(record));
+  const result = runApply(givenTask('lr-no-verdict-1', 'applied'), pipelineDir);
+  assert.notEqual(result.status, 'blocked', 'expected the verdict gate to let this pass when there is no review verdict');
+  assert.ok(
+    !(result.reason && result.reason.includes('review blocked this draft')),
+    `expected no review-block reason, got: ${result.reason}`,
+  );
+});
