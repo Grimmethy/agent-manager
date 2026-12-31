@@ -123,7 +123,8 @@ function grepCodebase({ query, dir, root, contextLines }) {
   // Every search root must really lie inside the repo: `dir` is the model's own text.
   const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
   const realBase = real(base);
-  if (searchRoots.some((sr) => { const r = real(sr); return r !== realBase && !r.startsWith(realBase + path.sep); })) {
+  // A folder that is not there holds nothing and is skipped below, as before; refusing it would fail every search of a repo reached through a link.
+  if (searchRoots.filter((sr) => fs.existsSync(sr)).some((sr) => { const r = real(sr); return r !== realBase && !r.startsWith(realBase + path.sep); })) {
     return { error: `dir '${dir}' resolves outside the repo.` };
   }
 
