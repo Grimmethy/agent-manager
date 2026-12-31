@@ -396,3 +396,83 @@ describe('verifyDiff: a covering file that runs no test is inconclusive, never p
     assert.equal(statusOf('pytest', '\x1b[33mno tests ran\x1b[0m\x1b[33m in 0.01s\x1b[0m\n').tests.couldNotRun.length, 1);
   });
 });
+
+describe('classifyCommand rejects what is not a plain exit-0 check', () => {
+  const { classifyCommand, tokenize } = require('./review-verify.js');
+  const cls = (cmd) => { const t = tokenize(cmd); return t ? classifyCommand(t) : null; };
+
+  it('rejects a grep command', () => {
+    assert.equal(cls('grep -n foo src/review-verify.js'), null);
+  });
+
+  it('rejects a command containing ;, && or |', () => {
+    assert.equal(cls('node --test src/a.test.js; echo ok'), null);
+    assert.equal(cls('node --test src/a.test.js && echo ok'), null);
+    assert.equal(cls('node --test src/a.test.js | tail -n 1'), null);
+  });
+
+  it('still accepts a plain node --test on a repo-relative file', () => {
+    assert.deepEqual(cls('node --test src/a.test.js'), { bin: 'node', args: ['--test', 'src/a.test.js'] });
+  });
+});
+
+describe('verifyDiff: a run that executes no command is never passed', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { verifyDiff } = require('./review-verify.js');
+  const PY_DIFF = 'diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n';
+
+  it('no covering file and no acceptance command is inconclusive, not passed', () => {
+    const deps = {
+      resolvePy: () => 'python3',
+      prepare: (_root, _main, worktreeDir) => {
+        fs.mkdirSync(path.join(worktreeDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(worktreeDir, 'src', 'a.py'), 'x = 2\n');
+        return { ok: true };
+      },
+      relink: () => [],
+      precheck: { check: () => ({ ok: true }) },
+      applyDiff: () => ({ applied: true }),
+      unapplyDiff: () => ({ applied: true }),
+      cleanup: () => {},
+      findTests: () => ({ js: [], py: [] }),
+      pyProbe: () => false,
+      run: () => ({ ran: true, exitCode: 0, timedOut: false, output: '', fullOutput: '', missingModules: [] }),
+    };
+    const r = verifyDiff({ taskId: `nx-none-${process.pid}`, rawDiff: PY_DIFF, repoRoot: '/nonexistent-repo', mainBranch: 'main', deps });
+    assert.equal(r.status, 'inconclusive');
+    assert.notEqual(r.status, 'passed');
+  });
+});
+
+describe('runSandboxed with no bwrap on PATH', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { runSandboxed } = require('./review-verify.js');
+  const { wrapWithSandbox, clearBwrapPathCache } = require('./sandbox.js');
+
+  it('an unavailable sandbox is inconclusive, never an unsandboxed run', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-nosandbox-'));
+    const emptyPath = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-empty-path-'));
+    fs.writeFileSync(path.join(dir, 'ok.js'), 'const x = 1;\n');
+    const savedPath = process.env.PATH;
+    process.env.PATH = emptyPath;
+    clearBwrapPathCache();
+    try {
+      const wrapped = wrapWithSandbox(process.execPath, ['--check', 'ok.js'], { workDir: dir, readOnlyBinds: [], writableBinds: [dir], env: {} });
+      assert.equal(wrapped.available, false);
+      const r = runSandboxed({ worktreeDir: dir, bin: 'node', args: ['--check', 'ok.js'], timeoutMs: 20000 });
+      assert.equal(r.ran, false);
+      assert.equal(r.reason, 'bwrap sandbox unavailable');
+      const outcome = r.ran ? 'ran' : 'inconclusive';
+      assert.equal(outcome, 'inconclusive');
+    } finally {
+      process.env.PATH = savedPath;
+      clearBwrapPathCache();
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(emptyPath, { recursive: true, force: true });
+    }
+  });
+});
