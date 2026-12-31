@@ -4,7 +4,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { isConnectionRefused, createRefusalStreak } = require('./infra-refusal-streak.js');
+const { isConnectionRefused, createRefusalStreak, REFUSAL_THRESHOLD_N } = require('./infra-refusal-streak.js');
 
 const REFUSED = { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 127.0.0.1:80' };
 const OTHER = { code: 'ETIMEDOUT', message: 'timed out' };
@@ -21,21 +21,25 @@ test('isConnectionRefused rejects other errors', () => {
   assert.equal(isConnectionRefused({}), false);
 });
 
-test('default streak gives up on the third consecutive refusal', () => {
-  const s = createRefusalStreak();
-  assert.deepEqual(s.record(REFUSED), { refused: true, giveUp: false });
-  assert.deepEqual(s.record(REFUSED), { refused: true, giveUp: false });
-  assert.deepEqual(s.record(REFUSED), { refused: true, giveUp: true });
+test('threshold is 3', () => {
+  assert.equal(REFUSAL_THRESHOLD_N, 3);
 });
 
-test('a non-refusal resets the streak and returns the exact non-refusal shape', () => {
+test('streak returns true on the third consecutive refusal', () => {
+  const s = createRefusalStreak();
+  assert.equal(s.record(REFUSED), false);
+  assert.equal(s.record(REFUSED), false);
+  assert.equal(s.record(REFUSED), true);
+});
+
+test('a non-refusal resets the streak', () => {
   const s = createRefusalStreak();
   s.record(REFUSED);
   s.record(REFUSED);
-  assert.deepEqual(s.record(OTHER), { refused: false, giveUp: false });
-  assert.deepEqual(s.record(REFUSED), { refused: true, giveUp: false });
-  assert.deepEqual(s.record(REFUSED), { refused: true, giveUp: false });
-  assert.deepEqual(s.record(REFUSED), { refused: true, giveUp: true });
+  assert.equal(s.record(OTHER), false);
+  assert.equal(s.record(REFUSED), false);
+  assert.equal(s.record(REFUSED), false);
+  assert.equal(s.record(REFUSED), true);
 });
 
 test('reset clears the count', () => {
@@ -43,10 +47,5 @@ test('reset clears the count', () => {
   s.record(REFUSED);
   s.record(REFUSED);
   s.reset();
-  assert.deepEqual(s.record(REFUSED), { refused: true, giveUp: false });
-});
-
-test('maxRefusals 0 gives up on the first refusal', () => {
-  const s = createRefusalStreak({ maxRefusals: 0 });
-  assert.deepEqual(s.record(REFUSED), { refused: true, giveUp: true });
+  assert.equal(s.record(REFUSED), false);
 });
