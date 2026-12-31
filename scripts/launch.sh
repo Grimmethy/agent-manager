@@ -211,7 +211,7 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
   # per-tick one. Best-effort: a failure or timeout here logs a warning and lets the
   # daemons start anyway (today's pre-existing behavior), never blocks launch.sh forever
   # or hard-fails the whole pipeline over a warm-up call.
-  if [[ -n "${LOCAL_MODEL:-}" ]]; then
+  if [[ -n "${LOCAL_MODEL:-}" ]] && command -v node >/dev/null 2>&1; then
     printf '[launch] pre-warming local model %s (keeps it loaded first, before any task can evict it) -- this can take ~100s...\n' "$LOCAL_MODEL"
     warm_started_at=$(date +%s)
     if curl -s -m 180 "${OLLAMA_URL:-http://localhost:11434}/api/generate" \
@@ -229,6 +229,8 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
       printf '[launch] local model pre-warm failed/timed out after 180s -- continuing anyway, workers will load it lazily on first real use\n'
     fi
     rm -f /tmp/agent-manager-prewarm-http-code
+  elif [[ -n "${LOCAL_MODEL:-}" ]]; then
+    printf '[launch] pre-warm skipped: node not on PATH; local model not pre-warmed\n'
   fi
 
   bash "${SCRIPT_DIR}/setup-merge-drivers.sh" "$AGENT_MANAGER_REPO_ROOT" >/dev/null 2>&1 || true
