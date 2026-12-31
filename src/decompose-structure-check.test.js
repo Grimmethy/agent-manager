@@ -73,6 +73,16 @@ test('an empty array blocks', () => {
   assert.ok(v.reason.includes('empty'));
 });
 
+test('a piece whose rawText names no code file yields the "no piece changes code" gap', () => {
+  const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"p1","rawText":"first piece with no file"}]');
+  assert.equal(v.verdict, 'blocked');
+  assert.ok(v.reason.includes('no piece changes code'), v.reason);
+});
+
+test('a single piece that names a code file passes (control for the no-code gap)', () => {
+  assert.equal(runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"p1","rawText":"Files:\\n- src/a.js\\nfirst piece"}]'), null);
+});
+
 test('a non-decompose resolution returns null even with a prose array', () => {
   const task = { adhocResolution: 'implemented' };
   assert.equal(runDecomposeStructureCheck(task, 'RESOLUTION: implemented\n1. did a thing'), null);
