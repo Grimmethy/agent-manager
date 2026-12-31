@@ -9,7 +9,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { stampTaskForNode, unstampTask } = require('./node-stamp-task');
 const { claimNext } = require('./node-claim');
-const { lendLease } = require('./lease-ledger');
+const { lendLease, returnLease } = require('./lease-ledger');
 
 const NOW = Date.parse('2026-12-03T10:00:00Z');
 function setup() {
@@ -189,6 +189,64 @@ test('a node whose pull has given up is refused a stamp, the error names the nod
   const before = fs.readFileSync(f, 'utf8');
   assert.throws(() => stampTaskForNode(w.args('t-stuck', 'stuck')), (e) => /node 'stuck'/.test(e.message) && /2026-12-03T09:00:00.000Z/.test(e.message) && /fetch failed 5 times/.test(e.message));
   assert.equal(fs.readFileSync(f, 'utf8'), before);
+  w.cleanup();
+});
+
+test('a lease whose expiry is exactly now does not block a stamp', () => {
+  const w = setup();
+  w.write('pending', 't-edge');
+  lendLease('t-edge', 'other', { ttlMs: 60000, now: NOW - 60000, env: w.env });
+  assert.equal(stampTaskForNode(w.args('t-edge')).taskId, 't-edge');
+  w.cleanup();
+});
+
+test('a returned lease does not block a stamp, but a lent one still does', () => {
+  const w = setup();
+  w.write('pending', 't-returned');
+  lendLease('t-returned', 'other', { ttlMs: 3600000, now: NOW, env: w.env });
+  assert.equal(returnLease('t-returned', { now: NOW, env: w.env }).state, 'returned');
+  assert.equal(stampTaskForNode(w.args('t-returned')).taskId, 't-returned');
+  w.write('pending', 't-lent');
+  lendLease('t-lent', 'other', { ttlMs: 3600000, now: NOW, env: w.env });
+  assert.throws(() => stampTaskForNode(w.args('t-lent')), /has a live lease/);
+  w.cleanup();
+});
+
+test('an invalid carryModel is refused and writes nothing', () => {
+  const w = setup();
+  const f = w.write('pending', 't-model');
+  const before = fs.readFileSync(f, 'utf8');
+  assert.throws(() => stampTaskForNode(w.args('t-model', 'grimm', { carryModel: 'bad model!' })), /is not a model name/);
+  assert.equal(fs.readFileSync(f, 'utf8'), before);
+  w.cleanup();
+});
+
+test('unstamp refuses a stamp that belongs to another node and writes nothing', () => {
+  const w = setup();
+  const f = w.write('pending', 't-other', { pinnedWorker: 'other' });
+  const before = fs.readFileSync(f, 'utf8');
+  assert.throws(() => unstampTask(w.args('t-other', 'grimm')), /is not stamped for node grimm/);
+  assert.equal(fs.readFileSync(f, 'utf8'), before);
+  w.cleanup();
+});
+
+test('input refusals name their rule and write nothing', () => {
+  const w = setup();
+  const f = w.write('pending', 't-input');
+  const before = fs.readFileSync(f, 'utf8');
+  assert.throws(() => stampTaskForNode(w.args('')), /is not a task id/);
+  assert.throws(() => stampTaskForNode(w.args('t-input', 42)), /a node id is required/);
+  assert.throws(() => stampTaskForNode(w.args('t-input', 'grimm', { pipelineDir: '' })), /a pipeline dir is required/);
+  assert.equal(fs.readFileSync(f, 'utf8'), before);
+  w.cleanup();
+});
+
+test('an unreadable task file is refused and left unchanged', () => {
+  const w = setup();
+  const f = path.join(w.pipe, 'queue', 'pending', 't-bad.json');
+  fs.writeFileSync(f, 'not json');
+  assert.throws(() => stampTaskForNode(w.args('t-bad')), /is not readable JSON/);
+  assert.equal(fs.readFileSync(f, 'utf8'), 'not json');
   w.cleanup();
 });
 
