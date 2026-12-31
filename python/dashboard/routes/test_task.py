@@ -96,6 +96,58 @@ class BlockedRequeueContinuationTest(unittest.TestCase):
         self.assertEqual(discarded[0]["priorPartialDiff"], self.DIFF)
         self.assertTrue(discarded[0].get("at"))
 
+    def test_drop_partial_with_limit_discards_carried_work(self):
+        self._write_blocked("d1", continuation=True)
+        resp = self._requeue("d1", {"dropPartial": True, "agenticContinuationLimit": 5})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIs(body["requeued"], True)
+        self.assertIs(body["partialKept"], False)
+        pending = self._pending("d1")
+        self.assertNotIn("priorPartialDiff", pending)
+        self.assertNotIn("isAgenticContinuation", pending)
+
+    def test_spent_continuation_limit_discards_carried_work(self):
+        self._write_blocked("l1", continuation=True)
+        resp = self._requeue("l1", {"agenticContinuationLimit": 1})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIs(body["partialKept"], False)
+        self.assertNotIn("priorPartialDiff", self._pending("l1"))
+
+    def test_blocked_continuation_resumes_from_the_plan_and_reports_requeued(self):
+        self._write_blocked("r1", continuation=True)
+        resp = self._requeue("r1", {})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIs(body["requeued"], True)
+        self.assertIs(body["partialKept"], True)
+        self.assertNotEqual(body["resumes"], "Starts from a clean worktree.")
+
+    def test_feedback_reaches_the_planner_and_no_feedback_is_empty(self):
+        from routes import requeue_continuation as rc
+        real = rc.plan_blocked_requeue
+        self._write_blocked("f1", continuation=True)
+        with mock.patch.object(rc, "plan_blocked_requeue", wraps=real) as spy:
+            self._requeue("f1", {"feedback": "use the other file"})
+        self.assertEqual(spy.call_args.args[1], "use the other file")
+        self._write_blocked("f2", continuation=True)
+        with mock.patch.object(rc, "plan_blocked_requeue", wraps=real) as spy:
+            self._requeue("f2", {})
+        self.assertEqual(spy.call_args.args[1], "")
+
+    def test_clean_requeue_from_a_non_blocked_state_reports_requeued(self):
+        (self.queue / "needs-clarification").mkdir(parents=True, exist_ok=True)
+        task = {"id": "q1", "status": "needs-clarification", "title": "t",
+                "history": [{"stage": "exhausted", "at": "2026-01-01T00:00:00+00:00"}],
+                "promptContext": {"rawText": "do the thing"}}
+        (self.queue / "needs-clarification" / "q1.json").write_text(json.dumps(task))
+        resp = self.client.post("/api/task/needs-clarification/q1/requeue", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIs(body["requeued"], True)
+        self.assertEqual(body["resumes"], "Starts from a clean worktree.")
+
     def test_normal_blocked_task_keeps_nothing(self):
         self._write_blocked("n1", continuation=False)
         resp = self._requeue("n1", {})
