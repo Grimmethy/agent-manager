@@ -26,6 +26,10 @@ test('validPrerequisiteHubs keeps well-formed labels, deduplicates, and returns 
   assert.equal(validPrerequisiteHubs([]), undefined);
 });
 
+test('validPrerequisiteHubs anchors the label pattern: extra characters around HUB<digits> are rejected', () => {
+  assert.deepEqual(validPrerequisiteHubs(['HUB0006x', 'XHUB0006', ' HUB0006 ']), ['HUB0006']);
+});
+
 test('a label is unmet while a coordinating hub carries it, and met once that hub has left coordinating/', () => {
   const task = { id: 't', createdAt: fresh, prerequisiteHubs: ['HUB0006'] };
   assert.deepEqual(unmetPrerequisiteHubs(pipeline([{ id: 'h6', hubLabel: 'HUB0006' }]), task, NOW), ['HUB0006']);
@@ -52,8 +56,41 @@ test('fail open after 7 days: an old hold is ignored, a task just under 7 days o
   assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: young, prerequisiteHubs: ['HUB0006'] }, NOW), ['HUB0006']);
 });
 
+test('the 7-day limit is exact: a task exactly 7 days old still holds, and one millisecond older releases', () => {
+  const dir = pipeline([{ id: 'h6', hubLabel: 'HUB0006' }]);
+  assert.equal(HOLD_MAX_MS, 7 * 24 * 3600 * 1000);
+  const atLimit = new Date(NOW - HOLD_MAX_MS).toISOString();
+  const justOver = new Date(NOW - HOLD_MAX_MS - 1).toISOString();
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: atLimit, prerequisiteHubs: ['HUB0006'] }, NOW), ['HUB0006']);
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: justOver, prerequisiteHubs: ['HUB0006'] }, NOW), []);
+});
+
+test('an unusable createdAt never releases a hold', () => {
+  const dir = pipeline([{ id: 'h6', hubLabel: 'HUB0006' }]);
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { prerequisiteHubs: ['HUB0006'] }, NOW), ['HUB0006']);
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: 'not-a-date', prerequisiteHubs: ['HUB0006'] }, NOW), ['HUB0006']);
+});
+
 test('a piece never waits on its own hub (by parentHub or decomposedFrom)', () => {
   const dir = pipeline([{ id: 'h6', hubLabel: 'HUB0006' }]);
   assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: fresh, parentHub: 'h6', prerequisiteHubs: ['HUB0006'] }, NOW), []);
   assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: fresh, promptContext: { decomposedFrom: 'h6' }, prerequisiteHubs: ['HUB0006'] }, NOW), []);
+});
+
+test('parentHub takes precedence over promptContext.decomposedFrom for the own-hub exclusion', () => {
+  const dir = pipeline([{ id: 'h6', hubLabel: 'HUB0006' }]);
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: fresh, parentHub: 'x', promptContext: { decomposedFrom: 'h6' }, prerequisiteHubs: ['HUB0006'] }, NOW), ['HUB0006']);
+});
+
+test('coordinating/ entries that are not .json or are malformed are skipped, and a valid sibling still holds', () => {
+  const dir = pipeline([]);
+  const coord = path.join(dir, 'queue', 'coordinating');
+  fs.writeFileSync(path.join(coord, 'h7.txt'), JSON.stringify({ id: 'h7', hubLabel: 'HUB0006' }));
+  fs.writeFileSync(path.join(coord, 'h8.json'), '{not json');
+  fs.writeFileSync(path.join(coord, 'h6.json'), JSON.stringify({ id: 'h6', hubLabel: 'HUB0006' }));
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: fresh, prerequisiteHubs: ['HUB0006'] }, NOW), ['HUB0006']);
+  const onlyBad = pipeline([]);
+  fs.writeFileSync(path.join(onlyBad, 'queue', 'coordinating', 'h7.txt'), JSON.stringify({ id: 'h7', hubLabel: 'HUB0006' }));
+  fs.writeFileSync(path.join(onlyBad, 'queue', 'coordinating', 'h8.json'), '{not json');
+  assert.deepEqual(unmetPrerequisiteHubs(onlyBad, { createdAt: fresh, prerequisiteHubs: ['HUB0006'] }, NOW), []);
 });
