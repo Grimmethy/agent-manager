@@ -261,7 +261,8 @@ function wrapWithSandbox(bin, binArgs, opts) {
   if (!bwrap) throw new Error('sandbox: a process or memory limit is set but bwrap is not on PATH, so the run was not started');
   const systemdRun = systemdRunPath();
   if (!systemdRun) throw new Error('sandbox: a process or memory limit is set but the systemd-run scope could not be made (systemd-run is not on PATH), so the run was not started');
-  const scope = ['--user', '--scope'];
+  // --quiet stops systemd-run printing "Running as unit" on stderr; --expand-environment=no stops it expanding $ in the command's own arguments.
+  const scope = ['--user', '--scope', '--quiet', '--expand-environment=no'];
   if (tasksMax !== null) scope.push('-p', `TasksMax=${tasksMax}`);
   if (memoryMax !== null) scope.push('-p', `MemoryMax=${memoryMax}`);
   return { available: true, command: systemdRun, args: [...scope, '--', bwrap, ...buildBwrapArgs(opts), '--', bin, ...binArgs] };

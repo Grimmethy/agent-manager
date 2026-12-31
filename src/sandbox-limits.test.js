@@ -60,7 +60,7 @@ function bwrapCommandLine() {
 }
 
 function scopeLine(props) {
-  return ['--user', '--scope', ...props, '--', ...bwrapCommandLine()];
+  return ['--user', '--scope', '--quiet', '--expand-environment=no', ...props, '--', ...bwrapCommandLine()];
 }
 
 test('both limits unset: the command is exactly today\'s bwrap command line', () => {
@@ -118,4 +118,14 @@ test('a limit set with no bwrap on PATH is refused, not run unlimited', () => {
   process.env.PATH = only;
   process.env[MEMORY] = '1G';
   assert.throws(wrap, (e) => /bwrap/.test(e.message));
+});
+
+test('an argument holding a dollar sign reaches bwrap unchanged with a limit set', () => {
+  process.env[TASKS] = '64';
+  const r = sandbox.wrapWithSandbox('echo', ['$HOME'], { workDir, userFilesDir: userDir });
+  assert.strictEqual(r.command, systemdRunFile);
+  assert.deepStrictEqual(r.args.slice(0, 6), ['--user', '--scope', '--quiet', '--expand-environment=no', '-p', 'TasksMax=64']);
+  assert.strictEqual(r.args[6], '--');
+  assert.strictEqual(r.args[7], bwrapFile);
+  assert.deepStrictEqual(r.args.slice(-3), ['--', 'echo', '$HOME']);
 });
