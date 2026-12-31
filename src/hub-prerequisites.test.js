@@ -57,3 +57,15 @@ test('a piece never waits on its own hub (by parentHub or decomposedFrom)', () =
   assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: fresh, parentHub: 'h6', prerequisiteHubs: ['HUB0006'] }, NOW), []);
   assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: fresh, promptContext: { decomposedFrom: 'h6' }, prerequisiteHubs: ['HUB0006'] }, NOW), []);
 });
+
+test('a waiting task with no createdAt reaches the limit by its oldest history entry, or else by the time in its id', () => {
+  const dir = pipeline([{ id: 'h6', hubLabel: 'HUB0006' }]);
+  const old = NOW - HOLD_MAX_MS - 1000;
+  const waits = (t) => unmetPrerequisiteHubs(dir, { prerequisiteHubs: ['HUB0006'], ...t }, NOW);
+  assert.deepEqual(waits({ id: 'step', history: ['a note', { at: fresh }, { at: new Date(old).toISOString() }] }), [], 'oldest history entry');
+  assert.deepEqual(waits({ id: `adhoc-a-step-${old}-1` }), [], 'time in a split step id');
+  assert.deepEqual(waits({ id: `adhoc-a-step-${old}` }), [], 'time in a plain id');
+  assert.deepEqual(waits({ id: `adhoc-a-step-${NOW - 3600e3}-1`, history: [{ at: fresh }] }), ['HUB0006'], 'a young one still waits');
+  assert.deepEqual(waits({ id: `adhoc-a-step-${old}-1`, createdAt: fresh }), ['HUB0006'], 'createdAt wins when it is there');
+  assert.deepEqual(waits({ id: 'HUB0100-02-a-piece' }), ['HUB0006'], 'nothing says how old it is: it waits');
+});
