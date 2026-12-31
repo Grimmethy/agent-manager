@@ -181,6 +181,20 @@ cloud_settle_pin() {
 # vote output as today's reviewer daemon). Exit 0 when it reviewed an item (the caller ends the tick), 1 when it did nothing. With the switch off, for a cloud lane (it has its
 # own cloud_take_review) or for any id that is not a worker-<gpu> lane it returns 1 at once and spawns nothing. AGENT_MANAGER_LANE_REVIEW_RUNNER overrides the runner (tests).
 # No timer or loop here: the caller's tick is the trigger.
+other_project_review_waiting() {
+  [[ "${AGENT_MANAGER_POOL_BORROW:-true}" != "false" ]] || return 1
+  local here pj pipe home
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  pj="${AGENT_MANAGER_POOL_PROJECTS_JS:-${here}/../src/pool-projects.js}"
+  [[ -f "$pj" ]] || return 1
+  home="${PIPELINE_DIR:-}"
+  while IFS= read -r pipe; do
+    [[ -n "$pipe" && "$pipe" != "$home" ]] || continue
+    compgen -G "${pipe}/queue/review/*.json" >/dev/null && return 0
+  done < <({ node "$pj" --labels reviewer 2>/dev/null; node "$pj" --premium-projects reviewer 2>/dev/null; } || true)
+  return 1
+}
+
 lane_take_review() {
   local id="${1:-}"
   [[ "${AGENT_MANAGER_LANE_DOES_REVIEW:-}" == "true" && "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick does its one task, never a review
@@ -190,10 +204,13 @@ lane_take_review() {
   [[ "${AGENT_MANAGER_LANE_PROVIDER:-}" != "script" ]] || return 1
   [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 1
   [[ ! "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
-  compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
   local here
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  node "${here}/../src/review-unclaimed.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" >/dev/null 2>&1 || return 1
+  # FF-9: with nothing unclaimed at home, still run the runner when a pooled or premium project holds a review (it borrows a tick there).
+  if ! { compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null \
+      && node "${here}/../src/review-unclaimed.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" >/dev/null 2>&1; }; then
+    other_project_review_waiting || return 1
+  fi
   local runner="${AGENT_MANAGER_LANE_REVIEW_RUNNER:-${here}/review-runner.sh}"
   write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
   local rc=0
@@ -268,10 +285,13 @@ cloud_take_review() {
       return 1
     fi
   fi
-  compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
   local here
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  node "${here}/../src/review-unclaimed.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" >/dev/null 2>&1 || return 1
+  # FF-9: with nothing unclaimed at home, still run the runner when a pooled or premium project holds a review (it borrows a tick there).
+  if ! { compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null \
+      && node "${here}/../src/review-unclaimed.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" >/dev/null 2>&1; }; then
+    other_project_review_waiting || return 1
+  fi
   local runner="${AGENT_MANAGER_CLOUD_REVIEW_RUNNER:-${here}/review-runner.sh}"
   write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
   local rc=0
