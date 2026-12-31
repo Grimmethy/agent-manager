@@ -77,7 +77,9 @@ class PluginsAddTabTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         plugin = resp.get_json()["plugin"]
         self.assertEqual(plugin["url"], url)
-        self.assertEqual(plugin["process"], process)
+        # The response names the env variables and never echoes their values; the stored manifest keeps them.
+        expected = {k: v for k, v in process.items() if k != "env"}
+        self.assertEqual(plugin["process"], {**expected, "envNames": ["PORT"]})
 
         manifest = app._read_plugins_manifest()
         self.assertEqual(manifest[0]["url"], url)
