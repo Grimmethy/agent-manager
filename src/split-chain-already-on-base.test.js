@@ -45,3 +45,21 @@ test('formats the dropped line exactly', () => {
     'ALREADY ON MAIN, do not build again: mergeNodeWorkLog in src/work-log.js',
   );
 });
+
+test('keeps a change piece without recording a read failure even when the base reader throws for invalid paths', () => {
+  const changePiece = 'Change mergeNodeWorkLog in src/work-log.js.';
+  const r = findAlreadyOnBase([piece(changePiece)], (path) => {
+    if (path === undefined) throw new Error('no path provided');
+    return BASE;
+  });
+  assert.deepEqual(r.dropped, []);
+  assert.equal(r.kept.length, 1);
+  assert.deepEqual(r.readFailures, []);
+});
+
+test('drops a build piece when the function is the sole export on main', () => {
+  const r = findAlreadyOnBase([piece(ADD)], () => 'function mergeNodeWorkLog() {}\nmodule.exports = { mergeNodeWorkLog };');
+  assert.deepEqual(r.dropped, [{ name: 'mergeNodeWorkLog', file: 'src/work-log.js' }]);
+  assert.equal(r.kept.length, 0);
+  assert.deepEqual(r.readFailures, []);
+});
