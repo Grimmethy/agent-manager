@@ -217,6 +217,45 @@ test('end to end through reviewTask: a deep_dive draft is checked against the cl
   assert.match(String((await run(undefined)).blockedReason), /^ungrounded draft: fabricated file path/);
 });
 
+test('getWorkDir maps the taxharvestRoot kind to the repo root', () => {
+  assert.equal(grounding.getWorkDir({ workDirKind: 'taxharvestRoot' }, { repoRoot: '/r', secondBrainDir: '/s' }), '/r');
+});
+
+test('getDomainConfig throws for a deprecated domain and leaves the registry file byte-for-byte unchanged', () => {
+  const f = Fx.fixture();
+  fs.writeFileSync(f.domainsPath, JSON.stringify({ old: { deprecated: true, workDirKind: 'repoRoot', successCheck: 'git-branch-diff' } }));
+  const before = fs.readFileSync(f.domainsPath, 'utf8');
+  assert.throws(() => grounding.getDomainConfig(f.domainsPath, 'old', { pipelineDir: f.pipelineDir }), /Deprecated task domain: old/);
+  assert.equal(fs.readFileSync(f.domainsPath, 'utf8'), before);
+});
+
+test('getDomainConfig does not case-fold or prefix-match a registered domain, and does not heal the registry', () => {
+  const f = Fx.fixture();
+  const before = fs.readFileSync(f.domainsPath, 'utf8');
+  assert.throws(() => grounding.getDomainConfig(f.domainsPath, 'SB', { pipelineDir: f.pipelineDir }), /Unknown task domain: SB/);
+  assert.throws(() => grounding.getDomainConfig(f.domainsPath, 'sbx', { pipelineDir: f.pipelineDir }), /Unknown task domain: sbx/);
+  assert.equal(fs.readFileSync(f.domainsPath, 'utf8'), before);
+});
+
+test('getDomainConfig self-heals a standard domain missing from the registry, writes one domain-self-heal audit line, and names the file for an unknown domain', () => {
+  const f = Fx.fixture();
+  const shape = grounding.getDomainConfig(f.domainsPath, 'adhoc', { pipelineDir: f.pipelineDir });
+  assert.deepEqual(shape, { workDirKind: 'repoRoot', successCheck: 'git-branch-diff' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.domainsPath, 'utf8')).adhoc, shape);
+  const heals = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, e.name);
+      if (e.isDirectory()) { walk(full); continue; }
+      for (const line of fs.readFileSync(full, 'utf8').split('\n')) if (line.includes('domain-self-heal')) heals.push(line);
+    }
+  };
+  walk(f.pipelineDir);
+  assert.equal(heals.length, 1);
+  assert.match(heals[0], /"domain":"adhoc"/);
+  assert.throws(() => grounding.getDomainConfig(f.domainsPath, 'zzz_not_a_domain', { pipelineDir: f.pipelineDir }), (e) => e.message.includes(f.domainsPath) && e.message.includes('valid: default, sb') && e.message.includes('add "zzz_not_a_domain" to ' + f.domainsPath));
+});
+
 test('the grounding module does not require review-task.js (no import cycle)', () => {
   const { buildGraph } = require('../scripts/import-cycles.js');
   const graph = buildGraph(path.join(__dirname, '..'));
