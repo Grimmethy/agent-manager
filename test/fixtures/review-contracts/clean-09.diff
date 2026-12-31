@@ -1,0 +1,143 @@
+diff --git a/scripts/agent-manager-common-holder.test.js b/scripts/agent-manager-common-holder.test.js
+new file mode 100644
+index 000000000..c97f15023
+--- /dev/null
++++ b/scripts/agent-manager-common-holder.test.js
+@@ -0,0 +1,63 @@
++'use strict';
++
++// Holder record in the bash acquire path: written after a successful acquire, reported on timeout, and a refused endpoint marks it stale and frees the flock.
++
++const test = require('node:test');
++const assert = require('node:assert');
++const fs = require('fs');
++const os = require('os');
++const net = require('net');
++const path = require('path');
++const { spawnSync } = require('child_process');
++
++const COMMON = path.resolve(__dirname, 'agent-manager-common.sh');
++
++function run(dir, script, env = {}) {
++  return spawnSync('bash', ['-c', `source ${JSON.stringify(COMMON)}\n${script}`], {
++    env: { ...process.env, INSTANCES_DIR: dir, AGENT_MANAGER_INSTANCE_ID: 'lane-a', AGENT_MANAGER_TASK_ID: 'task-1', ...env },
++    encoding: 'utf8',
++  });
++}
++
++function closedPort() {
++  return new Promise((resolve) => {
++    const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
++  });
++}
++
++test('acquire writes the holder record; a timed-out waiter reports it', () => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holder-'));
++  const r = run(dir, `
++acquire_single_flight_lock k1; echo "rc=$?"
++(AGENT_MANAGER_INSTANCE_ID=lane-b SINGLE_FLIGHT_LOCK_TIMEOUT_SECS=2 acquire_single_flight_lock k1 skip; echo "rc2=$?")
++`);
++  const rec = JSON.parse(fs.readFileSync(path.join(dir, '.pipeline-single-flight.k1.lock.holder.json'), 'utf8'));
++  assert.strictEqual(rec.lane, 'lane-a');
++  assert.strictEqual(rec.task, 'task-1');
++  assert.ok(rec.since && rec.endpointKey);
++  assert.match(r.stdout, /rc=0/);
++  assert.match(r.stdout, /rc2=1/);
++  assert.match(r.stderr, /lock acquisition timed out/);
++  assert.match(r.stderr, /held by lane=lane-a task=task-1/);
++});
++
++test('refused holder endpoint marks the record stale, keeps it and frees the lock', async () => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holder-'));
++  const port = await closedPort();
++  const r = run(dir, `
++OLLAMA_URL=http://127.0.0.1:${port} acquire_single_flight_lock k2; echo "rc=$?"
++cp "$INSTANCES_DIR/.pipeline-single-flight.k2.lock.holder.json" "$INSTANCES_DIR/snapshot.json"
++SINGLE_FLIGHT_LOCK_TIMEOUT_SECS=3 acquire_single_flight_lock k2 skip; echo "rc2=$?"
++`);
++  const rec = JSON.parse(fs.readFileSync(path.join(dir, 'snapshot.json'), 'utf8'));
++  assert.strictEqual(rec.stale, true);
++  assert.match(r.stdout, /rc=1/);
++  assert.match(r.stdout, /rc2=0/);
++});
++
++test('a failed holder write does not fail an acquired lock', () => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'holder-'));
++  const r = run(dir, `PACKAGE_SRC_DIR=/nonexistent-src acquire_single_flight_lock k3; echo "rc=$?"`);
++  assert.match(r.stdout, /rc=0/);
++  assert.match(r.stderr, /could not write holder record/);
++});
+diff --git a/scripts/agent-manager-common.sh b/scripts/agent-manager-common.sh
+index 66d203226..7678d2ea6 100755
+--- a/scripts/agent-manager-common.sh
++++ b/scripts/agent-manager-common.sh
+@@ -493,6 +493,55 @@ mem_pressure_high() {
+ # elsewhere in these scripts, so there's no risk of collision.
+ SINGLE_FLIGHT_LOCK_FD=200
+ 
++# Holder record (src/endpoint-lock-holder.js owns the format: <lockfile>.holder.json). Bash only calls it; every helper fails open so a
++# record problem never fails an acquired lock.
++_sf_holder_js() {
++  printf '%s/endpoint-lock-holder.js' "${PACKAGE_SRC_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../src}"
++}
++
++# single_flight_holder_write <lockfile>: records lane (AGENT_MANAGER_INSTANCE_ID), task (AGENT_MANAGER_TASK_ID, else AGENT_MANAGER_TASK), since and the endpoint key.
++single_flight_holder_write() {
++  local lockfile="$1"
++  node -e '
++    const path = require("path");
++    const h = require(process.argv[1]);
++    const { localOllamaLockKey } = require(path.join(path.dirname(process.argv[1]), "lib", "ollama-lock-key.js"));
++    h.writeHolder(process.argv[2], {
++      lane: process.env.AGENT_MANAGER_INSTANCE_ID || "unknown",
++      task: process.env.AGENT_MANAGER_TASK_ID || process.env.AGENT_MANAGER_TASK || "unknown",
++      since: new Date().toISOString(),
++      endpointKey: localOllamaLockKey(process.env),
++    });
++  ' "$(_sf_holder_js)" "$lockfile" 2>/dev/null || printf '[single-flight] could not write holder record for %s\n' "$lockfile" >&2
++  return 0
++}
++
++# single_flight_holder_report <lockfile>: prints who holds the lock, from the record.
++single_flight_holder_report() {
++  local line
++  line="$(node -e '
++    const r = require(process.argv[1]).readHolder(process.argv[2]);
++    if (!r) { console.log("holder unknown"); process.exit(0); }
++    console.log("held by lane=" + r.lane + " task=" + r.task + " since=" + r.since + " endpoint=" + r.endpointKey + " stale=" + r.stale);
++  ' "$(_sf_holder_js)" "$1" 2>/dev/null)" || line="holder unknown"
++  printf '[single-flight] %s\n' "${line:-holder unknown}" >&2
++  return 0
++}
++
++# single_flight_holder_probe_release <lockfile> <url>: one probe of the holder's own endpoint. On connection refused the record is marked stale
++# (and kept) and the flock is released so a dead endpoint does not block other lanes; returns 1 then, else 0.
++single_flight_holder_probe_release() {
++  local out
++  out="$(node -e '
++    require(process.argv[1]).probeHolderEndpoint(process.argv[2], process.argv[3]).then((r) => console.log(r.refused ? "refused" : "ok"), () => console.log("ok"));
++  ' "$(_sf_holder_js)" "$1" "$2" 2>/dev/null)" || return 0
++  if [[ "$out" == "refused" ]]; then
++    eval "exec ${SINGLE_FLIGHT_LOCK_FD}>&-" 2>/dev/null || true
++    return 1
++  fi
++  return 0
++}
++
+ acquire_single_flight_lock() {
+   # 2026-08-24 (Grimmethy: "move the user interaction to the highest priority possible...
+   # no matter what other tasks may be in queue, if a user interaction shows up, it's
+@@ -639,6 +688,13 @@ acquire_single_flight_lock() {
+     # first added for).
+     eval "exec ${SINGLE_FLIGHT_LOCK_FD}>&-" 2>/dev/null || true
+     printf '[single-flight] lock acquisition timed out after %ss waiting for lock '\''%s'\'' (never reached the head of the FIFO queue)\n' "$timeout_secs" "${key:-(default)}" >&2
++    single_flight_holder_report "$lockfile"
++    return 1
++  fi
++  single_flight_holder_write "$lockfile"
++  # The holder checks its own endpoint once (only when OLLAMA_URL is set): a refused endpoint marks the record stale and frees the flock.
++  if [[ -n "${OLLAMA_URL:-}" ]] && ! single_flight_holder_probe_release "$lockfile" "$OLLAMA_URL"; then
++    printf '[single-flight] endpoint %s refused; holder marked stale and lock released\n' "$OLLAMA_URL" >&2
+     return 1
+   fi
+   return 0

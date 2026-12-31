@@ -1,0 +1,117 @@
+diff --git a/python/dashboard/branch_verdicts.py b/python/dashboard/branch_verdicts.py
+index 18de6e8b8..32fe1cce7 100644
+--- a/python/dashboard/branch_verdicts.py
++++ b/python/dashboard/branch_verdicts.py
+@@ -145,7 +145,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
+         if existing and ((source == 'deterministic' and existing.get('source') != 'deterministic') or (source == 'worker' and existing.get('source') in HUMAN_SOURCES)):
+             out['record'], out['written'] = existing, False
+             return False
+-        record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso()}
++        # owner_decision: a person's hold, needs-work or discard. Derived from source only, never from reasons.
++        owner_decision = verdict in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
++        record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
+         per_branch[sha] = record
+         if len(per_branch) > _KEEP_SHAS:
+             for old in sorted(per_branch, key=lambda s: per_branch[s].get('verifiedAt', ''))[:-_KEEP_SHAS]:
+@@ -196,6 +198,29 @@ def clear_verdict(queue_dir, branch, sha):
+     return _apply_verdicts_change(queue_dir, _apply)
+ 
+ 
++def mark_owner_hold(pipeline_dir, branch, head_sha):
++    # Flag the existing hold at (branch, head_sha) as an owner decision. Never creates an entry.
++    # Returns True when it flagged something; False when there is no entry, the entry is not a hold, the sha is stale, or it is already flagged.
++    # Raises VerdictReadbackError if the flag is not in the store after the write.
++    changed = {}
++
++    def _apply(verdicts):
++        rec = (verdicts.get(branch) or {}).get(head_sha)
++        if not rec or rec.get('verdict') != 'hold' or rec.get('owner_decision') is True:
++            return False
++        rec['owner_decision'] = True
++        changed['yes'] = True
++        return True
++
++    def _check_readback(verdicts):
++        if not changed.get('yes'):
++            return
++        if ((verdicts.get(branch) or {}).get(head_sha) or {}).get('owner_decision') is not True:
++            raise VerdictReadbackError(f'owner hold flag for {branch} @ {head_sha} is not in {STORE_NAME} after the write')
++
++    return _apply_verdicts_change(pipeline_dir, _apply, after_write=_check_readback)
++
++
+ def get_verdict(queue_dir, branch, head_sha, verdicts=None):
+     """The card-facing view: {verdict, reasons, source, verifiedAt, stale}.
+ 
+diff --git a/python/dashboard/test_branch_verdicts_owner.py b/python/dashboard/test_branch_verdicts_owner.py
+new file mode 100644
+index 000000000..0d82297ce
+--- /dev/null
++++ b/python/dashboard/test_branch_verdicts_owner.py
+@@ -0,0 +1,66 @@
++import os
++import sys
++import tempfile
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import branch_verdicts as bv  # noqa: E402
++from verdict_store import load_verdicts  # noqa: E402
++
++BRANCH = 'agent/example-branch'
++SHA = 'a' * 40
++OLD_SHA = 'b' * 40
++
++
++class OwnerDecisionTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.queue_dir = self._tmp.name
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    def _stored(self, sha=SHA):
++        return (load_verdicts(self.queue_dir).get(BRANCH) or {}).get(sha)
++
++    def test_human_non_merge_verdicts_set_owner_decision(self):
++        for source in ('chat', 'manual'):
++            for verdict in ('hold', 'needs-work', 'discard'):
++                with self.subTest(source=source, verdict=verdict):
++                    bv.record_verdict(self.queue_dir, BRANCH, SHA, verdict, ['why'], source)
++                    self.assertIs(self._stored()['owner_decision'], True)
++
++    def test_agent_source_is_not_owner_decision(self):
++        bv.record_verdict(self.queue_dir, BRANCH, SHA, 'hold', ['owner said so'], 'deterministic')
++        self.assertIs(self._stored()['owner_decision'], False)
++
++    def test_reason_text_does_not_set_owner_decision(self):
++        bv.record_verdict(self.queue_dir, BRANCH, SHA, 'hold', ['owner clicked hold'], 'deterministic')
++        self.assertIs(self._stored()['owner_decision'], False)
++
++    def test_mark_owner_hold_flags_matching_hold(self):
++        bv.record_verdict(self.queue_dir, BRANCH, SHA, 'hold', ['wait'], 'deterministic')
++        self.assertTrue(bv.mark_owner_hold(self.queue_dir, BRANCH, SHA))
++        self.assertIs(self._stored()['owner_decision'], True)
++
++    def test_mark_owner_hold_no_entry_creates_nothing(self):
++        self.assertFalse(bv.mark_owner_hold(self.queue_dir, BRANCH, SHA))
++        self.assertEqual(load_verdicts(self.queue_dir), {})
++
++    def test_mark_owner_hold_non_hold_returns_false(self):
++        bv.record_verdict(self.queue_dir, BRANCH, SHA, 'needs-work', ['fix'], 'deterministic')
++        self.assertFalse(bv.mark_owner_hold(self.queue_dir, BRANCH, SHA))
++        self.assertFalse((self._stored() or {}).get('owner_decision'))
++
++    def test_mark_owner_hold_stale_sha_returns_false(self):
++        bv.record_verdict(self.queue_dir, BRANCH, OLD_SHA, 'hold', ['wait'], 'deterministic')
++        self.assertFalse(bv.mark_owner_hold(self.queue_dir, BRANCH, SHA))
++        self.assertFalse((self._stored(OLD_SHA) or {}).get('owner_decision'))
++
++    def test_human_sources_unchanged(self):
++        self.assertEqual(bv.HUMAN_SOURCES, ('chat', 'manual'))
++
++
++if __name__ == '__main__':
++    unittest.main()

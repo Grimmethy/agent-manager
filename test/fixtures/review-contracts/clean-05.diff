@@ -1,0 +1,130 @@
+diff --git a/src/review-prevote-checks.js b/src/review-prevote-checks.js
+index a722583f6..ec94a0166 100644
+--- a/src/review-prevote-checks.js
++++ b/src/review-prevote-checks.js
+@@ -98,7 +98,7 @@ function unnamedDeletionGate(ctx) {
+     task.reviewProvider = 'deterministic-unnamed-deletion';
+     recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+     appendHistoryEvent(task, 'blocked', reason);
+-    return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
++    return { succeeded: true, verdict: 'blocked', blockedReason: reason, reasons: [reason], blockedStage: 'review', factCheckVerdict };
+   } catch (e) {
+     console.error(`[review] unnamed-deletion gate errored for ${task && task.id} (non-fatal, continuing): ${e && e.message}`);
+     return null;
+@@ -141,7 +141,7 @@ function principleReviewGate(ctx) {
+     task.reviewProvider = 'principle-review';
+     recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+     appendHistoryEvent(task, 'needs-work', reason);
+-    return { succeeded: true, verdict: 'needs-work', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
++    return { succeeded: true, verdict: 'needs-work', blockedReason: reason, reasons: [reason], blockedStage: 'review', factCheckVerdict };
+   } catch (e) {
+     console.error(`[review] principle review gate errored for ${task && task.id} (non-fatal, continuing): ${e && e.message}`);
+     return null;
+@@ -161,7 +161,7 @@ function runPreVoteChecks(base) {
+     task.reviewProvider = 'deterministic-truncation-gate';
+     recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: truncationGate.blockedReason });
+     appendHistoryEvent(task, 'blocked', truncationGate.blockedReason);
+-    return { succeeded: true, verdict: 'blocked', blockedReason: truncationGate.blockedReason, blockedStage: 'review', factCheckVerdict };
++    return { succeeded: true, verdict: 'blocked', blockedReason: truncationGate.blockedReason, reasons: [truncationGate.blockedReason], blockedStage: 'review', factCheckVerdict };
+   }
+   
+   const deletionBlock = unnamedDeletionGate(base);
+diff --git a/src/review-prevote-checks.test.js b/src/review-prevote-checks.test.js
+index 4410ec5c0..1040e097c 100644
+--- a/src/review-prevote-checks.test.js
++++ b/src/review-prevote-checks.test.js
+@@ -155,6 +155,15 @@ test('principleReviewGate: a broken principle in a live principles file is a nee
+   assert.ok(ctx.task.history.some((h) => h.stage === 'needs-work' && /P-1/.test(h.detail)));
+ });
+ 
++test('principleReviewGate: the refusal carries reasons[0] equal to blockedReason, naming the P-number and its words', () => {
++  const { file, ctx } = principleCtx(PRINCIPLES_FILE(false));
++  const r = Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', file, () => prevote.principleReviewGate(ctx));
++  assert.equal(r.verdict, 'needs-work');
++  assert.equal(r.reasons[0], r.blockedReason);
++  assert.match(r.reasons[0], /P-1/);
++  assert.match(r.reasons[0], /no timers/);
++});
++
+ test('principleReviewGate: a DRAFT principles file only records an advisory note, and a clean diff, an uncited principle or a disabled check pass', () => {
+   const draft = principleCtx(PRINCIPLES_FILE(true));
+   assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', draft.file, () => prevote.principleReviewGate(draft.ctx)), null);
+@@ -190,6 +199,17 @@ test('principleReviewGate: an unreadable principles file lets the review go on a
+   assert.ok(gone.ctx.task.history.some((h) => h.stage === 'advisory' && /^principles not checked: no principles skill file/.test(h.detail)));
+ });
+ 
++test('truncation refusal carries reasons[0] equal to blockedReason', () => {
++  clearRegistry();
++  // The gate matches a structured hunk line, so the line is assembled at runtime; the source never holds the literal the gate matches.
++  const unknownLine = ['hunk', ' 1', ': UNKNOWN'].join('');
++  const ctx = Fx.ctx({ task: Fx.task({ implementResponse: `NO CORRECTNESS ISSUES\n- ${unknownLine}` }) });
++  const r = prevote.runPreVoteChecks(ctx);
++  assert.equal(r.verdict, 'blocked');
++  assert.match(r.blockedReason, /^unverified hunk\(s\)/);
++  assert.equal(r.reasons[0], r.blockedReason);
++});
++
+ test('runPreVoteChecks runs the principle gate after the advisory stages and before the hit-count gate', () => {
+   clearRegistry();
+   const none = () => ({ inert: [], overlaps: [], uses: [], paths: [] });
+@@ -249,6 +269,7 @@ test('unnamedDeletionGate blocks the real 15e79f1 patch before the vote and name
+   assert.equal(r.blockedStage, 'review');
+   assert.equal(r.factCheckVerdict, 'flagged');
+   assert.match(r.blockedReason, /^Deterministic gate: unnamed-deletion -- the diff deletes 4 file\(s\)/);
++  assert.deepEqual(r.reasons, [r.blockedReason]);
+   for (const f of ['bin/dedupe-gate.js', 'bin/dedupe-gate.test.js', 'src/dedupe-gate.js', 'src/dedupe-gate.test.js']) assert.ok(r.blockedReason.includes(f), f);
+   assert.ok(!r.blockedReason.includes('overseer-grill-review'), 'a created file is never listed');
+   assert.equal(ctx.task.reviewProvider, 'deterministic-unnamed-deletion');
+diff --git a/src/review-task.principles.test.js b/src/review-task.principles.test.js
+new file mode 100644
+index 000000000..45499ef33
+--- /dev/null
++++ b/src/review-task.principles.test.js
+@@ -0,0 +1,47 @@
++'use strict';
++require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
++
++// review-task.js: a principle refusal reaches the caller through reviewTask() with reasons[0] equal to blockedReason, naming the P-number.
++
++process.env.AGENT_MANAGER_REPO_ROOT = process.env.AGENT_MANAGER_REPO_ROOT || require('node:os').tmpdir();
++process.env.AGENT_MANAGER_PIPELINE_DIR = process.env.AGENT_MANAGER_PIPELINE_DIR || require('node:os').tmpdir();
++
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++const reviewTask = require('./review-task.js');
++const { clearRegistry, registerTaskSource } = require('./task-source-registry.js');
++
++const PRINCIPLES = `---\nname: principles\n---\n# Principles\n\n## P-1 Triggers, not polls\nRule: Wake on events, not timers.\nWhy: Polling wastes cycles.\nPlan question: What event wakes this?\nReview check: no timers\nSource: ADR-0024\n`;
++
++test('reviewTask: a principle refusal keeps reasons[0] equal to blockedReason and names the P-number', async () => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-principles-'));
++  const principlesFile = path.join(dir, 'SKILL.md');
++  fs.writeFileSync(principlesFile, PRINCIPLES);
++  const repoRoot = path.join(dir, 'repo');
++  const secondBrainDir = path.join(dir, 'sb');
++  const pipelineDir = path.join(dir, 'pipeline');
++  for (const d of [repoRoot, secondBrainDir, pipelineDir]) fs.mkdirSync(d);
++  const domainsPath = path.join(dir, 'task-domains.json');
++  fs.writeFileSync(domainsPath, JSON.stringify({ default: { workDirKind: 'repoRoot', successCheck: 'git-branch-diff' } }));
++  clearRegistry();
++  registerTaskSource('rt_principles', { priority: 5, next: () => null });
++  const task = { id: 'rt-p1', domain: 'default', source: 'rt_principles', title: 't', planResponse: 'p', abCallId: 'call-rt', history: [], promptContext: {},
++    implementResponse: '[{"mode":"create","file":"good.js","content":"module.exports = 1;\\n"}]',
++    rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+setInterval(tick);', plan: { principles: [{ id: 'P-1', answer: '' }] } };
++  const saved = process.env.AGENT_MANAGER_PRINCIPLES_PATH;
++  process.env.AGENT_MANAGER_PRINCIPLES_PATH = principlesFile;
++  let result;
++  try {
++    result = await reviewTask.reviewTask(task, { repoRoot, secondBrainDir, domainsPath, pipelineDir,
++      recordModelOutcome: () => {}, localMajorityVote: async () => { throw new Error('no vote expected'); } });
++  } finally {
++    if (saved === undefined) delete process.env.AGENT_MANAGER_PRINCIPLES_PATH; else process.env.AGENT_MANAGER_PRINCIPLES_PATH = saved;
++    clearRegistry();
++  }
++  assert.equal(result.verdict, 'needs-work');
++  assert.equal(result.reasons[0], result.blockedReason);
++  assert.match(result.reasons[0], /P-1/);
++});

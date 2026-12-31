@@ -1,0 +1,104 @@
+diff --git a/src/node-repo-ensure-child.js b/src/node-repo-ensure-child.js
+new file mode 100644
+index 000000000..11b73e0bc
+--- /dev/null
++++ b/src/node-repo-ensure-child.js
+@@ -0,0 +1,43 @@
++'use strict';
++
++// Runs ensureRepo in a child process, so a slow git call does not block the caller's event loop.
++// Script use: node src/node-repo-ensure-child.js '<JSON {spec, reposDir}>' prints one JSON line and exits 0.
++// runEnsureRepoChild(spec, {execFile, env}) resolves to the parsed child result and never rejects.
++// No timeout is added here; the 120 s git cap in node-repo-ensure.js still applies.
++
++const childProcess = require('node:child_process');
++const { promisify } = require('node:util');
++const { ensureRepo } = require('./node-repo-ensure.js');
++
++const defaultExecFile = promisify(childProcess.execFile);
++
++function runAsScript(arg) {
++  let result;
++  try {
++    const parsed = JSON.parse(arg);
++    result = ensureRepo(parsed.spec, { reposDir: parsed.reposDir, env: process.env });
++  } catch (e) {
++    result = { ok: false, reason: String((e && e.message) || e) };
++  }
++  process.stdout.write(JSON.stringify(result) + '\n');
++  process.exitCode = 0;
++}
++
++async function runEnsureRepoChild(spec, { execFile = defaultExecFile, env = process.env } = {}) {
++  let stdout;
++  try {
++    ({ stdout } = await execFile(process.execPath, [__filename, JSON.stringify({ spec })], { env }));
++  } catch (e) {
++    return { ok: false, reason: `repo child failed: ${e && e.code !== undefined ? e.code : (e && e.message) || e}` };
++  }
++  const lines = String(stdout || '').split('\n').map((s) => s.trim()).filter(Boolean);
++  const last = lines.length ? lines[lines.length - 1] : '';
++  let parsed;
++  try { parsed = JSON.parse(last); } catch (e) { parsed = undefined; }
++  if (!parsed || typeof parsed !== 'object') return { ok: false, reason: 'child wrote no JSON' };
++  return parsed;
++}
++
++if (require.main === module) runAsScript(process.argv[2]);
++
++module.exports = { runEnsureRepoChild };
+diff --git a/src/node-repo-ensure-child.test.js b/src/node-repo-ensure-child.test.js
+new file mode 100644
+index 000000000..999b22847
+--- /dev/null
++++ b/src/node-repo-ensure-child.test.js
+@@ -0,0 +1,49 @@
++'use strict';
++
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const { runEnsureRepoChild } = require('./node-repo-ensure-child.js');
++
++const SPEC = { name: 'demo', remoteUrl: 'https://github.com/owner/demo' };
++
++test('an ok child result resolves to the parsed value', async () => {
++  const okResult = { ok: true, path: '/repos/demo', head: 'abc123', updated: false, reason: 'already up to date' };
++  const execFile = async (file, args) => {
++    assert.equal(file, process.execPath);
++    assert.deepStrictEqual(JSON.parse(args[1]), { spec: SPEC });
++    return { stdout: JSON.stringify(okResult) + '\n', stderr: '' };
++  };
++  assert.deepStrictEqual(await runEnsureRepoChild(SPEC, { execFile, env: {} }), okResult);
++});
++
++test('a child failure line resolves to its { ok: false, reason }', async () => {
++  const failure = { ok: false, reason: 'invalid repo name' };
++  const execFile = async () => ({ stdout: JSON.stringify(failure) + '\n', stderr: '' });
++  assert.deepStrictEqual(await runEnsureRepoChild(SPEC, { execFile, env: {} }), failure);
++});
++
++test('a child that exits without JSON resolves to { ok: false, reason }', async () => {
++  const execFile = async () => ({ stdout: 'garbage\n', stderr: 'boom' });
++  const r = await runEnsureRepoChild(SPEC, { execFile, env: {} });
++  assert.equal(r.ok, false);
++  assert.equal(typeof r.reason, 'string');
++});
++
++test('a non-zero child exit resolves to { ok: false, reason }', async () => {
++  const execFile = async () => { throw Object.assign(new Error('Command failed'), { code: 2 }); };
++  const r = await runEnsureRepoChild(SPEC, { execFile, env: {} });
++  assert.equal(r.ok, false);
++  assert.match(r.reason, /2/);
++});
++
++test('the parent timer fires while the child is still running', async () => {
++  let fired = false;
++  const execFile = () => new Promise((resolve) => setTimeout(() => resolve({ stdout: JSON.stringify({ ok: true }) + '\n', stderr: '' }), 1000));
++  const timer = setTimeout(() => { fired = true; }, 100);
++  const started = Date.now();
++  const r = await runEnsureRepoChild(SPEC, { execFile, env: {} });
++  clearTimeout(timer);
++  assert.equal(fired, true);
++  assert.ok(Date.now() - started >= 900);
++  assert.deepStrictEqual(r, { ok: true });
++});
