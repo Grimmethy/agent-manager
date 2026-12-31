@@ -78,3 +78,29 @@ test('on leaves an owner sweeps pause in place', async () => {
   assert.equal(await forge.on({ vm: 'keep', drainWaitMs: 10 }, fakeIo(env)), 0);
   assert.equal(ws.readPause('sweeps', env)?.source, 'dashboard');
 });
+
+function procWithMemory(env) {
+  const proc = path.join(env.HOME, 'proc');
+  fs.mkdirSync(path.join(proc, 'pressure'), { recursive: true });
+  fs.writeFileSync(path.join(proc, 'meminfo'), 'MemAvailable:   20971520 kB\n');
+  fs.writeFileSync(path.join(proc, 'pressure', 'io'), 'some avg10=1.00 avg60=1.00 avg300=1.00 total=1\n');
+  env.FORGE_MODE_PROC = proc;
+}
+
+test('a refused GPU session rolls back the sweeps pause that forge mode set', async () => {
+  const env = sandbox();
+  procWithMemory(env);
+  const io = { ...fakeIo(env), pf: async () => ({ status: 503, json: {} }) };
+  assert.equal(await forge.on({ vm: 'keep', drainWaitMs: 10 }, io), 1);
+  assert.equal(ws.readPause('sweeps', env), null);
+  assert.equal(fs.existsSync(path.join(env.HOME, '.local', 'state', 'agent-manager', 'pipeline-paused')), false);
+});
+
+test('a refused GPU session leaves an owner-set sweeps pause in place', async () => {
+  const env = sandbox();
+  procWithMemory(env);
+  ws.setPause('sweeps', { reason: 'owner', source: 'dashboard' }, env);
+  const io = { ...fakeIo(env), pf: async () => ({ status: 503, json: {} }) };
+  assert.equal(await forge.on({ vm: 'keep', drainWaitMs: 10 }, io), 1);
+  assert.equal(ws.readPause('sweeps', env)?.source, 'dashboard');
+});
