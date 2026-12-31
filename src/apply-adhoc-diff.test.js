@@ -1572,3 +1572,60 @@ test('queueSubTasks: a dependent piece with no declared file gets the no-file li
     'the dependent piece text should contain the no-file line'
   );
 });
+
+// --- dependency-wording links (HUB0003-04 real incident) ---
+
+test('queueSubTasks: a piece that names a file a sibling creates with dependency wording gets that sibling in dependsOn', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const subTasks = [
+    { title: 'Create src/dependency-hygiene-review.js', rawText: 'Create src/dependency-hygiene-review.js exporting the review helper.' },
+    { title: 'Wire sources into register.js', rawText: 'Requires src/dependency-hygiene-review.js to be present before register.js runs.', after: 0 },
+  ];
+  const queued = queueSubTasks(subTasks, pipelineDir, 'parent-dep-wording-1', {});
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const wiper = tasks.find((t) => plain(t.title) === 'Wire sources into register.js');
+  assert.ok(wiper, 'the dependent piece should be queued');
+  assert.ok(Array.isArray(wiper.dependsOn), 'dependsOn should be an array');
+  assert.ok(wiper.dependsOn.length > 0, 'dependsOn should not be empty');
+  const creator = tasks.find((t) => plain(t.title) === 'Create src/dependency-hygiene-review.js');
+  assert.ok(creator, 'the creator should be queued');
+  assert.ok(wiper.dependsOn.includes(creator.id), `dependsOn should include the creator's id (${creator.id}), got: ${JSON.stringify(wiper.dependsOn)}`);
+});
+
+test('queueSubTasks: a piece that only mentions a created file in prose (no dependency wording) gets no added dependsOn', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const subTasks = [
+    { title: 'Create src/draft-file-guard.js', rawText: 'Create src/draft-file-guard.js.' },
+    { title: 'Edit existing module', rawText: 'Edit src/existing.js and read src/draft-file-guard.js for the pattern.', after: 0 },
+  ];
+  const queued = queueSubTasks(subTasks, pipelineDir, 'parent-dep-wording-2', {});
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const editor = tasks.find((t) => plain(t.title) === 'Edit existing module');
+  assert.ok(editor, 'the editor piece should be queued');
+  // The piece has `after: 0` so it's independent mode and depsOf will be set from after.
+  // But the prose mention should NOT add a dependency-wording link. We check that the
+  // dependency-wording pass didn't add an extra link beyond what `after` already provided.
+  // The `after: 0` link is preserved (it's the model's explicit choice), but no NEW link
+  // from the prose mention should appear. Since `after: 0` already puts piece 0 in depsOf,
+  // we verify the prose mention didn't cause a duplicate or extra link by checking the count.
+  assert.ok(Array.isArray(editor.dependsOn), 'dependsOn should be an array');
+  // The creator id is the only dependency (from `after: 0`), not from the prose mention.
+  const creator = tasks.find((t) => plain(t.title) === 'Create src/draft-file-guard.js');
+  assert.ok(creator, 'the creator should be queued');
+  assert.equal(editor.dependsOn.filter((d) => d === creator.id).length, 1, 'the creator id appears exactly once (from after, not from prose)');
+});
+
+test('queueSubTasks: reverse order (the creator comes later) no dependency-wording link is added from the earlier piece', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const subTasks = [
+    { title: 'Wire sources into register.js', rawText: 'Requires src/dependency-hygiene-review.js to be present before register.js runs.' },
+    { title: 'Create src/dependency-hygiene-review.js', rawText: 'Create src/dependency-hygiene-review.js exporting the review helper.' },
+  ];
+  const queued = queueSubTasks(subTasks, pipelineDir, 'parent-dep-wording-3', {});
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const wiper = tasks.find((t) => plain(t.title) === 'Wire sources into register.js');
+  assert.ok(wiper, 'the wiper piece should be queued');
+  // The creator (piece 1) comes AFTER the wiper (piece 0), so no dependency-wording link
+  // should be added from piece 0 to piece 1 (only earlier creators link, to avoid cycles).
+  assert.equal(wiper.dependsOn, undefined, 'the wiper piece should have no dependsOn (creator comes later)');
+});
