@@ -399,6 +399,9 @@ const MISSING_TARGET_SIGNALS = [
   /not inside any accessible (repo|root)\b/i,
   /refusing to read:/i,
   /call list_roots\b/i,
+  /\b(repo|repository|path|root)\b[^.\n]{0,60}\b(refused|not accessible)\b/i,
+  /\b(tool|command|binary)\b[^.\n]{0,60}\bnot installed\b/i,
+  /\b(input|inputs|file|files)\b[^.\n]{0,60}\bnot reachable\b/i,
 ];
 
 function detectMissingTargetReport(summary) {

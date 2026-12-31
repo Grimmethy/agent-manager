@@ -17,7 +17,7 @@ const {
   parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
   runAgenticDraftInWorktree, SELF_DECLARED_PARTIAL_SCOPE_RE,
-  askBackAllowed, buildChoiceNote, BUILD_CHOICE_RE,
+  askBackAllowed, buildChoiceNote, BUILD_CHOICE_RE, detectMissingTargetReport,
 } = require('./agentic-draft-common.js');
 
 test('groundedOnlyBlock returns empty string for an empty list', () => {
@@ -84,6 +84,31 @@ test('buildChoiceNote: quotes the question, gives the choose instruction and lis
     + 'Do not ask about: weakening a check\nDo not ask about: changing an existing test\n'
     + 'Do not ask about: missing prerequisite',
   );
+});
+
+test('detectMissingTargetReport flags a path not inside any accessible repo (existing behaviour kept)', () => {
+  assert.ok(detectMissingTargetReport('the path is not inside any accessible repo') !== null);
+});
+
+test('detectMissingTargetReport flags a repo that was refused', () => {
+  assert.ok(detectMissingTargetReport('repo "books" was refused by the tool') !== null);
+});
+
+test('detectMissingTargetReport flags a repository root that is not accessible', () => {
+  assert.ok(detectMissingTargetReport('the repository root is not accessible here') !== null);
+});
+
+test('detectMissingTargetReport flags a tool that is not installed', () => {
+  assert.ok(detectMissingTargetReport('the ffmpeg tool is not installed') !== null);
+});
+
+test('detectMissingTargetReport flags input files that are not reachable', () => {
+  assert.ok(detectMissingTargetReport('input files are not reachable') !== null);
+});
+
+test('detectMissingTargetReport returns null for ordinary text with none of the new phrasings', () => {
+  assert.equal(detectMissingTargetReport('the test passed and the diff is clean'), null);
+  assert.equal(detectMissingTargetReport('network timeout reading the remote'), null);
 });
 
 test('groundedOnlyBlock renders a GROUNDED-ONLY block for a relative path', () => {
