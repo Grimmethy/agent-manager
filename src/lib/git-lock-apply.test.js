@@ -180,6 +180,36 @@ test('withCloneQueue: three callbacks on the same path run in order', async () =
 });
 
 // ---------------------------------------------------------------------------
+// Kill the isLockError && -> || mutant: false-side checks.
+test('isLockError: false for a non-lock message, an empty object, and null', () => {
+  assert.equal(isLockError({ message: 'permission denied' }), false);
+  assert.equal(isLockError({}), false);
+  assert.equal(isLockError(null), false);
+});
+
+// Kill the backoff-guard < -> >= mutant: record the requested delays instead of waiting.
+test('runWithLockRetry: backs off 100ms then 200ms between three attempts, none after the last', async () => {
+  const delays = [];
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms) => { delays.push(ms); fn(); return 0; };
+  let calls = 0;
+  const fn = async () => {
+    calls++;
+    throw { message: 'cannot lock ref "refs/remotes/origin/master": File exists' };
+  };
+  try {
+    await assert.rejects(
+      runWithLockRetry(fn, { maxAttempts: 3, baseDelayMs: 100 }),
+      (err) => err instanceof ApplyLockBusy
+    );
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [100, 200]);
+});
+
+// ---------------------------------------------------------------------------
 // Mutation check: remove the queue wrapper, confirm interleaving
 // ---------------------------------------------------------------------------
 
