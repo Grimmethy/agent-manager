@@ -232,6 +232,66 @@ test('clash quarantines the incoming copy and records history on the existing re
   assert.equal(existing.history[0].quarantine, q);
 });
 
+function readNotices(p) {
+  const f = path.join(p, 'queue', 'loop-notices.jsonl');
+  if (!fs.existsSync(f)) return [];
+  return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+
+test('a clash writes exactly one notice naming the id, the set-aside file and both folders, with no timer', () => {
+  const p = mkPipeline();
+  put(p, 'review', 'N1', { taskId: 'N1', title: 'incoming' });
+  put(p, 'approved', 'N1', { taskId: 'OTHER', title: 'existing' });
+  const r = move('N1', 'approved', { pipelineDir: p });
+  assert.equal(r.reason, 'clash');
+  assert.equal(r.noticeWritten, true);
+  // read straight after move() returns: the notice comes from the set-aside event, not a poll
+  const notices = readNotices(p);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].type, 'clash-set-aside');
+  assert.equal(notices[0].taskId, 'N1');
+  assert.equal(notices[0].quarantine, path.join(p, 'queue', 'clash', 'N1.clash'));
+  assert.equal(notices[0].quarantine, r.quarantine);
+  assert.equal(notices[0].from, 'review');
+  assert.equal(notices[0].to, 'approved');
+});
+
+test('a second clash of the same id writes a second notice naming its own set-aside file', () => {
+  const p = mkPipeline();
+  put(p, 'review', 'N2', { taskId: 'N2', title: 'incoming' });
+  put(p, 'approved', 'N2', { taskId: 'OTHER', title: 'existing' });
+  const first = move('N2', 'approved', { pipelineDir: p });
+  const second = move('N2', 'approved', { pipelineDir: p });
+  assert.equal(first.reason, 'clash');
+  assert.equal(second.reason, 'clash');
+  const notices = readNotices(p);
+  assert.equal(notices.length, 2);
+  assert.notEqual(notices[0].quarantine, notices[1].quarantine);
+  assert.equal(notices[1].quarantine, second.quarantine);
+});
+
+test('a raced move with identical content writes no notice', () => {
+  const p = mkPipeline();
+  const same = { taskId: 'N3', title: 'same' };
+  put(p, 'review', 'N3', same);
+  put(p, 'approved', 'N3', same);
+  const r = move('N3', 'approved', { pipelineDir: p });
+  assert.equal(r.reason, 'raced');
+  assert.equal(readNotices(p).length, 0);
+});
+
+test('a failing notice write leaves the clash result and the .clash file in place', () => {
+  const p = mkPipeline();
+  put(p, 'review', 'N4', { taskId: 'N4', title: 'incoming' });
+  put(p, 'approved', 'N4', { taskId: 'OTHER', title: 'existing' });
+  // a directory where the notice file should be makes the append throw
+  fs.mkdirSync(path.join(p, 'queue', 'loop-notices.jsonl'), { recursive: true });
+  const r = move('N4', 'approved', { pipelineDir: p });
+  assert.equal(r.reason, 'clash');
+  assert.equal(r.noticeWritten, false);
+  assert.equal(fs.existsSync(r.quarantine), true);
+});
+
 test('update sets lastOutcome and fingerprint ignores volatile fields', () => {
   const p = mkPipeline();
   put(p, 'pending', 'T3', {

@@ -210,6 +210,19 @@ function replaceExisting(file, data, pipelineDir, taskId) {
   }
 }
 
+// One notice line per set-aside file, appended to queue/loop-notices.jsonl (the notice file the
+// existing review and loop checks already write). Returns false instead of throwing, so a failed
+// notice never hides the clash result or the set-aside file.
+function writeClashNotice(pipelineDir, taskId, fromState, toState, qpath) {
+  try {
+    const entry = { type: 'clash-set-aside', taskId, from: fromState, to: toState, quarantine: qpath, at: new Date().toISOString() };
+    fs.appendFileSync(path.join(pipelineDir, 'queue', 'loop-notices.jsonl'), JSON.stringify(entry) + '\n');
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 // Move a record to queue/<toState>/<taskId>.json. Returns { moved, reason, ... }.
 // reason: gone | not-in-from | already-there | moved-elsewhere | raced | clash
 // opts.from (optional state name): only the record in that state is looked up and moved.
@@ -238,7 +251,9 @@ function move(taskId, toState, opts) {
     fs.rmSync(loc.path, { force: true });
     return { moved: false, reason: 'raced' };
   }
-  return { moved: false, reason: 'clash', ...quarantine(loc, dst, toState, pipelineDir, taskId, opts.beforeHistoryWrite) };
+  const set = quarantine(loc, dst, toState, pipelineDir, taskId, opts.beforeHistoryWrite);
+  const noticeWritten = writeClashNotice(pipelineDir, taskId, loc.state, toState, set.quarantine);
+  return { moved: false, reason: 'clash', ...set, noticeWritten };
 }
 
 // Patch a record in place. Writes only if the record is still at its location (and at
