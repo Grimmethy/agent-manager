@@ -14,7 +14,7 @@ const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
-const { exactPatchOf } = require('./lib/exact-patch.js');
+const { exactPatchOf, applyExactPatch } = require('./lib/exact-patch.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { copyNodeModules, copyPythonVenv } = require('./lib/draft-sandbox.js');
@@ -821,8 +821,16 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
     }
-    const result = await runInWorktree(worktreeDir, { partialDiff, venv: prep.venv });
-    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
+    // A finished patch needs no model. Its change goes through the same checks as a model's.
+    const exact = applyExactPatch(task, worktreeDir);
+    if (exact) appendHistoryEvent(task, 'implement-started', `applied the exact patch ${exact.sha} (no model call)`);
+    const result = exact
+      ? { response: 'Applied the exact patch in the request.\nRESOLUTION: implemented', toolCallLog: [], turnsUsed: 0 }
+      : await runInWorktree(worktreeDir, { partialDiff, venv: prep.venv });
+    const verdict = resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
+    // No tools ran by design: without this an empty tool log reads as a broken worker (infra-fault-detector.js).
+    if (exact) verdict.toolSessionTelemetry = { toolsEnabled: false, toolClientInitialized: false, toolCallCount: 0, toolResultCount: 0, toolFailureReason: null };
+    return verdict;
   } finally {
     cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName);
   }
