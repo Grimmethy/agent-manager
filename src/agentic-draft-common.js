@@ -301,7 +301,14 @@ function toolCallFailed(entry) {
   if (!entry) return false;
   if (entry.error) return true;
   const r = entry.result;
-  return !!(r && typeof r === 'object' && !Array.isArray(r) && typeof r.error === 'string' && r.error);
+  if (!(r && typeof r === 'object' && !Array.isArray(r))) return false;
+  if (typeof r.error === 'string' && r.error) return true;
+  // A bash/run_bash result carries exitCode and stderr. exitCode 0 is never a failure. exitCode null means the process never ran (a sandbox spawn failure), and a non-zero exit with stderr, or stderr naming a sandbox-spawn failure (spawnSync ... ETIMEDOUT, bwrap, EAGAIN), is a failure too.
+  if (!Object.prototype.hasOwnProperty.call(r, 'exitCode')) return false;
+  if (r.exitCode === 0) return false;
+  if (r.exitCode === null) return true;
+  const stderr = typeof r.stderr === 'string' ? r.stderr : '';
+  return stderr.trim() !== '' || /spawnSync .* ETIMEDOUT|\bbwrap\b|\bEAGAIN\b/.test(stderr);
 }
 
 // The error text of the LAST tool call when that call failed, else ''. A refusal such as 'root is not an accessible repo' is evidence of a missing or misdirected target.
@@ -310,7 +317,9 @@ function lastToolFailureText(toolCallLog) {
   const last = log[log.length - 1];
   if (!toolCallFailed(last)) return '';
   const raw = last.error || (last.result && last.result.error);
-  return typeof raw === 'string' ? raw : String((raw && raw.message) || '');
+  if (raw) return typeof raw === 'string' ? raw : String(raw.message || '');
+  // A failed bash call that wrote no error text (a sandbox spawn failure): its stderr is the evidence.
+  return last.result && typeof last.result.stderr === 'string' ? last.result.stderr : '';
 }
 
 function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
@@ -1805,6 +1814,7 @@ module.exports = {
   detectMissingTargetReport,
   buildInfraErrorDetail,
   lastToolFailureText,
+  toolCallFailed,
   MISSING_TARGET_SIGNALS,
   detectPrematureStop, NO_TOOLS_CLAIM_RE,
   BUILD_CHOICE_RE, askBackAllowed, buildChoiceNote,
