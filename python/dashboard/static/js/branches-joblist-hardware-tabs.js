@@ -43,7 +43,7 @@ function branchCardHtml(b) {
     : '';
   const foreign = !branchIsActiveProject(b);
   return `
-    <div class="worker-card" data-branch-row="${escapeAttr(branchRowKey(b))}" data-open-branch="${escapeAttr(branchRowKey(b))}" data-verdict-key="${branchVerdictKey(b)}" style="cursor:pointer;${branchVerdictBorderStyle(b)}">
+    <div class="worker-card" data-branch-row="${escapeAttr(branchRowKey(b))}" data-open-branch="${escapeAttr(branchRowKey(b))}" data-verdict-key="${branchVerdictKey(b)}" data-verdict-at="${escapeAttr(b.verifiedAt || '')}" style="cursor:pointer;${branchVerdictBorderStyle(b)}">
       ${b.project ? `<div style="margin-bottom:8px">${branchProjectChipHtml(b)}</div>` : ''}
       <div class="row">
         <span class="id">${escapeHtmlBright(b.title)}</span>
@@ -64,7 +64,7 @@ function branchCardHtml(b) {
       ${b.description ? `<div style="margin-top:8px;font-size:14px;color:var(--text)">${escapeHtml(b.description)}</div>` : ''}
       <div class="meta" style="font-family:monospace;font-size:12px;margin-top:4px">${escapeHtml(b.branch)}</div>
       <div class="row" style="margin-top:8px">
-        <button class="action" data-project="${escapeAttr(branchProjectRequestRoot(b))}" data-merge-branch="${escapeAttr(b.branch)}" data-will-conflict="${b.willConflict === true}" data-conflict-files="${escapeAttr((b.conflictFiles || []).join(', '))}" data-hub-midflight="${hubMidFlight === true}" data-hub-status="${escapeAttr(b.hub ? b.hub.progress.done + '/' + b.hub.progress.total + ' done' + (b.hub.integrationGate.status ? ', gate ' + b.hub.integrationGate.status : '') : '')}" data-main-branch="${escapeAttr(b.mainBranch)}">Merge to ${escapeHtml(b.mainBranch)}</button>
+        <button class="action" data-project="${escapeAttr(branchProjectRequestRoot(b))}" data-merge-branch="${escapeAttr(b.branch)}" data-head-sha="${escapeAttr(b.headSha || '')}" data-seen-verdict="${escapeAttr(b.verdict || '')}" data-seen-at="${escapeAttr(b.verifiedAt || '')}" data-verdict-why="${escapeAttr((b.reasons || []).join('\n'))}" data-will-conflict="${b.willConflict === true}" data-conflict-files="${escapeAttr((b.conflictFiles || []).join(', '))}" data-hub-midflight="${hubMidFlight === true}" data-hub-status="${escapeAttr(b.hub ? b.hub.progress.done + '/' + b.hub.progress.total + ' done' + (b.hub.integrationGate.status ? ', gate ' + b.hub.integrationGate.status : '') : '')}" data-main-branch="${escapeAttr(b.mainBranch)}">Merge to ${escapeHtml(b.mainBranch)}</button>
         <button class="secondary" data-project="${escapeAttr(branchProjectRequestRoot(b))}" data-discard-branch="${escapeAttr(b.branch)}" title="Permanently delete this remote branch and archive its task -- for a branch you've decided NOT to merge.">Discard</button>
       </div>
     </div>
@@ -119,21 +119,25 @@ function wireBranchCard(card) {
       const conflictFiles = mergeBtn.dataset.conflictFiles || 'unknown files';
       const hubStatus = midFlight ? mergeBtn.dataset.hubStatus : '';
       const confirmMsg = buildMergeConfirmMessage(branch, target, willConflict, conflictFiles, midFlight, hubStatus);
-      const dialogMsg = addProjectPrefix(confirmMsg, mergeBtn);
-      const danger = willConflict || midFlight;
+      const seenVerdict = mergeBtn.dataset.seenVerdict || '';
+      const held = buildHeldWarning(seenVerdict, mergeBtn.dataset.verdictWhy);
+      const dialogMsg = addProjectPrefix(held ? `${held}\n\n${confirmMsg}` : confirmMsg, mergeBtn);
+      const danger = willConflict || midFlight || !!held;
       if (!(await confirmDialog({
-        title: willConflict ? 'Will Conflict' : midFlight ? 'Hub Mid-Flight' : 'Confirm Merge',
+        title: held ? (seenVerdict ? 'Branch Is Held' : 'No Verdict') : willConflict ? 'Will Conflict' : midFlight ? 'Hub Mid-Flight' : 'Confirm Merge',
         bodyLines: dialogMsg.split('\n'),
-        confirmLabel: 'Merge',
+        confirmLabel: held ? 'Merge anyway' : 'Merge',
         danger,
+        focusCancel: !!held,
       }))) return;
       mergeBtn.disabled = true;
       mergeBtn.textContent = 'Merging...';
       try {
         const resp = await fetch(branchActionUrl(branch, 'merge', project), {
           method: 'POST',
-          headers: midFlight ? { 'Content-Type': 'application/json' } : {},
-          body: midFlight ? JSON.stringify({ force: true }) : undefined,
+          // The marker, the shown head and the shown verdict make this press the owner's merge verdict (main_push_gate.py), which also lifts a hold.
+          headers: { 'Content-Type': 'application/json', 'X-Agent-Manager-Ui': 'merge-button' },
+          body: JSON.stringify({ headSha: mergeBtn.dataset.headSha || '', seenVerdict, seenAt: mergeBtn.dataset.seenAt || '', ...(midFlight ? { force: true } : {}) }),
         });
         let result;
         try {
@@ -301,8 +305,8 @@ async function refreshBranchesTab({ kick = false } = {}) {
   }
   for (const b of shown) {
     const existing = main.querySelector(`[data-branch-row="${CSS.escape(branchRowKey(b))}"]`);
-    // Already on screen -- leave it (see header comment), unless its verdict bucket changed: then swap the card so the border/badge update.
-    if (existing && existing.dataset.verdictKey !== branchVerdictKey(b)) {
+    // Already on screen -- leave it (see header comment), unless its verdict bucket or verdict time changed: then swap the card so the badge and the reason the confirm box shows are the current ones.
+    if (existing && (existing.dataset.verdictKey !== branchVerdictKey(b) || existing.dataset.verdictAt !== (b.verifiedAt || ''))) {
       const wrapper = document.createElement('div');
       wrapper.innerHTML = branchCardHtml(b);
       const card = wrapper.firstElementChild;

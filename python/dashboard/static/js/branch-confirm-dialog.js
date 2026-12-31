@@ -25,6 +25,18 @@ function buildMergeConfirmMessage(branch, target, willConflict, conflictFiles, m
   return `Merge "${branch}" into ${target} and sync the live dashboard?`;
 }
 
+// Put above the merge question when the branch is held, or nothing is recorded for its current commit (verdict ''): what stands against it and why.
+// '<' is replaced because the dialog renders a line holding it as HTML, and reasons are model-written text.
+function buildHeldWarning(verdict, why) {
+  const head = { hold: 'THIS BRANCH IS ON HOLD.', 'needs-work': 'THIS BRANCH IS MARKED NEEDS WORK.', discard: 'THIS BRANCH IS MARKED DISCARD.', '': 'THIS BRANCH HAS NO VERDICT ON ITS CURRENT COMMIT.' }[verdict];
+  if (!head) return '';
+  const lines = String(why || '').split('\n').filter((l) => l.trim()).slice(0, 3)
+    .map((l) => (l.length > 300 ? `${l.slice(0, 300)}... (full text on the card)` : l));
+  const none = verdict ? 'no reason was recorded' : 'nobody has recorded a check of it';
+  return [head, `Why: ${lines.join('\n') || none}`, verdict ? 'Merging anyway overrides this as your decision.' : 'Merging anyway records it as your decision to merge.']
+    .join('\n').replace(/</g, '\u2039');
+}
+
 function buildDiscardConfirmMessage(branch) {
   return `Discard "${branch}"?\n\nThis PERMANENTLY DELETES the remote branch (not just merging it later) and archives its task as dismissed. This cannot be undone from here.`;
 }
@@ -58,7 +70,7 @@ function createDialog({title, bodyLines, confirmLabel, confirmClass, danger}) {
     <div class="branch-confirm-body"></div>
     <div class="branch-confirm-footer">
       <button id="branch-confirm-cancel" class="secondary">${danger ? 'Cancel' : 'Cancel'}</button>
-      <button id="branch-confirm-ok" class="${confirmClass || (danger ? 'bad' : 'action')}">${confirmLabel || 'OK'}</button>
+      <button id="branch-confirm-ok" class="${confirmClass || (danger ? 'danger' : 'action')}">${confirmLabel || 'OK'}</button>
     </div>
   `;
 
@@ -66,6 +78,7 @@ function createDialog({title, bodyLines, confirmLabel, confirmClass, danger}) {
   if (Array.isArray(bodyLines)) {
     bodyLines.forEach(line => {
       const p = document.createElement('p');
+      if (p.style) p.style.overflowWrap = 'anywhere'; // branch names and reasons must wrap at phone width
       if (typeof line === 'string' && line.includes('<')) {
         p.innerHTML = line;
       } else {
@@ -87,13 +100,13 @@ function createDialog({title, bodyLines, confirmLabel, confirmClass, danger}) {
 }
 
 // Show the dialog and return a promise that resolves to true (confirm) or false (cancel).
-function confirmDialog({title, bodyLines, confirmLabel, danger = false} = {}) {
+function confirmDialog({title, bodyLines, confirmLabel, danger = false, focusCancel = false} = {}) {
   return new Promise((resolve) => {
     const { dialog, overlay, cancelBtn, okBtn } = createDialog({
       title,
       bodyLines,
       confirmLabel: confirmLabel || (danger ? 'Delete' : 'Confirm'),
-      confirmClass: danger ? 'bad' : 'action',
+      confirmClass: danger ? 'danger' : 'action',
       danger,
     });
 
@@ -118,7 +131,7 @@ function confirmDialog({title, bodyLines, confirmLabel, danger = false} = {}) {
     backdrop.classList.add('open');
 
     // Focus management
-    if (danger) {
+    if (danger && !focusCancel) {
       okBtn.focus();
     } else {
       cancelBtn.focus();
@@ -189,4 +202,4 @@ function notify(message, kind = 'info') {
 }
 
 // Export for tests
-if (typeof module !== 'undefined') module.exports = { buildMergeConfirmMessage, buildDiscardConfirmMessage, addProjectPrefix, confirmDialog, notify };
+if (typeof module !== 'undefined') module.exports = { buildHeldWarning, buildMergeConfirmMessage, buildDiscardConfirmMessage, addProjectPrefix, confirmDialog, notify };

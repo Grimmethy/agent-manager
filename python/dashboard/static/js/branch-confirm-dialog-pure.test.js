@@ -109,3 +109,12 @@ test('addProjectPrefix: other project without chip falls back to root', () => {
 test('addProjectPrefix: null button returns message unchanged', () => {
   assert.equal(addProjectPrefix('Hello', null), 'Hello');
 });
+
+test('buildHeldWarning names the verdict and why, and stays empty for a branch that is not held', () => {
+  const { buildHeldWarning } = ctx;
+  assert.ok(buildHeldWarning('hold', 'needs <b> reader').startsWith('THIS BRANCH IS ON HOLD.\nWhy: needs \u2039b> reader\n'));
+  assert.ok(buildHeldWarning('needs-work', '').includes('no reason was recorded'));
+  assert.equal(buildHeldWarning('merge', 'ok'), '');
+  assert.ok(buildHeldWarning('', '').startsWith('THIS BRANCH HAS NO VERDICT ON ITS CURRENT COMMIT.\nWhy: nobody has recorded a check of it\n'));
+  assert.ok(buildHeldWarning('', 'verdict is for an older commit').includes('Why: verdict is for an older commit\n'));
+});
