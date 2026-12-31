@@ -112,3 +112,34 @@ test('the worktree tracked files equal git ls-tree -r --name-only at the groundi
     assert.ok(!lsFiles.split('\n').includes('b.txt'), 'b.txt is absent at the grounding SHA');
   });
 });
+
+test('a non-commit grounding SHA fails with a grounding error', () => {
+  withSandbox((root) => {
+    const clone = makeOriginAndClone(root);
+    g(['push', '-q', 'origin', 'main'], clone);
+    const { prepareAdhocWorktree } = require('../src/agentic-draft-common.js');
+    const worktreeDir = path.join(root, 'wt-bad-grounding');
+    const branchName = 'throwaway/bad-grounding';
+    const prep = prepareAdhocWorktree(clone, 'main', worktreeDir, branchName, [], 'not-a-real-commit');
+    assert.equal(prep.ok, false);
+    assert.match(prep.reason, /grounding error/);
+    assert.match(prep.reason, /not a commit/);
+  });
+});
+
+test('a provided grounding SHA yields no baseNote while an absent one yields base unverified', () => {
+  withSandbox((root) => {
+    const clone = makeOriginAndClone(root);
+    g(['push', '-q', 'origin', 'main'], clone);
+    const groundingSha = g(['rev-parse', 'HEAD'], clone).trim();
+    const { prepareAdhocWorktree } = require('../src/agentic-draft-common.js');
+    const worktreeDir = path.join(root, 'wt-basenote');
+    const branchName = 'throwaway/basenote';
+    const withSha = prepareAdhocWorktree(clone, 'main', path.join(worktreeDir, 'with'), branchName + '-with', [], groundingSha);
+    assert.equal(withSha.ok, true, `prepare with SHA failed: ${withSha.reason}`);
+    assert.equal(withSha.baseNote, null, 'baseNote should be null when grounding SHA is provided');
+    const withoutSha = prepareAdhocWorktree(clone, 'main', path.join(worktreeDir, 'without'), branchName + '-without', [], undefined);
+    assert.equal(withoutSha.ok, true, `prepare without SHA failed: ${withoutSha.reason}`);
+    assert.equal(withoutSha.baseNote, 'base unverified', 'baseNote should be "base unverified" when no grounding SHA');
+  });
+});
