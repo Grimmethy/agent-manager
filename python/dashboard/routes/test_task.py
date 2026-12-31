@@ -776,5 +776,100 @@ class PartialWorkRequeueTest(unittest.TestCase):
         self.assertEqual(self._details(record), [])
 
 
+class AmendBlockedTaskTest(unittest.TestCase):
+    """Blocked amend (routes/task_amend.py _apply_amendment): blocker reset, feedback pop, Files rewrite, amended history event."""
+
+    def setUp(self):
+        import os
+        self._tmp = TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.queue = root / "queue"
+        for folder in ("blocked", "pending", "adhoc", "done"):
+            (self.queue / folder).mkdir(parents=True)
+        self._patches = [
+            mock.patch.object(app, "queue_dir", return_value=self.queue),
+            mock.patch.object(app, "_record_manual_requeue", return_value=None),
+            mock.patch.dict(os.environ, {"AGENT_MANAGER_NODES_DIR": str(root / "nodes")}),
+        ]
+        for p in self._patches:
+            p.start()
+        self.client = app.app.test_client()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def _write_blocked(self, task_id, promptContext=None, extra=None):
+        task = {
+            "id": task_id,
+            "status": "blocked",
+            "blockedReason": "review rejected",
+            "blockedStage": "review",
+            "localRejectCount": 2,
+            "history": [],
+            "promptContext": promptContext or {"rawText": "task text\nFiles: src/a.js, src/b.js"},
+            **(extra or {}),
+        }
+        (self.queue / "blocked" / f"{task_id}.json").write_text(json.dumps(task))
+
+    def _amend(self, task_id, body):
+        resp = self.client.post(f"/api/task/blocked/{task_id}/amend", json=body)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return json.loads((self.queue / "pending" / f"{task_id}.json").read_text())
+
+    def _amended_events(self, record):
+        return [h for h in record.get("history", []) if isinstance(h, dict) and h.get("stage") == "amended"]
+
+    def test_apply_amendment_clears_the_blocker_and_the_reject_count(self):
+        from routes.task_amend import _apply_amendment
+        record = {"blockedReason": "review rejected", "localRejectCount": 2, "promptContext": {"rawText": "task text"}}
+        _apply_amendment(record, "new task text", None, "tidy wording", "blocked")
+        self.assertIsNone(record.get("blockedReason"), "_apply_amendment must clear blockedReason")
+        self.assertEqual(record.get("localRejectCount"), 0, "_apply_amendment must reset localRejectCount to 0")
+
+    def test_apply_amendment_drops_priorRejectionFeedback(self):
+        from routes.task_amend import _apply_amendment
+        record = {"priorRejectionFeedback": ["old reason"], "promptContext": {"rawText": "task text"}}
+        _apply_amendment(record, "new task text", None, "tidy wording", "blocked")
+        self.assertNotIn("priorRejectionFeedback", record, "_apply_amendment must drop the stale feedback list")
+
+    def test_amend_drops_priorRejectionFeedback(self):
+        self._write_blocked("t1", extra={"priorRejectionFeedback": ["old reason"]})
+        record = self._amend("t1", {"reason": "tidy wording", "rawText": "new task text"})
+        self.assertNotIn("priorRejectionFeedback", record, "the amend must drop the stale feedback list")
+
+    def test_amend_with_files_replaces_the_files_line(self):
+        self._write_blocked("t1")
+        record = self._amend("t1", {"reason": "narrow scope", "files": ["src/c.js"]})
+        text = record["promptContext"]["rawText"]
+        self.assertEqual(text.splitlines()[-1], "Files: src/c.js", "the Files line must be rewritten to the amended list")
+        self.assertNotIn("src/a.js", text, "the old Files entries must be gone")
+        self.assertEqual(text.splitlines()[0], "task text", "non-Files lines must be preserved")
+
+    def test_amended_history_event_records_from_reason_and_files(self):
+        self._write_blocked("t1")
+        record = self._amend("t1", {"reason": "narrow scope", "files": ["src/c.js"]})
+        events = self._amended_events(record)
+        self.assertEqual(len(events), 1, "exactly one amended event must be recorded")
+        self.assertEqual(events[0].get("from"), "blocked")
+        self.assertEqual(events[0].get("reason"), "narrow scope")
+        self.assertEqual(events[0].get("files"), ["src/c.js"])
+
+    def test_amended_history_event_carries_acceptance_when_a_stored_list_is_kept(self):
+        self._write_blocked("t1", promptContext={"rawText": "task text", "acceptanceCriteria": ["a criterion"]})
+        record = self._amend("t1", {"reason": "reword", "rawText": "reworded text"})
+        events = self._amended_events(record)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].get("acceptance"), "acceptance list kept")
+
+    def test_amended_history_event_has_no_acceptance_without_a_stored_list(self):
+        self._write_blocked("t1")
+        record = self._amend("t1", {"reason": "reword", "rawText": "reworded text"})
+        events = self._amended_events(record)
+        self.assertEqual(len(events), 1)
+        self.assertNotIn("acceptance", events[0], "no acceptance field when no list was stored")
+
+
 if __name__ == "__main__":
     unittest.main()
