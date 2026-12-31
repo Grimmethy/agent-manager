@@ -69,3 +69,29 @@ test('a waiting task with no createdAt reaches the limit by its oldest history e
   assert.deepEqual(waits({ id: `adhoc-a-step-${old}-1`, createdAt: fresh }), ['HUB0006'], 'createdAt wins when it is there');
   assert.deepEqual(waits({ id: 'HUB0100-02-a-piece' }), ['HUB0006'], 'nothing says how old it is: it waits');
 });
+
+test('the 7-day limit is exact: a task exactly at the limit still holds, and one millisecond past it releases', () => {
+  const dir = pipeline([{ id: 'h6', hubLabel: 'HUB0006' }]);
+  const atLimit = new Date(NOW - HOLD_MAX_MS).toISOString();
+  const pastLimit = new Date(NOW - HOLD_MAX_MS - 1).toISOString();
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: atLimit, prerequisiteHubs: ['HUB0006'] }, NOW), ['HUB0006']);
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: pastLimit, prerequisiteHubs: ['HUB0006'] }, NOW), []);
+});
+
+test('parentHub takes precedence over promptContext.decomposedFrom for the own-hub exclusion', () => {
+  const dir = pipeline([{ id: 'h6', hubLabel: 'HUB0006' }]);
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: fresh, parentHub: 'x', promptContext: { decomposedFrom: 'h6' }, prerequisiteHubs: ['HUB0006'] }, NOW), ['HUB0006']);
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: fresh, promptContext: { decomposedFrom: 'h6' }, prerequisiteHubs: ['HUB0006'] }, NOW), []);
+});
+
+test('coordinating/ entries that are not .json, or are malformed .json, are skipped and a valid sibling still holds', () => {
+  const dir = pipeline([{ id: 'h6', hubLabel: 'HUB0006' }]);
+  const coord = path.join(dir, 'queue', 'coordinating');
+  fs.writeFileSync(path.join(coord, 'h7.txt'), JSON.stringify({ id: 'h7', hubLabel: 'HUB0007' }));
+  fs.writeFileSync(path.join(coord, 'h8.json'), '{not json');
+  assert.deepEqual(unmetPrerequisiteHubs(dir, { createdAt: fresh, prerequisiteHubs: ['HUB0006', 'HUB0007'] }, NOW), ['HUB0006']);
+  const onlyBad = pipeline([]);
+  fs.writeFileSync(path.join(onlyBad, 'queue', 'coordinating', 'h7.txt'), JSON.stringify({ id: 'h7', hubLabel: 'HUB0006' }));
+  fs.writeFileSync(path.join(onlyBad, 'queue', 'coordinating', 'h8.json'), '{not json');
+  assert.deepEqual(unmetPrerequisiteHubs(onlyBad, { createdAt: fresh, prerequisiteHubs: ['HUB0006'] }, NOW), []);
+});
