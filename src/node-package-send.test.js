@@ -612,7 +612,8 @@ test('the notice for a moved record carries the task id, draft sha, reason and d
   for (let i = 0; i < 5; i++) { await run(s, { post, now }); t += 11 * 60 * 1000; }
   assert.equal(notices.length, 1, 'one notice for the moved record');
   assert.equal(notices[0].taskId, 'a');
-  assert.match(notices[0].draftSha, /^[0-9a-f]{12}$/);
+  assert.match(notices[0].draftSha, /^[0-9a-f]{64}$/);
+  assert.strictEqual(require('./draft-adoption.js').validateNotice(notices[0]), '');
   assert.match(notices[0].reason, /^HTTP 409 at /);
   assert.equal(notices[0].diff, 'diff --git a b');
   await run(s, { post, now });

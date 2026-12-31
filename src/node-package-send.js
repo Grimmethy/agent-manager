@@ -99,9 +99,9 @@ function moveToRefused(file, refusedDir, line) {
   return true;
 }
 
-// sha of the drafted implementResponse, short form, for the notice.
+// sha of the drafted implementResponse for the notice, in full: the primary's validateNotice takes only the 64 characters.
 function draftSha(record) {
-  return crypto.createHash('sha256').update(String(record.implementResponse || '')).digest('hex').slice(0, 12);
+  return crypto.createHash('sha256').update(String(record.implementResponse || '')).digest('hex');
 }
 
 // The primary's undeliverable route: the package url with /undeliverable in place of /package.
