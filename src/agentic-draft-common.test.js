@@ -1185,6 +1185,28 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: missing-prerequis
   });
 });
 
+test('resolveAgenticDraft(needs-human-decision): a second early budget stop escalates to a human instead of requeueing', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'premature-limit-1', prematureStopCount: 1 };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nI ran out of turns on this pass.',
+        forcedSummary: false,
+        turnsUsed: 9,
+        toolCallLog: [{ tool: 'read_file' }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.match(out.blockedReason, /stopped early a second time \(premature-budget-stop: 9 of \d+ turns\)/);
+    assert.equal(task.prematureStopCount, 2);
+    assert.equal(task.blockedReason, out.blockedReason);
+    assert.ok((task.history || []).some((h) => /premature-budget-stop/.test(JSON.stringify(h))));
+  });
+});
+
 test('buildInfraErrorDetail: a successful last call is a result with a note, never an error', () => {
   const { buildInfraErrorDetail } = require('./agentic-draft-common.js');
   const ok = buildInfraErrorDetail({ toolCallLog: [{ tool: 'list_directory', args: { path: 'x' }, result: ['README.md'] }], finalText: 'listing', lane: null, sandbox: null });
