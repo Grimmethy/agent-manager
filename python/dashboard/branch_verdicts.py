@@ -183,7 +183,7 @@ def _leave_reader_note(branch, sha, reasons):
 
 def _is_protected(rec):
     # A person's verdict (chat/manual source) or an owner decision is never pruned by age, so it cannot silently vanish when newer heads are recorded.
-    return rec.get('owner_decision') is True or rec.get('source') in HUMAN_SOURCES
+    return rec.get('owner_decision') is True or rec.get('owner_yes_hold') is True or rec.get('source') in HUMAN_SOURCES
 
 
 # A task asks for a reader with its own words: the fixed phrase, or a sentence that names a second reader (or another chat that reads)
@@ -216,21 +216,36 @@ def _lifts_reader_hold(source, reasons):
     return source == 'manual' or (source == 'chat' and _names_reader(reasons))
 
 
-def _task_asks_for_reader(queue_dir, branch):
+# The owner's yes. Announced by the writer: this line, alone at the start of a line of the task text, or a hold whose reason starts 'OWNER YES:' (a question
+# found after filing). Only source 'manual' (the owner) lifts it: a reader's READER: merge does not. A chat never sends source 'manual'.
+_OWNER_PHRASE_RE = re.compile(r'^[ \t]*HOLD FOR THE OWNER\b', re.M)
+OWNER_HOLD_REASON = ("waits for the owner's yes: a reading does not lift this hold, only the owner's own merge does (source manual)")
+
+
+def _asks_for_owner(text):
+    return bool(_OWNER_PHRASE_RE.search(_QUOTED_RE.sub(' ', text)))
+
+
+def _says_owner_yes(verdict, reasons):
+    return verdict == 'hold' and any(re.match(r'\s*OWNER YES:\s*\S', str(r)) for r in reasons or [])
+
+
+def _task_text(queue_dir, branch):
+    """The request text of the branch's task, or '' when there is no readable record."""
     if not branch.startswith('agent/'):
-        return False
+        return ''
     task_id = branch[len('agent/'):]
     path = _task_file(queue_dir, task_id)
     if path is None:  # a task sent back for a redraft sits in drafting/<lane>/, and its old head can still be judged
         path = next((found for found in sorted((Path(queue_dir) / 'drafting').glob('*/*.json')) if found.stem == task_id), None)
     if path is None:
-        return False
+        return ''
     try:
         rec = json.loads(path.read_text(encoding='utf-8'))
-        return _asks_for_reader(str((rec.get('promptContext') or {}).get('rawText') or ''))
+        return str((rec.get('promptContext') or {}).get('rawText') or '')
     except (OSError, ValueError, AttributeError) as exc:
-        logger.warning("could not read whether %s asks for a reader: %s", branch, exc)
-        return False
+        logger.warning("could not read what %s asks for: %s", branch, exc)
+        return ''
 
 
 def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
@@ -247,7 +262,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
             raise ValueError(f'{name} must be a string')
     # A 'merge' for a build whose task asks for a reader is stored as a hold, unless it is the reader's or the owner's, so no merge loop
     # and no writer's own chat verdict can be quicker than the reading. Only ever adds a hold.
-    as_hold = verdict == 'merge' and not _lifts_reader_hold(source, reasons) and _task_asks_for_reader(queue_dir, branch)
+    text = _task_text(queue_dir, branch) if verdict == 'merge' else ''
+    as_hold = verdict == 'merge' and not _lifts_reader_hold(source, reasons) and _asks_for_reader(text)
+    wants_owner = _asks_for_owner(text) or _says_owner_yes(verdict, reasons)
     out = {}
 
     def _apply(verdicts):
@@ -260,22 +277,32 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         if existing and ((source == 'deterministic' and existing.get('source') != 'deterministic') or (source == 'worker' and existing.get('source') in HUMAN_SOURCES)):
             out['record'], out['written'] = existing, False
             return False
+        # The owner's yes is asked for the change, not for one head: a flag on any head of the branch holds the later heads too.
+        owner_flag = wants_owner or any(rec.get('owner_yes_hold') is True for rec in per_branch.values())
+        owners_merge = verdict == 'merge' and source == 'manual'
+        owner_held = owner_flag and verdict == 'merge' and not owners_merge
+        if owner_held and existing and ((existing.get('verdict') == 'merge' and existing.get('source') == 'manual')
+                                        or (existing.get('owner_yes_hold') is True and existing.get('verdict') != 'merge')):
+            out['record'], out['written'] = existing, False
+            return False
         # The guards above judge what was sent; only what is stored changes, and a hold that already stands is left as it is.
-        if as_hold and existing and (existing.get('verdict') in ('hold', 'needs-work', 'discard')
+        if as_hold and not owner_held and existing and (existing.get('verdict') in ('hold', 'needs-work', 'discard')
                                      or (existing.get('verdict') == 'merge' and _lifts_reader_hold(existing.get('source'), existing.get('reasons')))):
             out['record'], out['written'] = existing, False
             return False
         # A hold this rule made stays until a reader or the owner lifts it, also when the task record can no longer be found.
-        if (verdict == 'merge' and existing and existing.get('reader_hold') is True and not _lifts_reader_hold(source, reasons)):
+        if (verdict == 'merge' and not owner_held and existing and existing.get('reader_hold') is True and not _lifts_reader_hold(source, reasons)):
             out['record'], out['written'] = existing, False
             return False
-        stored = 'hold' if as_hold else verdict
-        why = ([READER_HOLD_REASON] if as_hold else []) + list(reasons)
+        stored = 'hold' if as_hold or owner_held else verdict
+        why = ([OWNER_HOLD_REASON] if owner_held else []) + ([READER_HOLD_REASON] if as_hold else []) + list(reasons)
         # owner_decision: a person's hold, needs-work or discard. Derived from source only, never from reasons.
-        owner_decision = not as_hold and stored in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
+        owner_decision = not as_hold and not owner_held and stored in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
         record = {'verdict': stored, 'reasons': why, 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
         if as_hold:
             record['reader_hold'] = True  # made by this rule, not by a person: the reader's merge replaces it without naming its time
+        if owner_flag and not owners_merge:
+            record['owner_yes_hold'] = True
         per_branch[sha] = record
         # Only unprotected (non-human) records count toward _KEEP_SHAS and are pruned oldest-first. Human holds are kept regardless of count, so the store can grow past _KEEP_SHAS for human-owned heads (deliberate trade-off).
         unprotected = sorted((s for s in per_branch if not _is_protected(per_branch[s])), key=lambda s: per_branch[s].get('verifiedAt', ''))
