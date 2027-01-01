@@ -1569,6 +1569,7 @@ def api_task_answer_clarification(task_id):
     clarification branch), just without ever opening a session.
     Body: {"answer": "<free text, or the clicked option's label+description>"}."""
     from app import _record_manual_requeue, read_json_safe, read_project_registry
+    from clarification_text import OWNER_SCREEN, chat_answer_block
     body = request.get_json(silent=True) or {}
 
     # Extract project name using clear multi-line logic to avoid malformed ternary
@@ -1624,6 +1625,12 @@ def api_task_answer_clarification(task_id):
         f"This answer resolves the open question(s) above -- implement against it "
         f"directly rather than re-asking for clarification."
     )
+    # Whose words these are: only the owner's screen says so. A chat or a session may name itself ("by"); without a name it is still a chat's.
+    owner = body.get("from") == OWNER_SCREEN
+    sender = body.get("by") or body.get("caller")
+    data["needsClarification"]["answeredBy"] = "owner" if owner else str(sender or "unnamed sender")[:60]
+    if not owner:
+        decision = chat_answer_block(answer, datetime.now(timezone.utc).isoformat(), sender)
     has_request = isinstance(prior, str) and bool(prior.strip())
     prior_feedback = data.get("priorRejectionFeedback")
     if has_request:

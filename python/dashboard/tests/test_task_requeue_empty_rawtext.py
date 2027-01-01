@@ -86,7 +86,7 @@ class EmptyRawTextRequeueTest(unittest.TestCase):
 
     def test_answer_with_nonempty_rawtext_appends_decision(self):
         self._write_held('t5', 'original text')
-        resp = self.client.post('/api/task/needs-clarification/t5/answer', json={'answer': 'use option B'})
+        resp = self.client.post('/api/task/needs-clarification/t5/answer', json={'answer': 'use option B', 'from': 'owner-screen'})
         self.assertEqual(resp.status_code, 200)
         out = json.loads((self.queue / 'adhoc' / 't5.json').read_text())
         raw = out['promptContext']['rawText']

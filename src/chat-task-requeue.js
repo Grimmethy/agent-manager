@@ -152,7 +152,7 @@ async function answerNeedsClarification(pipelineDir, taskId, answer) {
   const swapped = replaceFilesLine(data.promptContext.rawText || '', trimmed);
   const prior = swapped.rawText;
   data.promptContext.rawText = prior
-    + `\n\nHUMAN DESIGN DECISION (answered directly from Chat, ${nowIso()}):\n${trimmed}\n`
+    + `\n\nANSWER FROM A CHAT (the chat panel, ${nowIso()}; it settles the technical question it answers and is not the owner's approval):\n${trimmed.replace(/HUMAN\s+DESIGN\s+DECISION/gi, 'human-design-decision').replace(/OWNER\s+YES/gi, 'owner-yes')}\n`
     + 'This answer resolves the open question(s) above -- implement against it directly rather than re-asking for clarification.';
   delete data.needsClarification;
   data.history = data.history || [];

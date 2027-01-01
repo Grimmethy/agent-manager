@@ -526,7 +526,7 @@ class RequeueCallerTest(unittest.TestCase):
 
     def test_answer_keeps_named_caller(self):
         self._clarification_task("caller-answer-1")
-        resp = self._answer("caller-answer-1", {"answer": "option B", "caller": "person-jo"})
+        resp = self._answer("caller-answer-1", {"answer": "option B", "caller": "person-jo", "from": "owner-screen"})
         self.assertEqual(resp.status_code, 200, resp.get_json())
         record = self._read("adhoc", "caller-answer-1")
         ev = self._event(record, "needs-clarification-resolved")
