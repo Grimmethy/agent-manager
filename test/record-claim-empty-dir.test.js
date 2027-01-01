@@ -22,3 +22,23 @@ test('an existing empty claim directory is treated as taken and left untouched',
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('a regular file at the claim path is not taken over and is left untouched', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'record-claim-file-'));
+  try {
+    const claimsDir = path.join(root, 'review-claims');
+    const final = path.join(claimsDir, 'rec2.d');
+    fs.mkdirSync(claimsDir, { recursive: true });
+    fs.writeFileSync(final, 'original contents\n');
+    assert.throws(
+      () => claimRecord('rec2', { claimsDir, pid: process.pid, instanceId: 'me' }),
+      (e) => e && e.code === 'ENOTDIR'
+    );
+    assert.ok(fs.statSync(final).isFile(), 'path still a regular file');
+    assert.strictEqual(fs.readFileSync(final, 'utf8'), 'original contents\n', 'file contents unchanged');
+    const leftovers = fs.readdirSync(claimsDir).filter((n) => n.startsWith('.rec2.d.'));
+    assert.deepStrictEqual(leftovers, [], 'no stage directory left behind');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
