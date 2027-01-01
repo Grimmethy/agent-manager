@@ -75,6 +75,43 @@ def lane_states(dial_lanes, heartbeats, disabled, now=None):
     return out
 
 
+def lane_gateway(lane_def):
+    """The gateway URL a lane def points at, or None. Confirmed in src/lanes.js getLanes(): a cloud lane's gateway is env.OLLAMA_URL (set from raw.ollamaUrl); a registry entry's ollamaUrl is accepted too. The status `lanes` rows carry no gateway, so the slot count reads the lane defs."""
+    if not isinstance(lane_def, dict):
+        return None
+    env = lane_def.get("env")
+    url = env.get("OLLAMA_URL") if isinstance(env, dict) else None
+    if not isinstance(url, str) or not url.strip():
+        url = lane_def.get("ollamaUrl")
+    return url.strip() if isinstance(url, str) and url.strip() else None
+
+
+def dial_slot_count(dial_lanes, lane_defs):
+    """How many enabled cloud lanes take a dial slot. `dial_lanes` is the `lanes` list of the status (enabled cloud lanes); `lane_defs` is the getLanes() list. A cloud lane with no gateway takes no slot, so only lanes whose def has a gateway are counted."""
+    gatewayed = set()
+    for lane in lane_defs if isinstance(lane_defs, list) else []:
+        if isinstance(lane, dict) and lane.get("cloud") is True and isinstance(lane.get("id"), str) and lane_gateway(lane):
+            gatewayed.add(lane["id"])
+    if not isinstance(dial_lanes, list):
+        return 0
+    return sum(1 for row in dial_lanes if isinstance(row, dict) and row.get("id") in gatewayed)
+
+
+def dial_hold_for_lane(lane_id, status, now=None):
+    """dialHold for one lane: {held, count, setOn, reason}. `status` is the parsed `node src/cloud-dial.js status` result, or None when the dial file could not be read. `held` is the dialOff state from lane_states (the same off rule, no second rank rule)."""
+    if not isinstance(status, dict):
+        return {"held": None, "count": None, "setOn": None, "reason": "dial unreadable"}
+    count = status.get("count")
+    count = count if isinstance(count, int) and not isinstance(count, bool) else None
+    set_on = status.get("setAt")
+    set_on = set_on if isinstance(set_on, str) and set_on else None
+    states = lane_states(status.get("lanes"), {}, set(), now)
+    row = next((s for s in states if s["id"] == lane_id), None)
+    if row is None:
+        return {"held": None, "count": count, "setOn": set_on, "reason": "lane not in dial"}
+    return {"held": row["state"] == "dialOff", "count": count, "setOn": set_on, "reason": None}
+
+
 def counts(lanes):
     """How many lanes are in each state. `limited` is always 0 for now (no gateway reports the plan limit yet)."""
     totals = {name: 0 for name in BUCKETS}
