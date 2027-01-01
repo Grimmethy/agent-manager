@@ -15,6 +15,7 @@ require('./model-stats-client.js').recordCall = () => 'stub-call-id';
 // call at all -- if it did, a real double-lock would deadlock the child node process).
 
 const test = require('node:test');
+const { afterEach } = require('node:test');
 process.env.AGENT_MANAGER_PRINCIPLES = 'false'; // a principles skill installed on this machine must not gate the stub plans
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -31,6 +32,10 @@ test.after(() => {
 });
 const path = require('path');
 const { EventEmitter } = require('events');
+const { clearModelProfileRegistry } = require('./model-profile-registry.js');
+
+// Shared model-profile registry: clear it after every test so no profile leaks between tests.
+afterEach(() => clearModelProfileRegistry());
 
 // resolveShortNameFromPlan (local-draft.js): a short name with two tracked matches is
 // resolved only when exactly one full path is named as an edit target and the file list
