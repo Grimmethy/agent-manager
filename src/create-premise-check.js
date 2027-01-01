@@ -1,47 +1,42 @@
 'use strict';
 
 // Create-premise check for piece intake (ADR-0024, docs/adr/0024-triggers-not-polls.md).
-//
-// Per ADR-0024 this check runs on the event of piece intake, once per piece, so no poll is involved:
-// the intake path calls it once when a piece arrives and never again for that piece.
-//
-// Why: a piece that says "create <path>" for a file the base already has would have a draft re-create
-// an existing file. This check reports those targets before the first draft is written.
-//
-// What: parse the `create <path>` targets from the piece text. A bare file name such as review-inert.js
-// resolves to src/review-inert.js. Each resolved path is checked with the injected baseHasFile(path).
-// If none exist on the base the piece is fine ({ ok: true }); otherwise the piece needs clarification and
-// the existing paths are named.
-//
-// Pure: baseHasFile is injected, and this module has no I/O and no timers.
+// Runs once per piece when intake receives it. Pure apart from the injected baseHasFile,
+// which defaults to a read-only git lookup via execFileSync with an argument array (no shell).
 
-const CREATE_TARGET_RE = /\bcreate\s+`?([\w./-]+\.[A-Za-z0-9]+)`?/gi;
+const { execFileSync } = require('node:child_process');
 
-function resolveTarget(name) {
-  return name.includes('/') ? name : `src/${name}`;
-}
-
-function parseCreateTargets(pieceTargets) {
-  const text = Array.isArray(pieceTargets) ? pieceTargets.join('\n') : String(pieceTargets || '');
-  const out = [];
-  for (const m of text.matchAll(CREATE_TARGET_RE)) {
-    const resolved = resolveTarget(m[1]);
-    if (!out.includes(resolved)) out.push(resolved);
+// baseHasFile(base, path) -> boolean. Throws if the base ref does not resolve to a commit,
+// so an unknown base is never mistaken for 'file absent'.
+function baseHasFile(base, path) {
+  try {
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], { stdio: 'ignore' });
+  } catch {
+    throw new Error(`base ref does not resolve to a commit: ${base}`);
   }
-  return out;
+  try {
+    execFileSync('git', ['cat-file', '-e', `${base}:${path}`], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-function checkCreatePremise({ pieceTargets, baseHasFile } = {}) {
-  const targets = parseCreateTargets(pieceTargets);
-  if (targets.length === 0) return { ok: true };
-  const existing = targets.filter((p) => baseHasFile(p));
+// piece: a single item { mode, file, base? } or { items: [...], base? }.
+// Returns { ok: false, reason } when a mode 'create' item names a file the base already has.
+function checkCreatePremise(piece, { baseHasFile: check = baseHasFile } = {}) {
+  const items = Array.isArray(piece?.items) ? piece.items : [piece];
+  const base = piece?.base || 'HEAD';
+  const existing = [];
+  for (const item of items) {
+    if (!item || item.mode !== 'create' || !item.file) continue;
+    if (check(base, item.file)) existing.push(item.file);
+  }
   if (existing.length === 0) return { ok: true };
   return {
     ok: false,
-    action: 'needs-clarification',
-    existing,
-    reason: `piece says to create file(s) that already exist on the base: ${existing.join(', ')}`,
+    reason: `create target already exists on base ${base}: ${existing.join(', ')}`,
   };
 }
 
-module.exports = { checkCreatePremise, parseCreateTargets };
+module.exports = { checkCreatePremise, baseHasFile };
