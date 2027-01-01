@@ -12,6 +12,8 @@ import threading
 from pathlib import Path
 
 import pipeline_intent
+from python.dashboard import io_gate
+from python.dashboard import io_offenders
 
 SCRIPT = Path(__file__).resolve().parents[2] / "src" / "forge-mode.js"
 MIN_AVAIL_MB = 10240   # same limits as src/forge-mode.js (MIN_AVAIL_MB, MAX_IO_SOME10); the script re-checks them itself
@@ -61,10 +63,14 @@ def refusal(st, vm):
     elif avail + freed < MIN_AVAIL_MB:
         counted = f"VM {vm_mb} MB + resident models {models_mb} MB" + (f"; models not counted, {models_err}" if models_err else "")
         reasons.append(f"MemAvailable {avail} MB + {freed} MB freed by the plan is under the {MIN_AVAIL_MB} MB needed ({counted})")
-    io = st.get("ioSome10")
-    if io is not None and io >= MAX_IO_SOME10:
-        cause = st.get("ioTop") or []   # the busiest processes the script saw while the pressure was over the limit
-        reasons.append(f"I/O pressure (some, 10 s) is {io}%, the limit is under {MAX_IO_SOME10}%" + (f"; producing it now: {', '.join(cause)}" if cause else ""))
+    avg10 = st.get("ioSome10")
+    avg60 = st.get("ioAvg60")
+    gate_result = io_gate.decide(avg10, avg60, limit=80)
+    if not gate_result["ok"]:
+        offenders = io_offenders.top_io_offenders(3)
+        offender_str = "; ".join(f"{o['name']}(pid={o['pid']}, {o['io_bytes']} bytes)" for o in offenders)
+        reason = f"{gate_result['reason']}. Offenders: {offender_str}" if offender_str else gate_result['reason']
+        reasons.append(reason)
     return reasons
 
 

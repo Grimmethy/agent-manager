@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import forge_mode  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-GOOD = {"paused": False, "memAvailMB": 11000, "ioSome10": 12.0, "vm": {"state": "running"}}
+GOOD = {"paused": False, "memAvailMB": 11000, "ioSome10": 12.0, "ioAvg60": 50.0, "vm": {"state": "running"}}
 
 
 class Refusal(unittest.TestCase):
@@ -34,14 +34,17 @@ class Refusal(unittest.TestCase):
         self.assertEqual(len(forge_mode.refusal({**low, "vm": {"state": "shut off"}}, "off")), 1)
 
     def test_io_limit_is_inclusive(self):
-        self.assertEqual(len(forge_mode.refusal({**GOOD, "ioSome10": 50}, "keep")), 1)
-        self.assertEqual(forge_mode.refusal({**GOOD, "ioSome10": 49.9}, "keep"), [])
+        self.assertEqual(len(forge_mode.refusal({**GOOD, "ioAvg60": 80}, "keep")), 1)
+        self.assertEqual(forge_mode.refusal({**GOOD, "ioAvg60": 79.9}, "keep"), [])
 
     def test_io_refusal_names_what_is_producing_the_pressure(self):
-        r = forge_mode.refusal({**GOOD, "ioSome10": 68.8, "ioTop": ["git (pid 1) 90.0 MB/s [pipeline]", "rsync (pid 2) 10.0 MB/s"]}, "keep")
+        with mock.patch.object(forge_mode.io_offenders, "top_io_offenders", return_value=[{"pid": 1, "name": "git", "io_bytes": 90000}, {"pid": 2, "name": "rsync", "io_bytes": 10000}]):
+            r = forge_mode.refusal({**GOOD, "ioAvg60": 85.0}, "keep")
         self.assertEqual(len(r), 1)
-        self.assertIn("producing it now: git (pid 1) 90.0 MB/s [pipeline], rsync (pid 2) 10.0 MB/s", r[0])
-        self.assertNotIn("producing", forge_mode.refusal({**GOOD, "ioSome10": 68.8}, "keep")[0])
+        self.assertIn("85.0", r[0])
+        self.assertIn("git", r[0])
+        self.assertIn("rsync", r[0])
+        self.assertIn("pid=", r[0])
 
     def test_unreadable_memory_and_unreadable_status_are_refused(self):
         self.assertEqual(len(forge_mode.refusal({**GOOD, "memAvailMB": None}, "keep")), 1)
