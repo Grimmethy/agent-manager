@@ -11,6 +11,7 @@
 //   machineName    this machine's name
 //   machines       every machine name, in row order (default: this machine only)
 //   machineRoots   the folders to list (machine-files.js)
+//   machineDescriptions   off (default) | on: after the pages are written, one-line descriptions of the files go into them (machine-describe.js, local model only)
 // Pages hold names, sizes and times only: no file is opened, and nothing is sent to a model.
 
 const fs = require('fs');
@@ -21,6 +22,7 @@ const { walkMachine, machineRoots } = require('./machine-files.js');
 const { buildMachinePages, writeMachinePages, MACHINE_PAGE } = require('./machine-pages.js');
 
 const SHOWN = 20;
+const DESCRIPTIONS_FILE = 'machine-descriptions.json';
 
 function readConfig(env) {
   const file = configPath(env);
@@ -39,7 +41,12 @@ function machineSettings(env = process.env) {
   const text = (v) => (typeof v === 'string' ? v.trim() : '');
   const name = text(config.machineName);
   const listed = Array.isArray(config.machines) ? config.machines.map(text).filter(Boolean) : [];
-  return { mode: asked === 'on' || asked === 'dry-run' ? asked : 'off', name, names: listed.length ? [...new Set(listed)] : [name].filter(Boolean) };
+  return {
+    mode: asked === 'on' || asked === 'dry-run' ? asked : 'off',
+    name,
+    names: listed.length ? [...new Set(listed)] : [name].filter(Boolean),
+    descriptions: config.machineDescriptions === true,
+  };
 }
 
 // What every other writer of the system index passes, so a later rewrite keeps the Machines section. -> null unless switched on.
@@ -56,7 +63,7 @@ function indexMachines(env = process.env) {
 // -> { ok, status: 'off'|'dry-run'|'written'|'refused'|'failed', reason?, ... }
 async function startMachineIndex(options = {}) {
   const env = options.env || process.env;
-  const { mode, name, names } = machineSettings(env);
+  const { mode, name, names, descriptions } = machineSettings(env);
   const dryRun = options.dryRun === true || mode === 'dry-run';
   if (mode === 'off' && !dryRun) return { ok: true, status: 'off', reason: `not switched on: set "machinePages" to "on" in ${configPath(env)}` };
 
@@ -76,7 +83,7 @@ async function startMachineIndex(options = {}) {
   const indexPath = path.join(dir, 'system-index.md');
   if (dryRun) {
     return {
-      ok: true, status: 'dry-run', machine: name, machines: names,
+      ok: true, status: 'dry-run', machine: name, machines: names, descriptions,
       wouldWrite: { machinePage: path.join(dir, MACHINE_PAGE), systemIndex: indexPath, folderPages: model.pages.length },
       folders: model.pages.slice(0, SHOWN).map((p) => ({ folder: p.folder, page: p.name })),
       foldersNotShown: Math.max(0, model.pages.length - SHOWN),
@@ -84,8 +91,24 @@ async function startMachineIndex(options = {}) {
     };
   }
 
-  const pages = await writeMachinePages(dir, model, { writeFile: options.writeFile, rename: options.rename });
+  let pages = await writeMachinePages(dir, model, { writeFile: options.writeFile, rename: options.rename });
   if (pages.machine !== 'written') return { ok: false, status: 'failed', reason: `the machine page was not written: ${pages.machine.reason}`, failures: pages.failures };
+  // Descriptions (machineDescriptions on): only after the pages above are written. A refusal or failure keeps those pages and is reported in the answer.
+  let described = null;
+  if (descriptions) {
+    try {
+      const describe = options.describe || require('./machine-describe.js').describeMachine;
+      const out = await describe({ rows: entries, options: { storePath: path.join(dir, DESCRIPTIONS_FILE), env } });
+      described = { described: out.described, waiting: out.waiting, reason: out.reason || null };
+      if (Object.keys(out.lines || {}).length) {
+        const again = buildMachinePages(entries, { writtenAt: Date.now(), descriptions: out.lines, counts: { described: out.described, waiting: out.waiting } });
+        pages = await writeMachinePages(dir, again, { writeFile: options.writeFile, rename: options.rename });
+        if (pages.machine !== 'written') described.reason = `the pages with descriptions were not written: ${pages.machine.reason}`;
+      }
+    } catch (e) {
+      described = { described: 0, waiting: null, reason: `describe failed: ${String((e && e.message) || e).slice(0, 200)}` };
+    }
+  }
   const { writeSystemIndex } = require('./system.js');
   const index = writeSystemIndex(options.repos, { env, fetch: options.fetch, machines: { names, pagesByMachine: { [name]: pages.written } } });
   if (!index.ok) return { ok: false, status: 'failed', reason: index.reason, folderPages: pages.written.length };
@@ -93,6 +116,7 @@ async function startMachineIndex(options = {}) {
   return {
     ok: failed === 0, status: failed ? 'failed' : 'written', ...(failed ? { reason: `${failed} folder page(s) were not written`, failures: pages.failures } : {}),
     machine: name, folderPages: pages.written.length, systemIndex: index.path,
+    ...(described ? { descriptions: described } : {}),
   };
 }
 
