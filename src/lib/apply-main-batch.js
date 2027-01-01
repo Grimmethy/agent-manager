@@ -10,7 +10,7 @@ const { createRealGitRunner } = require('../git-runner.js');
 const { writeTaskLogFile, taskLogRelPath, taskComputeForLog } = require('../task-log-store.js');
 require('../task-sources.js');
 const { TRIAGE_BRANCH, ungatedMainPushAllowed } = require('./main-push-policy.js');
-const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles, emptyDigestSkip } = require('./apply-core.js');
+const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, runTaskResolvedHook, assertStageableFiles, emptyDigestSkip } = require('./apply-core.js');
 const { checkRemoteExists } = require('./git-remote-check.js');
 
 // Single source of truth for the direct-to-main eligibility check. Both the batch loop and
@@ -28,7 +28,7 @@ function recordApplyOutcome(task, brainDumpPath, reason) {
   const normalizedReason = reason.endsWith(` -- Task: ${task.id}`)
     ? reason
     : `${reason} -- Task: ${task.id}`;
-  closeOriginatingBrainDumpEntry(task, brainDumpPath, normalizedReason);
+  runTaskResolvedHook({ task, brainDumpPath, note: normalizedReason });
 }
 
 // Handle artifact state outcomes (stale, skipped, needsConfirmation) and return whether
