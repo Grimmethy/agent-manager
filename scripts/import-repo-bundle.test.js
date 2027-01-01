@@ -146,7 +146,7 @@ test('refusals exit 2 and change nothing', () => {
   fs.writeFileSync(path.join(busy, 'file.txt'), 'x\n');
   const fresh = path.join(root, 'fresh');
   const cases = [
-    [[], /usage/], [[good], /usage/], [[good, fresh, 'master', 'extra'], /usage/], [['', fresh], /empty/], [[good, ''], /empty/],
+    [[], /usage/], [[good], /usage/], [[good, fresh, 'master', 'extra'], /usage/], [['', fresh], /an argument is empty/], [[good, ''], /an argument is empty/],
     [[path.join(root, 'missing.bundle'), fresh], /cannot read the bundle/], [[corrupt, fresh], /does not verify/],
     [[good, fresh, 'nope'], /has no branch nope/], [[good, busy], /not empty and not a git work tree/],
   ];
@@ -194,6 +194,23 @@ test('a new clone refreshes the node registry', () => {
   const parsed = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
   assert.ok(Array.isArray(parsed), 'the registry is a list');
   assert.ok(parsed.some((e) => e && e.repoRoot === path.resolve(repoInRepos)), 'the git repo in reposDir is listed');
+  assert.doesNotMatch(r.stderr, /registry refresh failed/, 'a successful registry refresh prints no warning');
+});
+
+test('a failed registry refresh names the real registry file', () => {
+  const root = tmp();
+  const source = makeSource(root);
+  const dest = path.join(root, 'copy');
+  const fakeBin = path.join(root, 'fake-bin');
+  fs.mkdirSync(fakeBin);
+  fs.writeFileSync(path.join(fakeBin, 'node'), '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 });
+  const env = { ...GIT_ENV, PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` };
+  delete env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+  env.AGENT_MANAGER_NODE_REPOS_DIR = root;
+  const r = spawnSync('bash', [SCRIPT, bundle(source, root, 'one.bundle'), dest], { encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stderr);
+  const expected = path.join(fs.realpathSync(path.join(__dirname, '..')), 'projects.json');
+  assert.ok(r.stderr.includes(`registry refresh failed for ${fs.realpathSync(dest)}; check ${expected}\n`), r.stderr);
 });
 
 test('the refresh is not called on the fetch path for an existing clone', () => {
