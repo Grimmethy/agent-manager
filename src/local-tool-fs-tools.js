@@ -620,6 +620,13 @@ function sandboxShellEnv(libDir) {
     const arch = { x64: 'X86_64', arm64: 'AARCH64' }[process.arch];
     if (arch) env[`CARGO_TARGET_${arch}_UNKNOWN_LINUX_GNU_LINKER`] = 'gcc';
   }
+  // A host Cargo registry exists: point CARGO_HOME at a fresh empty temp dir (no host credentials copied) and keep Cargo offline.
+  if (findCargoRegistryPath()) {
+    const cargoHome = path.join(os.tmpdir(), `cargo-home-${Date.now()}`);
+    fs.mkdirSync(path.join(cargoHome, 'registry'), { recursive: true });
+    env.CARGO_HOME = cargoHome;
+    env.CARGO_NET_OFFLINE = 'true';
+  }
   return env;
 }
 
