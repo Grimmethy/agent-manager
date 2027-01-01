@@ -338,6 +338,23 @@ test('CPU knobs set to positive integers: options carry num_thread and num_gpu w
   });
 });
 
+test('CPU knobs are independent: num_gpu alone sends no num_thread, and num_thread alone sends no num_gpu', async () => {
+  await withLoadedClient({ LOCAL_MODEL_NUM_THREAD: undefined, LOCAL_MODEL_NUM_GPU: '99', LOCAL_MODEL_CPU_LOG: undefined }, async (mod) => {
+    const { post, seen } = capturingPost(FAKE_RESPONSE);
+    await mod.callOnce({ prompt: 'hi', model: 'test-model', numPredict: 50, timeoutMs: 1000, post, think: false });
+    const { options } = seen[0].body;
+    assert.equal(options.num_gpu, 99);
+    assert.equal('num_thread' in options, false, 'num_thread must stay absent when only num_gpu is set');
+  });
+  await withLoadedClient({ LOCAL_MODEL_NUM_THREAD: '6', LOCAL_MODEL_NUM_GPU: undefined, LOCAL_MODEL_CPU_LOG: undefined }, async (mod) => {
+    const { post, seen } = capturingPost(FAKE_RESPONSE);
+    await mod.callOnce({ prompt: 'hi', model: 'test-model', numPredict: 50, timeoutMs: 1000, post, think: false });
+    const { options } = seen[0].body;
+    assert.equal(options.num_thread, 6);
+    assert.equal('num_gpu' in options, false, 'num_gpu must stay absent when only num_thread is set');
+  });
+});
+
 test('CPU knob set to 0, a negative number, a non-integer or junk throws at module load, naming the variable', async () => {
   for (const name of ['LOCAL_MODEL_NUM_THREAD', 'LOCAL_MODEL_NUM_GPU']) {
     for (const bad of ['0', '-2', '1.5', 'abc']) {
