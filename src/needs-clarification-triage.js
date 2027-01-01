@@ -1525,7 +1525,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
       fileGhostDebt({ task, reasonText: oq || task.blockedReason, site: 'needs-clarification-triage:bucket-C-retry-exhausted', pipelineDir });
     }
     task.ncTriageReviewedAt = now;
-    task.ncTriageDecision = 'leave-for-human';
+    task.ncTriageDecision = classifyParkedQuestion(rawText);
     appendHistoryEvent(task, 'advisory', hasExhausted
       ? 'needs-clarification-triage: retry-exhausted -- blocked-drain requeues on a fix signature, else a human'
       : 'needs-clarification-triage: genuine design question -- left for a human');
