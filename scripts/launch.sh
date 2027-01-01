@@ -282,8 +282,8 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
       bash "${SCRIPT_DIR}/review-runner.sh" "$reviewer_id"
   done < <(node "${SCRIPT_DIR}/../src/lanes.js" --reviewers)
 
-  start_bg "queue-watchdog" "${PID_DIR}/queue-watchdog.pid" "${LOG_DIR}/queue-watchdog.log" \
-    bash "${SCRIPT_DIR}/queue-watcher.sh" watchdog
+  # The queue watchdog runs as a systemd user service when one exists (restarted after an unexpected end); otherwise scripts/watchdog-service.sh starts it the old way and logs that.
+  bash "${SCRIPT_DIR}/watchdog-service.sh" start
 
   # Queue watcher (src/queue-watch.js): an fs.watch on queue/pending that rings the doorbell an idle lane waits on, so a new task wakes it in about a second instead of at the next poll.
   # Same pid-file guard as the other instances. It takes the project root as its argument, which is where queue/pending lives.
