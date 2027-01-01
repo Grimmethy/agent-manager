@@ -54,10 +54,10 @@ def wikilink_card_batch():
 
 @wikilink_card_bp.route("/wiki-page")
 def wiki_page():
-    """One page of the machine index; a folder page is written again first when its folder changed."""
+    """One page of the machine index; a folder page is written again first when its folder changed. ?machine= opens another configured machine's page."""
     try:
         done = subprocess.run(
-            ["node", str(_PAGE_CLI), request.args.get("name", "")], capture_output=True, text=True,
+            ["node", str(_PAGE_CLI), request.args.get("name", ""), request.args.get("machine", "")], capture_output=True, text=True,
             timeout=_TIMEOUT_S, cwd=str(_PACKAGE_ROOT), shell=False,
         )
         answer = json.loads(done.stdout.strip().splitlines()[-1])
