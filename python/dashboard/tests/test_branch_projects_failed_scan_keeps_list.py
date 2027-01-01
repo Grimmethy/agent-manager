@@ -73,6 +73,19 @@ class TestFailedScanKeepsList(unittest.TestCase):
         self.assertEqual(self._stored(), GOOD_LIST)
         self.assertIn(self.LABEL, branch_projects.failed_project_labels())
 
+    def test_failed_scan_without_previous_entry_lists_nothing_and_records_error(self):
+        with branch_projects._lock:
+            branch_projects._state["cache"].pop(self.root, None)
+
+        with mock.patch.object(branch_projects, "_scan_bounded",
+                               return_value=([], "RuntimeError: fetch failed")):
+            branch_projects._refresh_stale([self.project])
+
+        with branch_projects._lock:
+            entry = branch_projects._state["cache"].get(self.root) or {}
+        self.assertEqual(entry.get("branches"), [])
+        self.assertEqual(entry.get("error"), "RuntimeError: fetch failed")
+
 
 if __name__ == "__main__":
     unittest.main()
