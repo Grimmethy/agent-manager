@@ -214,7 +214,7 @@ class AnswerClarificationTest(unittest.TestCase):
         self._write_held_task("t1")
         self.client.post(
             "/api/task/needs-clarification/t1/answer",
-            json={"answer": "use option A"},
+            json={"answer": "use option A", "from": "owner-screen"},
         )
         data = json.loads((self.queue / "adhoc" / "t1.json").read_text())
         self.assertIn(
