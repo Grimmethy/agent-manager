@@ -11,8 +11,9 @@
 // Acquire (exclusive create). The claim is built in a staging directory .<name>.d.stage-<pid>-<rand> holding `owner` and `started`, then
 // renamed onto <name>.d. rename() onto an existing non-empty directory fails with EEXIST or ENOTEMPTY, so exactly one caller wins. A claim
 // never appears without its owner file. Losers get { status: 'already-claimed' }.
-// Caveat: on Linux, rename() onto an EMPTY directory succeeds. An empty <name>.d exists only in the shell's window between its mkdir and
-// its printf, and later steps of this chain move the shell to this module.
+// Caveat (narrowed, not closed): on Linux, rename() onto an EMPTY directory succeeds. tryInstall now checks for an existing empty <name>.d
+// before the rename and treats it as taken. A check-then-rename race remains if another process creates the empty directory between the check and the rename.
+// The remaining source is the shell's mkdir-before-owner ordering in claim_review_item (scripts/review-runner.sh), which needs a separate fix.
 //
 // Takeover of a dead owner is checked ONLY when someone calls claimRecord. There is no timer, no timeout and no age rule.
 //   1. Read the owner. If its pid is alive, or the owner is missing or unparseable, the claim is treated as live.
@@ -99,6 +100,19 @@ function removeQuietly(ctx, p) {
 
 const isCode = (e, ...codes) => !!e && codes.includes(e.code);
 
+// True when ctx.final exists as an empty directory. rename() onto an empty directory succeeds on Linux, so this is checked before the rename.
+function isEmptyDir(ctx) {
+  let st;
+  try {
+    st = ctx.fs.lstatSync(ctx.final);
+  } catch (e) {
+    if (isCode(e, 'ENOENT')) return false;
+    throw e;
+  }
+  if (!st.isDirectory()) return false;
+  return ctx.fs.readdirSync(ctx.final).length === 0;
+}
+
 // One exclusive install attempt. True when this caller now owns the claim, false when the claim already exists. Any other error throws.
 function tryInstall(ctx) {
   const { fs } = ctx;
@@ -118,6 +132,7 @@ function tryInstall(ctx) {
     throw e;
   }
   try {
+    if (isEmptyDir(ctx)) throw Object.assign(new Error('claim directory exists and is empty'), { code: 'EEXIST' });
     fs.renameSync(stage, ctx.final);
     return true;
   } catch (e) {

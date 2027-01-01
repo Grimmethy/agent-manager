@@ -21,6 +21,9 @@ const WHOLE_SUITE = [
   'cd x && npm test',
   '$(npm test)',
   'npm test | tail -5',
+  'timeout 25 npm test 2>&1 | tail -n 20',
+  '(npm test > /tmp/npmtest.log 2>&1; echo EXIT=$? >> /tmp/npmtest.log) & echo started',
+  'python3 -m unittest discover -s python/dashboard -p "test_*.py"',
 ];
 
 const NAMED = [
@@ -114,3 +117,130 @@ test('a named test file in the task text is not a whole-suite request', () => {
   const task = { promptContext: { acceptanceCriteria: ['npm test -- src/parser.test.js exits 0'] } };
   assert.equal(scoped.taskAsksWholeSuite(task), false);
 });
+
+// Wrapped, redirected and parenthesized whole-suite forms must still be flagged.
+const WRAPPED_WHOLE = [
+  'timeout 600 npm test',
+  'nice -n 5 npm test',
+  'FOO=1 npm test',
+  '(npm test)',
+  'bash -c "npm test"',
+  'nohup npm test',
+  'env -i FOO=1 npm test',
+  'npm test 2>&1',
+  'npm test &> out',
+  'npm test >& out',
+  'python3 -m unittest discover -s tests',
+];
+for (const cmd of WRAPPED_WHOLE) {
+  test(`isWholeSuiteCommand flags wrapped or redirected "${cmd}"`, () => {
+    assert.equal(scoped.isWholeSuiteCommand(cmd), true);
+  });
+}
+
+// Quote-blind text, named test files (quoted or wrapped) and discover with a single named -p file are not whole-suite.
+const NOT_WHOLE = [
+  'echo "npm test && x"',
+  'python3 -m unittest discover -s tests -p "test_x.py"',
+  'node --test "src/x.test.js"',
+  'python3 -m unittest "tests/test_x.py"',
+  'bash -c "npm test -- src/x.test.js"',
+  'timeout 600 node --test src/x.test.js',
+];
+for (const cmd of NOT_WHOLE) {
+  test(`isWholeSuiteCommand does not flag "${cmd}"`, () => {
+    assert.equal(scoped.isWholeSuiteCommand(cmd), false);
+  });
+}
+
+// Must-stay-allowed commands taken from real builder logs.
+const MUST_STAY_ALLOWED = [
+  "python3 -m unittest discover -s tests -p 'test_private_refresh.py' -v",
+  'timeout 29 node --test src/node-intake*.test.js',
+  'node --test scripts/client-*.test.js',
+  'node --test test/node-merge.test.js test/make-live.test.js',
+  'npm test -- src/x.test.js',
+  'npm run test:lint',
+  'grep -rn "unittest discover" docs',
+  "cat > notes.md <<'EOF'\nnpm test\nEOF",
+];
+for (const cmd of MUST_STAY_ALLOWED) {
+  test(`must stay allowed: "${cmd}"`, () => {
+    assert.equal(scoped.isWholeSuiteCommand(cmd), false);
+  });
+}
+
+// Wrongly refused before: the | inside the quoted --test-name-pattern is not a pipe.
+test('a named test with a pipe inside a quoted name filter is not refused', () => {
+  const cmd = "node --test --test-name-pattern='good reply|failed sign-in' scripts/role-call-check.test.js 2>&1 | head -90";
+  assert.equal(scoped.isWholeSuiteCommand(cmd), false);
+});
+
+// Rule A: a bare node --test in the task text is not a request; a forbidding sentence wins over a request.
+test('rule A: a bare node --test in the task text is not a whole-suite request', () => {
+  assert.equal(scoped.taskAsksWholeSuite({ promptContext: { rawText: 'node --test' } }), false);
+});
+
+test('rule A: "Do not run the full test suite" forbids the whole suite', () => {
+  const task = { promptContext: { rawText: 'Do not run the full test suite. Fix the parser.' } };
+  assert.equal(scoped.taskAsksWholeSuite(task), false);
+});
+
+test("rule A: \"Don't run the whole suite\" forbids the whole suite", () => {
+  const task = { promptContext: { rawText: "Don't run the whole suite." } };
+  assert.equal(scoped.taskAsksWholeSuite(task), false);
+});
+
+test('the text with both "Run the whole test suite" and "never the whole suite" is false', () => {
+  const task = { promptContext: { rawText: 'Run the whole test suite. Never the whole suite.' } };
+  assert.equal(scoped.taskAsksWholeSuite(task), false);
+});
+
+// The forbid branch is exercised: the same request without the forbidding sentence is true.
+test('the forbid branch is exercised: the request alone is true, the request with a forbid is false', () => {
+  assert.equal(scoped.taskAsksWholeSuite({ promptContext: { rawText: 'Run the whole test suite.' } }), true);
+  assert.equal(scoped.taskAsksWholeSuite({ promptContext: { rawText: 'Run the whole test suite. Never the whole suite.' } }), false);
+});
+
+// Rule B: the refusal names the covering files and says the full run belongs to the merge checker.
+test('rule B: the refusal tells the builder to name the covering files and that the full run belongs to the merge checker', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'whole-suite-b-'));
+  const answer = scoped.wholeSuiteAnswer(repo, [], 'npm test');
+  assert.match(answer, /merge checker/);
+  assert.match(answer, /name the covering test files/);
+});
+
+// Rule C: still refused as whole suites.
+const RULE_C = [
+  'node --test src/*.test.js',
+  'node --test src/',
+  'for f in src/*.test.js; do node --test "$f"; done',
+  'find src -name "*.test.js" | xargs node --test',
+  'npm t',
+  'npm --prefix . test',
+  'yarn test',
+  'bash -c "npm test"',
+  'python3 -m pytest',
+];
+for (const cmd of RULE_C) {
+  test(`rule C: still refused "${cmd}"`, () => {
+    assert.equal(scoped.isWholeSuiteCommand(cmd), true);
+  });
+}
+
+test('rule C: a narrow node-intake pattern stays allowed', () => {
+  assert.equal(scoped.isWholeSuiteCommand('node --test src/node-intake*.test.js'), false);
+});
+
+// Rule D: never refused.
+const RULE_D = [
+  'npm test -- src/x.test.js',
+  'npm run test:lint',
+  'grep -rn "unittest discover" docs',
+  "cat > notes.md <<'EOF'\nnpm test\nEOF",
+];
+for (const cmd of RULE_D) {
+  test(`rule D: never refused "${cmd}"`, () => {
+    assert.equal(scoped.isWholeSuiteCommand(cmd), false);
+  });
+}

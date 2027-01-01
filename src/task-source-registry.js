@@ -213,7 +213,8 @@ function getRegisteredSource(name) {
  * Declare that tasks carrying `task.source === fromField` belong to the registry entry
  * `toName`. Called by a plugin's registration file (e.g.
  * registerSourceAlias('deadcode_triage', 'unused_export')) so resolveSourceName() doesn't
- * need a hardcoded `if` for every out-of-tree source's naming quirk.
+ * need a hardcoded `if` for every out-of-tree source's naming quirk. This maps a task.source stamp only;
+ * routing by task.domain goes through registerDomainAlias(domain, toName).
  * @param {string} fromField - the value a generated task stamps on its `source` field
  * @param {string} toName - the registry key that source registered under
  */
@@ -269,8 +270,9 @@ function getUnresolvedSources() {
  * same name as task.source, but two of this package's built-ins do not: adhoc tasks carry
  * domain: 'adhoc', source: 'manual'; secondbrain tasks carry domain: 'secondbrain', source:
  * 'inbox'. A consumer with its own non-matching source (e.g. this pipeline's own
- * unused_export, whose task.source is 'deadcode_triage') extends this by wrapping its own
- * call sites rather than this function needing to know every consumer's naming quirks.
+ * unused_export, whose task.source is 'deadcode_triage') is covered by registering it instead of editing this function:
+ * registerSourceAlias(task.source, name) for a task.source stamp, and registerDomainAlias(task.domain, name)
+ * for a task.domain value. This function needs no change for a new consumer's naming quirk.
  *
  * task.source === 'manual' also resolves to 'adhoc' regardless of domain -- confirmed
  * live 2026-08-17 (Brain Dump #67): app.py's api_brain_dump_prioritize ("Process now")

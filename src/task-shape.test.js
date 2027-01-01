@@ -119,6 +119,15 @@ function freshDraftModule() {
   return require('./local-agentic-write-draft.js');
 }
 
+test('leafDecomposeLocked: a multi-file task that says DO NOT SPLIT is locked like a leaf, still unlockable by a burned turn budget', () => {
+  const { leafDecomposeLocked } = freshDraftModule();
+  const files = 'Files: src/a.js, src/b.js, src/c.js';
+  const task = t(`ONE PIECE, DO NOT SPLIT.\n${files}`);
+  assert.equal(leafDecomposeLocked(task), true);
+  assert.equal(leafDecomposeLocked({ ...task, turnBudgetExhaustedBefore: true }), false);
+  assert.equal(leafDecomposeLocked(t(files)), false, 'without the line: as before');
+});
+
 test('leafDecomposeLocked: a one-file-fix is locked like a leaf, still unlockable by a burned turn budget, and unchanged when the switch is off', () => {
   const { leafDecomposeLocked } = freshDraftModule();
   const task = t('In src/foo.js fix clamp and add a case to src/foo.test.js.');

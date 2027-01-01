@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { walkMachine } = require('./machine-files.js');
-const { buildMachinePages, writeMachinePages, pageName, MACHINE_PAGE } = require('./machine-pages.js');
+const { buildMachinePages, writeMachinePages, writeOnePage, pageName, MACHINE_PAGE } = require('./machine-pages.js');
 
 // A fixture machine under a temp folder. Nothing outside the temp folder is read or written.
 function fixture() {
@@ -147,6 +147,63 @@ test('every written path resolves under the state directory it was given', async
     for (const f of writes) {
       assert.ok(path.resolve(f).startsWith(path.resolve(state) + path.sep), `outside state: ${f}`);
     }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('a folder page shows its own write time, and the newest child change on its own line', async () => {
+  const { base, root } = fixture();
+  try {
+    const own = Date.UTC(2020, 0, 1);
+    const model = buildMachinePages(await walk(root), { writtenAt: own });
+    const folder = path.join(root, 'a', 'b');
+    const page = model.pages.find((p) => p.folder === folder);
+    assert.ok(page, 'no page for a/b');
+    assert.match(page.content, /^Last written: 2020-01-01T00:00:00\.000Z$/m);
+    const newest = page.content.match(/^Newest change under this folder: (.+)$/m);
+    assert.ok(newest, 'newest child change line missing');
+    assert.notEqual(newest[1], '2020-01-01T00:00:00.000Z');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('writeOnePage returns null on success and the error code when the write fails', async () => {
+  const { base } = fixture();
+  try {
+    const state = path.join(base, 'state');
+    fs.mkdirSync(state, { recursive: true });
+    assert.equal(await writeOnePage(state, 'x.md', 'hi'), null);
+    assert.equal(fs.readFileSync(path.join(state, 'x.md'), 'utf8'), 'hi');
+    const code = await writeOnePage(state, 'y.md', 'no', {
+      writeFile: async () => {
+        throw Object.assign(new Error('injected write failure'), { code: 'ENOSPC' });
+      },
+    });
+    assert.equal(code, 'ENOSPC');
+    assert.equal(fs.existsSync(path.join(state, 'y.md')), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('writeMachinePages writes every page and the machine page through writeOnePage', async () => {
+  const { base, root } = fixture();
+  try {
+    const state = path.join(base, 'state');
+    const model = buildMachinePages(await walk(root));
+    const writes = [];
+    const result = await writeMachinePages(state, model, {
+      writeFile: async (file, content) => {
+        writes.push(file);
+        return fs.promises.writeFile(file, content);
+      },
+    });
+    assert.deepEqual(result.written, model.pages.map((p) => p.name));
+    assert.equal(result.failures.length, 0);
+    assert.equal(result.machine, 'written');
+    assert.equal(writes.length, model.pages.length + 1);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

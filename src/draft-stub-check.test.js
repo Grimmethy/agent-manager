@@ -55,3 +55,14 @@ test('expected-FAIL lines are not reported; the four must-report lines are', () 
   for (const s of mustNot) assert.ok(!reported.some((l) => l.includes(s)), s);
   assert.strictEqual(hits.length, mustReport.length);
 });
+
+test('a PASS line quoting a zero-failure count is not reported', () => {
+  const hits = findAcceptanceFailures('Acceptance:\n1. node suite -- node --test x.test.js -- PASS, # pass 9 / # fail 0\n');
+  assert.deepStrictEqual(hits, []);
+});
+
+test('real failure counts are still reported next to zero-failure counts', () => {
+  const block = ['Acceptance:', '1. a -- x -- PASS # fail 0', '2. b -- x -- # fail 2', '3. c -- x -- 10 failed', '4. d -- x -- FAIL, 0 failed'].join('\n');
+  const hits = findAcceptanceFailures(block);
+  assert.deepStrictEqual(hits.map((h) => h.lineNo), [3, 4, 5]);
+});

@@ -15,6 +15,7 @@
 // (status done, nothing-found or failed), 2 on a usage error or when nothing could be written.
 
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { getConfig } = require('../src/config.js');
 const { runFeatureSearch } = require('../src/search/feature-search.js');
 
@@ -52,6 +53,7 @@ async function main() {
       leadsPath: cfg.projectSearchIndexPath,
     });
     process.stdout.write(`${JSON.stringify({ slug: args.slug, file: r.file, status: r.status, queries: r.queries.length, results: r.rows.length })}\n`);
+    runDecision({ featuresRoot, status: r.status });
   } catch (e) {
     process.stderr.write(`feature-search: ${e && e.message}\n`);
     process.exit(2);
@@ -60,4 +62,30 @@ async function main() {
 
 if (require.main === module) main();
 
-module.exports = { parseArgs };
+// The adopt-or-build decision after one finished search. Runs once, only for status done; the search result
+// stands whatever happens here. The command is safe to repeat (it skips what is already decided).
+function runDecision({ featuresRoot, status, spawn = spawnSync }) {
+  if (status !== 'done') return;
+  try {
+    const root = path.resolve(featuresRoot);
+    const cwd = path.dirname(root);
+    const res = spawn('python3', ['-B', '-m', 'server.core.adopt_decide', '--backfill', '--root', root], {
+      cwd,
+      timeout: 120000,
+      shell: false,
+      stdio: ['ignore', 'inherit', 'pipe'],
+    });
+    let why = null;
+    if (res.error) {
+      if (res.error.code === 'ETIMEDOUT') why = 'timed out';
+      else if (res.error.code === 'ENOENT') why = 'python3 not found';
+      else why = res.error.message;
+    } else if (res.signal) why = res.signal === 'SIGTERM' ? 'timed out' : `killed by ${res.signal}`;
+    else if (res.status !== 0) why = `exit ${res.status}`;
+    if (why) process.stderr.write(`feature-search: decision not made: ${why}\n`);
+  } catch (e) {
+    process.stderr.write(`feature-search: decision not made: ${e && e.message}\n`);
+  }
+}
+
+module.exports = { parseArgs, runDecision };

@@ -120,6 +120,46 @@ test('malformed lines are skipped and counted; days filter drops only old dated 
   assert.equal(recent.malformed, 1);
 });
 
+test('open rows are not tried yet: three open cases give none tried yet, 3 open', () => {
+  const entries = [
+    { type: 'case', taskId: 'HUB30', outcome: 'open' },
+    { type: 'case', taskId: 'HUB31', outcome: 'open' },
+    { type: 'case', taskId: 'HUB32', outcome: 'open' },
+  ];
+  assert.equal(log.formatSolveRateLine(log.countSolves(entries)), 'Developer cases: none tried yet, 3 open');
+});
+
+test('an open row and a solved row of one task count once, as solved, with no open text', () => {
+  const entries = [
+    { type: 'case', taskId: 'HUB40', level: 'feature-developer', outcome: 'open' },
+    { type: 'case', taskId: 'HUB40', level: 'feature-developer', outcome: 'solved' },
+  ];
+  const counts = log.countSolves(entries);
+  assert.equal(counts.total, 1);
+  assert.equal(counts.solved, 1);
+  assert.equal(counts.open, 0);
+  const line = log.formatSolveRateLine(counts);
+  assert.ok(line.startsWith('Developer cases 1/1 solved'), line);
+  assert.ok(!line.includes('open'), line);
+});
+
+test('solved cases with an open one show the open count once at the end', () => {
+  const entries = [
+    { type: 'case', taskId: 'HUB60', outcome: 'solved' },
+    { type: 'case', taskId: 'HUB61', outcome: 'solved' },
+    { type: 'case', taskId: 'HUB62', outcome: 'open' },
+  ];
+  const line = log.formatSolveRateLine(log.countSolves(entries));
+  assert.ok(line.startsWith('Developer cases 2/2 solved'), line);
+  assert.ok(line.endsWith(', 1 open'), line);
+});
+
+test('an unknown outcome still counts in the total', () => {
+  const counts = log.countSolves([{ type: 'case', taskId: 'HUB50', outcome: 'mystery' }]);
+  assert.equal(counts.total, 1);
+  assert.equal(counts.solved, 0);
+});
+
 test('no timers in the module', () => {
   const src = fs.readFileSync(path.join(__dirname, 'developer-case-log.js'), 'utf8');
   assert.doesNotMatch(src, /setInterval|setTimeout|schedule\.every/);
@@ -138,4 +178,16 @@ test('CLI --json prints total and per-level counts', () => {
   assert.equal(counts.solved, 1);
   assert.equal(counts.byLevel['design-gap'].solved, 1);
   assert.equal(counts.malformed, 0);
+});
+
+test('CLI --line prints one line over several projects: each folder counted once, a folder without a log counts nothing', () => {
+  const [a, b, empty] = [tmpDir(), tmpDir(), tmpDir()];
+  withEnv(undefined, () => {
+    log.logDeveloperCase({ type: 'case', taskId: 't1', level: 'feature-developer', outcome: 'solved' }, a);
+    log.logDeveloperCase({ type: 'case', taskId: 't2', level: 'feature-developer', outcome: 'passed-up' }, b);
+    log.logDeveloperCase({ type: 'case', taskId: 't3', level: 'general-developer', outcome: 'solved' }, b);
+  });
+  const run = (...dirs) => execFileSync(process.execPath, [path.join(__dirname, 'developer-case-log.js'), '--line', ...dirs], { encoding: 'utf8' });
+  assert.equal(run(a, b, empty, a), 'Developer cases 2/3 solved · feature-developer 1/2 · general-developer 1/1 · design-gap 0/0\n');
+  assert.equal(run(empty), 'Developer cases: none logged\n');
 });

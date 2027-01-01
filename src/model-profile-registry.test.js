@@ -9,6 +9,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { registerModelProfile, getModelProfile, clearModelProfileRegistry } = require('./model-profile-registry.js');
+const { afterEach } = require('node:test');
+
+afterEach(() => clearModelProfileRegistry());
 
 test('registerModelProfile stores a profile retrievable by name', () => {
   clearModelProfileRegistry();
@@ -49,4 +52,12 @@ test('registerModelProfile stores arbitrary override fields unchanged (numPredic
   assert.equal(profile.numPredict, 2000);
   assert.equal(profile.temperature, 0.1);
   assert.equal(profile.timeoutMs, 90000);
+});
+
+test('repeated registration of the same name does not throw (first)', () => {
+  assert.doesNotThrow(() => registerModelProfile('dup-profile', { backend: 'local', model: 'y' }));
+});
+
+test('repeated registration of the same name does not throw (second)', () => {
+  assert.doesNotThrow(() => registerModelProfile('dup-profile', { backend: 'local', model: 'y' }));
 });

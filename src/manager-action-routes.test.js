@@ -176,8 +176,20 @@ test('rewrite posts once to the amend route with rawText and acceptanceCriteria,
     rawText: 'new text',
     acceptanceCriteria: ['a', 'b'],
     acceptanceReason: 'contradiction',
+    causeFixed: 'contradiction',
   });
   assert.ok(!('dropped' in request.calls[0].body));
+});
+
+test('a rewrite of a needs-clarification task sends causeFixed equal to the reason', async () => {
+  const request = fakeRequest();
+  const routes = routesWith(request, 'hello', fakeQueue({ 'T-1': { id: 'T-1', history: [] } }, 'needs-clarification'));
+  assert.deepStrictEqual(
+    await routes.rewrite({ id: 'T-1' }, { reason: 'why', rawText: 'new', acceptanceCriteria: [] }),
+    { ok: true },
+  );
+  assert.strictEqual(request.calls[0].path, '/api/task/needs-clarification/T-1/amend');
+  assert.strictEqual(request.calls[0].body.causeFixed, 'why');
 });
 
 test('a non-2xx amend response is a refusal carrying the server message', async () => {
@@ -199,9 +211,69 @@ test('takeAction ends ok for a 200 and refused for a 409', async () => {
   }
 });
 
+test('takeAction does not report a bare ok when the audit history write returns false', async () => {
+  const routes = { readChain: () => ({ ownerOnlyKinds: [] }), pin: async () => ({ ok: true }), appendHistory: () => false };
+  const out = await takeAction({ task: { id: 'T-1' }, action: 'pin', reason: 'r', by: 'dm' }, routes);
+  assert.notDeepStrictEqual(out, { ok: true });
+  assert.strictEqual(out.ok, false);
+  assert.strictEqual(out.historyWritten, false);
+});
+
+test('takeAction keeps the success result when the audit history write returns true', async () => {
+  const routes = { readChain: () => ({ ownerOnlyKinds: [] }), pin: async () => ({ ok: true }), appendHistory: () => true };
+  const out = await takeAction({ task: { id: 'T-1' }, action: 'pin', reason: 'r', by: 'dm' }, routes);
+  assert.deepStrictEqual(out, { ok: true, action: 'pin', result: { ok: true } });
+});
+
 test('the default request throws in a test run, so an action without a request fails', { skip: !process.env.NODE_TEST_CONTEXT }, async () => {
   const routes = actionRoutes({ text: 'hi', project: 'P', pipelineDir: 'pd', find: fakeQueue({}).find, update: fakeQueue({}).update });
   const out = await routes.pin({ id: 'T-1' }, { reason: 'r', by: 'dm' });
   assert.strictEqual(out.ok, false);
   assert.match(out.reason, /test run/);
+});
+
+// Stub routes for takeAction only: pin records its calls, appendHistory returns the scripted value.
+function stubRoutes({ historyReturns } = {}) {
+  const calls = { pin: 0, appended: [] };
+  return {
+    calls,
+    readChain: () => ({ ownerOnlyKinds: [] }),
+    pin: async () => {
+      calls.pin += 1;
+      return { ok: true };
+    },
+    appendHistory: (taskId, event, fields) => {
+      calls.appended.push({ taskId, event, fields });
+      return historyReturns;
+    },
+  };
+}
+
+test('a failed history write on the success path is a failed action, not a bare ok', async () => {
+  const routes = stubRoutes({ historyReturns: false });
+  const out = await takeAction({ task: { id: 'T-H1' }, action: 'pin', reason: 'r', by: 'dm' }, routes);
+  assert.strictEqual(out.ok, false);
+  assert.strictEqual(out.refusedBy, 'history');
+  assert.strictEqual(out.historyWritten, false);
+  assert.match(out.reason, /audit history write failed/);
+  assert.strictEqual(routes.calls.pin, 1);
+});
+
+test('a history write that returns true or undefined keeps the success result with no historyWritten key', async () => {
+  for (const historyReturns of [true, undefined]) {
+    const routes = stubRoutes({ historyReturns });
+    const out = await takeAction({ task: { id: 'T-H2' }, action: 'pin', reason: 'r', by: 'dm' }, routes);
+    assert.strictEqual(out.ok, true);
+    assert.strictEqual(out.action, 'pin');
+    assert.ok(!('historyWritten' in out));
+  }
+});
+
+test('a refused name whose history write also fails keeps its name refusal and reports the line was not written', async () => {
+  const routes = stubRoutes({ historyReturns: false });
+  const out = await takeAction({ task: { id: 'T-H3' }, action: 'merge', reason: 'r', by: 'dm' }, routes);
+  assert.strictEqual(out.ok, false);
+  assert.strictEqual(out.refusedBy, 'name');
+  assert.strictEqual(out.historyWritten, false);
+  assert.strictEqual(routes.calls.pin, 0);
 });

@@ -27,6 +27,121 @@ function setup(extra = {}) {
   return { dir, env, sent, reply, post, deps, run: () => runOnce({ env, now: () => T0, post, deps }) };
 }
 
+function blockedPipelineEnv(t, ids) {
+  const pipe = path.join(t.dir, 'pipe');
+  fs.mkdirSync(path.join(pipe, 'queue', 'blocked'), { recursive: true });
+  const files = {};
+  for (const id of ids) {
+    files[id] = path.join(pipe, 'queue', 'blocked', `${id}.json`);
+    fs.writeFileSync(files[id], JSON.stringify({ id, blockedReason: `reason of ${id}` }));
+  }
+  return { env: { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe }, pipe, files };
+}
+
+test('the POST body carries blockedDetails for the blocked ids, and blocked keeps its value', async () => {
+  const t = setup();
+  const { env, pipe } = blockedPipelineEnv(t, ['task-a', 'task-b']);
+  const expectedBlocked = require('./node-pull-entry.js').blockedTaskIds(pipe);
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(r.sent, true);
+  const body = t.sent[0].body;
+  assert.deepEqual(body.blocked, expectedBlocked);
+  assert.deepEqual(body.blockedDetails.map((d) => d.id).sort(), ['task-a', 'task-b']);
+  assert.equal(body.blockedDetails.find((d) => d.id === 'task-a').blockedReason, 'reason of task-a');
+});
+
+test('an id whose mtime is in the ack map is not resent, and the ack map keeps it', async () => {
+  const t = setup();
+  const { env, pipe, files } = blockedPipelineEnv(t, ['task-a', 'task-b']);
+  const ackFile = path.join(pipe, 'instances', 'blocked-details-acked.json');
+  fs.mkdirSync(path.dirname(ackFile), { recursive: true });
+  const mtimeA = fs.statSync(files['task-a']).mtimeMs;
+  fs.writeFileSync(ackFile, JSON.stringify({ 'task-a': mtimeA }));
+  await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.deepEqual(t.sent[0].body.blockedDetails.map((d) => d.id), ['task-b']);
+  const acked = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+  assert.equal(acked['task-a'], mtimeA);
+  assert.equal(acked['task-b'], fs.statSync(files['task-b']).mtimeMs);
+});
+
+test('the ack map is written after a 200 answer with the sent mtimes', async () => {
+  const t = setup();
+  const { env, pipe, files } = blockedPipelineEnv(t, ['task-a']);
+  const ackFile = path.join(pipe, 'instances', 'blocked-details-acked.json');
+  await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.deepEqual(JSON.parse(fs.readFileSync(ackFile, 'utf8')), { 'task-a': fs.statSync(files['task-a']).mtimeMs });
+});
+
+test('a non-200 answer does not write the ack map', async () => {
+  const t = setup();
+  const { env, pipe } = blockedPipelineEnv(t, ['task-a']);
+  const ackFile = path.join(pipe, 'instances', 'blocked-details-acked.json');
+  t.reply.status = 500;
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(r.sent, false);
+  assert.equal(fs.existsSync(ackFile), false);
+});
+
+function okMarkerEnv(t, config) {
+  const cfgFile = path.join(t.dir, 'nodes.json');
+  fs.writeFileSync(cfgFile, JSON.stringify(config));
+  return { ...t.env, AGENT_MANAGER_NODES_CONFIG: cfgFile };
+}
+
+test('a successful POST writes the heartbeat.okMarker file holding the run timestamp', async () => {
+  const t = setup();
+  const marker = path.join(t.dir, 'ok-marker.json');
+  const env = okMarkerEnv(t, { heartbeat: { okMarker: marker } });
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(r.sent, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), { at: '2026-11-11T12:00:00.000Z' });
+});
+
+test('a POST that cannot be made, a non-2xx answer or a non-JSON reply writes no ok marker', async () => {
+  const t = setup();
+  const marker = path.join(t.dir, 'ok-marker.json');
+  const env = okMarkerEnv(t, { heartbeat: { okMarker: marker } });
+  const failing = async () => { throw new Error('connect ECONNREFUSED'); };
+  const unreachable = await runOnce({ env, now: () => T0, post: failing, deps: t.deps });
+  assert.equal(unreachable.sent, false);
+  t.reply.status = 500;
+  const http500 = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(http500.sent, false);
+  t.reply.status = 200;
+  t.reply.body = 'not json';
+  const badJson = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(badJson.sent, true);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('with heartbeat.okMarker unset, a successful POST writes no marker file', async () => {
+  const t = setup();
+  const env = okMarkerEnv(t, { heartbeat: {} });
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(r.sent, true);
+  assert.deepEqual(fs.readdirSync(t.dir).filter((f) => f.includes('marker')), []);
+});
+
+test('a marker write that throws is logged once, the run still reports sent true and main exits 0', async () => {
+  const t = setup();
+  const blocker = path.join(t.dir, 'blocker');
+  fs.writeFileSync(blocker, 'x');
+  const env = okMarkerEnv(t, { heartbeat: { okMarker: path.join(blocker, 'marker.json') } });
+  const logged = [];
+  const log = (s) => logged.push(s);
+  const r = await runOnce({ env, now: () => T0, post: t.post, deps: { ...t.deps, log } });
+  assert.equal(r.sent, true);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /could not write the ok marker/);
+  const out = [];
+  const code = await main(env, (s) => out.push(s), () => {}, {
+    argv: [],
+    runOnce: (o) => runOnce({ ...o, post: t.post, deps: { ...t.deps, log } }),
+  });
+  assert.equal(code, 0);
+  assert.equal(JSON.parse(out[0]).sent, true);
+});
+
 test('config reads the settings, trims them and defaults the timeout', () => {
   const c = config({ AGENT_MANAGER_NODE_ID: ' grimm ', AGENT_MANAGER_NODE_URL: ' http://x/heartbeat ', AGENT_MANAGER_NODE_TOKEN_FILE: '/t', AGENT_MANAGER_NODE_ADDRESS: ' 10.0.0.2 ' });
   assert.deepEqual(c, { id: 'grimm', url: 'http://x/heartbeat', tokenFile: '/t', address: '10.0.0.2', timeoutMs: 5000 });
@@ -45,7 +160,7 @@ test('freeRamGb uses MemAvailable, falls back to os.freemem, and rounds to two p
 test('the payload has the id, state up, load, free RAM, the paused flag and the time; address only when configured', () => {
   const t = setup();
   const p = buildPayload(config(t.env), t.env, T0, t.deps);
-  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), loadedSha: null, held_total: null, held_counted: null, duplicates_ignored: null, escalation: null, skillsSha: null });
+  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), loadedSha: null, held_total: null, held_counted: null, duplicates_ignored: null, escalation: null, skillsSha: null, pullState: 'unknown', pullSince: 'unknown', pullReason: 'unknown' });
   setPause('node', { ttlMin: 5 }, t.env, T0);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 1000, t.deps).paused, true);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 10 * 60 * 1000, t.deps).paused, false, 'an expired node pause is not reported');
@@ -187,6 +302,42 @@ test('buildPayload carries codeSha, and null when it cannot be read', () => {
   const p = buildPayload(config(t.env), t.env, T0, { ...t.deps, execGit: () => { throw new Error('boom'); } });
   assert.equal(p.codeSha, null);
   assert.ok('codeSha' in p);
+});
+
+test('the payload carries pullState, pullSince and pullReason from a gave-up state file', () => {
+  const t = setup();
+  const file = path.join(t.dir, 'pull-state.json');
+  fs.writeFileSync(file, JSON.stringify({ state: 'gave-up', since: '2026-12-01T00:00:00.000Z', lastFailureReason: 'ECONNREFUSED: connect', failures: 20 }));
+  const env = okMarkerEnv(t, { pull: { stateFile: file } });
+  const p = buildPayload(config(env), env, T0, t.deps);
+  assert.equal(p.pullState, 'gave-up');
+  assert.equal(p.pullSince, '2026-12-01T00:00:00.000Z');
+  assert.equal(p.pullReason, 'ECONNREFUSED: connect');
+});
+
+test('the payload carries pullState, pullSince and pullReason from an ok state file', () => {
+  const t = setup();
+  const file = path.join(t.dir, 'pull-state.json');
+  fs.writeFileSync(file, JSON.stringify({ state: 'ok', since: '2026-12-02T00:00:00.000Z', lastFailureReason: null, failures: 0 }));
+  const env = okMarkerEnv(t, { pull: { stateFile: file } });
+  const p = buildPayload(config(env), env, T0, t.deps);
+  assert.equal(p.pullState, 'ok');
+  assert.equal(p.pullSince, '2026-12-02T00:00:00.000Z');
+  assert.equal(p.pullReason, null);
+});
+
+test('a missing state file or corrupt state JSON gives unknown for all three pull fields, and an unset key does too', () => {
+  const t = setup();
+  const missing = okMarkerEnv(t, { pull: { stateFile: path.join(t.dir, 'no-such-state.json') } });
+  const pm = buildPayload(config(missing), missing, T0, t.deps);
+  assert.deepEqual([pm.pullState, pm.pullSince, pm.pullReason], ['unknown', 'unknown', 'unknown']);
+  const corruptFile = path.join(t.dir, 'corrupt-state.json');
+  fs.writeFileSync(corruptFile, '{not json');
+  const corruptEnv = okMarkerEnv(t, { pull: { stateFile: corruptFile } });
+  const pc = buildPayload(config(corruptEnv), corruptEnv, T0, t.deps);
+  assert.deepEqual([pc.pullState, pc.pullSince, pc.pullReason], ['unknown', 'unknown', 'unknown']);
+  const pu = buildPayload(config(t.env), t.env, T0, t.deps);
+  assert.deepEqual([pu.pullState, pu.pullSince, pu.pullReason], ['unknown', 'unknown', 'unknown']);
 });
 
 test('readToken trims the file and refuses an empty one', () => {
@@ -347,6 +498,117 @@ test('end to end: the real client against the real intake registers a heartbeat 
   }
 });
 
+test('unreachable node: the pending record stays in node-refresh-pending.json and the next heartbeat reply carries it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-heartbeat-pending-'));
+  const shared = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: path.join(dir, 'nodes'), WIKI_INDEX_STATE_DIR: path.join(dir, 'wiki'), AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'wok-switch') };
+  const { token } = registerNode({ id: 'grimm', address: '127.0.0.1', cores: 4 }, shared);
+  const pending = require('./wiki-index/node-refresh-pending.js');
+  pending.add('wiki-repo', shared);
+  const tokenFile = path.join(dir, 'token');
+  fs.writeFileSync(tokenFile, token);
+  const server = createServer({ env: shared, now: () => Date.now(), sweep: async () => {} });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const nodeEnv = { ...shared, AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_NODE_URL: `http://127.0.0.1:${server.address().port}/heartbeat`, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile };
+  try {
+    const unreachable = async () => { throw new Error('connect ECONNREFUSED'); };
+    const lost = await runOnce({ env: nodeEnv, post: unreachable });
+    assert.equal(lost.sent, false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(pending.pendingFile(shared), 'utf8')), { grimm: ['wiki-repo'] });
+    const next = await runOnce({ env: nodeEnv });
+    assert.equal(next.sent, true);
+    assert.deepEqual(next.wikiRefresh, ['wiki-repo']);
+    assert.deepEqual(pending.pendingFor('grimm', shared), ['wiki-repo']);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+async function wikiRig() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-heartbeat-wiki-'));
+  const shared = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: path.join(dir, 'nodes'), WIKI_INDEX_STATE_DIR: path.join(dir, 'wiki'), AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'wok-switch') };
+  const { token } = registerNode({ id: 'grimm', address: '127.0.0.1', cores: 4 }, shared);
+  const pending = require('./wiki-index/node-refresh-pending.js');
+  pending.add('wiki-repo', shared);
+  const tokenFile = path.join(dir, 'token');
+  fs.writeFileSync(tokenFile, token);
+  const server = createServer({ env: shared, now: () => Date.now(), sweep: async () => {} });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}/heartbeat`;
+  const nodeEnv = { ...shared, AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_NODE_URL: url, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile };
+  return { shared, pending, token, url, nodeEnv, close: () => new Promise((r) => server.close(r)) };
+}
+
+// One heartbeat POST, built by buildPayload and sent as the node would send it, with the given wikiRefreshed list.
+function postHeartbeat(rig, wikiRefreshed) {
+  const payload = buildPayload(config(rig.nodeEnv), rig.nodeEnv, Date.now(), {});
+  payload.wikiRefreshed = wikiRefreshed;
+  const body = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const req = http.request(new URL(rig.url), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${rig.token}`, 'Content-Length': Buffer.byteLength(body) } }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, text }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+// Captures console.error lines while fn runs.
+async function captureErrors(fn) {
+  const errs = [];
+  const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  try { await fn(); } finally { console.error = orig; }
+  return errs;
+}
+
+test('wiki refresh: the reply carries wikiRefresh only while the node has pending repos', async () => {
+  const rig = await wikiRig();
+  try {
+    const first = await runOnce({ env: rig.nodeEnv });
+    assert.deepEqual(first.wikiRefresh, ['wiki-repo']);
+    rig.pending.acknowledge('grimm', ['wiki-repo'], rig.shared);
+    const second = await runOnce({ env: rig.nodeEnv });
+    assert.equal(second.sent, true);
+    assert.equal(second.wikiRefresh, undefined);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('wiki refresh: a repo reported in wikiRefreshed that is not pending is not acknowledged, and is one stderr line; the reply still goes out', async () => {
+  const rig = await wikiRig();
+  try {
+    let res;
+    const errs = await captureErrors(async () => { res = await postHeartbeat(rig, ['wiki-repo', 'no-such-repo']); });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.text).ok, true);
+    assert.deepEqual(rig.pending.pendingFor('grimm', rig.shared), []);
+    assert.equal(errs.length, 1);
+    assert.match(errs[0], /no-such-repo/);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('wiki refresh: when acknowledge throws, the reply still goes out and it is one stderr line', async () => {
+  const rig = await wikiRig();
+  const original = rig.pending.acknowledge;
+  rig.pending.acknowledge = () => { throw new Error('disk full'); };
+  try {
+    let res;
+    const errs = await captureErrors(async () => { res = await postHeartbeat(rig, ['wiki-repo']); });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.text).ok, true);
+    assert.equal(errs.length, 1);
+    assert.match(errs[0], /wiki refresh for grimm failed: disk full/);
+  } finally {
+    rig.pending.acknowledge = original;
+    await rig.close();
+  }
+});
+
 test('applyReply ignores a missing reply', () => {
   const t = setup();
   assert.equal(applyReply(null, t.env, T0), 'none');
@@ -460,4 +722,37 @@ test('with the lane feed on, the run asks the gateways for a plan-limit marker b
   assert.equal(asked, 1, 'lane feed off: the gateways are not asked');
   await runOnce({ env, now: () => T0, post: t.post, deps: { ...deps, gatewaysPlanLimit: async () => { throw new Error('boom'); } } });
   assert.equal(t.sent.at(-1).body.escalation.planLimit, null);
+});
+
+test('wiki refresh: a pulled repo is kept while the POST cannot be made, sent as wikiRefreshed, and not sent again once a POST is answered', async () => {
+  const { wikiRefreshAfterHeartbeat: pullWiki } = require('./node-heartbeat.js');
+  const r = gitRepos();
+  const t = setup();
+  const env = { ...t.env, AGENT_MANAGER_WIKI_CLONES_DIR: path.dirname(r.clone) };
+  const repo = path.basename(r.clone);
+  r.push('wiki page\n');
+  const before = r.head(r.clone);
+  const errs = [];
+  await pullWiki({ sent: true, wikiRefresh: [repo] }, env, (s) => errs.push(s));
+  assert.notEqual(r.head(r.clone), before, 'the clean copy moved');
+  assert.deepEqual(errs, []);
+  const failing = async () => { throw new Error('connect ECONNREFUSED'); };
+  const lost = await runOnce({ env, now: () => T0, post: failing, deps: t.deps });
+  assert.equal(lost.sent, false);
+  await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.deepEqual(t.sent[0].body.wikiRefreshed, [repo], 'the repo is sent again after the failed POST');
+  await runOnce({ env, now: () => T0, post: t.post, deps: t.deps });
+  assert.equal(t.sent[1].body.wikiRefreshed, undefined, 'answered: not sent again');
+  fs.rmSync(r.root, { recursive: true, force: true });
+});
+
+test('wiki refresh: a repo that cannot be pulled is one stderr line and is not kept; an unset clones dir is one line', async () => {
+  const { wikiRefreshAfterHeartbeat: pullWiki } = require('./node-heartbeat.js');
+  const errs = [];
+  await pullWiki({ sent: true, wikiRefresh: ['no-such-repo-xyz'] }, { AGENT_MANAGER_WIKI_CLONES_DIR: os.tmpdir() }, (s) => errs.push(s));
+  assert.equal(errs.length, 1);
+  assert.match(errs[0], /^wiki refresh no-such-repo-xyz: /);
+  const errs2 = [];
+  await pullWiki({ sent: true, wikiRefresh: ['x'] }, {}, (s) => errs2.push(s));
+  assert.equal(errs2.length, 1);
 });

@@ -224,6 +224,156 @@ function gateSyncIoInLoop(flaggedCode) {
 registerPreDispatchGate('sync-io-in-loop', gateSyncIoInLoop);
 registerPreDispatchGate('sync io in loop', gateSyncIoInLoop);
 
+// ─── Detector: silent-catch-block ───
+//
+// Pure function of the snippet text only (never of prior dismissals). A silent catch is
+// dismissed ('archive') only when a complete try/catch proves it benign from its own text:
+//   1. the CATCH body carries an explicit intent comment (ignore / best-effort / intentionally), or
+//   2. the CATCH body holds a real fallback statement (return / continue / break).
+// Logging alone is not a fallback. Intent words in the try body do not count.
+// Everything else is 'investigate' (fail-safe): no try, no catch, unmatched brace, empty
+// catch, or a bare catch around a state write.
+
+const preDispatchDismissalCounts = new Map();
+
+const SILENT_CATCH_TRY_RE = /\btry\s*\{/;
+const SILENT_CATCH_CATCH_RE = /^\s*catch\s*(?:\([^)]*\)\s*)?\{/;
+const SILENT_CATCH_INTENT_RE = /\b(?:ignore|best-effort|intentionally)\b/i;
+const SILENT_CATCH_FALLBACK_RE = /\b(?:return|continue|break)\b/;
+
+// Splits source into two same-length strings: `code` has comments and string/template
+// contents blanked to spaces; `comments` keeps only comment text and blanks everything else.
+// Blanking keeps indexes aligned, so a span found in `code` maps to the same span in `comments`.
+function splitSilentCatchSource(src) {
+  const code = [];
+  const comments = [];
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') {
+        code.push(' ');
+        comments.push(src[i]);
+        i++;
+      }
+    } else if (ch === '/' && next === '*') {
+      code.push(' ', ' ');
+      comments.push('/', '*');
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        code.push(src[i] === '\n' ? '\n' : ' ');
+        comments.push(src[i]);
+        i++;
+      }
+      if (i < src.length) {
+        code.push(' ', ' ');
+        comments.push('*', '/');
+        i += 2;
+      }
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      code.push(ch);
+      comments.push(' ');
+      i++;
+      while (i < src.length && src[i] !== ch) {
+        const step = src[i] === '\\' ? 2 : 1;
+        for (let k = 0; k < step && i < src.length; k++) {
+          code.push(src[i] === '\n' ? '\n' : ' ');
+          comments.push(' ');
+          i++;
+        }
+      }
+      if (i < src.length) {
+        code.push(ch);
+        comments.push(' ');
+        i++;
+      }
+    } else {
+      code.push(ch);
+      comments.push(ch === '\n' ? '\n' : ' ');
+      i++;
+    }
+  }
+  return { code: code.join(''), comments: comments.join('') };
+}
+
+// Returns the index of the '}' matching the '{' at openIdx, or -1 if unmatched.
+function silentCatchMatchBrace(code, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < code.length; i++) {
+    if (code[i] === '{') {
+      depth++;
+    } else if (code[i] === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function silentCatchArchive(reason, matched) {
+  const prior = preDispatchDismissalCounts.get('silent-catch-block') || 0;
+  preDispatchDismissalCounts.set('silent-catch-block', prior + 1);
+  return { verdict: 'archive', reason: `${reason} (${matched})`, ruleId: 'silent-catch-block' };
+}
+
+function gateSilentCatchBlock(flaggedCode) {
+  if (typeof flaggedCode !== 'string' || flaggedCode.length === 0) {
+    throw new TypeError('gateSilentCatchBlock: flaggedCode must be a non-empty string');
+  }
+
+  const { code, comments } = splitSilentCatchSource(flaggedCode);
+
+  const tryMatch = SILENT_CATCH_TRY_RE.exec(code);
+  if (!tryMatch) {
+    return { verdict: 'investigate', reason: 'No try { header found; cannot prove the catch is benign' };
+  }
+  const tryClose = silentCatchMatchBrace(code, tryMatch.index + tryMatch[0].length - 1);
+  if (tryClose === -1) {
+    return { verdict: 'investigate', reason: 'Unmatched closing brace for the try body' };
+  }
+  const catchMatch = SILENT_CATCH_CATCH_RE.exec(code.slice(tryClose + 1));
+  if (!catchMatch) {
+    return { verdict: 'investigate', reason: 'No catch clause directly after the try body' };
+  }
+  const catchOpen = tryClose + catchMatch[0].length;
+  const catchClose = silentCatchMatchBrace(code, catchOpen);
+  if (catchClose === -1) {
+    return { verdict: 'investigate', reason: 'Unmatched closing brace for the catch body' };
+  }
+
+  // Intent and fallback are read only inside the catch body span.
+  const catchCode = code.slice(catchOpen + 1, catchClose);
+  const catchComments = comments.slice(catchOpen + 1, catchClose);
+
+  const intent = catchComments.match(SILENT_CATCH_INTENT_RE);
+  if (intent) {
+    return silentCatchArchive('Explicit intent comment in catch body', intent[0]);
+  }
+  const fallback = catchCode.match(SILENT_CATCH_FALLBACK_RE);
+  if (fallback) {
+    return silentCatchArchive('Fallback statement in catch body', fallback[0]);
+  }
+  return {
+    verdict: 'investigate',
+    reason: 'Catch body is empty, logging-only, or has no intent comment or fallback statement',
+  };
+}
+
+function getPreDispatchDismissalCounts() {
+  return Object.fromEntries(preDispatchDismissalCounts);
+}
+
+// Test hook only.
+function resetPreDispatchDismissalCounts() {
+  preDispatchDismissalCounts.clear();
+}
+
+// Register the detector under both the canonical machine-readable key and the
+// human-readable alias.
+registerPreDispatchGate('silent-catch-block', gateSilentCatchBlock);
+registerPreDispatchGate('silent catch block', gateSilentCatchBlock);
+
 // ─── End pre-dispatch gate registry ───
 
 function registerDeterministicRecheck(sourceName, config) {
@@ -261,5 +411,8 @@ module.exports = {
   clearPreDispatchGateRegistry,
   gateSequentialAwaitInLoop,
   gateSyncIoInLoop,
+  gateSilentCatchBlock,
+  getPreDispatchDismissalCounts,
+  resetPreDispatchDismissalCounts,
   SYNC_IO_BOUND_THRESHOLD,
 };

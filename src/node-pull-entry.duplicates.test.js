@@ -108,3 +108,28 @@ test('a free puller under cap 8 takes a claim through the injected fetch', async
   assert.equal(result.task.id, 'T-new');
   assert.equal(written.length, 1);
 });
+
+test('a copy waiting in queue/node-review makes an old adhoc copy a dead duplicate', () => {
+  const dir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'pull-nr-'));
+  require('node:fs').mkdirSync(require('node:path').join(dir, 'queue', 'node-review'), { recursive: true });
+  require('node:fs').writeFileSync(require('node:path').join(dir, 'queue', 'node-review', 't-1.json'), '{}');
+  require('node:assert').strictEqual(require('./node-pull-entry.js').isDeadDuplicate(dir, 'adhoc', 't-1.json'), true);
+});
+
+test('inFlightTaskIds leaves out a waiting copy of work the node already ended, and keeps a newer attempt, a lone record and an unreadable one', () => {
+  const fs = require('node:fs'); const path = require('node:path');
+  const { inFlightTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'inflight-dup-'));
+  try {
+    const put = (q, id, rec) => { fs.mkdirSync(path.join(dir, 'queue', q), { recursive: true }); fs.writeFileSync(path.join(dir, 'queue', q, `${id}.json`), typeof rec === 'string' ? rec : JSON.stringify({ id, ...rec })); };
+    const old = { createdAt: '2026-12-15T10:00:00Z' };
+    put('adhoc', 'was-blocked', old); put('blocked', 'was-blocked', old);
+    put('pending', 'was-done', old); put('done', 'was-done', old);
+    put('adhoc', 'newer', { claimedAt: '2026-12-25T10:00:00Z' }); put('blocked', 'newer', { claimedAt: '2026-12-24T10:00:00Z' });
+    put('adhoc', 'lone', old);
+    put('adhoc', 'unreadable', '{'); put('blocked', 'unreadable', old);
+    put('drafting/worker-1', 'drafted', old); put('blocked', 'drafted', old);
+    put('node-outbox', 'shipping', old); put('done', 'shipping', old);
+    assert.deepEqual(inFlightTaskIds(dir).sort(), ['drafted', 'lone', 'newer', 'shipping', 'unreadable']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

@@ -14,9 +14,11 @@
 //   node src/worker-switch.js disable <id> | enable <id>
 //   node src/worker-switch.js list               JSON array of switched-off ids
 //   node src/worker-switch.js dir                the marker directory
-//   node src/worker-switch.js pause <node|global> [--reason <text>] [--source <text>] [--ttl-min <n>]
+//   node src/worker-switch.js pause <node|global|sweeps> [--reason <text>] [--source <text>] [--ttl-min <n>]
 //   node src/worker-switch.js resume <node|global>
 //   node src/worker-switch.js pause-status       JSON {node, global, workers}
+//   node src/worker-switch.js sweep-check        exit 0 not paused (no marker, or expired: the file is left alone), 10 paused (prints reason, time left, source), 2 marker unreadable or malformed
+// sweeps (2026-12-29): a third scope, _pause-sweeps, for the background sweeps. It holds no lane: isDisabled and isSwitchedOff ignore it; each sweep asks sweep-check on its own tick.
 //
 // Machine pauses (multi-node plan, 2026-11-11): two more marker files in the same directory, `_pause-node` (this machine claims nothing) and
 // `_pause-global` (the whole system is paused; other machines receive it through their heartbeat reply). The leading underscore means they can never be a
@@ -30,7 +32,7 @@ const path = require('path');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const WORKER_ID_RE = /^worker-[a-z0-9]+$/;
-const PAUSE_SCOPES = ['node', 'global'];
+const PAUSE_SCOPES = ['node', 'global', 'sweeps'];
 
 function switchDir(env = process.env) {
   const override = String(env.AGENT_MANAGER_DISABLED_WORKERS_DIR || '').trim();
@@ -98,6 +100,30 @@ function setPause(scope, { reason, source, ttlMin, lanes } = {}, env = process.e
   if (list.length) marker.lanes = list;
   writeJsonAtomicSync(pausePath(scope, env), marker);
   return marker;
+}
+
+// The sweeps pause, read by a sweep's own tick through the sweep-check CLI. Never throws. {code: 0} = not paused (no marker, or an expired one: the file is left as it is);
+// {code: 10, marker, minutesLeft} = paused (minutesLeft null when the pause has no expiry); {code: 2, error} = the marker is unreadable, malformed or has a bad expiresAt.
+function sweepCheck(env = process.env, now = Date.now()) {
+  let text;
+  try {
+    text = fs.readFileSync(pausePath('sweeps', env), 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return { code: 0 };
+    return { code: 2, error: `sweeps marker unreadable (${e.message})` };
+  }
+  let marker;
+  try {
+    marker = JSON.parse(text);
+  } catch (e) {
+    return { code: 2, error: `sweeps marker is not JSON (${e.message})` };
+  }
+  if (!marker || typeof marker !== 'object' || Array.isArray(marker)) return { code: 2, error: 'sweeps marker is not a JSON object' };
+  if (marker.expiresAt == null) return { code: 10, marker, minutesLeft: null };
+  const expires = typeof marker.expiresAt === 'string' ? Date.parse(marker.expiresAt) : NaN;
+  if (!Number.isFinite(expires)) return { code: 2, error: 'sweeps marker expiresAt is not a date' };
+  if (expires <= toMs(now)) return { code: 0 };
+  return { code: 10, marker, minutesLeft: Math.ceil((expires - toMs(now)) / 60000) };
 }
 
 // Removes the pause marker for a scope. Returns true when one was removed, false when there was none. An unknown scope throws.
@@ -251,7 +277,7 @@ function pauseStatus(env = process.env, now = Date.now()) {
   return { node: readPause('node', env, now), global: readPause('global', env, now), workers: listDisabled(env) };
 }
 
-module.exports = { readEnabledUntil, setEnabledUntil, clearEnabledUntil, expireIfDue, switchDir, isValidWorkerId, isSwitchedOff, isDisabled, setDisabled, listDisabled, PAUSE_SCOPES, LOCAL_ONLY_PAUSE_SOURCES, readPause, setPause, clearPause, pauseStatus, pauseHoldsLane, nodePauseHolds };
+module.exports = { readEnabledUntil, setEnabledUntil, clearEnabledUntil, expireIfDue, switchDir, isValidWorkerId, isSwitchedOff, isDisabled, setDisabled, listDisabled, PAUSE_SCOPES, LOCAL_ONLY_PAUSE_SOURCES, readPause, setPause, clearPause, pauseStatus, pauseHoldsLane, nodePauseHolds, sweepCheck };
 
 function flagValue(args, name) {
   const i = args.indexOf(name);
@@ -281,7 +307,13 @@ if (require.main === module) {
       }
     }
     else if (cmd === 'pause-status') console.log(JSON.stringify(pauseStatus()));
-    else { console.error('usage: worker-switch.js is-disabled|disable|enable <worker-id> | until <worker-id> <iso time> [--source <text>] | until-clear|until-show|expire <worker-id> | pause|resume <node|global> | pause-status | list | dir'); process.exit(2); }
+    else if (cmd === 'sweep-check') {
+      const r = sweepCheck();
+      if (r.code === 10) console.log(`sweeps paused: ${String(r.marker.reason || '(no reason given)')}; ${r.minutesLeft === null ? 'no time limit' : `${r.minutesLeft} min left`}; source ${String(r.marker.source || 'unknown')}`);
+      else if (r.code === 2) console.error(`sweep-check: ${r.error}`);
+      process.exit(r.code);
+    }
+    else { console.error('usage: worker-switch.js is-disabled|disable|enable <worker-id> | until <worker-id> <iso time> [--source <text>] | until-clear|until-show|expire <worker-id> | pause|resume <node|global|sweeps> | pause-status | sweep-check | list | dir'); process.exit(2); }
   } catch (e) {
     console.error(e.message);
     process.exit(1);

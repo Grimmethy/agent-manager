@@ -6,6 +6,8 @@ const fs = require('fs');
 const path = require('path');
 const { getConfig } = require('./config.js');
 const { writeAtomicSync } = require('./atomic-write.js');
+const { findDiffs } = require('./lib/exact-patch.js');
+const { requestLines, requestLineProblem } = require('./plan-principles.js');
 
 function slugify(str) {
   return str.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '').replace(/[^a-z0-9]+/g, '-');
@@ -111,10 +113,13 @@ function normalizeFriction({ kind, blocks, severity }) {
 // Folders that may hold a replaced task's <id>.json: each queue state under the pipeline dir and under queue/, plus every done/_archived* folder.
 // Folders that do not exist are skipped, so a missing archive folder never refuses a valid target.
 function replacesSearchDirs(pipelineDir) {
-  const states = ['pending', 'review', 'approved', 'blocked', 'done', 'coordinating'];
+  // adhoc, drafting/<lane> and awaiting-confirm too: the task most often replaced is one still waiting or being drafted.
+  const states = ['adhoc', 'pending', 'review', 'approved', 'blocked', 'done', 'coordinating', 'needs-clarification', 'awaiting-confirm'];
   const dirs = [];
   for (const root of [pipelineDir, path.join(pipelineDir, 'queue')]) {
     for (const state of states) dirs.push(path.join(root, state));
+    const drafting = path.join(root, 'drafting');
+    if (fs.existsSync(drafting)) for (const lane of fs.readdirSync(drafting, { withFileTypes: true })) if (lane.isDirectory()) dirs.push(path.join(drafting, lane.name));
     const doneDir = path.join(root, 'done');
     if (fs.existsSync(doneDir)) {
       for (const entry of fs.readdirSync(doneDir, { withFileTypes: true })) {
@@ -140,9 +145,17 @@ function resolveReplaces(ids, { pipelineDir }) {
   }
 }
 
+// A request with a patch is never planned, so a bad P- line of its own would only be seen at review, after a build: refused here instead.
+function refuseBadPatchLines(promptContext, repoRoot) {
+  if (!findDiffs(promptContext.rawText) || !requestLines(promptContext.rawText).length) return;
+  const problem = requestLineProblem(promptContext.rawText, { repoRoot: repoRoot || getConfig().repoRoot });
+  if (problem) throw new Error(`queueAdhocTask: not filed, ${problem.reason}. ${problem.detail}`);
+}
+
 function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriority, premiumSetBy, project, generatedForRepoRoot, stacked, raisedFrom, featureSlug, replaces, kind, blocks, severity }, { pipelineDir, domainsPath }) {
   if (!title) throw new Error('queueAdhocTask: title is required');
   if (!promptContext) throw new Error('queueAdhocTask: promptContext is required');
+  refuseBadPatchLines(promptContext, generatedForRepoRoot);
   const cleanStacked = stacked === undefined || stacked === null ? undefined : normalizeStacked(stacked);
   const cleanRaisedFrom = raisedFrom === undefined || raisedFrom === null ? undefined : raisedFrom;
   if (cleanRaisedFrom !== undefined && (typeof cleanRaisedFrom !== 'string' || !cleanRaisedFrom.trim())) {
@@ -243,21 +256,29 @@ function enqueueOnFiling(record, pipelineDir) {
 // Flags whose empty or missing value must be refused, not skipped: a skipped one would file an ordinary task.
 const STRICT_FLAGS = ['--stacked-branch', '--stacked-seq', '--stacked-total', '--kind', '--blocks', '--severity'];
 
+// These two take a list. Given more than once they add up (2026-12-29: only the last was kept, so a task could be built before what it needs).
+// An empty value among them stays empty, so a flag that refuses an empty value still does.
+const LIST_FLAGS = ['--depends-on', '--blocks', '--replaces'];
+function setArg(args, flag, value) {
+  if (LIST_FLAGS.includes(flag) && flag in args) args[flag] = args[flag] === '' || value === '' ? '' : `${args[flag]},${value}`;
+  else args[flag] = value;
+}
+
 function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
     // The --stacked-* and friction flags are recorded even with an empty or missing value, so normalizeStacked/normalizeFriction refuse them (exit 1).
     // The generic rule below skips a flag whose next argument is falsy, which would silently turn `--stacked-branch ""` into an ORDINARY task off main.
     if (STRICT_FLAGS.includes(argv[i])) {
-      args[argv[i]] = i + 1 < argv.length ? argv[++i] : '';
+      setArg(args, argv[i], i + 1 < argv.length ? argv[++i] : '');
       continue;
     }
     if (argv[i] === '--premium') {
       args['--premium'] = true;
       continue;
     }
-    if ((argv[i] === '--title' || argv[i] === '--prompt-context-file' || argv[i] === '--domain' || argv[i] === '--depends-on' || argv[i] === '--scratch' || argv[i] === '--repo-root' || argv[i] === '--feature-slug') && argv[i + 1]) {
-      args[argv[i]] = argv[++i];
+    if ((argv[i] === '--title' || argv[i] === '--prompt-context-file' || argv[i] === '--domain' || argv[i] === '--depends-on' || argv[i] === '--scratch' || argv[i] === '--repo-root' || argv[i] === '--feature-slug' || argv[i] === '--replaces') && argv[i + 1]) {
+      setArg(args, argv[i], argv[++i]);
     }
   }
   return args;
@@ -278,11 +299,12 @@ function stackedFromArgs(parsed) {
   return { branch, seq, total };
 }
 
-const USAGE = `Usage: node queue-adhoc-task.js --title <text> --prompt-context-file <path> [--domain <name>] [--depends-on id1,id2] [--scratch <dir>] [--repo-root <path>] [--stacked-branch <agent/branch> [--stacked-seq <n>] [--stacked-total <n>]] [--kind friction [--blocks id1,id2] [--severity red|orange|yellow]] [--premium]
+const USAGE = `Usage: node queue-adhoc-task.js --title <text> --prompt-context-file <path> [--domain <name>] [--depends-on id1,id2] [--replaces id1,id2] [--scratch <dir>] [--repo-root <path>] [--stacked-branch <agent/branch> [--stacked-seq <n>] [--stacked-total <n>]] [--kind friction [--blocks id1,id2] [--severity red|orange|yellow]] [--premium]
 
 Options:
   --feature-slug <slug>   the Feature Forge feature this task belongs to (stamped as featureSlug; the claim order ranks by it)
   --premium   mark the queued task premium priority; provenance recorded as premiumSetBy=cli
+  --replaces id1,id2      the tasks this filing replaces; each must be a task record in this pipeline
   --kind friction         file a friction fix; --blocks names the tasks it blocks, --severity red (blocks work now), orange (blocks something
                           that is not urgent) or yellow (blocks nothing)`;
 
@@ -353,7 +375,7 @@ if (require.main === module) {
     try {
       const { pipelineDir, domainsPath } = getConfig();
       const { filePath } = queueAdhocTask(
-        { ...frictionFromArgs(parsed), title: parsed['--title'], promptContext, domain: 'adhoc', generatedForRepoRoot: parsed['--repo-root'], stacked: stackedTarget, featureSlug: parsed['--feature-slug'], premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli', dependsOn: parsed['--depends-on']
+        { ...frictionFromArgs(parsed), title: parsed['--title'], promptContext, domain: 'adhoc', generatedForRepoRoot: parsed['--repo-root'], stacked: stackedTarget, featureSlug: parsed['--feature-slug'], replaces: parsed['--replaces'], premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli', dependsOn: parsed['--depends-on']
             ? parsed['--depends-on'].split(',').map((s) => s.trim()).filter(Boolean)
             : undefined },
         { pipelineDir, domainsPath },
@@ -380,7 +402,7 @@ if (require.main === module) {
 
     try {
       const { filePath } = queueAdhocTask(
-        { ...frictionFromArgs(parsed), title: parsed['--title'], promptContext, domain: parsed['--domain'], dependsOn, stacked: stackedTarget, featureSlug: parsed['--feature-slug'], premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli' },
+        { ...frictionFromArgs(parsed), title: parsed['--title'], promptContext, domain: parsed['--domain'], dependsOn, stacked: stackedTarget, featureSlug: parsed['--feature-slug'], replaces: parsed['--replaces'], premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli' },
         { pipelineDir, domainsPath },
       );
       console.log(`queued adhoc task: ${filePath}`);

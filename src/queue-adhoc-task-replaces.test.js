@@ -60,3 +60,24 @@ test('a filing with no replaces, or an empty one, has no replaces key and is unc
 test('resolveReplaces with no ids returns without touching the disk', () => {
   assert.equal(resolveReplaces([], { pipelineDir: '/nonexistent-dir-for-test' }), undefined);
 });
+
+test('--replaces on the command line reaches the record, and a waiting or drafting task can be replaced', () => {
+  const w = world();
+  w.put('queue', 'adhoc', 'waiting-1.json');
+  w.put('queue', 'drafting', 'worker-1', 'drafting-1.json');
+  w.put('queue', 'awaiting-confirm', 'confirm-1.json');
+  const { record } = w.file({ replaces: 'waiting-1,drafting-1,confirm-1' });
+  assert.deepEqual(record.replaces, ['waiting-1', 'drafting-1', 'confirm-1']);
+});
+
+test('the command line files --replaces on the record', () => {
+  const { execFileSync } = require('node:child_process');
+  const w = world();
+  w.put('queue', 'adhoc', 'old-1.json');
+  const context = path.join(w.dir, 'context.json');
+  fs.writeFileSync(context, JSON.stringify({ rawText: 'x', raisedFrom: 't' }));
+  const env = { ...process.env, AGENT_MANAGER_PIPELINE_DIR: w.dir, AGENT_MANAGER_REPO_ROOT: w.dir, AGENT_MANAGER_DOMAINS_PATH: path.join(w.dir, 'task-domains.json') };
+  const out = execFileSync(process.execPath, [path.join(__dirname, 'queue-adhoc-task.js'), '--title', 'T', '--prompt-context-file', context, '--domain', 'adhoc', '--replaces', 'old-1'], { env, encoding: 'utf8' });
+  const file = out.match(/queued adhoc task:\s*(\S+\.json)/)[1];
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).replaces, ['old-1']);
+});

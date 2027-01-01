@@ -13,7 +13,7 @@ test('launch.sh starts ollama-proxy once, after queue-watchdog and before the pl
   const proxyLines = [];
   lines.forEach((l, i) => { if (l.includes('start_bg "ollama-proxy"')) proxyLines.push(i); });
   assert.equal(proxyLines.length, 1);
-  const watchdog = lines.findIndex((l) => l.includes('start_bg "queue-watchdog"'));
+  const watchdog = lines.findIndex((l) => l.includes('watchdog-service.sh" start'));
   const trigger = lines.findIndex((l) => l.includes('# --- plugin trigger pass (begin) ---'));
   assert.ok(watchdog >= 0, 'queue-watchdog entry missing');
   assert.ok(trigger > watchdog, 'plugin trigger pass marker not after queue-watchdog');

@@ -108,3 +108,41 @@ test('the newlyDeclared set is consumed by checkGroundedValues to exempt fields'
   const flagsWithEmpty = checkGroundedValues(draftText, sourceText, null, undefined, emptySet);
   assert.deepEqual(brief(flagsWithEmpty), [{ type: 'ungrounded-field', detail: 'EXPLICIT_DECLARED' }]);
 });
+
+// A later name in a plain let/const list is declared; the same shape inside a call, a literal, a string, a comment or a comparison is not.
+test('a later name in a plain let/const list is declared and passes the gate', () => {
+  assert.ok(extractNewlyDeclaredIdentifiers('+let openSeq=0,CHECKLIST_SYNC_CUTOFF_MS=10000;').has('CHECKLIST_SYNC_CUTOFF_MS'));
+  const draftText = [
+    'diff --git a/src/sync.js b/src/sync.js',
+    '--- a/src/sync.js',
+    '+++ b/src/sync.js',
+    '@@ -1,0 +1,1 @@',
+    '+let openSeq=0,CHECKLIST_SYNC_CUTOFF_MS=10000;',
+  ].join('\n');
+  assert.deepEqual(brief(checkGroundedValues(draftText, 'unrelated grounding material')), []);
+});
+
+test('a made-up name inside a call, a literal, a string, a comment or a comparison is not declared', () => {
+  for (const line of [
+    '+const a = f(x, MADE_UP=1)',
+    '+const a = { b: 1, c: MADE_UP }',
+    "+const a = 'x, MADE_UP=1'",
+    '+const a = 1 // , MADE_UP=1',
+    '+const a = 1, MADE_UP == 2',
+  ]) {
+    assert.equal(extractNewlyDeclaredIdentifiers(line).has('MADE_UP'), false, line);
+  }
+  const draftText = [
+    'diff --git a/src/call.js b/src/call.js',
+    '--- a/src/call.js',
+    '+++ b/src/call.js',
+    '@@ -1,0 +1,1 @@',
+    '+const a = f(x, MADE_UP=1)',
+  ].join('\n');
+  assert.deepEqual(brief(checkGroundedValues(draftText, 'unrelated grounding material')), [{ type: 'ungrounded-field', detail: 'MADE_UP' }]);
+});
+
+test('an unreadable line adds no later names', () => {
+  assert.equal(extractNewlyDeclaredIdentifiers("+const a = 'x, MADE_UP=1").has('MADE_UP'), false);
+  assert.equal(extractNewlyDeclaredIdentifiers('+const a = (1, MADE_UP=2').has('MADE_UP'), false);
+});

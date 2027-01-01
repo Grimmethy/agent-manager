@@ -47,7 +47,7 @@ test('refresh stores the fetched strip and keeps last good on failure', async ()
 });
 
 test('workers-tab fetches owner-holds only on the non-poll path', () => {
-  const guard = workersSrc.match(/if \(!isPoll\) await refreshOwnerHoldsStrip\(\);/g) || [];
+  const guard = workersSrc.match(/if \(opening\) await refreshOwnerHoldsStrip\(\);/g) || [];
   assert.strictEqual(guard.length, 1, 'the !isPoll guard must appear exactly once');
   const start = workersSrc.indexOf('const [instances, workerModels');
   const end = workersSrc.indexOf(']);', start);

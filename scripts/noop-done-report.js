@@ -5,6 +5,8 @@
 // <pipelineDir>/queue/done/ that is a silent noop (src/silent-noop.js: an adhoc draft closed as 'no diff',
 // nothing built) and the open tasks (adhoc/, pending/, needs-clarification/, blocked/) that name it in dependsOn,
 // so the owner can re-queue the unbuilt work. Changes nothing.
+// A done record stamped with builtElsewhere.commit names the commit that built it, so it is resolved and is
+// excluded here by the same isSilentNoop predicate the release gate uses (no second check in this report).
 //
 //   node scripts/noop-done-report.js <pipelineDir> [--json]
 

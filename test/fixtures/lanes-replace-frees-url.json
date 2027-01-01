@@ -1,0 +1,6 @@
+[
+  { "id": "worker-x", "gpu": "rx580", "ollamaUrl": "http://10.0.0.6:11434", "model": "qwen3-vl:8b-instruct" },
+  { "id": "worker-x", "gpu": "rx580", "ollamaUrl": "http://10.0.0.6:11434", "model": "qwen3-vl:8b-instruct" },
+  { "id": "worker-x", "gpu": "rx580", "ollamaUrl": "http://10.0.0.7:11434", "model": "qwen3-vl:8b-instruct" },
+  { "id": "worker-y", "gpu": "a770", "ollamaUrl": "http://10.0.0.6:11434", "model": "qwen3-vl:4b-instruct" }
+]

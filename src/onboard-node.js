@@ -8,12 +8,12 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { getNodeSettings } = require('./node-config.js');
+const { getNodeSettings, getNodeLanes } = require('./node-config.js');
 const { registerNode, readNodeRecord } = require('./node-registry.js');
 
 const SAFE_SSH_ARG = /^[A-Za-z0-9._\/@:-]+$/;
 const HEARTBEAT_KEYS = ['heartbeatTimeoutSec', 'heartbeatIntervalSec'];
-const REQUIRED_KEYS = ['nodeHost', 'nodeTokenPath', 'lanes', 'tokenFile', ...HEARTBEAT_KEYS];
+const REQUIRED_KEYS = ['nodeHost', 'nodeTokenPath', 'tokenFile', ...HEARTBEAT_KEYS];
 
 // A host or path is safe only when it has no quotes, whitespace or shell metacharacters and does not start with a dash.
 function isSafeSshArg(value) {
@@ -57,9 +57,9 @@ async function onboardNode({
   try {
     settings = getNodeSettings(id, env);
   } catch (e) {
-    if (/^unknown node id/.test(e.message)) return fail(`no node config entry for ${id}`);
     return fail(e.message);
   }
+  if (settings === null) return fail(`no node config entry for ${id}`);
 
   for (const key of REQUIRED_KEYS) {
     if (settings[key] === undefined || settings[key] === null || settings[key] === '') {
@@ -72,7 +72,8 @@ async function onboardNode({
       return fail(`"${key}" must be a positive number for ${id}`);
     }
   }
-  if (!Array.isArray(settings.lanes) || settings.lanes.length === 0) {
+  const lanes = getNodeLanes(id, env);
+  if (!Array.isArray(lanes) || lanes.length === 0) {
     return fail(`"lanes" must be a non-empty list for ${id}`);
   }
   for (const key of ['nodeHost', 'nodeTokenPath']) {
@@ -80,7 +81,7 @@ async function onboardNode({
   }
 
   try {
-    registerNode({ id, lanes: settings.lanes }, env);
+    registerNode({ id, lanes }, env);
   } catch (e) {
     return fail(`registration failed for ${id}: ${e.message}`);
   }

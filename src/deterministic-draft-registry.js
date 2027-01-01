@@ -85,7 +85,7 @@ function runOnePassStyleDraft(task, attempt, rebuild, describe) {
   appendHistoryEvent(task, 'plan-done', `${desc.label}, no model call`);
 
   task.implementResponse = JSON.stringify(built.changes);
-  task.rawDiff = rawDiff;
+  require('./first-build.js').setDraftDiff(task, rawDiff);
   task.adhocResolution = 'implemented';
   recordImplement(attempt, { text: task.implementResponse, note: desc.implementNote });
   appendHistoryEvent(task, 'implement-done', desc.implementEvent);

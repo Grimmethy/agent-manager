@@ -67,6 +67,7 @@ test('uncommitted file: tree stays on the side branch and the report names it', 
   g(work, 'push', '-q', '-u', 'origin', 'agent/y');
   fs.writeFileSync(path.join(work, 'junk.txt'), 'dirty\n');
   const logs = captureErrors(() => createRealGitRunner(work).retryPushAfterRebase('agent/y', 1));
+  assert.equal(fs.readFileSync(path.join(work, 'junk.txt'), 'utf8'), 'dirty\n');
   assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'agent/y');
   assert.ok(logs.some((l) => l.includes('uncommitted changes on agent/y')), logs.join('\n'));
 });
@@ -84,4 +85,50 @@ test('missing start branch: reported, not created, nothing forced', () => {
   assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
   assert.throws(() => g(work, 'rev-parse', '--verify', '--quiet', 'refs/heads/side'));
   assert.ok(logs.some((l) => l.includes('could not return to side')), logs.join('\n'));
+});
+
+test('failed return: the stuck line names the repo and the side branch, and is logged', () => {
+  const { work } = setup();
+  g(work, 'checkout', '-q', '-b', 'agent/z');
+  const runner = createRealGitRunner(work);
+  const logs = captureErrors(() => {
+    runner._withReturnToStartBranch(() => {
+      g(work, 'branch', '-m', 'main', 'renamed');
+      g(work, 'remote', 'remove', 'origin'); // no origin/main to DWIM a tracking branch from, so checkout main really fails
+    });
+  });
+  const line = `checkout stuck on ${work}: agent/z`;
+  assert.equal(runner.checkoutStuck(), line);
+  assert.ok(logs.some((l) => l === line), logs.join('\n'));
+  assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'agent/z');
+});
+
+test('retryPushAfterRebase: pushes the side branch, returns true and leaves HEAD on main', () => {
+  const { work } = setup();
+  g(work, 'checkout', '-q', '-b', 'agent/ok');
+  fs.writeFileSync(path.join(work, 'ok.txt'), 'ok\n');
+  g(work, 'add', '.');
+  g(work, 'commit', '-q', '-m', 'ok');
+  g(work, 'push', '-q', '-u', 'origin', 'agent/ok');
+  const pushed = createRealGitRunner(work).retryPushAfterRebase('agent/ok', 1);
+  assert.equal(pushed, true);
+  assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
+});
+
+test('_withReturnToStartBranch: restores main and rethrows when the callback throws', () => {
+  const { work } = setup();
+  g(work, 'checkout', '-q', '-b', 'agent/boom');
+  const runner = createRealGitRunner(work);
+  assert.throws(() => runner._withReturnToStartBranch(() => { throw new Error('boom'); }), /boom/);
+  assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
+});
+
+test('_withReturnToStartBranch: a no-op callback logs no return or dirty-tree line', () => {
+  const { work } = setup();
+  const runner = createRealGitRunner(work);
+  let result;
+  const logs = captureErrors(() => { result = runner._withReturnToStartBranch(() => 'noop'); });
+  assert.equal(result, 'noop');
+  const bad = logs.filter((l) => l.includes('could not return to') || l.includes('uncommitted changes'));
+  assert.equal(bad.length, 0, logs.join('\n'));
 });

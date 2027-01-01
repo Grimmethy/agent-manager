@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { walkMachine, machineRoots } = require('./machine-files.js');
+const { walkMachine, machineRoots, machineLeaveOut } = require('./machine-files.js');
 
 const NO_PRIO = { setPriority() {}, execFile: (c, a, cb) => cb(null) };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'machine-files-'));
@@ -97,6 +97,36 @@ test('the walk streams: the first entry arrives before the walk ends', async () 
   const first = await it.next();
   assert.strictEqual(first.done, false);
   await it.return();
+});
+
+function captureWarn(fn) {
+  const warns = [];
+  const orig = console.warn;
+  console.warn = (...a) => warns.push(a.join(' '));
+  try {
+    const out = fn();
+    return { out, warns };
+  } finally {
+    console.warn = orig;
+  }
+}
+
+test('an absent config leaves nothing out and is silent', () => {
+  const { out, warns } = captureWarn(() => machineLeaveOut({ WIKI_INDEX_CONFIG: path.join(tmp(), 'absent.json') }));
+  assert.strictEqual(out.names.size, 0);
+  assert.deepStrictEqual(out.paths, []);
+  assert.deepStrictEqual(out.bad, []);
+  assert.ok(!warns.some((w) => w.includes('cannot be read')), `unexpected warning: ${warns.join(' | ')}`);
+});
+
+test('an unreadable config (a directory at the config path) warns and leaves nothing out', () => {
+  const cfg = path.join(tmp(), 'cfg-as-folder');
+  fs.mkdirSync(cfg);
+  const { out, warns } = captureWarn(() => machineLeaveOut({ WIKI_INDEX_CONFIG: cfg }));
+  assert.strictEqual(out.names.size, 0);
+  assert.deepStrictEqual(out.paths, []);
+  assert.deepStrictEqual(out.bad, []);
+  assert.ok(warns.some((w) => w.includes('cannot be read, so no folder is left out')), `no warning: ${warns.join(' | ')}`);
 });
 
 test('the source names no root folder and sets no timer', () => {

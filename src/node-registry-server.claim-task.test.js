@@ -41,7 +41,7 @@ async function start({ claimNamed, hasNamed = true } = {}) {
     req.on('error', reject);
     req.end(data);
   });
-  return { calls, post, close: () => new Promise((r) => server.close(r)) };
+  return { calls, post, port, token, close: () => new Promise((r) => server.close(r)) };
 }
 
 for (const [label, task] of [['a number', 5], ['an empty string', ''], ['a string over 300 chars', 'x'.repeat(301)], ['an object', {}]]) {
@@ -72,12 +72,12 @@ test('a valid task that claimNamed lends: the success reply, claimNext untouched
 });
 
 test('claimNamed returns null: task null with reason named-task-not-lendable, claimNext untouched', async () => {
-  const s = await start({ claimNamed: () => null });
+  const s = await start({ claimNamed: () => ({ task: null, reason: 'pinned-to-another-worker' }) });
   try {
     const r = await s.post({ id: 'grimm', task: 'T9' });
     assert.equal(r.status, 200);
     assert.equal(r.body.task, null);
-    assert.equal(r.body.reason, 'named-task-not-lendable');
+    assert.equal(r.body.reason, 'pinned-to-another-worker');
     assert.equal(s.calls.next, 0);
   } finally { await s.close(); }
 });
@@ -90,9 +90,98 @@ test('claimNamed unavailable: the not-lendable reply, never a different task', a
     const r = await s.post({ id: 'grimm', task: 'T9' });
     assert.equal(r.status, 200);
     assert.equal(r.body.task, null);
-    assert.equal(r.body.reason, 'named-task-not-lendable');
+    assert.equal(r.body.reason, 'named-claim-unavailable');
     assert.equal(s.calls.next, 0);
   } finally { console.error = orig; await s.close(); }
+});
+
+test('a task string of exactly 300 characters is accepted and handed to claimNamed', async () => {
+  const name = 'x'.repeat(300);
+  const s = await start({ claimNamed: () => ({ task: { id: name }, lease: null, repo: 'r' }) });
+  try {
+    const r = await s.post({ id: 'grimm', task: name });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.ok, true);
+    assert.equal(s.calls.named.length, 1);
+    assert.equal(s.calls.named[0].taskId, name);
+    assert.equal(s.calls.next, 0);
+  } finally { await s.close(); }
+});
+
+test('task true: 400 and no claim function is called', async () => {
+  const s = await start({ claimNamed: () => ({ task: { id: 'N' } }) });
+  try {
+    const r = await s.post({ id: 'grimm', task: true });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.ok, false);
+    assert.equal(s.calls.next, 0);
+    assert.equal(s.calls.named.length, 0);
+  } finally { await s.close(); }
+});
+
+test('the named reply carries the lease claimNamed returned', async () => {
+  const lease = { id: 'L-T9' };
+  const s = await start({ claimNamed: () => ({ task: { id: 'T9' }, lease, repo: 'r' }) });
+  try {
+    const r = await s.post({ id: 'grimm', task: 'T9' });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body.lease, lease);
+  } finally { await s.close(); }
+});
+
+async function rawClaim(s, body, authorization) {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const headers = { 'Content-Type': 'application/json' };
+    if (authorization !== undefined) headers.Authorization = authorization;
+    const req = http.request({ host: '127.0.0.1', port: s.port, path: '/claim', method: 'POST', headers }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+
+test('a named claim with no bearer token: 401 and no claim function is called', async () => {
+  const s = await start({ claimNamed: () => ({ task: { id: 'T9' }, lease: null, repo: 'r' }) });
+  try {
+    const r = await rawClaim(s, { id: 'grimm', task: 'T9' }, undefined);
+    assert.equal(r.status, 401);
+    assert.equal(s.calls.next, 0);
+    assert.equal(s.calls.named.length, 0);
+  } finally { await s.close(); }
+});
+
+test('a named claim with a wrong bearer token: 401 and no claim function is called', async () => {
+  const s = await start({ claimNamed: () => ({ task: { id: 'T9' }, lease: null, repo: 'r' }) });
+  try {
+    const r = await rawClaim(s, { id: 'grimm', task: 'T9' }, 'Bearer not-the-token');
+    assert.equal(r.status, 401);
+    assert.equal(s.calls.next, 0);
+    assert.equal(s.calls.named.length, 0);
+  } finally { await s.close(); }
+});
+
+test('claimNamed returns null with no reason: reason is named-claim-unavailable', async () => {
+  const s = await start({ claimNamed: () => null });
+  try {
+    const r = await s.post({ id: 'grimm', task: 'T9' });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.task, null);
+    assert.equal(r.body.reason, 'named-claim-unavailable');
+  } finally { await s.close(); }
+});
+
+test('claimNamed returns a reason: the reply carries that reason', async () => {
+  const s = await start({ claimNamed: () => ({ task: null, reason: 'lease-held' }) });
+  try {
+    const r = await s.post({ id: 'grimm', task: 'T9' });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.task, null);
+    assert.equal(r.body.reason, 'lease-held');
+  } finally { await s.close(); }
 });
 
 test('no task: the unnamed claimNext path is unchanged', async () => {

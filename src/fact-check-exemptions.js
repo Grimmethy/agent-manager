@@ -38,18 +38,20 @@ function isCodeAddressUrl(url) {
 }
 
 // ALLCAPS_UNDERSCORE names the draft attributes to a standard-library module, on an ADDED line: `os.SEEK_END`, `stat.S_IXUSR`, `fcntl.LOCK_EX`, Node's
-// `fs.constants.O_RDONLY`, or `from os import SEEK_END, X_OK`. The language defines these, so they are in no repo and no task text. A bare name with no module in front
+// `fs.constants.O_RDONLY`, `from os import SEEK_END, X_OK`, or `getattr(os, "O_NOFOLLOW", 0)`. The language defines these, so they are in no repo and no task text. A bare name with no module in front
 // is not exempt, and neither is a name attributed to anything outside this list.
 const STDLIB_MODULES = ['os', 'stat', 'signal', 'socket', 'errno', 'fcntl', 'select', 'resource', 'termios', 'mmap', 'ssl', 'sqlite3', 'zlib', 'tty', 'posix', 'fs', 'crypto', 'constants'];
 const MODS = STDLIB_MODULES.join('|');
 const ATTRIBUTED_RE = new RegExp(`(?<![\\w.$])(?:${MODS})\\.(?:constants\\.)?([A-Z][A-Z0-9]*_[A-Z0-9_]+)\\b`, 'g');
 const FROM_IMPORT_RE = new RegExp(`^\\+\\s*from\\s+(?:${MODS})\\s+import\\s+(.+)$`);
+const GETATTR_RE = new RegExp(`(?<![\\w.$])getattr\\(\\s*(?:${MODS})\\s*,\\s*(['"])([A-Z][A-Z0-9]*_[A-Z0-9_]+)\\1`, 'g');
 const NAME_RE = /\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/g;
 function extractStdlibConstants(text) {
   const out = new Set();
   for (const line of String(text || '').split('\n')) {
     if (!line.startsWith('+') || line.startsWith('+++')) continue;
     for (const m of line.matchAll(ATTRIBUTED_RE)) out.add(m[1]);
+    for (const m of line.matchAll(GETATTR_RE)) out.add(m[2]);
     const imp = FROM_IMPORT_RE.exec(line);
     if (imp) for (const m of imp[1].matchAll(NAME_RE)) out.add(m[0]);
   }

@@ -16,13 +16,14 @@
 // Kill switch for this rule alone: AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false.
 // Not in this file (left to the review and apply stages of the same feature): refusing the same thing at review and at apply.
 
-const { requiredNames, coverageGaps } = require('./decompose-coverage-check.js');
+const { requiredNames, coverageGaps, missingCriterionGaps } = require('./decompose-coverage-check.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { withContractNames } = require('./decompose-contract-names.js');
+const { readResolution } = require('./agentic-draft-common.js');
 
 const HUB_PIECE_PREFIX = 'A piece of a hub is never split into a hub of its own.';
 const REQUIRED_PREFIX = 'Missing required sub-task JSON array of {title, rawText} objects for resolution=decompose.';
-const DECOMPOSE_RE = /RESOLUTION:\s*decompose\b/i;
 const MAX_PARSE_ATTEMPTS = 400;
 
 // Language / cross-repo validation for decompose pieces.
@@ -159,9 +160,10 @@ function validatePieceFiles(piece, repoProfile, { crossRepoNames = [], targetRep
 function runLanguageCheck(task, implementResponse, repoProfile, { crossRepoNames = [], targetRepoName = '' } = {}) {
   if (!repoProfile || !repoProfile.language) return null;
   const text = String(implementResponse || '');
-  if (!/RESOLUTION:\s*decompose\b/i.test(text)) return null;
+  const res = readResolution(text);
+  if (!res || res.verdict !== 'decompose') return null;
 
-  const arr = parseSubTaskArray(text);
+  const arr = parseSubTaskArray(res.tail);
   if (!Array.isArray(arr) || !arr.length) return null;
 
   for (let i = 0; i < arr.length; i++) {
@@ -190,6 +192,7 @@ module.exports = {
   isCrossRepoFile,
   validatePieceFiles,
   runLanguageCheck,
+  checkPieceCoverage,
 };
 
 function isEnabled() {
@@ -229,7 +232,8 @@ function clip(s, n) {
 function isDecompose(task, text) {
   if (task && task.adhocResolution && task.adhocResolution !== 'decompose') return false;
   if (task && task.adhocResolution === 'decompose') return true;
-  return DECOMPOSE_RE.test(text);
+  const res = readResolution(text);
+  return Boolean(res) && res.verdict === 'decompose';
 }
 
 function tryParseArray(s) {
@@ -274,12 +278,26 @@ function invalidElementProblem(arr) {
   return null;
 }
 
-// DECOMPOSITION COVERAGE (chain step 1): a pure check, not yet called by runDecomposeStructureCheck.
+// DECOMPOSITION COVERAGE (chain step 2): a pure check that returns a string[] of gaps. Each gap is one line the gate will quote back to the draft.
+// Includes (a) missingCriterionGaps from the coverage module (one per numbered criterion no piece names) and (b) a code-only gap when no piece
+// lists any file the task would change in code. Returns an empty array on pass.
+function checkPieceCoverage(taskText, pieces) {
+  const gaps = missingCriterionGaps(taskText, pieces);
+  const list = Array.isArray(pieces) ? pieces.filter((p) => p && typeof p === 'object') : [];
+  if (list.length && !list.some((p) => extractPieceFiles(p.rawText).length)) {
+    gaps.push('no piece changes code');
+  }
+  return gaps;
+}
+
+// DECOMPOSITION COVERAGE (chain step 1): a pure check, called by runDecomposeStructureCheck before pieces are filed.
 // Numbered items are the task's lines matching /^\s*\d+[.)]\s+/, counted 1.. in order. A piece covers item n when its `covers`
 // array names n as a number or digit string (the same 1-based convention as split-covers.js). Checks run in this fixed order:
 // (1) every numbered item must be covered; (2) every failure state and the live check named by the request must be named in some piece's rawText; (3) not every piece may say /do not edit/i. Returns null on pass.
 const NUMBERED_LINE_RE = /^\s*\d+[.)]\s+/;
 function checkDecompositionCoverage(taskText, pieces) {
+  // Only a split draft has pieces. A list with no rawText anywhere (the "tags" array of a sort answer, say) is not one, so there is nothing to cover.
+  if (Array.isArray(pieces) && !pieces.some((p) => p && typeof p.rawText === 'string')) return null;
   const items = String(taskText || '').split('\n').filter((l) => NUMBERED_LINE_RE.test(l)).map((l) => l.replace(NUMBERED_LINE_RE, '').trim());
   const list = Array.isArray(pieces) ? pieces.filter((p) => p && typeof p === 'object') : [];
   const covered = new Set();
@@ -328,7 +346,8 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
       excerpt,
     };
   }
-  const arr = parseSubTaskArray(text);
+  const verdictRead = readResolution(text);
+  const arr = parseSubTaskArray(verdictRead ? verdictRead.tail : text);
   if (arr === undefined) {
     return { verdict: 'blocked', reason: `${REQUIRED_PREFIX} No parseable JSON array was found in the draft.`, excerpt };
   }
@@ -360,7 +379,36 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
       excerpt,
     };
   }
+  const decompTaskText = (task && task.promptContext && task.promptContext.rawText) || (task && task.rawText) || '';
+  const decompMiss = checkDecompositionCoverage(decompTaskText, arr);
+  if (decompMiss && decompMiss.verdict === 'blocked') {
+    return { verdict: 'blocked', reason: decompMiss.reason, excerpt };
+  }
+  const coverageGapsList = checkPieceCoverage(text, arr);
+  if (coverageGapsList.length) {
+    return {
+      verdict: 'blocked',
+      reason: 'Decomposition coverage gaps:\n' + coverageGapsList.join('\n'),
+      excerpt,
+    };
+  }
   return null;
 }
 
-module.exports = { runDecomposeStructureCheck, parseSubTaskArray, invalidElementProblem, REQUIRED_PREFIX, HUB_PIECE_PREFIX, checkDecompositionCoverage };
+// CONTRACT NAMES ON THE SPLIT PATH: a name that the SHARED CONTRACT gives to a step ("subtask <n> defines ...") is added to that step's own text, so a later
+// step does not block on it. A name whose subtask index has no step is returned as a finding and added to no step. Returns null when the draft is not a
+// parseable decompose array. Otherwise { implementResponse, findings }: implementResponse is rewritten (RESOLUTION line plus a fenced json array) only when a step changed.
+function applyContractNames(task, implementResponse) {
+  const text = String(implementResponse || '');
+  if (!isDecompose(task, text)) return null;
+  const verdictRead = readResolution(text);
+  const arr = parseSubTaskArray(verdictRead ? verdictRead.tail : text);
+  if (!Array.isArray(arr) || !arr.length) return null;
+  const taskText = (task && task.promptContext && task.promptContext.rawText) || (task && task.rawText) || '';
+  const { subtasks, findings } = withContractNames(taskText, arr);
+  const changed = subtasks.some((s, i) => s.rawText !== arr[i].rawText);
+  if (!changed) return { implementResponse: text, findings };
+  return { implementResponse: `${verdictRead ? 'RESOLUTION: decompose\n' : ''}\`\`\`json\n${JSON.stringify(subtasks, null, 2)}\n\`\`\``, findings };
+}
+
+module.exports = { runDecomposeStructureCheck, parseSubTaskArray, invalidElementProblem, REQUIRED_PREFIX, HUB_PIECE_PREFIX, checkDecompositionCoverage, applyContractNames };

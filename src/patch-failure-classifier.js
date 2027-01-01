@@ -142,6 +142,7 @@ function classifyPatchFailure({ rawDiff, blockedReason, repoRoot }) {
 
         if (hasNearbyChanges) {
           fileState.state = 'conflicting_edit';
+          fileState.conflictLine = hunk.oldStart;
         } else {
           fileState.state = 'stale_context';
         }
@@ -165,7 +166,7 @@ function classifyPatchFailure({ rawDiff, blockedReason, repoRoot }) {
     const conflictingFile = fileStates.find((f) => f.state === 'conflicting_edit');
     return {
       classification: 'conflicting_edit',
-      detail: `another task changed the lines near ${conflictingFile.path}:${file.hunks[0]?.oldStart || '?'}`,
+      detail: `another task changed the lines near ${conflictingFile.path}:${conflictingFile.conflictLine || '?'}`,
     };
   }
 

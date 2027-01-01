@@ -93,6 +93,20 @@ test('blocked stall returns null (ff-53 record 1e4bf2)', () => {
   assert.equal(decideByRule(BLOCKED), null);
 });
 
+test('blocked stall returns null even when movedSinceStall and claimed are true', () => {
+  assert.equal(decideByRule({ ...BLOCKED, movedSinceStall: true, claimed: true }), null);
+});
+
+test('needs-clarification stall returns null even when movedSinceStall and claimed are true', () => {
+  assert.equal(decideByRule({ ...NEEDS_CLARIFICATION, movedSinceStall: true, claimed: true }), null);
+});
+
+test('ordinary non-model stage keeps the moved-or-claimed rule', () => {
+  const r = decideByRule({ ...MOVED, stage: 'unclaimed' });
+  assert.ok(r);
+  assert.equal(r.rule, 'moved-or-claimed');
+});
+
 test('needs-clarification stall returns null', () => {
   assert.equal(decideByRule(NEEDS_CLARIFICATION), null);
 });
@@ -114,4 +128,16 @@ test('every non-null action from the real fixtures is in ACTIONS', () => {
     assert.ok(ACTIONS.includes(r.action), `${r.action} not in ACTIONS`);
   }
   for (const rule of RULES) assert.ok(ACTIONS.includes(rule.action));
+});
+
+test('a premium task on one lane\'s skip list is left alone once; the second time the model steps take it', () => {
+  const facts = { ...MOVED, movedSinceStall: false, premiumPriority: true, onSkipList: true, skipListLeftBefore: false };
+  const got = decideByRule(facts);
+  assert.equal(got.rule, 'lane-skip-list');
+  assert.equal(got.action, 'leave');
+  assert.equal(decideByRule({ ...facts, skipListLeftBefore: true }), null);
+  assert.equal(decideByRule({ ...facts, skipListLeftBefore: undefined }), null);
+  assert.equal(decideByRule({ ...facts, onSkipList: false }), null);
+  assert.equal(decideByRule({ ...facts, stage: 'blocked' }), null);
+  assert.equal(decideByRule({ ...facts, waitsOnUnmerged: true }).rule, 'waits-on-unmerged');
 });

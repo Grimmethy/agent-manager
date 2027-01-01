@@ -52,13 +52,16 @@ filter_node_draft_names() {
 # than rely on that margin staying small.
 "$ONCE" || write_heartbeat_file "$INSTANCE_ID" "starting" "${LOCAL_MODEL:-}" "" "" "$(date -u '+%FT%T.%NZ' 2>/dev/null)"
 
+STOP_REQUESTED=0   # set by the TERM/INT trap below; read at the top of each tick and before each item
 # Graceful stop: same reasoning as local-worker.sh's trap -- deferred until the current
 # foreground review call returns, so this exits between items rather than mid-vote.
-trap 'printf "[review-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; exit 0' TERM INT
+trap 'printf "[review-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; STOP_REQUESTED=1' TERM INT
 
 HOME_LOGS="${HOME_LOGS:-$LOG_DIR}"                                                  # HOME_LOGS where we drop per-instance log files (so each daemon writes to its own file in a common folder rather than clobbering one another). Same idea as PowerShell's $env:LocalStatePath/log/$env:InstanceID pattern.
 LOG_FILE="${HOME_LOGS}/review-runner-${INSTANCE_ID}.log"          # per-instance log file — keeps reviewer status separate from worker (so operator can grep one without seeing other loops' output mixed in). Same pattern as PowerShell's `Start-Transcript -Path $jobLog` which each daemon script opens for its own status tracking.
 source "${SCRIPT_DIR}/wake-common.sh"   # wait_for_queue_change: the idle wait (ADR-0024 S3)
+source "${SCRIPT_DIR}/lib/script-reload.sh"
+remember_loaded_scripts "${SCRIPT_DIR}/review-runner.sh" "${SCRIPT_DIR}/orc-common.sh" "${SCRIPT_DIR}/agent-manager-common.sh" "${SCRIPT_DIR}/wake-common.sh" "${SCRIPT_DIR}/lib/script-reload.sh"
 LAST_WAKE=""; WAKE_RECONCILE_HITS=0; LAST_TICK_START=0; LAST_TICK_START_MS=0
 PACKAGE_SRC_DIR="${PACKAGE_SRC_DIR:-${SCRIPT_DIR}/../src}"
 
@@ -67,6 +70,11 @@ LOG_DIR="${LOG_DIR:-$HOME_LOGS}"                                                
 
 # Infinite polling loop same structure as all daemon scripts: bash 'while : do ... sleep' pattern matches what PowerShell does via while(true){ ... Start-Sleep -Seconds TICK } form in each .ps1 file.
 STARTED_AT="$(date -u '+%FT%T.%NZ' 2>/dev/null)"
+# Start-time backfill (duplicate records, HUB0001-12 class): once per real runner start, never per borrowed --once tick. scripts/reconcile-all.js
+# writes only stale reason markers and never moves a record; a failure is logged and the runner still starts.
+if ! "$ONCE"; then
+  node "${SCRIPT_DIR}/reconcile-all.js" "$PIPELINE_DIR" >>"$LOG_FILE" 2>&1 || printf '[review-%s] duplicate backfill exited non-zero -- continuing\n' "$INSTANCE_ID" >>"$LOG_FILE"
+fi
 
 # Per-item claim (2026-10-18, a second review daemon on the P40): this loop lists queue/review/ and used to review every file it saw, which is fine for ONE
 # daemon and double-reviews with two (the single-flight lock below is keyed by Ollama endpoint, so the 3090 and the P40 reviewer do not serialize against each
@@ -79,44 +87,53 @@ release_current_claim() {
   [[ -n "$CURRENT_CLAIM" ]] && rm -rf "${CLAIM_DIR}/${CURRENT_CLAIM}.d"
   CURRENT_CLAIM=""
 }
+# install_review_claim <claim dir> -> 0 when this daemon now holds it. The claim is built aside with its owner file and renamed into place: rename fails on a claim that
+# exists, so one daemon wins, and a claim is never seen without its owner (same layout and rule as src/record-claim.js).
+install_review_claim() {
+  local d="$1" stage
+  stage="${CLAIM_DIR}/.${d##*/}.stage-${BASHPID}-${RANDOM}"
+  mkdir "$stage" 2>/dev/null || return 1
+  printf '%s %s\n' "$$" "$INSTANCE_ID" > "${stage}/owner"
+  mv -T "$stage" "$d" 2>/dev/null && return 0
+  rm -rf "$stage"
+  return 1
+}
 claim_review_item() {
-  local name="$1" d="${CLAIM_DIR}/${1}.d" owner_pid age
+  local name="$1" d="${CLAIM_DIR}/${1}.d" owner owner_pid age tomb
   mkdir -p "$CLAIM_DIR" 2>/dev/null
-  if mkdir "$d" 2>/dev/null; then
-    printf '%s %s\n' "$$" "$INSTANCE_ID" > "${d}/owner"
-    CURRENT_CLAIM="$name"
-    return 0
+  if install_review_claim "$d"; then CURRENT_CLAIM="$name"; return 0; fi
+  owner="$(cat "${d}/owner" 2>/dev/null)"; owner_pid="${owner%% *}"
+  age=$(( $(date +%s) - $(stat -c %Y "$d" 2>/dev/null || date +%s) ))
+  if (( age < 10800 )); then
+    [[ -n "$owner_pid" ]] || return 1                 # just released, or being taken over: another daemon is acting on it
+    kill -0 "$owner_pid" 2>/dev/null && return 1      # another live daemon is reviewing it
   fi
-  owner_pid="$(awk '{print $1}' "${d}/owner" 2>/dev/null)"
-  age=$(( $(date +%s) - $(stat -c %Y "$d" 2>/dev/null || echo 0) ))
-  if [[ -n "$owner_pid" ]] && kill -0 "$owner_pid" 2>/dev/null && (( age < 10800 )); then
-    return 1   # another live daemon is reviewing it
-  fi
-  rm -rf "$d"
-  if mkdir "$d" 2>/dev/null; then
-    printf '%s %s\n' "$$" "$INSTANCE_ID" > "${d}/owner"
-    CURRENT_CLAIM="$name"
-    return 0
-  fi
+  # Stale. One daemon at a time takes it over: the marker is created exclusively, then the owner is read again, so a claim somebody else has just made is left alone.
+  mkdir "${d}/.takeover" 2>/dev/null || (( age >= 10800 )) || return 1
+  if [[ "$(cat "${d}/owner" 2>/dev/null)" != "$owner" ]]; then rmdir "${d}/.takeover" 2>/dev/null; return 1; fi
+  tomb="${CLAIM_DIR}/.${name}.d.tomb-${BASHPID}-${RANDOM}"
+  mv -T "$d" "$tomb" 2>/dev/null || return 1
+  rm -rf "$tomb"
+  if install_review_claim "$d"; then CURRENT_CLAIM="$name"; return 0; fi
   return 1
 }
 trap release_current_claim EXIT
+
+# The standing daemon ends itself before it takes more work when a script it loaded has changed; the watchdog starts it again at once on the new code
+# ('restarting' heartbeat, src/dead-process-check.js). A --once tick is a fresh process anyway.
+leave_if_scripts_changed() {
+  "$ONCE" && return 0
+  loaded_scripts_changed || return 0
+  printf '[review-%s] a script it loaded has changed on disk -- exiting so the watchdog starts it on the new code.\n' "$INSTANCE_ID" >&2
+  write_heartbeat_file "$INSTANCE_ID" "restarting" "${LOCAL_MODEL:-}" "" "" "$STARTED_AT"
+  exit 0
+}
 
 # Re-read a dashboard model-override for THIS instanceId once per tick (Workers tab
 # dropdown, 2026-08-18) -- exports LOCAL_MODEL for this tick so every write_heartbeat_file
 # and review-task.js call below picks it up automatically; no per-call-site change needed.
 # Reviewer is always Ornith (never Claude), unlike local-worker.sh's two lanes, so this is
 # the simpler single-model version of that script's refresh_active_model.
-# The single-flight lock key for a review: the Ollama ENDPOINT this daemon talks to (`ollama-<host>-<port>`), NOT the model name. Worker drafts lock through
-# gpu-arbiter.js keyed by that same endpoint key (localOllamaLockKey), and the lockfile name is derived from the key, so a review keyed by model name took a DIFFERENT
-# lockfile for the same GPU and never excluded a draft (2026-10-21: worker-p40 and reviewer-p40 overlapped on the P40 VM, whose llama-server was OOM-killed). The JS
-# helper is the one definition of the key; fall back to the old model key only if node cannot run it, so a failure here never blocks a review.
-review_lock_key() {
-  local key
-  key="$(node -e 'process.stdout.write(require(process.argv[1]).localOllamaLockKey())' "${PACKAGE_SRC_DIR}/lib/ollama-lock-key.js" 2>/dev/null)"
-  printf '%s' "${key:-${LOCAL_MODEL:-}}"
-}
-
 capture_base_local_model
 refresh_active_model() {
   LOCAL_MODEL="$(effective_local_model "$INSTANCE_ID")"       # the dashboard override, else the launch model: removing an override puts the reviewer back
@@ -136,7 +153,7 @@ borrow_review_from_pool() {
     (( ${#env_args[@]} > 0 )) || continue
     printf '[review-%s] home project has nothing to review -- borrowing a tick from %s\n' "$INSTANCE_ID" "$pipe"
     rc=0
-    env "${env_args[@]}" bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
+    env "${env_args[@]}" AGENT_MANAGER_BORROWED_TICK=true bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
     if (( rc == 10 )); then
       node "${PACKAGE_SRC_DIR}/pool-projects.js" --mark "$pipe" reviewer >>"$LOG_FILE" 2>&1 || true
       did_work=true
@@ -153,6 +170,60 @@ borrow_review_from_pool() {
 note_stalled_reviews() {
   local reason="$1"
   AGENT_MANAGER_INSTANCES_DIR="$INSTANCES_DIR" node "${PACKAGE_SRC_DIR}/pool-projects.js" --note-stalled-reviews "$PIPELINE_DIR" "$reason" >>"$LOG_FILE" 2>&1 || true
+}
+
+# Critical-first borrow (2026-12-25, HUB1117 follow-up): at tick start, BEFORE premium reach, use src/critical-review-pick.js to find the oldest
+# unclaimed critical draft in any other registered project. If one exists elsewhere AND the home review/ holds no critical draft, run ONE borrowed
+# --once review tick for that draft (same shape as borrow_premium_review_from_projects: picker → env-args → --once child) and end the tick. A home
+# critical draft still wins the tie between two criticals (the picker's oldest-first rule picks the older of home vs. borrowed; if home's critical is
+# older the picker returns home and this function returns 1 so the borrow is skipped). Reuses the picker; does not write a second rule for what is critical.
+# Failure states: failed lookup, empty lookup, home holds a critical draft, or borrowed tick reviewed nothing -- all leave the tick as it is today (no
+# borrow, continue to premium / home scan). Kill switch AGENT_MANAGER_CRITICAL_REACH=false.
+borrow_critical_review_from_projects() {
+  [[ "${AGENT_MANAGER_CRITICAL_REACH:-true}" != "false" ]] || return 1
+  local pick
+  pick="$(node "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")" || return 1
+  [[ -n "$pick" ]] || return 1
+  local project name
+  IFS=$'\t' read -r project name <<< "$pick"
+  # Picker returned a critical draft in this home project -- home critical goes first, no borrow.
+  if [[ "$project" == "$PIPELINE_DIR" ]]; then
+    return 1
+  fi
+  # Check whether home review/ holds any critical draft (reuse the picker, scoped to home only).
+  local home_pick
+  home_pick="$(node -e 'const {pickCriticalReview}=require(process.argv[1]);const r=pickCriticalReview(process.argv[2],process.argv[3],{projects:[{pipelineDir:process.argv[2]}]});process.stdout.write(r?"found":"");' "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")"
+  if [[ "$home_pick" == "found" ]]; then
+    return 1   # home holds a critical draft: it wins the tie, the home scan reviews it
+  fi
+  local env_args=()
+  mapfile -t env_args < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$project" "$INSTANCES_DIR" 2>>"$LOG_FILE")
+  (( ${#env_args[@]} > 0 )) || return 1
+  printf '[review-%s] home has no critical review -- borrowing a CRITICAL review tick from %s\n' "$INSTANCE_ID" "$project"
+  local rc=0
+  env "${env_args[@]}" AGENT_MANAGER_BORROWED_TICK=true bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
+  if (( rc == 10 )); then
+    did_work=true
+    return 0
+  fi
+  if (( rc != 0 )); then printf '[review-%s] critical review tick from %s exited %s (treated as empty)\n' "$INSTANCE_ID" "$project" "$rc" >&2; fi
+  return 1
+}
+
+# urgent_review_elsewhere -> 0 when another registered project holds a critical or premium draft no live reviewer has claimed. Asked between two items of the home list,
+# before an ordinary one: the borrow calls run only at the start of a tick, and a tick drains the whole home list (seen 2026-12-26: a critical draft waited 40+ minutes behind
+# ordinary home drafts). Leaving the list is enough: the next tick starts at once and its borrow calls take the draft. A failed lookup is 1: the home list goes on.
+# With the word `critical` only a critical draft counts: asked that way before a PREMIUM home item, so a critical draft elsewhere does not wait behind a long premium list.
+urgent_review_elsewhere() {
+  local pick=''
+  if [[ "${AGENT_MANAGER_CRITICAL_REACH:-true}" != "false" ]]; then
+    pick="$(node "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")" || pick=''
+    if [[ "$pick" == *$'\t'* && "${pick%%$'\t'*}" != "$PIPELINE_DIR" ]]; then return 0; fi
+  fi
+  if [[ "${1:-}" != critical && "${AGENT_MANAGER_PREMIUM_REACH:-true}" != "false" ]]; then
+    [[ -n "$(node "${PACKAGE_SRC_DIR}/pool-projects.js" --premium-projects reviewer 2>>"$LOG_FILE")" ]] && return 0
+  fi
+  return 1
 }
 
 # Premium reach (2026-10-18, Grimmethy: "premium priority tasks happen regardless of what project repo is currently selected (currently
@@ -174,7 +245,7 @@ borrow_premium_review_from_projects() {
     (( ${#env_args[@]} > 0 )) || continue
     printf '[review-%s] home has no premium review -- borrowing a PREMIUM review tick from %s\n' "$INSTANCE_ID" "$pipe"
     rc=0
-    env "${env_args[@]}" AGENT_MANAGER_PREMIUM_ONLY_TICK=true bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
+    env "${env_args[@]}" AGENT_MANAGER_PREMIUM_ONLY_TICK=true AGENT_MANAGER_BORROWED_TICK=true bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
     if (( rc == 10 )); then
       node "${PACKAGE_SRC_DIR}/pool-projects.js" --mark-premium "$pipe" reviewer "$PIPELINE_DIR" >>"$LOG_FILE" 2>&1 || true
       did_work=true
@@ -187,6 +258,8 @@ borrow_premium_review_from_projects() {
 }
 
 while :; do
+  [[ "$STOP_REQUESTED" == 1 ]] && break                                       # a TERM/INT arrived: finish the previous tick (its approve/block move is done) and leave
+  leave_if_scripts_changed
   LAST_TICK_START="$(date +%s)"; LAST_TICK_START_MS="$(date +%s%3N)"                 # the idle wait measures its minimum gap from here and reports any review item that arrived after it (catch-up)
   # infinite iteration until script exits (or is SIGTERM'd by system). Bash doesn't have Python-style 'while True:' so uses ':' no-op as condition which always returns 0=success so loop body executes forever; same semantic effect of PowerShell's `$true` boolean we use above.
   refresh_active_model                                                          # pick up a dashboard model-override change (or its removal) before this tick does any real work.
@@ -240,10 +313,14 @@ while :; do
 
   did_work=false                                                                 # tracks whether this tick actually reviewed anything -- drives the idle-only backoff at the bottom of the loop (see its own comment).
 
-  # Premium reach: another project's premium review goes before this reviewer's home REGULAR reviews (home premium still wins -- see the function).
+  # Critical-first borrow: another project's critical review goes before this reviewer's home reviews (home critical still wins -- see the function). Runs BEFORE premium reach so a critical item in another project is reviewed before a home premium one.
   if ! "$ONCE"; then note_stalled_reviews 'no live reviewer has claimed it yet'; fi
+  if ! "$ONCE" && borrow_critical_review_from_projects; then sleep 1; continue; fi
+
+  # Premium reach: another project's premium review goes before this reviewer's home REGULAR reviews (home premium still wins -- see the function).
   if ! "$ONCE" && borrow_premium_review_from_projects; then sleep 1; continue; fi
   items=()
+  declare -A item_reason=()                                                      # file name -> critical | premium | rest, from review-picker.js below; empty when it did not run
   while IFS= read -r name; do
     [[ "$name" == *.json ]]                                                    || continue        # only process JSON files, same filter as local-worker.sh's own claim loop (and same class of bug fixed there: a bare `!` would silently skip every real task file).
     items+=("$name")
@@ -267,14 +344,16 @@ while :; do
   # 30; done` loop has no equivalent fast-repeat path, so processing the whole snapshot
   # per tick is what keeps a backlog from taking N*30s longer than it needs to).
   # Critical-first order (HUB1117): review-picker.js reorders the mtime list above (critical task and its hub pieces first, then premium, then the rest).
-  # Skipped in the filter-only modes, which already narrow the list. The slot is read by node inside review-picker.js, not in bash.
+  # Skipped in the filter-only modes, which already narrow the list. The slot path is resolved by critical-state.js (_statePath) and read by review-picker.js.
   if ! { "$TICK_NODE_DRAFT_ONLY" || "$TICK_PREMIUM_ONLY"; } && (( ${#items[@]} > 1 )); then
-    picker_out="$(node "${PACKAGE_SRC_DIR}/review-picker.js" "$review_dir" "${INSTANCES_DIR}/critical-state.json" "$(basename "$PIPELINE_DIR")" 2>>"$LOG_FILE")" || picker_out=""
+    # The slot path comes from critical-state.js _statePath (the same resolver the writer uses), so the picker never reads a different folder than the one that is written.
+    critical_state_file="$(node -e 'process.stdout.write(require(process.argv[1] + "/critical-state.js")._statePath(process.argv[2]))' "${PACKAGE_SRC_DIR}" "$PIPELINE_DIR" 2>>"$LOG_FILE")" || critical_state_file=""
+    picker_out="$(node "${PACKAGE_SRC_DIR}/review-picker.js" "$review_dir" "$critical_state_file" "$(basename "$PIPELINE_DIR")" 2>>"$LOG_FILE")" || picker_out=""
     if [[ -n "$picker_out" ]]; then
       items=()
       while IFS=$'\t' read -r p_proj p_name p_id p_reason p_passed; do
         [[ -n "$p_name" ]] || continue
-        items+=("$p_name")
+        items+=("$p_name"); item_reason["$p_name"]="$p_reason"
         printf 'picked %s/%s reason=%s\n' "$p_proj" "$p_id" "$p_reason" >>"$LOG_FILE"
         if [[ "$p_reason" == critical ]] && (( p_passed > 0 )); then
           printf 'critical-first: moved %s ahead of %s items\n' "$p_id" "$p_passed" >>"$LOG_FILE"
@@ -295,8 +374,36 @@ while :; do
   fi
   for name in "${items[@]}"; do
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
+    [[ "$STOP_REQUESTED" == 1 ]] && break                                     # TERM/INT during the previous item: its move is done, so stop before claiming another
+    leave_if_scripts_changed
+    urgent_scope=''; [[ "${item_reason[$name]:-rest}" == premium ]] && urgent_scope=critical
+    if "$did_work" && ! "$ONCE" && [[ "${item_reason[$name]:-rest}" != critical ]] && urgent_review_elsewhere "$urgent_scope"; then
+      printf '[review-%s] another project holds a critical or premium review -- leaving the home list, the next tick takes it\n' "$INSTANCE_ID"
+      break
+    fi
     file="${review_dir}/${name}"
     [[ -f "$file" && -s "$file" ]]                                             || continue        # skip non-file / empty (likely mid-write by another process) — same safety check local-worker.sh's claim loop uses.
+
+    # Deferred review (HUB0847 3/4): a task whose reviewDeferUntil is still in the future (set by the plan-limit branch) is skipped this tick, before
+    # any claim or review call. A past or absent reviewDeferUntil is cleared in the same queue-owner write that starts the attempt, so it resumes on this tick.
+    defer_gate="$(node -e '
+      const qo = require(process.argv[1]);
+      const {isDeferred} = require(process.argv[2]);
+      const file = process.argv[3];
+      const pipelineDir = process.argv[4];
+      let id = "";
+      try { id = JSON.parse(require("fs").readFileSync(file, "utf8")).id || ""; } catch (e) {}
+      const loc = id ? qo.find(id, {pipelineDir, from: "review"}) : null;
+      if (!loc) { console.log("go"); process.exit(0); }
+      const rec = loc.data;
+      if (isDeferred({deferUntil: rec.reviewDeferUntil}, Date.now())) { console.log("defer " + rec.reviewDeferUntil); process.exit(0); }
+      if (rec.reviewDeferUntil) qo.update(id, {reviewDeferUntil: null}, {pipelineDir, from: "review"});
+      console.log("go");
+    ' "${PACKAGE_SRC_DIR}/queue-owner.js" "${PACKAGE_SRC_DIR}/review-quota.js" "$file" "$QUEUE_DIR/.." 2>>"$LOG_FILE")" || defer_gate="go"
+    if [[ "$defer_gate" == defer* ]]; then
+      printf '[review-%s] %s deferred by a plan limit until %s -- skipped this tick, stays in review/\n' "$INSTANCE_ID" "$name" "${defer_gate#defer }" >&2
+      continue
+    fi
 
     claim_review_item "$name" || continue                                      # another review daemon has it
     [[ -f "$file" && -s "$file" ]]                                             || continue        # it moved between our listing and our claim
@@ -330,38 +437,11 @@ while :; do
     # queue/review/ backlog with items unreviewed since 2026-08-25.
     if "$UNDER_PRESSURE"; then if "$TICK_NODE_DRAFT_ONLY"; then printf '[review-%s] swap-only critical memory pressure: reviewing node draft %s anyway\n' "$INSTANCE_ID" "$name" >&2; else printf '[review-%s] tight memory pressure: reviewing premium item %s anyway\n' "$INSTANCE_ID" "$name" >&2; fi; fi
     printf '[review-%s] reviewing %s\n' "$INSTANCE_ID" "$name" >&2
-    # "queued" until the single-flight lock is actually held, then "working" -- see
-    # local-worker.sh's process_drafting_file for the full rationale (2026-08-19,
-    # Grimmethy: "add the distinct queued status. The current is too unclear").
-    write_heartbeat_file "$INSTANCE_ID" "queued" "${LOCAL_MODEL:-}" "$task_id" "review" "$STARTED_AT"
-
-    # Single-flight lock (agent-manager-common.sh's acquire_single_flight_lock -- see its
-    # own header), keyed by the Ollama endpoint (review_lock_key, above; was LOCAL_MODEL until 2026-10-21) -- every review now genuinely uses the local
-    # model, so this always needs to serialize against every other local GPU call the
-    # same way local-draft.js's own withLockFn does (2026-08-25, root-caused live: two
-    # different lockfiles guarding the SAME physical model/GPU never actually serialized
-    # against each other -- confirmed live via Ollama's own "timed out waiting for
-    # llama-server to start: context canceled"). Same key shape local-draft.js passes, so
-    # both sides compute the identical lockfile for the same model name.
-    #
-    # 2026-08-27, root-caused live: acquire_single_flight_lock now has a bounded wait
-    # (see its own comment) instead of blocking forever -- this checks that return code
-    # rather than calling straight through into review-task.js regardless. Confirmed
-    # live: the kernel-level lock was held by a PID that no longer existed, and three
-    # real waiters (this daemon included) sat blocked for 20+ minutes with no recovery.
-    # On a timeout, skip the real review-task.js call entirely (there's no lock to run
-    # it safely under) and synthesize a review_result the SAME infra-failure handling
-    # below already knows how to bound-retry-then-give-up on -- "timed out" matches
-    # INFRA_FAILURE_PATTERN, so this task gets exactly the same requeue-round treatment
-    # a genuinely transient Ollama timeout already gets, not a silent permanent hang.
-    if acquire_single_flight_lock "$(review_lock_key)"; then
-      write_heartbeat_file "$INSTANCE_ID" "working" "${LOCAL_MODEL:-}" "$task_id" "review" "$STARTED_AT"
-      review_result="$(node "${PACKAGE_SRC_DIR}/review-task.js" "$file" 2>>"$LOG_FILE")"
-      release_single_flight_lock
-    else
-      printf '[review-%s] single-flight lock timed out for %s -- treating as an infra failure instead of hanging further.\n' "$INSTANCE_ID" "$task_id" >&2
-      review_result="lock acquisition timed out waiting for the single-flight lock"
-    fi
+    # No lock around the review: every model call inside it takes the endpoint's lease itself (src/ollama-http.js), in class 'review'. Until 2026-12-30 the lock was held for
+    # the whole review, also while it only ran tests, and the card stood idle with the lanes waiting. A lease that is not granted in time still reads "timed out" and is
+    # requeued as an infra failure below.
+    write_heartbeat_file "$INSTANCE_ID" "working" "${LOCAL_MODEL:-}" "$task_id" "review" "$STARTED_AT"
+    review_result="$(AGENT_MANAGER_LEASE_CLASS=review node "${REVIEW_TASK_JS:-${PACKAGE_SRC_DIR}/review-task.js}" "$file" 2>>"$LOG_FILE")"
     review_succeeded="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.succeeded?"true":"false")}catch(e){console.log("false")}')"
     review_verdict="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.verdict||"")}catch(e){console.log("")}')"
 
@@ -442,6 +522,27 @@ while :; do
       # leftover-review pass skips it until then (no new timer or poll, ADR-0024). Deliberately NO reviewFailureCount increment, NO
       # infra-requeue round and NO block, so a quota window can never send the task to needs-clarification. This tick stops claiming.
       printf '[review-%s] review deferred on a rate limit until %s -- not counted as a failure; %s stays in review/\n' "$INSTANCE_ID" "$quota_resume" "$task_id" >&2
+    elif plan_defer="$(printf '%s' "$review_result" | node -e '
+        const qo = require(process.argv[1]);
+        const {classifyPlanLimit} = require(process.argv[2]);
+        const taskId = process.argv[3];
+        const pipelineDir = process.argv[4];
+        let text = "";
+        try { text = require("fs").readFileSync(0, "utf8"); } catch (e) {}
+        const c = classifyPlanLimit(text, Date.now());
+        if (c.kind !== "QUOTA_WAIT") process.exit(0);
+        const loc = qo.find(taskId, {pipelineDir, from: "review"});
+        if (!loc) process.exit(0);
+        const rec = loc.data;
+        rec.history = rec.history || [];
+        rec.history.push({ stage: "review-deferred", at: new Date().toISOString(), detail: "plan limit: review deferred until " + c.deferUntil + " -- not counted as a failure" });
+        qo.update(taskId, { reviewDeferUntil: c.deferUntil, history: rec.history }, { pipelineDir, from: "review" });
+        console.log(c.deferUntil);
+      ' "${PACKAGE_SRC_DIR}/queue-owner.js" "${PACKAGE_SRC_DIR}/review-quota.js" "$task_id" "$QUEUE_DIR/.." 2>>"$LOG_FILE")"; [[ -n "$plan_defer" ]]; then
+      # Ollama plan limit on a review call (HTTP 429 with error 'plan-limit' and a resetsAt) -- a TEMPORARY capacity condition (src/review-quota.js).
+      # The deferral is persisted as reviewDeferUntil (ISO) plus one history entry; the item stays in review/. Deliberately NO reviewFailureCount
+      # increment, NO infra-requeue round and NO block. No timer or poll is added here; the per-tick selection honours reviewDeferUntil.
+      printf '[review-%s] review deferred on a plan limit until %s -- not counted as a failure; %s stays in review/\n' "$INSTANCE_ID" "$plan_defer" "$task_id" >&2
     else
       # Review call itself failed (unknown domain, Ollama unreachable, etc.) -- leave the
       # file in review/ rather than lose it; it's picked up again next tick. Matches
@@ -547,6 +648,13 @@ while :; do
   # under 50% uptime on a real backlog whose individual reviews finish well under 30s).
   # A borrowed tick reports to the daemon that ran it and ends; otherwise an idle reviewer works another suite project now.
   if "$ONCE"; then
+    # Empty home review/ on a --once tick: borrow the same way the daemon does (critical first, then premium, then the pool walk). A borrowed child
+    # runs with AGENT_MANAGER_BORROWED_TICK=true and never borrows again, so a chain of projects cannot form.
+    if ! "$did_work" && [[ "${AGENT_MANAGER_BORROWED_TICK:-}" != "true" ]]; then
+      borrow_critical_review_from_projects || true
+      if ! "$did_work"; then borrow_premium_review_from_projects || true; fi
+      if ! "$did_work"; then borrow_review_from_pool; fi
+    fi
     if "$did_work"; then exit 10; fi
     exit 0
   fi

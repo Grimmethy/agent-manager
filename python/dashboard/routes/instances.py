@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 import sqlite3
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 
@@ -60,7 +62,7 @@ def lane_fields_for(instance_id, lane_defs):
 def api_instances():
     from app import (
         OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, _expected_instance_ids, _heartbeat_owner_alive,
-        instances_dir, parse_hb_timestamp, read_heartbeat_safe, worker_lane_defs,
+        instances_dir, is_reviewer_instance_id, lane_does_review, parse_hb_timestamp, read_heartbeat_safe, worker_lane_defs,
     )
     results = []
     seen_ids = set()
@@ -69,6 +71,8 @@ def api_instances():
         for f in sorted(inst_dir.glob("*.json")):
             data = read_heartbeat_safe(f)
             if not data or not data.get("lastHeartbeat"):
+                continue
+            if lane_does_review() and is_reviewer_instance_id(data["instanceId"]):
                 continue
             seen_ids.add(data["instanceId"])
             last_hb = parse_hb_timestamp(data["lastHeartbeat"])
@@ -91,7 +95,8 @@ def api_instances():
                 # Is the daemon behind a stale heartbeat still running? The Workers tab says "idle, waiting" for a live one and "dead" for a gone one. None when not stale.
                 "processAlive": _heartbeat_owner_alive(data) if age is not None and age > threshold else None,
             })
-    # Fill in a placeholder "offline" card for every daemon launch.sh would normally start
+    # Fill in a placeholder "offline" card for every daemon this machine would normally start: its own lanes from the lane registry
+    # (_expected_instance_ids), plus the reviewers and the watchdog only when an active repo root is set.
     # but that has no (fresh-enough) heartbeat file on disk -- previously the Workers tab
     # went entirely blank ("No instances found -- is the pipeline running?") whenever the
     # pipeline was stopped from a clean state, instead of showing operators which workers
@@ -205,12 +210,69 @@ def api_instance_set_enabled(instance_id):
     })
 
 
+# Reviewer restart (the Restart route also takes 'reviewer' and 'reviewer-<n>'): one SIGTERM to the reviewer daemon's pid, after its pid file and
+# /proc cmdline are checked. The reviewer restarts after its current review; nothing is started here, and restart-lane.sh is not used.
+_REVIEWER_RESTART_NAME = re.compile(r"^reviewer(?:-(\d+))?$")
+_REVIEWER_RESTART_NOTE = "the reviewer restarts after its current review"
+
+
+def _send_signal(pid, sig):
+    """Send one signal to one pid. A module-level seam: the route tests replace it with a fake so no real signal is sent."""
+    os.kill(pid, sig)
+
+
+def _proc_cmdline(pid):
+    """The /proc/<pid>/cmdline of a process as one string (NULs turned into spaces), or None when the process is gone."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def _reviewer_pid_dir():
+    """The pids directory, the same one scripts/restart-lane.sh uses (AGENT_MANAGER_PID_DIR, else ~/.local/state/agent-manager/pids)."""
+    return os.environ.get("AGENT_MANAGER_PID_DIR") or os.path.join(os.path.expanduser("~"), ".local", "state", "agent-manager", "pids")
+
+
+def _restart_reviewer(name, match):
+    """Restart route for 'reviewer' / 'reviewer-<n>': read the pid file, check the pid is scripts/review-runner.sh, send one SIGTERM."""
+    n = match.group(1)
+    pid_file = os.path.join(_reviewer_pid_dir(), f"review-runner-{n}.pid" if n else "review-runner.pid")
+    try:
+        with open(pid_file, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return jsonify({"ok": False, "reviewer": name, "error": "not running"}), 200
+    try:
+        pid = int(raw)
+    except ValueError:
+        return jsonify({"ok": False, "reviewer": name, "error": f"pid file {pid_file} does not hold a pid"}), 409
+    if pid <= 0:
+        return jsonify({"ok": False, "reviewer": name, "error": f"pid file {pid_file} does not hold a pid"}), 409
+    cmdline = _proc_cmdline(pid)
+    if cmdline is None:
+        return jsonify({"ok": False, "reviewer": name, "pid": pid, "error": "not running"}), 200
+    if "scripts/review-runner.sh" not in cmdline:
+        return jsonify({"ok": False, "reviewer": name, "pid": pid, "error": f"pid {pid} is not scripts/review-runner.sh; nothing was signalled"}), 409
+    try:
+        _send_signal(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return jsonify({"ok": False, "reviewer": name, "pid": pid, "error": "not running"}), 200
+    except OSError as e:
+        return jsonify({"ok": False, "reviewer": name, "pid": pid, "error": f"could not signal pid {pid}: {e}"}), 500
+    return jsonify({"ok": True, "reviewer": name, "pid": pid, "note": _REVIEWER_RESTART_NOTE}), 200
+
+
 @instances_bp.route("/api/instances/<instance_id>/restart", methods=["POST"])
 def api_instance_restart(instance_id):
     """Planned restart of one worker lane (Workers tab Restart button; HUB1316, 2026-12-08): runs scripts/restart-lane.sh, which checks the lane's
     daemon pid really is local-worker.sh <lane>, writes the restart marker instances/<lane>.restart and sends that one pid SIGTERM. The watchdog starts
     the lane again at its next tick (no 300 s stale wait); the new pid shows on the card once its first heartbeat lands. Only defined worker lanes
     (src/lanes.js) can be restarted. 200 {"ok": true, "pid": <old pid>, ...}; 404 unknown lane; 409 {"ok": false, "error"} when the script refused."""
+    reviewer_match = _REVIEWER_RESTART_NAME.match(instance_id)
+    if reviewer_match:
+        return _restart_reviewer(instance_id, reviewer_match)
     from app import instances_dir, worker_lane_ids
     lanes = worker_lane_ids()
     if not instance_id.startswith("worker-") or instance_id not in (lanes or []):
@@ -605,6 +667,31 @@ def _task_is_placed(qdir, task_id):
     return any((p / f"{task_id}.json").is_file() for p in lanes)
 
 
+def _promote_adhoc_for_pin(qdir, task_id):
+    """Pin on a task still in queue/adhoc/: run the existing mover, `node src/task-sources.js --promote-adhoc <taskId>`, in that project's environment
+    (AGENT_MANAGER_PIPELINE_DIR, as _run_pinned_lane_cli sets it). Exit 0 means the task is now in pending/. Exit 1 means it stays in adhoc/: the
+    refusal names the task's dependsOn ids (the mover gives no reason), and the file is never moved here. A mover that cannot run or times out is
+    refused with its error. Every refusal aborts 409 with the reason, never a 404."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = {**os.environ, "AGENT_MANAGER_PIPELINE_DIR": str(qdir.parent)}
+    try:
+        res = subprocess.run(["node", os.path.join(repo_root, "src", "task-sources.js"), "--promote-adhoc", task_id],
+                             capture_output=True, text=True, cwd=repo_root, env=env, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        abort(409, description=f"'{task_id}' stays in adhoc/: the promotion mover could not run: {e}")
+    if res.returncode == 0:
+        return
+    try:
+        data = json.loads((qdir / "adhoc" / f"{task_id}.json").read_text(encoding="utf-8"))
+        waits = [str(d) for d in (data.get("dependsOn") or [])]
+    except (OSError, ValueError, AttributeError):
+        waits = []
+    if waits:
+        abort(409, description=f"'{task_id}' stays in adhoc/: it waits for {', '.join(waits)}")
+    detail = (res.stderr or res.stdout or "no output").strip()[:300]
+    abort(409, description=f"'{task_id}' stays in adhoc/: the promotion mover refused it: {detail}")
+
+
 def _restore_claim(claim, target):
     """Put the claimed copy back at target WITHOUT overwriting (os.link refuses to). 'stamped' when it went back; 'recreated' when something
     created target meanwhile, and then the claim is kept for a person (nothing is deleted)."""
@@ -695,7 +782,12 @@ def api_instance_assign_task(instance_id):
     # The check runs BEFORE the relocate and the kill below (src/pinned-lane.js assignRunningLane, checkOnly): a pin that will be refused
     # stops nothing -- no relocate, no kill, no write.
     if not _task_is_placed(qdir, task_id):
-        abort(404, description=f"'{task_id}' was not found in pending/ or any worker's drafting/")
+        if not (qdir / "adhoc" / f"{task_id}.json").is_file():
+            abort(404, description=f"'{task_id}' was not found in pending/ or any worker's drafting/")
+        # A task still in adhoc/ is promoted to pending/ by the existing mover (the call scripts/local-worker.sh makes for a dispatch offer).
+        _promote_adhoc_for_pin(qdir, task_id)
+        if not _task_is_placed(qdir, task_id):
+            abort(404, description=f"'{task_id}' was not found in pending/ or any worker's drafting/")
     status, res = _run_pinned_lane_cli(["assign", task_id, instance_id, "--pipeline-dir", str(qdir.parent), "--check"])
     if status != 200:
         refusal = res.get("error") or "refused"

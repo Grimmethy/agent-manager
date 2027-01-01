@@ -37,19 +37,10 @@ function revisionKeepsAnswerShape(task, revised) {
   }
 }
 
-async function runCritiqueAndRevision(task, {
-  maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, attempt, recordModelCall,
-}) {
-  // Deliberate 2026-08-25 data-driven skip, NOT dead weight: advisory-prose sources
-  // (observability_review / performance_review et al.) produce short prose verdicts, not
-  // code diffs, and critique was a measurable no-op 90.9%/94.9% of the time across
-  // 1341+453 real runs (12.2 combined hours) while the same verdict already goes through
-  // the full independent majority-vote review immediately after. Full rationale with the
-  // measured data: src/local-draft.js:956-974 (this file's pre-extraction home).
-  if (isAdvisoryProseSource(resolveSourceName(task))) {
-    return;
-  }
-
+// Advisory pre-filters run before the critique call. Both are best-effort leads for the
+// critic, never hard blocks: any failure leaves task.preFilterFlags untouched and the
+// critique proceeds unchanged. Flags are deduplicated by type + detail.
+function applyAdvisoryPreFilters(task) {
   // Advisory pre-critique fact-check on the IMPLEMENT RESPONSE (brain-dump
   // bd-1788725054994): missingFileCheck (src/draft-file-guard.js -- a pure checkDraft
   // wrapper) flags file paths the draft names that do not exist in the repo and are not
@@ -92,6 +83,23 @@ async function runCritiqueAndRevision(task, {
   } catch (err) {
     console.warn('[local-draft] pre-critique find-string check failed (advisory):', (err && err.message) || err);
   }
+}
+
+async function runCritiqueAndRevision(task, {
+  maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, attempt, recordModelCall,
+}) {
+  // Deliberate 2026-08-25 data-driven skip, NOT dead weight: advisory-prose sources
+  // (observability_review / performance_review et al.) produce short prose verdicts, not
+  // code diffs, and critique was a measurable no-op 90.9%/94.9% of the time across
+  // 1341+453 real runs (12.2 combined hours) while the same verdict already goes through
+  // the full independent majority-vote review immediately after. Full rationale with the
+  // measured data: src/local-draft.js:956-974 (this file's pre-extraction home).
+  if (isAdvisoryProseSource(resolveSourceName(task))) {
+    return;
+  }
+
+  // Advisory pre-filters (missing-file and find-string) run as one helper; see applyAdvisoryPreFilters.
+  applyAdvisoryPreFilters(task);
 
   // Test-framework gate (lib/test-framework.js, 2026-10-08): a test file this change CREATES must be written for a framework its package can run. Three
   // TaxHarvest drafts created jest / @testing-library tests in packages that have neither (the frontend has no runner at all); each was dead code that only a
@@ -266,9 +274,20 @@ async function runCritiqueAndRevision(task, {
     const revisePrompt = buildRevisionPrompt(task);
     startedAt = new Date().toISOString();
     startMs = Date.now();
-    const reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
+    let reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
     if (recordModelCall) {
       recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: reviseResult, source: task.source, stage: 'revise' });
+    }
+    // Degenerate revision: exactly ONE bounded retry through the same local call. A clean retry is used below;
+    // a degenerate retry is handled by the unresolved branch at the end of this block.
+    if (reviseResult.degenerate) {
+      appendHistoryEvent(task, 'advisory', 'revision degenerate -- retrying revision once');
+      startedAt = new Date().toISOString();
+      startMs = Date.now();
+      reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
+      if (recordModelCall) {
+        recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: reviseResult, source: task.source, stage: 'revise' });
+      }
     }
     // A revision that is not the answer SHAPE this source requires is not a revision. PF function-length-fix-ac-3 (2026-09-20): the
     // critique correctly spotted a curly-vs-straight quote mismatch, and the revise call answered with commentary about it ("The critique
@@ -282,11 +301,17 @@ async function runCritiqueAndRevision(task, {
       task.revisionDiscarded = true;
       appendHistoryEvent(task, 'advisory', `critique revision discarded: not valid edits (${String(revised || '').trim().slice(0, 80).replace(/\s+/g, ' ')}...) -- kept the original draft`);
     }
-    // Revision came back degenerate: bounded to one attempt, leave original draft
-    // intact rather than lose a working draft to a bad revision call.
+    if (reviseResult.degenerate) {
+      // Both the first revision and its one retry came back degenerate. The original draft is still kept (a working draft is not
+      // lost to a bad revision call), but the critique findings are NOT silently passed on: they are marked unresolved on the task
+      // and the attempt record, and a history event says so, so review can see the draft was never revised.
+      task.critiqueUnresolved = true;
+      task.critiqueUnresolvedReason = 'critique findings not applied: both revision attempts came back degenerate';
+      appendHistoryEvent(task, 'advisory', 'critique findings UNRESOLVED: both revision attempts came back degenerate -- original draft kept, not revised');
+    }
   }
   if (await recheckFinalEdits(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, attempt, recordModelCall })) return;
-  recordCritique(attempt, { outcome: task.critiqueOutcome, revised: !!task.revisionApplied });
+  recordCritique(attempt, { outcome: task.critiqueOutcome, revised: !!task.revisionApplied, unresolved: !!task.critiqueUnresolved });
   appendHistoryEvent(task, 'critique-done', task.revisionApplied ? `${task.critiqueOutcome}, revised` : task.critiqueOutcome);
 }
 
@@ -324,12 +349,13 @@ async function recheckFinalEdits(task, { maybeLocked, resolvedCallIsLocal, resol
     const first = problemsOf(items);
     if (first.none) { stamp(first.syntax); return false; }
     const repeat = task.findRecheckBlocked === first.sig;
-    if (first.mode === 'advisory' || repeat) {
-      appendHistoryEvent(task, 'advisory', `${first.kind === 'syntax' ? 'edit-set syntax' : 'find-string'} recheck (${repeat ? 'same failure blocked before, not blocking again' : 'advisory mode'}): ${first.feedback}`.slice(0, 600));
+    if (first.mode === 'advisory') {
+      appendHistoryEvent(task, 'advisory', `${first.kind === 'syntax' ? 'edit-set syntax' : 'find-string'} recheck (advisory mode): ${first.feedback}`.slice(0, 600));
       delete task.findRecheckBlocked;
       return false;
     }
-    if (typeof resolvedLocalCall === 'function') {
+    if (repeat) appendHistoryEvent(task, 'advisory', `${first.kind === 'syntax' ? 'edit-set syntax' : 'find-string'} recheck (same failure blocked before, blocking again -- no fix call): ${first.feedback}`.slice(0, 600));
+    if (!repeat && typeof resolvedLocalCall === 'function') {
       const prompt = [
         first.kind === 'syntax'
           ? 'The edit set below leaves a file that DOES NOT PARSE after it is applied, so it would break the module.'
@@ -672,4 +698,4 @@ function checkFindStrings(implementResponse, repoRoot) {
   return flags;
 }
 
-module.exports = { withTestConventions, recheckFinalEdits, revisionKeepsAnswerShape, runCritiqueAndRevision, computeImplementBudget, callImplementModel, checkFindStrings };
+module.exports = { withTestConventions, recheckFinalEdits, revisionKeepsAnswerShape, runCritiqueAndRevision, computeImplementBudget, callImplementModel, checkFindStrings, applyAdvisoryPreFilters };

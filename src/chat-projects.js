@@ -35,6 +35,7 @@ function listProjects({ registryPath, activeRepoRoot } = {}) {
     const repoReal = real(e.repoRoot);
     if (seen.has(repoReal)) continue;
     seen.add(repoReal);
+    const baseBranch = typeof e.baseBranch === 'string' && e.baseBranch.trim() ? e.baseBranch : undefined;
     const pipelineDir = typeof e.pipelineDir === 'string' && e.pipelineDir ? e.pipelineDir : e.repoRoot;
     out.push({
       label: typeof e.label === 'string' && e.label ? e.label : path.basename(repoReal),
@@ -43,6 +44,7 @@ function listProjects({ registryPath, activeRepoRoot } = {}) {
       domainsPath: typeof e.domainsPath === 'string' && e.domainsPath ? e.domainsPath : path.join(pipelineDir, 'task-domains.json'),
       pool: e.pool === true,
       active: activeReal !== null && repoReal === activeReal,
+      ...(baseBranch ? { baseBranch } : {}),
     });
   }
   return out;
@@ -89,4 +91,12 @@ function pipelineFor(project, defaults, projects) {
   return { pipelineDir: resolved.project.pipelineDir, repoRoot: resolved.project.repoRoot, label: resolved.project.label };
 }
 
-module.exports = { listProjects, resolveProject, projectForText, pipelineFor };
+// The baseBranch that a projects.json entry sets for the project at `repoRoot`, or undefined when there is no such entry or it has no valid value.
+function baseBranchFor(repoRoot) {
+  if (typeof repoRoot !== 'string' || !repoRoot) return undefined;
+  const target = real(repoRoot);
+  const project = listProjects().find((p) => real(p.repoRoot) === target);
+  return project ? project.baseBranch : undefined;
+}
+
+module.exports = { listProjects, resolveProject, projectForText, pipelineFor, baseBranchFor };

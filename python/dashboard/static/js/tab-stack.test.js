@@ -214,14 +214,34 @@ test('markActivated with invalid tabId does nothing', () => {
 
 test('mostRecentlyActivated returns most recent tab', () => {
   const registry = makeRegistry(3);
-  // Mark B as activated
-  tabStack.markActivated(registry, 'B');
-  // Wait a bit
-  const before = Date.now();
-  while (Date.now() === before) {}
-  // Mark C as activated
-  tabStack.markActivated(registry, 'C');
+  // Explicit timestamps: A oldest, B middle, C most recent
+  registry.tabs[0].lastActivatedAt = 500;
+  registry.tabs[1].lastActivatedAt = 1000;
+  registry.tabs[2].lastActivatedAt = 2000;
   assert.equal(tabStack.mostRecentlyActivated(registry), 'C');
+});
+
+test('mostRecentlyActivated returns open tab with highest lastActivatedAt', () => {
+  const registry = makeRegistry(3);
+  registry.tabs[0].lastActivatedAt = 100; // A, open
+  registry.tabs[1].lastActivatedAt = 300; // B, closed but most recent
+  registry.tabs[2].lastActivatedAt = 200; // C, open
+  tabStack.setOpen(registry, 'B', false);
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'C');
+});
+
+test('mostRecentlyActivated returns null when no tabs are open', () => {
+  const registry = makeRegistry(3);
+  tabStack.setOpen(registry, 'A', false);
+  tabStack.setOpen(registry, 'B', false);
+  tabStack.setOpen(registry, 'C', false);
+  assert.equal(tabStack.mostRecentlyActivated(registry), null);
+});
+
+test('mostRecentlyActivated returns first encountered on ties', () => {
+  const registry = makeRegistry(3);
+  registry.tabs.forEach(function (t) { t.lastActivatedAt = 500; });
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'A');
 });
 
 test('mostRecentlyActivated handles empty registry', () => {
@@ -242,6 +262,31 @@ test('asideOrder respects order array', () => {
   tabStack.setOpen(registry, 'B', false);
   const result = tabStack.asideOrder(registry);
   assert.deepEqual(result, ['A', 'C']);
+});
+
+test('mostRecentlyActivated returns the open tab with the highest lastActivatedAt when timestamps are out of order', () => {
+  const registry = { tabs: [
+    { id: 'A', name: 'A', open: true, width: 380, lastActivatedAt: 100 },
+    { id: 'B', name: 'B', open: true, width: 380, lastActivatedAt: 300 },
+    { id: 'C', name: 'C', open: true, width: 380, lastActivatedAt: 200 },
+  ], order: ['A', 'B', 'C'] };
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'B');
+});
+
+test('mostRecentlyActivated breaks ties by keeping the first open tab', () => {
+  const registry = { tabs: [
+    { id: 'A', name: 'A', open: true, width: 380, lastActivatedAt: 500 },
+    { id: 'B', name: 'B', open: true, width: 380, lastActivatedAt: 500 },
+  ], order: ['A', 'B'] };
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'A');
+});
+
+test('mostRecentlyActivated ignores closed tabs even when they were activated last', () => {
+  const registry = { tabs: [
+    { id: 'A', name: 'A', open: false, width: 380, lastActivatedAt: 900 },
+    { id: 'B', name: 'B', open: true, width: 380, lastActivatedAt: 100 },
+  ], order: ['A', 'B'] };
+  assert.equal(tabStack.mostRecentlyActivated(registry), 'B');
 });
 
 test('pillColumns calculates correct columns', () => {

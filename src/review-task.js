@@ -40,12 +40,14 @@
 // (src/review-task.js, the REVIEW step); the APPLY step is a separate file, src/apply-task.js.
 
 const fs = require('fs');
+const { pickVerdict, voteClassifier } = require('./lib/vote-marker.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
 const { REVIEW_LINES: REVIEW_POLL_LINES } = require('./lib/poll-avoidance-lines.js');
 const { REVIEW_LINES: REVIEW_IO_LINES } = require('./lib/io-avoidance-lines.js');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { getConfig, ensureRegistered } = require('./config.js');
+const { findOutOfScopePaths } = require('./diff-scope.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 const { isNonAssignableHeartbeat } = require('./heartbeat.js');
 const { checkDraft, preValidateCitedPaths } = require('./fact-checker.js');
@@ -64,6 +66,7 @@ const { EXECUTED_VERIFY_BUDGET_MS, EV_MAX_ITEMS, summariseSyntax, extractTaskDif
 const { INERT_MAX_ITEMS, editsOfImplementResponse, summariseUndefinedRemoval, undefinedRemovalWhere, undefinedRemovalBlockReason, summariseInertAdditions, summariseSkipPaths } = require('./review-advisory-checks.js');
 const { runEarlyGates } = require('./review-early-gates.js');
 const { getDomainConfig, prepareFactCheck } = require('./review-grounding.js');
+const { checkP4, readPrinciples } = require('./plan-principles.js');
 const { verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, namesExtractedPieces } = require('./review-gate-helpers.js');
 const { runDeterministicGates } = require('./review-deterministic-gates.js');
 const { runPreVoteChecks } = require('./review-prevote-checks.js');
@@ -240,18 +243,19 @@ function formatExecutedVerificationSection(ev) {
   if (Array.isArray(tests.ran) && tests.ran.length) {
     const verdict = tests.passed === true ? 'all PASSED' : tests.passed === false ? 'FAILED' : 'no clean result';
     out.push(`- Covering test files run (${tests.ran.length}): ${evList(tests.ran, EV_MAX_FILES)} -- ${verdict}.`);
-  } else {
+  } else if (!(Array.isArray(tests.couldNotRun) && tests.couldNotRun.length)) {
     out.push('- No covering test file could be found for the changed files.');
   }
+  if (Array.isArray(tests.couldNotRun) && tests.couldNotRun.length) out.push(`- Covering test files in which NO test ran (${tests.couldNotRun.length}), so they show nothing about this change: ${evList(tests.couldNotRun.map((c) => `${c.file} (${c.runner}): ${c.reason}`), EV_MAX_FILES)}.`);
   // Per-file evidence (review-verify runs each covering file in its own process): what FINISHED and passed is separated from what could not finish, so one
   // slow file no longer reads as "nothing was verified".
-  if (Array.isArray(tests.passedFiles) && tests.passedFiles.length) out.push(`- Covering test files that ran to completion and PASSED (${tests.passedFiles.length}): ${evList(tests.passedFiles, EV_MAX_FILES)}.`);
+  if (Array.isArray(tests.passedFiles) && tests.passedFiles.length) out.push(`- Covering test files that ran to completion and PASSED (${tests.passedFiles.length}): ${evList(tests.passedFiles, EV_MAX_FILES)}. Every file listed on this line ran to completion.`);
   if (Array.isArray(tests.preexistingOnlyFiles) && tests.preexistingOnlyFiles.length) out.push(`- Covering test files whose ONLY failures are tests that fail identically on the base branch in this sandbox -- the diff introduced no failure there, and every other test in them passed: ${evList(tests.preexistingOnlyFiles, EV_MAX_FILES)}.`);
   if (Array.isArray(tests.partial) && tests.partial.length) {
     for (const x of tests.partial) out.push(`- In ${x.file} the ${x.count} test(s) THIS DIFF ADDS were run on their own: ${x.passed ? 'PASSED' : 'FAILED'} (${evList(x.tests || [], EV_MAX_ITEMS)}).`);
   }
-  if (Array.isArray(tests.timedOutFiles) && tests.timedOutFiles.length) out.push(`- Covering test files that did NOT finish within the review's per-run cap, so the REST of their tests are unverified -- not a failure and not a reason to reject by itself: ${evList(tests.timedOutFiles, EV_MAX_FILES)}.`);
-  if (Array.isArray(tests.dependentsUnverified) && tests.dependentsUnverified.length) out.push(`- Dependent test files (they only import a changed module) that did NOT finish in the review budget, so they are unverified -- NOT a failure and not a reason to reject on their own: ${evList(tests.dependentsUnverified, EV_MAX_FILES)}.`);
+  if (Array.isArray(tests.timedOutFiles) && tests.timedOutFiles.length) out.push(`- Covering test files that did NOT finish within the review's per-run cap, so the REST of their tests are unverified -- not a failure and not a reason to reject by itself: ${evList(tests.timedOutFiles, EV_MAX_FILES)}. ${tests.timedOutFiles.length <= EV_MAX_FILES ? 'Only the files named on this line did not finish.' : 'More files did not finish than the ones named here.'}`);
+  if (Array.isArray(tests.dependentsUnverified) && tests.dependentsUnverified.length) out.push(`- Dependent test files (they only import a changed module) that did NOT finish in the review budget, so they are unverified -- NOT a failure and not a reason to reject on their own: ${evList(tests.dependentsUnverified, EV_MAX_FILES)}. ${tests.dependentsUnverified.length <= EV_MAX_FILES ? 'Only the files named on this line did not finish.' : 'More files did not finish than the ones named here.'}`);
   if (Array.isArray(tests.failures) && tests.failures.length) out.push(`- Failing tests the diff introduced: ${evList(tests.failures.map((f) => renderFailureText(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
   if (Array.isArray(tests.preexisting) && tests.preexisting.length) {
     out.push(`- Tests that ALREADY fail on the base branch in this sandbox (not caused by the diff, so not counted against it): ${evList(tests.preexisting.map((f) => renderFailureText(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
@@ -323,6 +327,10 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   lines.push('--- IMPLEMENT draft ---');
   lines.push(renderImplementResponseForReview(task.implementResponse));
   lines.push('');
+  // A split has no code by design. Votes kept refusing splits for having none (51 tasks in three days, 2026-12-31), while the
+  // rest of this prompt spoke of "the real content the task asked for" and of files "touched". A split gets its own words.
+  const isDecompose = task.adhocResolution === 'decompose';
+  if (isDecompose) lines.push('THIS IS A SPLIT PLAN, not an implementation: there is no code, diff or test run in it, by design. Each piece above is built later, one at a time.', '');
   // 2026-12-02 (carried by hand): a decompose's implementResponse is a NUMBERED LIST rendered from task.subTaskProposals (formatSubTaskProposalsForReview),
   // while the guidance used to say the drafter 'produced a JSON array' and to reject malformed JSON -- the reviewer rejected valid decomposes as
   // 'numbered prose, not the required JSON array' (HUB0503: 5 of 18 grimm packages; four agent-manager pieces on 2026-12-02, each with a valid 2-5 entry
@@ -352,6 +360,13 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   }
   lines.push('--- Deterministic fact-check pre-filter (necessary, NOT sufficient) ---');
   lines.push(JSON.stringify(factCheck));
+  const createTargets = [...require('./fact-checker.js').extractCreateModeTargets(task.implementResponse || '')];
+  if (createTargets.length) {
+    lines.push('');
+    lines.push('--- Create targets (not yet applied) ---');
+    for (const p of createTargets) lines.push(`- ${p}`);
+    lines.push('Each path above is a file this draft CREATES. It is not in the repo yet, so a missing-file or "exists": false result for a listed path is the expected pre-apply state of a create, not evidence of fabrication. The fabrication rule below still applies to every other path.');
+  }
   lines.push('');
   const executedSection = formatExecutedVerificationSection(task.executedVerification);
   if (executedSection) {
@@ -406,7 +421,8 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
     lines.push('These come from a literal-text check, not proof of a defect: a name may live in a different real file, or be one this draft proposes to create. Verify each against the real grounding source; reject only if a claim about EXISTING code is actually false.');
     lines.push('');
   }
-  for (const l of require('./review-claim-verdict.js').finishedDiffLines(task.executedVerification)) lines.push(l);
+  // A split has no code by design: leaving the finished-diff block out keeps the prompt from telling it both to judge a split and to judge the finished diff.
+  if (task.adhocResolution !== 'decompose') for (const l of require('./review-claim-verdict.js').finishedDiffLines(task.executedVerification)) lines.push(l);
   lines.push('');
   if (groundingText) {
     lines.push('--- Real grounding source (the material the drafter was actually given -- use this to verify SPECIFIC claims, not just the fact-check above) ---');
@@ -417,8 +433,16 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   lines.push('An "imprecise-file-path" flag (or a fileChecks entry with "exists": true and "resolvedVia" other than "exact") means the draft named a REAL file but with a missing or wrong directory prefix (e.g. "app.py" for "server/app.py"). The file exists -- this is a citation-style nit, NOT fabrication. Do NOT reject a draft for an imprecise path that resolves to a real file.');
   lines.push('A "fabricated-commit-reference" flag means the draft cited a specific commit hash (e.g. "already resolved in commit abc1234") that this pipeline confirmed via real `git cat-file` does NOT exist anywhere in this repo\'s history -- this is deterministic and authoritative the same way a missing-file flag is: strong, concrete evidence the draft invented a resolution instead of doing (or honestly reporting it could not do) the real work asked for. commitChecks with "exists": null means the hash could not be checked (no git access) -- treat that as unconfirmed, not as fabrication.');
   lines.push('');
-  lines.push('Judge whether this draft is correct, narrowly scoped, and safe to apply as-is. Reject if it is fabricated, over-broad, or the fact-check flags a real problem.');
-  lines.push('Also REJECT if the draft consists mainly of meta-commentary, hedging, or a refusal ("I cannot verify this...", "I do not have enough information...", "this cannot be confirmed...") standing in for the real content the task asked for. A draft expressing uncertainty about its OWN claim is itself a reason to reject, not something to average into "seems fine." IMPORTANT EXCEPTION: this rule is about hedging PROSE, not about a genuinely EMPTY response (zero characters, or effectively so) -- several task types below are explicitly instructed to output nothing when there is nothing real to report, and that is NOT the same failure as writing evasive text instead of answering. If the draft is truly empty, judge it ONLY by the source-specific rule below (if any); do not reject an empty draft under this rule merely for containing no implementation.');
+  if (task.adhocResolution === 'decompose') {
+    lines.push('Judge whether these sub-tasks together deliver the ORIGINAL REQUEST. Name the deliverable and the sub-task for every objection. The acceptance criteria are met later, by the sub-tasks; they cannot be met now. Reject if it is fabricated, over-broad, or the fact-check flags a real problem.');
+  } else {
+    lines.push('Judge whether this draft is correct, narrowly scoped, and safe to apply as-is. Reject if it is fabricated, over-broad, or the fact-check flags a real problem.');
+  }
+  if (isDecompose) {
+    lines.push('Also REJECT if the sub-tasks consist mainly of meta-commentary, hedging, or a refusal ("I cannot verify this...", "I do not have enough information...", "this cannot be confirmed...") instead of saying what each piece must build. A piece that does not know what it is to build is a reason to reject, not something to average into "seems fine."');
+  } else {
+    lines.push('Also REJECT if the draft consists mainly of meta-commentary, hedging, or a refusal ("I cannot verify this...", "I do not have enough information...", "this cannot be confirmed...") standing in for the real content the task asked for. A draft expressing uncertainty about its OWN claim is itself a reason to reject, not something to average into "seems fine." IMPORTANT EXCEPTION: this rule is about hedging PROSE, not about a genuinely EMPTY response (zero characters, or effectively so) -- several task types below are explicitly instructed to output nothing when there is nothing real to report, and that is NOT the same failure as writing evasive text instead of answering. If the draft is truly empty, judge it ONLY by the source-specific rule below (if any); do not reject an empty draft under this rule merely for containing no implementation.');
+  }
   // The PLAN section is drafted BLIND for every adhoc task, and each source's own
   // judging carve-out, now live on the source's reviewGuidance (see resolveDynamicReviewField).
   // A hub-routed candidate split's coverage-guidance override (S5c) wins over the source's
@@ -449,11 +473,14 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
     || resolveDynamicReviewField(
         registeredSource && registeredSource.reviewCompletenessQuestion, task)
       || 'Does it contain real, complete code (not a bare tool-call request, not meta-commentary like "let me read the file first", not a partial fragment)?';
-  lines.push(`Before answering, check the draft against the TASK above point by point: does it touch every file/requirement the task named? ${completenessQuestion} Does anything in it contradict the real grounding source or fact-check above?`);
+  lines.push(`Before answering, check the draft against the TASK above point by point: ${isDecompose ? 'does it give every file/requirement the task named to a sub-task?' : 'does it touch every file/requirement the task named?'} ${completenessQuestion} Does anything in it contradict the real grounding source or fact-check above?`);
+  if (isDecompose) lines.push('Missing code, a missing diff or missing test output is never a reason to REJECT this split: those come from the sub-tasks. Reject for what the split leaves out, gets wrong or leaves too vague to build.');
   lines.push('Respond with EXACTLY one of these two forms, nothing else. BOTH require a concrete, specific reason -- cite an actual file name, field name, or line of the draft. A reason that just restates the verdict word ("looks correct", "seems fine", "meets requirements") is not acceptable and will be discarded as unreasoned.');
   lines.push('APPROVE: <one-sentence reason citing the specific requirement(s) you verified are met>');
   lines.push('REJECT: <one-sentence reason citing the specific problem>');
-  for (const l of reviewRejectCategory.promptLines()) lines.push(l);
+  // A split is offered only the reject words that can be true of a split; a vote that uses another word is still read as today.
+  const splitRejectWords = ['plan-gap', 'beyond-the-item', 'other'];
+  for (const l of reviewRejectCategory.promptLines(task.adhocResolution === 'decompose' ? splitRejectWords : undefined)) lines.push(l);
   return lines.join('\n');
 }
 
@@ -464,14 +491,10 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
 // opts.diffText (optional): the change under review; opts.fileExists(path) (optional) answers whether a path exists in the repo under review. A REJECT that withdraws its own objection, or whose only claim is that a name the diff declares
 // before use is undefined, is not counted (src/review-vote-discount.js); each such vote is pushed to opts.discounted when that array is given.
 function classifyVote(markers, minReasoningChars, opts = {}) {
-  return (text) => {
-    const lower = text.toLowerCase();
-    const marker = markers.find((m) => lower.includes(m.toLowerCase()));
+  const base = voteClassifier(markers, minReasoningChars);
+  const classify = (text) => {
+    const marker = base(text);
     if (!marker) return null;
-    if (minReasoningChars > 0) {
-      const stripped = text.replace(new RegExp(`${marker}\\s*:?`, 'i'), '').trim();
-      if (stripped.length < minReasoningChars) return null;
-    }
     if (marker === 'REJECT' && opts && typeof opts.diffText === 'string') {
       const why = discountReason(text, opts.diffText, opts);
       if (why) {
@@ -481,6 +504,8 @@ function classifyVote(markers, minReasoningChars, opts = {}) {
     }
     return marker;
   };
+  classify.markers = markers;
+  return classify;
 }
 
 function formatUndefinedRemovalSection(ua) {
@@ -564,6 +589,40 @@ function emptyAdhocDraftReason(task) {
   return null;
 }
 
+// The review step's plan gate: the same checkP4 the plan check runs (src/plan-principles.js), applied only when the
+// loaded principles page has a P-4 entry, so the review rejects the plans the plan check sends back. Returns null or { ok:false, reason }.
+// Drafts made before the P-4 rule went live are not refused for it (task: Review does not refuse a draft for the P-4 rule when the draft was made before that rule existed).
+// P4_RULE_LIVE_AT: the P-4 rule merged 2026-12-26 18:50 local (4ac599bd4). Drafts made before this moment are not refused for it.
+// This constant and the skip branch in planP4Gate can be removed once no older draft waits in the review folders (399 at the time of measurement).
+const P4_RULE_LIVE_AT = Date.parse('2026-12-27T01:50:19Z');
+const DRAFT_MADE_STAGES = new Set(['plan-done', 'node-draft-received', 'draft-done']);
+// The time the draft was made: the newest plan-done, node-draft-received or draft-done history entry. null when there is none or its time does not parse.
+function draftMadeAt(task) {
+  const history = Array.isArray(task && task.history) ? task.history : [];
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const entry = history[i];
+    if (entry && DRAFT_MADE_STAGES.has(entry.stage)) {
+      const at = Date.parse(entry.at);
+      return Number.isNaN(at) ? null : at;
+    }
+  }
+  return null;
+}
+function planP4Gate(task, { repoRoot, env = process.env } = {}) {
+  const plan = String((task && task.planResponse) || '');
+  if (!plan) return null;
+  const read = readPrinciples({ repoRoot, env });
+  if (!read || !read.principles.some((p) => p.id === 'P-4')) return null;
+  const r = checkP4(plan);
+  if (r.ok) return null;
+  const madeAt = draftMadeAt(task);
+  if (madeAt !== null && madeAt < P4_RULE_LIVE_AT) {
+    appendHistoryEvent(task, 'advisory', 'P-4 rule not applied: the draft is older than the rule (' + r.reason + ')');
+    return null;
+  }
+  return r;
+}
+
 async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsPath, instancesDir, deepDiveCoveragePath, localMajorityVote = null, recordModelOutcome = defaultRecordModelOutcome, verifyDiffFn = null, findInertFn = null, findSkipPathsFn = null, findUndefinedFn = null, findOverlapFn = null } = {}) {
   // Resolved here rather than as a static default param, same reasoning as
   // local-draft.js's draftTask() -- the right backend depends on the task's reasoning
@@ -613,6 +672,9 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
     return { succeeded: true, verdict: 'needs-work', blockedReason: emptyReason, blockedStage: 'review', reasons: [emptyReason] };
   }
 
+  const planGate = planP4Gate(task, { repoRoot });
+  if (planGate) return { succeeded: true, verdict: 'blocked', blockedReason: planGate.reason, blockedStage: 'review', reasons: [planGate.reason] };
+
   const earlyResult = runEarlyGates({ task, recordModelOutcome, secondBrainDir, repoRoot });
   if (earlyResult) return earlyResult;
 
@@ -624,6 +686,16 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
   if (gated.early) return gated.early;
   const { trimmedImplResponse } = gated;
 
+  // Diff-scope check (SUBTASK 2): a draft that touches files nothing in the task's
+  // acceptance criteria named is out of scope. The check is pure (no fs/git), uses the
+  // diff --git header regex from src/diff-comment-only.js, and returns the out-of-scope
+  // paths as the blockedReason. An in-scope diff (empty result) is a no-op.
+  if (typeof task.rawDiff === 'string' && task.rawDiff && Array.isArray(task.files)) {
+    const outOfScope = findOutOfScopePaths(task.rawDiff, task.files);
+    if (outOfScope.length) {
+      return { succeeded: true, verdict: 'blocked', blockedReason: `diff touches file(s) not in the task's Files list: ${outOfScope.join(', ')}`, blockedStage: 'review', reasons: [`out-of-scope diff: ${outOfScope.join(', ')}`] };
+    }
+  }
   const preVoteBlock = runPreVoteChecks({ task, repoRoot, repoRootForCheck, pipelineDir, factCheckVerdict, recordModelOutcome, trimmedImplResponse, verifyDiffFn, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn });
   if (preVoteBlock) return preVoteBlock;
 
@@ -656,19 +728,37 @@ async function reviewTask(task, opts = {}) {
 // task and result in place. verify defaults to verifySymbolClaims from src/lib/symbol-claim-verifier.js.
 function checkBlockSymbols(task, result, repoRoot, verify = require('./lib/symbol-claim-verifier.js').verifySymbolClaims) {
   const isDeterministicBlock = String(task.reviewProvider || result.reviewProvider || '').startsWith('deterministic-');
-  const verified = isDeterministicBlock
-    ? { droppedClaims: [], verifiedReasons: [String(result.blockedReason || '')] }
-    : verify([String(result.blockedReason || '')], repoRoot);
-  const claimCheck = { droppedClaims: verified.droppedClaims, blockedReason: verified.verifiedReasons.length ? verified.verifiedReasons[0] : undefined };
-  if (claimCheck.droppedClaims && claimCheck.droppedClaims.length) task.droppedClaims = claimCheck.droppedClaims;
-  if (claimCheck.blockedReason === undefined) {
+  const joinedReason = String(result.blockedReason || '');
+  if (isDeterministicBlock) {
+    task.blockedReason = joinedReason;
+    if (result.blockedStage) task.blockedStage = result.blockedStage;
+    return;
+  }
+  // Each point of the refusal (one per REJECT vote, from result.blockedReasons) is judged whole on its own. A point the base ref disproves is dropped; the others stay.
+  const points = Array.isArray(result.blockedReasons) && result.blockedReasons.length ? result.blockedReasons.map(String) : [joinedReason];
+  const kept = [];
+  const droppedClaims = [];
+  for (const point of points) {
+    const verified = verify([point], repoRoot);
+    droppedClaims.push(...(verified.droppedClaims || []));
+    if (verified.verifiedReasons.length) kept.push(verified.verifiedReasons[0]);
+  }
+  if (droppedClaims.length) task.droppedClaims = droppedClaims;
+  if (!kept.length) {
     result.verdict = 'approved';
     delete task.blockedReason;
     delete task.blockedStage;
-  } else {
-    task.blockedReason = claimCheck.blockedReason;
-    if (result.blockedStage) task.blockedStage = result.blockedStage;
+    return;
   }
+  if (kept.length === points.length) {
+    task.blockedReason = joinedReason;
+  } else {
+    // The category tag tagReason put in front of the joined points is kept; only the dropped points leave the text.
+    const joinedPoints = points.join('; ');
+    const tag = joinedReason.endsWith(joinedPoints) ? joinedReason.slice(0, joinedReason.length - joinedPoints.length) : '';
+    task.blockedReason = tag + kept.join('; ');
+  }
+  if (result.blockedStage) task.blockedStage = result.blockedStage;
 }
 
 async function main() {
@@ -712,6 +802,8 @@ async function main() {
       if (contradiction) { task.blockedLabel = contradiction.blockedLabel; task.blockedLabelQuotes = contradiction.quotes; } else { delete task.blockedLabel; delete task.blockedLabelQuotes; }
     }
     writeTaskJson(taskPath, task);
+    // Shadow comparison with a node's review of the same diff. It never changes the verdict and never throws.
+    require('./node-review-ledger.js').recordPrimaryVerdict(pipelineDir, task, result);
   }
   process.stdout.write(JSON.stringify(result));
 }
@@ -762,7 +854,7 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+module.exports = { planP4Gate, checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();

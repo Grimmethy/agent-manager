@@ -120,3 +120,19 @@ test('buildUnslottedRows: a plugin without a process says it cannot restart and 
   assert.doesNotMatch(html, /data-restart-for=/);
   assert.match(html, /cannot restart \(no process\)/);
 });
+
+test('restart button: while the chat plugin waits, the button is the forced restart and posts ?force=true', async () => {
+  const urls = [];
+  const answers = [{ ok: true, body: { waiting: true, working: ['a'] } }, { ok: true, body: { pid: 2, health: true } }];
+  const { ctx } = loadPluginsTab({ CSS: { escape: (s) => s }, fetch: async (url) => { urls.push(url); const a = answers.shift(); return { ok: a.ok, json: async () => a.body }; } });
+  const btn = { dataset: { restartFor: 'chat', restartLabel: 'Restart' }, textContent: 'Restart' };
+  const msg = { dataset: { restartMsgFor: 'chat' }, textContent: '' };
+  const main = { querySelectorAll: (q) => (q === '[data-restart-for]' ? [btn] : [msg]), querySelector: () => msg };
+  ctx.renderPluginsTab = async () => ctx.wireRestartButtons(main);
+  ctx.wireRestartButtons(main);
+  await btn.onclick();
+  assert.equal(btn.textContent, 'Restart now (cuts running replies)');
+  assert.match(msg.textContent, /waiting for 1 running chat/);
+  await btn.onclick();
+  assert.deepEqual(urls, ['/api/plugins/chat/restart', '/api/plugins/chat/restart?force=true']);
+});

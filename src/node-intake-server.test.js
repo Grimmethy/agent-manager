@@ -279,6 +279,13 @@ test('detectTaskState: a copy only in queue/adhoc or queue/pending is unknown, n
   }
 });
 
+test('a record waiting in queue/node-review is in progress, so its lease is renewed', () => {
+  const dir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'intake-nr-'));
+  require('node:fs').mkdirSync(require('node:path').join(dir, 'queue', 'node-review'), { recursive: true });
+  require('node:fs').writeFileSync(require('node:path').join(dir, 'queue', 'node-review', 't-1.json'), '{}');
+  require('node:assert').strictEqual(require('./node-intake-server.js').detectTaskState('t-1', dir), 'in-progress');
+});
+
 test('detectTaskState: a copy in queue/drafting is still in-progress', () => {
   const s = setup();
   const drafting = path.join(s.pipeline, 'queue', 'drafting');

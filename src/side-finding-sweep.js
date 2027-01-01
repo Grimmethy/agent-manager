@@ -23,7 +23,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { normalizeTokens, jaccardSimilarity } = require('./text-similarity.js');
+const { normalizeTokens, jaccardSimilarity, sharedDistinctivePhrases } = require('./text-similarity.js');
 const { sharesDistinctivePhrase } = require('./distinctive-phrases');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { loadBrainDump } = require('./apply-group-a.js');
@@ -32,6 +32,15 @@ const { searchPreflight } = require('./search-preflight.js');
 
 const MAX_SEEN_IN = 20;
 const BATCH_CAP = Number(process.env.AGENT_MANAGER_SIDE_FINDING_SWEEP_BATCH) || 50;
+
+// A same-concept pair that shares a distinctive title phrase must also overlap in whole text at least this much.
+// One shared phrase alone (e.g. 'liveness readiness') is not enough: distinct findings that discuss the same precedent collide on it.
+const PHRASE_BACKED_SIMILARITY_THRESHOLD = 0.35;
+
+function phraseBackedThreshold() {
+  const raw = Number(process.env.AGENT_MANAGER_SIDE_FINDING_DUP_PHRASE_BACKED_SIMILARITY);
+  return Number.isFinite(raw) && raw > 0 && raw < 1 ? raw : PHRASE_BACKED_SIMILARITY_THRESHOLD;
+}
 
 function similarityThreshold() {
   const raw = Number(process.env.AGENT_MANAGER_SIDE_FINDING_DUP_SIMILARITY);
@@ -49,6 +58,28 @@ function nextSerial(entries) {
     if (n > max) max = n;
   }
   return max + 1;
+}
+
+// An id is bd-<sweep time>-<title slug>, so two findings with one title in one batch (ghost debt) got the same id, and every
+// reader that looks an entry up by id (findEntry) then only ever saw the first one.
+function freeId(base, taken) {
+  let id = base;
+  for (let n = 2; taken.has(id); n += 1) id = `${base}-${n}`;
+  taken.add(id);
+  return id;
+}
+
+// Entries already stored with a repeated id: a later one that still waits for its sort gets an id of its own. The first keeps the id,
+// and an entry that was already acted on is left as it is. Returns the ids in use.
+function separateRepeatedIds(entries) {
+  const taken = new Set(entries.map((e) => e && e.id));
+  const seen = new Set();
+  for (const e of entries) {
+    if (!e || !e.id) continue;
+    if (!seen.has(e.id)) seen.add(e.id);
+    else if (e.status === 'captured' && !e.suppressed) e.id = freeId(e.id, taken);
+  }
+  return taken;
 }
 
 function readInboxItems(pipelineDir) {
@@ -71,7 +102,7 @@ function readInboxItems(pipelineDir) {
 }
 
 async function sweep({ pipelineDir, dryRun = false, now = Date.now() }) {
-  const summary = { scanned: 0, merged: 0, created: 0, errors: 0, wouldMerge: [], wouldCreate: [] };
+  const summary = { scanned: 0, merged: 0, created: 0, errors: 0, wouldMerge: [], wouldCreate: [], mergeDecisions: [] };
   if (process.env.AGENT_MANAGER_SIDE_FINDING_SWEEP === 'false') return summary;
 
   const pf = searchPreflight(pipelineDir);
@@ -88,6 +119,7 @@ async function sweep({ pipelineDir, dryRun = false, now = Date.now() }) {
   const threshold = similarityThreshold();
   const nowIso = new Date(now).toISOString();
   const data = loadBrainDump(path.join(pipelineDir, 'brain-dump.json'));
+  const takenIds = separateRepeatedIds(data.entries);
   // `suppressed` entries (a human decided the finding is obsolete/invalid -- e.g. a
   // stale model-routing recommendation against a config that no longer exists) are
   // excluded from dedup matching: new similar findings no longer merge into them (and
@@ -123,13 +155,18 @@ async function sweep({ pipelineDir, dryRun = false, now = Date.now() }) {
         // different-detail pairs Jaccard misses; Jaccard still catches a near-verbatim
         // restatement whose title happens to be phrased without a clean shared n-gram.
         const entryTitle = (entry.rawText || '').split('\n')[0];
-        const phraseMatch = sharesDistinctivePhrase(record.title, entryTitle);
+        const shared = sharedDistinctivePhrases(record.title, entryTitle);
+        const phraseMatch = shared.length > 0;
         const sim = mine.size >= 4
           ? jaccardSimilarity(mine, normalizeTokens(`${(entry.rawText || '').slice(0, 300)}`))
           : 0;
-        if (phraseMatch || sim >= threshold) {
-          const score = phraseMatch ? 1 : sim; // a phrase match always outranks a plain Jaccard match
-          if (!best || score > best.sim) best = { entry, sim: score, viaPhrase: phraseMatch };
+        // A shared phrase no longer merges on its own: it lowers the bar to phraseBackedThreshold() but the whole-text overlap must still clear it.
+        // A pair sharing no phrase keeps the plain Jaccard threshold.
+        const bar = phraseMatch ? phraseBackedThreshold() : threshold;
+        const matched = sim >= bar;
+        summary.mergeDecisions.push({ title: record.title, into: entry.id, sharedPhrases: shared, overallOverlap: sim, threshold: bar, merged: matched });
+        if (matched) {
+          if (!best || sim > best.sim) best = { entry, sim, viaPhrase: phraseMatch };
         }
       }
 
@@ -152,7 +189,7 @@ async function sweep({ pipelineDir, dryRun = false, now = Date.now() }) {
           continue;
         }
         const entry = {
-          id: `bd-${now}-${slugify(record.title)}`,
+          id: freeId(`bd-${now}-${slugify(record.title)}`, takenIds),
           serial: nextSerial(data.entries),
           capturedAt: nowIso,
           rawText: `${record.title}\n\n${record.body}`,

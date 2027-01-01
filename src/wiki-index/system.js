@@ -47,9 +47,11 @@ function writeSystemIndex(repos, options = {}) {
     if (fs.existsSync(path.join(state.stateDir(env), 'feature-status', 'feature-status.md'))) lines.push(`- [[${FEATURE_SLUG}|Feature status]]`);
     // The machine rows: a machine with pages links its machine page and is dated now; a machine without pages (off, or never indexed) keeps its stored last-pages date.
     let machineMap = null;
-    if (options.machines) {
-      const names = options.machines.names || [];
-      const pagesByMachine = options.machines.pagesByMachine || {};
+    // A caller that names no machines still keeps the section once the machine index is switched on (machine-start.js).
+    const machines = options.machines || require('./machine-start.js').indexMachines(env);
+    if (machines) {
+      const names = machines.names || [];
+      const pagesByMachine = machines.pagesByMachine || {};
       const lastPages = readLastPages(state.stateDir(env));
       const rows = machineRows({ machines: names, pagesByMachine, lastPagesByMachine: lastPages, now });
       machineMap = { ...lastPages };

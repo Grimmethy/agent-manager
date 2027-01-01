@@ -7,6 +7,39 @@ const path = require('node:path');
 
 const { validateEntry, validateCadence, validateJob } = require('./schedule-schema.js');
 
+test('ceo-daily-check entry (08:00 daily run-command) passes schema validation', () => {
+  const entry = {
+    id: 'ceo-daily-check',
+    cadence: { at: { time: '08:00' } },
+    node: 'wok',
+    job: { 'run-command': { command: 'node', args: ['scripts/ceo-daily-check.js'] } },
+  };
+  const result = validateEntry(entry, 0);
+  assert.equal(result.ok, true, JSON.stringify(result.errors));
+});
+
+test('ceo-daily-check shaped entry with a weekday and an empty run-command is rejected', () => {
+  const entry = {
+    id: 'ceo-daily-check',
+    cadence: { at: { time: '08:00', weekday: 'mon' } },
+    job: { 'run-command': { command: '' } },
+  };
+  const result = validateEntry(entry, 0);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.length > 0);
+});
+
+test('every entry in the real schedule.json passes validateEntry', () => {
+  const livePath = path.join(__dirname, '..', 'schedule.json');
+  const data = JSON.parse(fs.readFileSync(livePath, 'utf8'));
+  assert.ok(Array.isArray(data.entries), 'schedule.json must have an entries array');
+  assert.ok(data.entries.length > 0, 'schedule.json must have at least one entry');
+  data.entries.forEach((e, i) => {
+    const result = validateEntry(e, i);
+    assert.equal(result.ok, true, `entry ${i} (${e && e.id}): ${JSON.stringify(result.errors)}`);
+  });
+});
+
 function readFixture(name) {
   return fs.readFileSync(
     path.join(__dirname, '..', 'test', 'fixtures', 'schedule', name),
