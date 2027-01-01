@@ -258,3 +258,54 @@ test('writeRootIsWorktree: a worktree I/O error propagates instead of returning 
     fs.readFileSync = origRead;
   }
 });
+
+// cargoRegistryBind: the helper that wraps findCargoRegistryPath with a read-only bind object. Only the registry folder is exposed; the parent
+// .cargo folder (and any credentials.toml beside it) is never mounted.
+const { cargoRegistryBind } = require('./local-tool-fs-tools.js');
+
+test('cargoRegistryBind returns null when no .cargo/registry exists', () => {
+  const emptyHome = tmp('fs-tools-crb-empty-');
+  const result = cargoRegistryBind(emptyHome);
+  assert.equal(result, null);
+});
+
+test('cargoRegistryBind returns null when .cargo/registry is a regular file', () => {
+  const home = tmp('fs-tools-crb-file-');
+  fs.mkdirSync(path.join(home, '.cargo'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.cargo', 'registry'), 'not a dir');
+  const result = cargoRegistryBind(home);
+  assert.equal(result, null);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('cargoRegistryBind returns null when .cargo/registry is unreadable', () => {
+  const home = tmp('fs-tools-crb-unreadable-');
+  const reg = path.join(home, '.cargo', 'registry');
+  fs.mkdirSync(reg, { recursive: true });
+  fs.chmodSync(reg, 0);
+  const result = cargoRegistryBind(home);
+  fs.chmodSync(reg, 0o755);
+  assert.equal(result, null);
+});
+
+test('cargoRegistryBind returns { src, dest: /cargo/registry, readOnly: true } when registry exists', () => {
+  const home = tmp('fs-tools-crb-good-');
+  fs.mkdirSync(path.join(home, '.cargo', 'registry'), { recursive: true });
+  const prevHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const result = cargoRegistryBind();
+    assert.ok(result, 'expected a bind object, got null');
+    assert.equal(result.dest, '/cargo/registry');
+    assert.equal(result.readOnly, true);
+    assert.equal(result.src, path.join(home, '.cargo', 'registry'));
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('cargoRegistryBind is exported as a function', () => {
+  assert.equal(typeof cargoRegistryBind, 'function');
+});
