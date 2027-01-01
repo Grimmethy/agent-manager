@@ -172,6 +172,48 @@ test('a relative bundle path fast-forwards an existing clone', () => {
   assert.equal(git(dest, 'rev-parse', 'HEAD'), git(source, 'rev-parse', 'master'));
 });
 
+test('a new clone refreshes the node registry', () => {
+  const root = tmp();
+  const source = makeSource(root);
+  const dest = path.join(root, 'copy');
+  const reposDir = path.join(root, 'repos');
+  fs.mkdirSync(reposDir);
+  const repoInRepos = path.join(reposDir, 'some-repo');
+  fs.mkdirSync(repoInRepos);
+  git(repoInRepos, 'init', '-q', '-b', 'master');
+  git(repoInRepos, 'config', 'user.name', 't');
+  git(repoInRepos, 'config', 'user.email', 't@localhost');
+  fs.writeFileSync(path.join(repoInRepos, 'README.md'), '# test\n');
+  git(repoInRepos, 'add', '.');
+  git(repoInRepos, 'commit', '-q', '-m', 'init');
+  const registryFile = path.join(root, 'projects.json');
+  const env = { ...GIT_ENV, AGENT_MANAGER_NODE_REPOS_DIR: reposDir, AGENT_MANAGER_PROJECTS_REGISTRY_PATH: registryFile };
+  const r = spawnSync('bash', [SCRIPT, bundle(source, root, 'one.bundle'), dest], { encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(registryFile), 'the registry file is written after a new clone');
+  const parsed = JSON.parse(fs.readFileSync(registryFile, 'utf8'));
+  assert.ok(Array.isArray(parsed), 'the registry is a list');
+  assert.ok(parsed.some((e) => e && e.repoRoot === path.resolve(repoInRepos)), 'the git repo in reposDir is listed');
+});
+
+test('the refresh is not called on the fetch path for an existing clone', () => {
+  const root = tmp();
+  const source = makeSource(root);
+  const dest = path.join(root, 'copy');
+  const reposDir = path.join(root, 'repos');
+  fs.mkdirSync(reposDir);
+  const registryFile = path.join(root, 'projects.json');
+  const env = { ...GIT_ENV, AGENT_MANAGER_NODE_REPOS_DIR: reposDir, AGENT_MANAGER_PROJECTS_REGISTRY_PATH: registryFile };
+  const first = bundle(source, root, 'one.bundle');
+  assert.equal(spawnSync('bash', [SCRIPT, first, dest], { encoding: 'utf8', env }).status, 0);
+  const before = fs.statSync(registryFile).mtimeMs;
+  commit(source, 'b.txt', 'two\n');
+  const second = bundle(source, root, 'two.bundle');
+  const r = spawnSync('bash', [SCRIPT, second, dest], { encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.strictEqual(fs.statSync(registryFile).mtimeMs, before, 'an existing clone does not re-touch the registry');
+});
+
 test('a missing bundle into an existing clone exits 2 and changes nothing', () => {
   const root = tmp();
   const source = makeSource(root);
