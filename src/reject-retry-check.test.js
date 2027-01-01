@@ -1486,6 +1486,20 @@ test('rejectRetryCheck escalates a plan-degenerate block to needs-clarification 
   }
 });
 
+test('rejectRetryCheck gives a degenerate plan to the larger lane it was just escalated to, and escalates when that lane fails too', () => {
+  const block = [{ stage: 'blocked', at: '2026-12-30T17:54:56Z' }, { stage: 'draft-attempt', at: '2026-12-30T17:54:56Z' }];
+  const up = { stage: 'lane-escalated', at: '2026-12-30T17:54:56Z' };
+  for (const [label, history, requeued] of [['just escalated', [...block, up], 1], ['no larger lane left', [...block, up, ...block], 0]]) {
+    const { blockedDir, pendingDir } = setupDirs();
+    writeBlockedTask(blockedDir, 'task-1', { status: 'pending', blockedStage: 'plan', blockedReason: 'Plan pass degenerate: truncated', localRejectCount: 0, avoidLanes: ['worker-a'], history });
+    const needsClarificationDir = path.join(pendingDir, '..', 'needs-clarification');
+    fs.mkdirSync(needsClarificationDir, { recursive: true });
+    const summary = rejectRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
+    assert.equal(summary.requeued, requeued, label);
+    assert.equal(summary.exhausted, 1 - requeued, label);
+  }
+});
+
 // 2026-09-17: every escalation site here used to check "has this task EVER, in its
 // whole lifetime, carried a needs-clarification stage" -- correct the first time, but
 // permanently wrong once a task is legitimately re-admitted and exhausts AGAIN. Root-

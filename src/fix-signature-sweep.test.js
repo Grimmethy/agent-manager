@@ -173,6 +173,37 @@ test('a sweep requeue of a record without kind, blocks, severity or provenance a
   for (const key of ['kind', 'blocks', 'severity', 'featureSlug', 'premiumSetBy', 'premiumSetAt']) assert.equal(key in fresh, false, key);
 });
 
+test('a sweep requeue of an adhoc task from needs-clarification keeps kind, blocks, severity and the coordination fields, and lands in adhoc/', async () => {
+  const dir = pipeline();
+  put(dir, 'needs-clarification', stuck('carry-3', {
+    domain: 'adhoc', source: 'manual', needsClarification: { reason: 'missing P-4 failure-state answer' }, history: [at('2026-09-20T05:00:00Z')],
+    kind: 'friction', blocks: ['t7'], severity: 'yellow', stacked: { branch: 'agent/y', seq: 1, total: 2 }, dependsOn: ['p2'],
+  }));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, now: NOW, entries: [byId['planner-missing-failure-state-answer']] });
+  assert.equal(s.requeued.length, 1);
+  assert.equal(has(dir, 'needs-clarification', 'carry-3'), false);
+  assert.equal(has(dir, 'pending', 'carry-3'), false);
+  const fresh = read(dir, 'adhoc', 'carry-3');
+  assert.equal(fresh.kind, 'friction');
+  assert.deepEqual(fresh.blocks, ['t7']);
+  assert.equal(fresh.severity, 'yellow');
+  assert.deepEqual(fresh.stacked, { branch: 'agent/y', seq: 1, total: 2 });
+  assert.deepEqual(fresh.dependsOn, ['p2']);
+});
+
+test('a sweep requeue of a derived task keeps kind and severity and lands in derived/', async () => {
+  const dir = pipeline();
+  put(dir, 'blocked', stuck('carry-4', {
+    domain: 'adhoc', source: 'derived_task', history: [at('2026-09-20T05:00:00Z')], kind: 'friction', severity: 'red',
+  }));
+  const s = await sweepKnownFixedFailures({ pipelineDir: dir, now: NOW });
+  assert.equal(s.requeued.length, 1);
+  assert.equal(has(dir, 'pending', 'carry-4'), false);
+  const fresh = read(dir, 'derived', 'carry-4');
+  assert.equal(fresh.kind, 'friction');
+  assert.equal(fresh.severity, 'red');
+});
+
 test('stuckSince uses the newest blocked/needs-clarification/exhausted event, else the file mtime', () => {
   const dir = pipeline();
   assert.equal(stuckSince({ history: [at('2026-09-20T05:00:00Z'), { stage: 'exhausted', at: '2026-09-20T06:00:00Z' }, { stage: 'draft-started', at: '2026-09-20T09:00:00Z' }] }, '/nope'), Date.parse('2026-09-20T06:00:00Z'));

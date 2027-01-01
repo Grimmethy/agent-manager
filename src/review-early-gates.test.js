@@ -108,6 +108,65 @@ test('end to end through reviewTask: the registered validator receives the secon
   assert.deepEqual(seen, { secondBrainDir, repoRoot });
 });
 
+// A fake spawnSync: each call is keyed by its args joined with spaces. Unlisted calls succeed.
+function fakeCargo(behaviour) {
+  const calls = [];
+  const spawn = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    return behaviour[args.join(' ')] || { status: 0, stdout: 'ok', stderr: '' };
+  };
+  return { calls, spawn };
+}
+
+test('rustGates does nothing and spawns nothing when the repo has no Cargo.toml', () => {
+  const { repoRoot } = Fx.fixture();
+  const fake = fakeCargo({});
+  assert.equal(gates.rustGates(Fx.ctx({ repoRoot, spawn: fake.spawn })), null);
+  assert.equal(fake.calls.length, 0);
+});
+
+test('rustGates runs fmt, clippy and test offline in a Rust repo and logs one pass line each', () => {
+  const { repoRoot } = Fx.fixture();
+  fs.writeFileSync(path.join(repoRoot, 'Cargo.toml'), '[package]\nname = "x"\n');
+  const fake = fakeCargo({});
+  const ctx = Fx.ctx({ repoRoot, spawn: fake.spawn });
+  assert.equal(gates.rustGates(ctx), null);
+  const runs = fake.calls.filter((c) => !c.args.includes('--version')).map((c) => c.args.join(' '));
+  assert.deepEqual(runs, ['fmt --check', 'clippy --all-targets -- -D warnings', 'test']);
+  assert.equal(fake.calls[0].opts.env.CARGO_NET_OFFLINE, 'true');
+  const log = JSON.stringify(ctx.task.history);
+  for (const name of ['cargo fmt --check', 'cargo clippy --all-targets -- -D warnings', 'cargo test']) {
+    assert.ok(log.includes(`gate ${name}: pass`), `missing pass line for ${name}`);
+  }
+});
+
+test('rustGates rejects the task when cargo fmt --check exits non-zero and never reaches clippy', () => {
+  const { repoRoot } = Fx.fixture();
+  fs.writeFileSync(path.join(repoRoot, 'Cargo.toml'), '[package]\nname = "x"\n');
+  const fake = fakeCargo({ 'fmt --check': { status: 1, stdout: 'Diff in src/a.rs', stderr: '' } });
+  const ctx = Fx.ctx({ repoRoot, spawn: fake.spawn });
+  const result = gates.rustGates(ctx);
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(result.blockedStage, 'review');
+  assert.equal(ctx.task.reviewProvider, 'deterministic-rust-gate');
+  assert.equal(ctx.outcomes[0].outcome, 'rejected');
+  assert.match(result.blockedReason, /cargo fmt --check/);
+  assert.match(result.blockedReason, /Diff in src\/a\.rs/);
+  assert.equal(fake.calls.some((c) => c.args.includes('clippy') && !c.args.includes('--version')), false);
+});
+
+test('rustGates logs not run for a missing tool and does not reject the task', () => {
+  const { repoRoot } = Fx.fixture();
+  fs.writeFileSync(path.join(repoRoot, 'Cargo.toml'), '[package]\nname = "x"\n');
+  const fake = fakeCargo({ 'fmt --version': { status: 101, stdout: '', stderr: 'error: no such command: `fmt`' } });
+  const ctx = Fx.ctx({ repoRoot, spawn: fake.spawn });
+  assert.equal(gates.rustGates(ctx), null);
+  assert.equal(ctx.outcomes.length, 0);
+  assert.ok(JSON.stringify(ctx.task.history).includes('gate cargo fmt --check: not run: cargo fmt is not installed'));
+  const runs = fake.calls.filter((c) => !c.args.includes('--version')).map((c) => c.args.join(' '));
+  assert.deepEqual(runs, ['clippy --all-targets -- -D warnings', 'test']);
+});
+
 test('the early-gates module does not require review-task.js (no import cycle)', () => {
   const { buildGraph } = require('../scripts/import-cycles.js');
   const graph = buildGraph(path.join(__dirname, '..'));

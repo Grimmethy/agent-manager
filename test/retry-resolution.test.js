@@ -308,3 +308,27 @@ test('decideRetry: throws TypeError for an unknown presence status', () => {
     TypeError
   );
 });
+
+test('decideRetry: rejects a defined non-array goalPatterns', () => {
+  const presence = { status: 'absent', evidence: [] };
+  assert.throws(
+    () => decideRetry({ presence, goalPatterns: 'src/a.js', editCount: 0, blockers: [] }),
+    /goalPatterns must be an array/
+  );
+});
+
+test('decideRetry: accepts an omitted goalPatterns and ends with Outcome no-change', () => {
+  const presence = { status: 'absent', evidence: [] };
+  const r = decideRetry({ presence, editCount: 0 });
+  assert.equal(r.outcome, 'no-change');
+});
+
+test('decideRetry: rejects a non-integer or negative editCount', () => {
+  const presence = { status: 'absent', evidence: [] };
+  for (const editCount of [1.5, -1]) {
+    assert.throws(
+      () => decideRetry({ presence, goalPatterns: [], editCount, blockers: [] }),
+      /editCount must be a non-negative integer/
+    );
+  }
+});

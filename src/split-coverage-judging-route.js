@@ -57,7 +57,7 @@ function requestFromFields(pc) {
 }
 
 // A requeue note or a clarification answer written into an empty rawText is not the request: body and the item fields come first.
-const NOTES_ONLY = /^\s*(NOTE \(|HUMAN DESIGN DECISION \(|--- REQUEUE FEEDBACK \(|\[Discussed )/;
+const NOTES_ONLY = /^\s*(NOTE \(|HUMAN DESIGN DECISION \(|ANSWER FROM A CHAT \(|--- REQUEUE FEEDBACK \(|\[Discussed )/;
 function requestText(pc) {
   const own = pc.rawText || pc.body;
   if (own && !NOTES_ONLY.test(String(own))) return own;
@@ -74,7 +74,7 @@ function originalAskLines(task, isSplitProposal) {
   const text = String(originalAsk);
   // The answer route appends 'HUMAN DESIGN DECISION (...)' blocks to the END of the text (src/chat-task-requeue.js). A long request cut at 8000 characters would lose
   // exactly the part that narrows the scope, so the request is cut and the decision blocks are kept whole (up to DECISION_KEEP_CHARS).
-  const at = text.indexOf(DECISION_MARK);
+  const at = [DECISION_MARK, 'ANSWER FROM A CHAT ('].map((mark) => text.indexOf(mark)).filter((i) => i >= 0).sort((a, b) => a - b)[0] ?? -1;
   if (at < 0) {
     return [
       '',
@@ -89,7 +89,7 @@ function originalAskLines(task, isSplitProposal) {
     '',
     '--- ORIGINAL REQUEST (full text -- the sub-tasks below must TOGETHER cover every concrete deliverable named here, as narrowed by the recorded decision at its end) ---',
     `${ask.length > room ? `${ask.slice(0, room)}\n...[truncated]\n\n` : ask}${decisions}`,
-    'RECORDED DECISION RULE: a HUMAN DESIGN DECISION above that moves a deliverable out of this task (to another repository, task or later piece) REPLACES the original request for that deliverable. That deliverable is NOT required from any sub-task, and a sub-task that builds it is outside the scope of this task. Judge coverage against the original request as narrowed by the decision.',
+    'RECORDED DECISION RULE: a HUMAN DESIGN DECISION (or an ANSWER FROM A CHAT) above that moves a deliverable out of this task (to another repository, task or later piece) REPLACES the original request for that deliverable. That deliverable is NOT required from any sub-task, and a sub-task that builds it is outside the scope of this task. Judge coverage against the original request as narrowed by the decision.',
   ];
 }
 

@@ -27,6 +27,7 @@ const { injectAmplificationInstruction, extractAmplificationRequests } = require
 const { runAmplificationSweep } = require('./incident-amplification.js');
 const { injectConceptBuildInstruction, extractConceptBuildReport, recordConceptBuildTally } = require('./concepts.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
+const localCpuSampler = require('./local-cpu-sampler.js');
 const { EventEmitter } = require('events');
 const emitter = new EventEmitter();
 
@@ -181,6 +182,35 @@ const MODEL = process.env.LOCAL_MODEL;
 const { resolveKeepAlive, NEVER_EXPIRE } = require('./keep-alive.js');
 const { ensureResident } = require('./model-resident.js');
 const KEEP_ALIVE = resolveKeepAlive(process.env.LOCAL_KEEP_ALIVE, process.env.ORNITH_KEEP_ALIVE);
+
+// LOCAL_MODEL_NUM_THREAD / LOCAL_MODEL_NUM_GPU: optional Ollama options.num_thread / num_gpu.
+// Unset or empty gives undefined, and callOnce then leaves those keys out of options entirely.
+// A set but invalid value throws here at module load, naming the variable. No default.
+function parseOptionalPositiveInt(name, raw) {
+  if (raw === undefined || raw === '') return undefined;
+  const s = String(raw).trim();
+  const n = Number(s);
+  if (!/^\d+$/.test(s) || !Number.isInteger(n) || n <= 0) {
+    throw new Error(`${name} must be a positive integer (got ${JSON.stringify(raw)})`);
+  }
+  return n;
+}
+const LOCAL_MODEL_NUM_THREAD = parseOptionalPositiveInt('LOCAL_MODEL_NUM_THREAD', process.env.LOCAL_MODEL_NUM_THREAD);
+const LOCAL_MODEL_NUM_GPU = parseOptionalPositiveInt('LOCAL_MODEL_NUM_GPU', process.env.LOCAL_MODEL_NUM_GPU);
+
+// LOCAL_MODEL_CPU_LOG (read at call time, so each test can point it at its own temp path):
+// when set, each callOnce appends one jsonl row (model, cpu_seconds, wall_seconds,
+// eval_count, prompt_eval_count). Unset writes nothing. Best-effort: a failed append is
+// reported to stderr and the call still returns.
+function appendCpuLogRow(row) {
+  const logPath = process.env.LOCAL_MODEL_CPU_LOG;
+  if (!logPath) return;
+  try {
+    fs.appendFileSync(logPath, JSON.stringify(row) + '\n');
+  } catch (err) {
+    console.error(`[local-client] LOCAL_MODEL_CPU_LOG append failed: ${err && err.message ? err.message : err}`);
+  }
+}
 
 // 2026-11-07 (owner: never unload, never swap a model). Ollama restarts its runner -- a full reload of the 21 GB model -- whenever a request's num_ctx
 // differs from the loaded one. Three checks sent a small hardcoded 8192 (candidate-premise-check, deep-dive-grounding-check, plan-critique) and
@@ -383,6 +413,9 @@ async function callOnce({ prompt, images, think = true, temperature = 0.4, numCt
   if (repeatPenalty) options.repeat_penalty = repeatPenalty;
   const laneBatch = gpuCapacity.laneNumBatch();
   if (laneBatch) options.num_batch = laneBatch; // this lane's own prompt-processing batch (lanes registry numBatch)
+  // Optional, env-set only (LOCAL_MODEL_NUM_THREAD / LOCAL_MODEL_NUM_GPU): added only when defined, so unset leaves the request body exactly as before.
+  if (LOCAL_MODEL_NUM_THREAD !== undefined) options.num_thread = LOCAL_MODEL_NUM_THREAD;
+  if (LOCAL_MODEL_NUM_GPU !== undefined) options.num_gpu = LOCAL_MODEL_NUM_GPU;
 
   const body = { model: model || MODEL, prompt: datedPrompt, think, stream: false, keep_alive: KEEP_ALIVE, options };
   // Grammar-constrained decoding. When `format` is set ("json", or a full JSON-schema object),
@@ -428,7 +461,20 @@ async function callOnce({ prompt, images, think = true, temperature = 0.4, numCt
   // FF-1/1b: stamp who made this call (consumer, task id, task class) for the gateway ledger.
   Object.assign(tokenFoldHeaders, usageHeaders({ consumer, taskId, taskClass, source }));
   try {
+    const cpuSample = localCpuSampler.startCallSample();
+    const wallStart = Date.now();
     const result = await postGenerate({ url: OLLAMA_URL, body, timeoutMs: resolvedTimeoutMs, headers: tokenFoldHeaders, post, gpuClass });
+    const wallSeconds = (Date.now() - wallStart) / 1000;
+    const cpuRecord = localCpuSampler.endCallSample(result, cpuSample);
+    if (cpuRecord) {
+      appendCpuLogRow({
+        model: body.model,
+        cpu_seconds: cpuRecord.cpuSeconds,
+        wall_seconds: wallSeconds,
+        eval_count: result.eval_count ?? null,
+        prompt_eval_count: result.prompt_eval_count ?? null,
+      });
+    }
     localThroughput.recordSample(instancesDir, { evalCount: result.eval_count, evalDurationNs: result.eval_duration, endpoint: OLLAMA_URL, model: lockModel });
     emitter.emit('local-model-ready');
     // 2026-08-23, Grimmethy: "we need a way to differentiate 'working' from 'loading'...
@@ -795,6 +841,14 @@ const VOTE_FORMAT = {
   required: ['verdict', 'reasoning'],
 };
 
+// The default schema asks for APPROVE or REJECT. A classifier that reads other words (CONFIRM, DENY) gets those words asked for, or
+// the model is forced to answer APPROVE/REJECT and its real verdict is left to be guessed from the reasoning.
+function voteFormatFor(format, classify) {
+  const markers = classify && classify.markers;
+  if (format !== VOTE_FORMAT || !markers) return format;
+  return { ...VOTE_FORMAT, properties: { ...VOTE_FORMAT.properties, verdict: { type: 'string', enum: markers } } };
+}
+
 async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, format = VOTE_FORMAT, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage, determinism = true, contextIsolation = true }) {
   // 2026-12-07: the defaults are TRUE because every caller of THIS majorityVote is the local model path, which the tri-state rule (34e579fa6)
   // itself says declares both properties. With null defaults no caller passed them, so every vote was excluded: 0/3 real votes on every
@@ -809,7 +863,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, format =
   for (let i = 0; i < n; i++) {
     let result;
     try {
-      result = await call({ prompt, think: false, format, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
+      result = await call({ prompt, think: false, format: voteFormatFor(format, classify), temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
     } catch (e) {
       if (gpuGuard.isForgePause(e)) throw e;   // the Forge family took the GPU mid-vote: abandon the whole vote (never tally the partial one)
       // This ONE vote hard-failed (e.g. a network timeout that survived call()'s own
@@ -909,25 +963,7 @@ if (require.main === module) {
       if (req.mode === 'majority-vote') {
         const markers = req.classifyMarkers || [];
         const minReasoningChars = req.minReasoningChars || 0;
-        const classify = (text) => {
-          const lower = text.toLowerCase();
-          const marker = markers.find((m) => lower.includes(m.toLowerCase()));
-          if (!marker) return null;
-          if (minReasoningChars > 0) {
-            // Strip the marker itself (plus a following colon) and require real reasoning
-            // text beyond it -- a bare "APPROVE" with the marker removed leaves nothing,
-            // and should not count as a real vote. Added 2026-08-03: repeated live cases
-            // where 3/3 bare "APPROVE" (zero reasoning) outvoted one correctly-reasoned
-            // REJECT that specifically identified real bugs in the draft -- the model was
-            // never asked to justify an APPROVE the way it was asked to justify a REJECT,
-            // so it never did. Votes failing this check are excluded from the tally
-            // entirely (same treatment as a degenerate vote), not counted as a weaker
-            // APPROVE -- an unreasoned vote carries no signal either way.
-            const stripped = text.replace(new RegExp(marker + '\\s*:?', 'i'), '').trim();
-            if (stripped.length < minReasoningChars) return null;
-          }
-          return marker;
-        };
+        const classify = require('./lib/vote-marker.js').voteClassifier(markers, minReasoningChars);
         const result = await majorityVote({ ...req, classify });
         process.stdout.write(JSON.stringify(result));
       } else {

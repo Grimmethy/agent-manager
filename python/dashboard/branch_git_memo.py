@@ -9,6 +9,8 @@ import os
 import threading
 from collections import OrderedDict
 
+import branch_scan_progress
+
 _lock = threading.Lock()
 _entries = OrderedDict()
 _counts = {"hits": 0, "misses": 0, "bypass": 0}
@@ -65,7 +67,13 @@ def get(repo_root, base_sha, head_sha, kind, compute, final=lambda value: True, 
         if key in _entries:
             _entries.move_to_end(key)
             _counts["hits"] += 1
-            return _entries[key]
+            hit_value = _entries[key]
+            found = True
+        else:
+            found = False
+    if found:
+        branch_scan_progress.note_memo(True)
+        return hit_value
     value = compute()
     with _lock:
         _counts["misses"] += 1
@@ -74,4 +82,5 @@ def get(repo_root, base_sha, head_sha, kind, compute, final=lambda value: True, 
             _entries.move_to_end(key)
             while len(_entries) > limit:
                 _entries.popitem(last=False)
+    branch_scan_progress.note_memo(False)
     return value

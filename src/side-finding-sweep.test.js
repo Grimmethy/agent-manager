@@ -407,3 +407,25 @@ test('a stored repeated id is separated for the entry that still waits, and the 
   const ids = readBrainDump(dir).entries.slice(0, 3).map((x) => x.id);
   assert.deepEqual(ids, ['bd-1-same', 'bd-1-same-2', 'bd-1-same']);
 });
+
+test('a null entry in brain-dump.json does not stop a sweep from filing a new finding', async () => {
+  const dir = tmpPipeline();
+  fs.writeFileSync(path.join(dir, 'brain-dump.json'), JSON.stringify({ entries: [null] }));
+  writeSideFindingInbox({ title: 'Dead code in gpu-arbiter.js', body: 'findTicket() is never called anywhere.' }, { source: 'arch_review', taskId: 'x', pipelineDir: dir });
+  const s = await sweep({ pipelineDir: dir });
+  assert.equal(s.created, 1);
+  assert.equal(readBrainDump(dir).entries.length, 2);
+});
+
+test('captured entries stored without an id are not given one by a sweep', async () => {
+  const dir = tmpPipeline();
+  fs.writeFileSync(path.join(dir, 'brain-dump.json'), JSON.stringify({
+    entries: [{ status: 'captured', rawText: 'first hand note' }, { status: 'captured', rawText: 'second hand note' }],
+  }));
+  writeSideFindingInbox({ title: 'Dead code in gpu-arbiter.js', body: 'findTicket() is never called anywhere.' }, { source: 'arch_review', taskId: 'x', pipelineDir: dir });
+  await sweep({ pipelineDir: dir });
+  const data = readBrainDump(dir);
+  assert.equal(data.entries.length, 3);
+  assert.equal(data.entries[0].id, undefined, 'first id-less entry must stay id-less');
+  assert.equal(data.entries[1].id, undefined, 'second id-less entry must stay id-less');
+});

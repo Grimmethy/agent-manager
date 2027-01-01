@@ -103,3 +103,30 @@ test('the prompt-line module has no unannotated model-reload cause (its one endp
   assert.ok(findings.length >= 1, 'the module names the endpoints, so the scan must see them');
   assert.deepStrictEqual(findings.filter((f) => !f.annotated), []);
 });
+
+test('the plan and review texts carry WHAT_RELOADS_THE_MODEL verbatim, and the implement text names each forbidden item', () => {
+  assert.ok(lines.PLAN_LINES.includes(lines.WHAT_RELOADS_THE_MODEL), 'PLAN_LINES must contain WHAT_RELOADS_THE_MODEL verbatim');
+  assert.ok(lines.REVIEW_LINES.includes(lines.WHAT_RELOADS_THE_MODEL), 'REVIEW_LINES must contain WHAT_RELOADS_THE_MODEL verbatim');
+  for (const item of ['num_ctx / numCtx', 'keep_alive / keepAlive (any value, including 0)', 'an unload call', 'an Ollama URL', 'a request timeout shorter than a cold model load']) {
+    assert.ok(lines.IMPLEMENT_LINES.includes(item), 'IMPLEMENT_LINES must name: ' + item);
+  }
+});
+
+test('the annotation rule is spelled exactly, with backticks, in the implement and review texts', () => {
+  assert.ok(lines.IMPLEMENT_LINES.includes('`io-ok: <the reason>` (an empty reason does not count)'));
+  assert.ok(lines.REVIEW_LINES.includes('`io-ok: <non-empty reason>`'));
+});
+
+test('the remaining rule sentences are pinned in the plan, implement and review texts', () => {
+  assert.ok(lines.PLAN_LINES.includes('names the event that replaces a scan (ADR-0024)'));
+  assert.ok(lines.PLAN_LINES.includes('does not add a per-tick directory scan'));
+  assert.ok(lines.REVIEW_LINES.includes('Only an added line that itself does one of the forbidden things counts.'));
+  assert.ok(lines.REVIEW_LINES.includes('Test files and lines that were already in the file are NOT grounds to reject.'));
+  assert.ok(lines.REVIEW_LINES.startsWith('MODEL RELOAD CHECK:'));
+  assert.ok(lines.IMPLEMENT_LINES.includes('Leave existing lines alone.'));
+});
+
+test('the module exports exactly the five named keys', () => {
+  const keys = Object.keys(lines).sort();
+  assert.deepStrictEqual(keys, ['IMPLEMENT_LINES', 'IO_OK_TOKEN', 'PLAN_LINES', 'REVIEW_LINES', 'WHAT_RELOADS_THE_MODEL']);
+});

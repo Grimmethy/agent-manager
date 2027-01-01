@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
+const { withTestEnv } = require('./lib/test-env.js');
 
 // --- executed verification (2026-09-30) ---------------------------------------------------------
 // The reviewer votes on the draft's own NARRATED "Acceptance:" results and never reproduces any of them. review-verify.js applies the diff in a
@@ -225,7 +226,7 @@ function runTestsOnBase(scratchDir, branchFailures, pipelineDir) {
     if (!fs.existsSync(testFile)) continue;
     try {
       const at = boxed('node', ['--test', testFile]);
-      const out = execFileSync(at.cmd, at.args, { cwd: scratchDir, env: { ...process.env, OLLAMA_URL: 'http://127.0.0.1:9' }, encoding: 'utf8', timeout: BASE_TEST_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, ...BOXED_SPAWN });
+      const out = withTestEnv((env) => execFileSync(at.cmd, at.args, { cwd: scratchDir, env, encoding: 'utf8', timeout: BASE_TEST_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, ...BOXED_SPAWN }));
       // Parse node --test output for failing tests. node:test reports failures with "FAIL" lines.
       const lines = out.split('\n');
       let currentTest = null;

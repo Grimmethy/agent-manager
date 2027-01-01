@@ -2361,6 +2361,40 @@ test('with no executed-verification result the prompt is exactly what it was bef
   for (const junk of [undefined, null, {}, { status: 'weird' }, 'passed', 42]) assert.equal(formatExecutedVerificationSection(junk), '', String(junk));
 });
 
+test('a passed test file and an unfinished dependent file are each stated on their own line, and the unfinished line does not say the passed file did not finish', () => {
+  const { formatExecutedVerificationSection } = require('./review-task.js');
+  const section = formatExecutedVerificationSection({
+    status: 'passed', reasons: [], commands: [],
+    tests: { ran: ['test/test_context_panel_watcher.py'], passed: true, failures: [], passedFiles: ['test/test_context_panel_watcher.py'], dependentsUnverified: ['test_chat_edits_enforcement.py'] },
+  });
+  assert.ok(section.includes('Covering test files that ran to completion and PASSED (1): test/test_context_panel_watcher.py. Every file listed on this line ran to completion.'), 'passed line states every listed file finished');
+  assert.ok(section.includes('Dependent test files (they only import a changed module) that did NOT finish in the review budget, so they are unverified -- NOT a failure and not a reason to reject on their own: test_chat_edits_enforcement.py. Only the files named on this line did not finish.'), 'unfinished line states only its own files did not finish');
+});
+
+test('a file that did not finish within the per-run cap is stated with the only-named-files sentence', () => {
+  const { formatExecutedVerificationSection } = require('./review-task.js');
+  const section = formatExecutedVerificationSection({
+    status: 'passed', reasons: [], commands: [],
+    tests: { ran: ['b.test.js'], passed: true, failures: [], passedFiles: [], timedOutFiles: ['b.test.js'] },
+  });
+  assert.ok(section.includes('that did NOT finish within the review\'s per-run cap, so the REST of their tests are unverified -- not a failure and not a reason to reject by itself: b.test.js. Only the files named on this line did not finish.'), 'timed-out line states only its own files did not finish');
+});
+
+test('a cut list of unfinished files does not say that only the named files did not finish', () => {
+  const { formatExecutedVerificationSection } = require('./review-task.js');
+  const names = (kind) => Array.from({ length: 9 }, (_, i) => `${kind}-${i}.test.js`);
+  const section = formatExecutedVerificationSection({
+    status: 'passed', reasons: [], commands: [],
+    tests: { ran: ['b.test.js'], passed: true, failures: [], timedOutFiles: names('slow'), dependentsUnverified: names('dep') },
+  });
+  const unfinished = section.split('\n').filter((l) => l.includes('did NOT finish'));
+  assert.equal(unfinished.length, 2, section);
+  for (const line of unfinished) {
+    assert.ok(line.includes('-7.test.js (+1 more). More files did not finish than the ones named here.'), line);
+    assert.ok(!line.includes('Only the files named on this line'), line);
+  }
+});
+
 test('the section stays small: file, test-name and reason lists are capped', () => {
   const { formatExecutedVerificationSection } = require('./review-task.js');
   const section = formatExecutedVerificationSection({
@@ -3449,4 +3483,35 @@ test('checkBlockSymbols: a refusal whose only point is a disproved claim is appr
   checkBlockSymbols(task, result, '/unused', verifyDisprovesAdd);
   assert.equal(result.verdict, 'approved');
   assert.equal(task.blockedReason, undefined);
+});
+
+// --- Out-of-scope diff check (SUBTASK 4) ---
+// A diff that deletes a file outside the task's Files list must be blocked at review,
+// with blockedReason naming that path. Uses fixtures only, no model or network calls.
+test('a diff that deletes a file outside the task Files list produces a blocked verdict naming that path', async () => {
+  const { repoRoot, secondBrainDir, domainsPath } = makeFixture();
+  const outOfScopeFile = 'src/orphan-deleted.js';
+  const task = baseTask({
+    files: ['src/in-scope.js'],
+    rawDiff: [
+      'diff --git a/src/orphan-deleted.js b/src/orphan-deleted.js',
+      'deleted file mode 100644',
+      'index 0000000..0000000',
+      '--- a/src/orphan-deleted.js',
+      '+++ /dev/null',
+      '@@ -1,3 +0,0 @@',
+      '-const orphan = true;',
+      '-module.exports = orphan;',
+      '',
+    ].join('\n'),
+  });
+  const result = await reviewTask(task, {
+    repoRoot, secondBrainDir, domainsPath,
+    localMajorityVote: async () => { throw new Error('vote must not be called for an out-of-scope diff'); },
+    recordModelOutcome: () => {},
+  });
+  assert.equal(result.succeeded, true);
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(result.blockedStage, 'review');
+  assert.match(result.blockedReason, new RegExp(`diff touches file\\(s\\) not in the task's Files list: ${outOfScopeFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
 });

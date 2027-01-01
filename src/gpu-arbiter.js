@@ -47,6 +47,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
 const sfl = require('./single-flight-lock.js');
 const memGuard = require('./mem-guard.js');
 
@@ -230,6 +231,24 @@ function waitForSlot(ticket, instancesDir, { deadline }) {
   }
 }
 
+// True when `dir` resolves to os.tmpdir(), /tmp or /dev/shm, or to a folder under one of them.
+// The separator check stops a sibling such as /tmpfoo from matching /tmp.
+function inTempDir(dir) {
+  const d = path.resolve(String(dir));
+  return [os.tmpdir(), '/tmp', '/dev/shm'].some((root) => {
+    const r = path.resolve(root);
+    return d === r || d.startsWith(r + path.sep);
+  });
+}
+
+// Under the test runner (NODE_TEST_CONTEXT set), ticket folders may only be created in a temp folder.
+// Any other folder is refused before it is made, so a test cannot leave real ticket state behind.
+function assertNotRealLineUnderTest(instancesDir) {
+  if (!process.env.NODE_TEST_CONTEXT) return;
+  if (inTempDir(instancesDir)) return;
+  throw new Error(`gpu-arbiter: ticket folder ${path.resolve(String(instancesDir))} refused inside a test run (use a temp folder)`);
+}
+
 // Register a ticket and block (busy-wait with sleeps, like single-flight-lock.js -- this
 // whole module blocks the calling process by design) until this ticket may proceed:
 // no higher-priority-class ticket exists, and this is the earliest ticket of its own
@@ -239,6 +258,7 @@ function waitForSlot(ticket, instancesDir, { deadline }) {
 // holding, a background interval re-touches the ticket and, if cancelRequested lands,
 // invokes onCancel() exactly once -- the caller wires that to abort its model call.
 function createTicket(instancesDir, { cls, key, model, taskId, phase, oneCall }) {
+  assertNotRealLineUnderTest(instancesDir);
   const dir = ticketsDir(instancesDir, key);
   fs.mkdirSync(dir, { recursive: true });
 
@@ -600,7 +620,7 @@ async function unloadLane(idOrGpu, { lanes, post = realPost, log = (m) => consol
 module.exports = {
   acquire, withGpu, holdPlace, cancelBelow, status,
   waitForSlot,
-  liveTickets, ticketsDir, pidAlive,
+  liveTickets, ticketsDir, pidAlive, inTempDir,
   CLASS_RANK, classRank,
   unloadLane, findLane,
   checkLoadFits, recordLoadKill, recordLoadSuccess, loadGuardStatus, readLoadGuard,

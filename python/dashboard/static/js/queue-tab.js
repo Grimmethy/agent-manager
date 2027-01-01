@@ -10,6 +10,9 @@ var queueProjectFilter = { active: 'active', pending: 'active', done: 'active', 
 // The needs-clarification reasons handled as a design decision: an alias of the global DESIGN_DECISION_REASONS from nc-reasons.js, which must load before this script. A shared global: task-detail-modal.js reads it too.
 var QUEUE_TAB_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
 
+// The 'resumes' sentence from the last manual requeue of each task, keyed by task id. The tab re-renders after every action, so the card reads it back from here when it is drawn.
+var requeueResumes = {};
+
 // One line per task.planPathResolutions entry (step 3 of the plan-path chain). The browser cannot require the CommonJS src/plan-path-resolver.js, so this mirrors its formatPlanPathLines output: `${path} [${action}]`. An optional error entry ({kind:'error'}, from a failed git ls-files) renders as its own line. Returns [] when the field is missing or empty, so old tasks render exactly as before.
 function planPathResolutionLines(resolutions) {
   if (!Array.isArray(resolutions) || !resolutions.length) return [];
@@ -37,6 +40,43 @@ function rejectBoxHtml(id) {
 function rejectBody(text) {
   const reason = String(text || '').trim();
   return reason ? { reason } : undefined;
+}
+
+// Retire as superseded (contract: POST /tasks/<id>/retire-superseded?project=<repoRoot>, body {"replacement": ...}).
+// The submit is enabled only for a non-blank replacement; the typed value is sent unchanged.
+function retireSupersededSubmitEnabled(value) {
+  return String(value == null ? '' : value).trim() !== '';
+}
+function retireBoxHtml(id) {
+  return `<span class="retire-box" data-id="${escapeAttr(id)}" style="display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center;max-width:100%">`
+    + `<input type="text" class="retire-replacement" aria-label="Replacement task id or branch for '${escapeAttr(id)}'" placeholder="Replacement task id or branch (required)" style="flex:1 1 100%;min-height:44px;box-sizing:border-box">`
+    + `<button type="button" class="secondary retire-send-btn" style="min-height:44px" disabled>Send</button>`
+    + `<button type="button" class="secondary retire-cancel-btn" style="min-height:44px">Cancel</button></span>`;
+}
+// One retire POST. A 200 with ok:true re-renders from the server (only the task the server retired leaves the list).
+// A refusal or a failed request shows the server's message and changes nothing client-side, so the task stays listed.
+async function retireSuperseded(state, id, replacement, project) {
+  if (!project) {
+    showToast(`Cannot retire '${id}': this row has no project assigned.`, 'error');
+    return;
+  }
+  try {
+    const res = await fetch(`/tasks/${encodeURIComponent(id)}/retire-superseded?project=${encodeURIComponent(project)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ replacement }),
+    });
+    const respBody = await res.json().catch(() => null);
+    if (!res.ok || !respBody || respBody.ok !== true) {
+      const msg = (respBody && respBody.error) || `${res.status} ${res.statusText}`;
+      showToast(`Could not retire '${id}': ${msg}`, 'error');
+      return;
+    }
+    showToast(`Retired '${id}' as superseded by '${respBody.replacement}'.`, 'info');
+    await (activeTab === state ? renderQueueTab(state) : renderMain());
+  } catch (e) {
+    showToast(`Could not retire '${id}': ${e.message}`, 'error');
+  }
 }
 
 async function postTaskAction(state, id, action, confirmMessage, body, project) {
@@ -71,6 +111,12 @@ async function postTaskAction(state, id, action, confirmMessage, body, project) 
       }
       showToast(`Could not ${action} '${id}': ${errorMessage}`, 'error');
       return;
+    }
+    if (action === 'requeue') {
+      // The requeue response says where the redraft starts (routes/task.py: resumes). Keep it for the card, which the re-render below redraws.
+      const requeued = await res.json().catch(() => null);
+      const resumes = requeued && typeof requeued.resumes === 'string' ? requeued.resumes.trim() : '';
+      if (resumes) requeueResumes[id] = resumes;
     }
     if (action === 'archive') {   // an archive of a task that others wait on keeps them waiting; say which (routes/task.py answers dependents, dependentsReleased)
       const done = await res.json().catch(() => null);
@@ -455,6 +501,8 @@ async function renderQueueTab(state) {
       ${showArchiveRequeue ? `<td>
         <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Archive</button>
         <button type="button" class="secondary task-requeue-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Requeue</button>
+        ${state === 'blocked' ? `<button type="button" class="secondary task-retire-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Retire as superseded</button>` : ''}
+        ${requeueResumes[t.id] ? `<div class="requeue-resumes-line" style="font-size:12px;max-width:100%;white-space:normal;overflow-wrap:anywhere">${escapeHtml(requeueResumes[t.id])}</div>` : ''}
         ${state === 'adhoc' || state === 'pending' ? `<button type="button" class="secondary task-waits-on-btn" data-id="${escapeAttr(t.id)}">Waits on...</button>` : ''}
         ${rereviewBtn}
         ${keepBtn}
@@ -464,6 +512,7 @@ async function renderQueueTab(state) {
         ${isAdhocShapedTask(t) ? '' : `<button type="button" class="secondary task-requeue-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}" title="Send it back for a fresh draft (adhoc tasks use the picker / answer box instead)">Requeue</button>`}
         <button type="button" class="secondary task-done-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Mark Done</button>
         <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Reject</button>
+        <button type="button" class="secondary task-retire-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Retire as superseded</button>
         <button type="button" class="secondary task-discuss-btn" data-id="${escapeAttr(t.id)}">Discuss</button>
         ${state === 'needs-clarification' ? `<button type="button" class="secondary task-waits-on-btn" data-id="${escapeAttr(t.id)}">Waits on...</button>` : ''}
         ${rereviewBtn}
@@ -499,6 +548,25 @@ async function renderQueueTab(state) {
       e.stopPropagation();
       const cur = btn.dataset.priority === '' ? null : parseInt(btn.dataset.priority, 10);
       setHubPriority(btn.dataset.id, cur);
+    };
+  });
+  main.querySelectorAll('.task-retire-btn').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const box = document.createElement('span');
+      box.innerHTML = retireBoxHtml(btn.dataset.id);
+      const shell = box.firstChild;
+      const input = shell.querySelector('.retire-replacement');
+      const send = shell.querySelector('.retire-send-btn');
+      shell.onclick = (ev) => ev.stopPropagation();   // the row opens its detail on a click; the box must not
+      input.oninput = () => { send.disabled = !retireSupersededSubmitEnabled(input.value); };
+      send.onclick = (ev) => {
+        ev.stopPropagation();
+        retireSuperseded(state, btn.dataset.id, input.value, btn.dataset.project);
+      };
+      shell.querySelector('.retire-cancel-btn').onclick = (ev) => { ev.stopPropagation(); shell.replaceWith(btn); };
+      btn.replaceWith(shell);
+      input.focus();
     };
   });
   main.querySelectorAll('.task-archive-btn').forEach((btn) => {

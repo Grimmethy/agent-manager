@@ -226,5 +226,33 @@ class WikilinkCardRoutes(unittest.TestCase):
         self.assertIn("app.register_blueprint(wikilink_card_bp)", source)
 
 
+class WikilinkCardMachines(unittest.TestCase):
+    """The machine rows, drawn by the page's own script over the template as it is on disk."""
+
+    def setUp(self):
+        self.page = (Path(wikilink_card.__file__).resolve().parents[1] / "templates" / "wikilink_card.html").read_text()
+
+    def _rows(self, **data):
+        return [text for text, _ in _draw(_script_of(self.page), **data)[1]]
+
+    def test_each_machine_is_one_row(self):
+        rows = self._rows(machines={"state": "known", "rows": [
+            {"name": "alpha", "indexed": True, "folders": 12, "indexedAt": "not-a-date"},
+            {"name": "beta", "indexed": False, "folders": None, "indexedAt": None},
+            {"name": "gamma", "indexed": True, "folders": None, "indexedAt": None},
+        ]})
+        for row in ("Machines", "alpha: 12 folders indexed, last indexed not-a-date", "beta: not indexed yet",
+                    "gamma: number of folders unknown, last indexed date unknown"):
+            self.assertIn(row, rows)
+
+    def test_none_and_unknown_are_said(self):
+        self.assertIn("No machine is listed in the system index yet.", self._rows(machines={"state": "none"}))
+        self.assertIn("Which machines are indexed is unknown: no read", self._rows(machines={"state": "unknown", "reason": "no read"}))
+
+    def test_the_card_stays_one_column_for_a_phone(self):
+        self.assertIn('content="width=device-width, initial-scale=1"', self.page)
+        self.assertNotIn("<table", self.page)
+
+
 if __name__ == "__main__":
     unittest.main()

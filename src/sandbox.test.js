@@ -68,6 +68,7 @@ test('buildBwrapArgs mounts a linked-worktree .git: main .git as --ro-bind befor
   const workDir = path.join(base, 'worktree');
   fs.mkdirSync(workDir, { recursive: true });
   fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${worktreeGitdir}\n`);
+  fs.writeFileSync(path.join(worktreeGitdir, 'gitdir'), `${path.join(workDir, '.git')}\n`);   // git's back-pointer
 
   const args = buildArgs({ workDir });
 
@@ -133,6 +134,7 @@ test('linkedWorktreeBinds parses a linked-worktree .git file into the ro main .g
   const workDir = path.join(root, 'wt');
   fs.mkdirSync(workDir);
   fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${worktreeGitDir}\n`);
+  fs.writeFileSync(path.join(worktreeGitDir, 'gitdir'), `${path.join(workDir, '.git')}\n`);   // git's back-pointer
 
   const binds = linkedWorktreeBinds(workDir);
   assert.deepEqual(binds, { readOnlyBinds: [mainGit], writableBinds: [worktreeGitDir] });
@@ -158,6 +160,7 @@ test('buildBwrapArgs emits --ro-bind <main .git> before --bind <worktree gitdir>
   const workDir = path.join(root, 'wt');
   fs.mkdirSync(workDir);
   fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${worktreeGitDir}\n`);
+  fs.writeFileSync(path.join(worktreeGitDir, 'gitdir'), `${path.join(workDir, '.git')}\n`);   // git's back-pointer
 
   const args = buildArgs({ workDir });
   const roIndex = args.indexOf('--ro-bind', 0);
@@ -333,4 +336,90 @@ console.log(fs.readFileSync('/etc/passwd', 'utf8').split(String.fromCharCode(10)
   assert.equal(result.available, true);
   const output = execFileSync(result.command, result.args, { encoding: 'utf8' });
   assert.equal(output, '/tmp/sandbox-home\n1\n');
+});
+
+test('a .git file git did not register for this folder mounts nothing and is logged; a real worktree still mounts', (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-registered-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const main = path.join(base, 'main');
+  const workDir = path.join(base, 'wt');
+  const git = (...args) => require('node:child_process').execFileSync('git', ['-C', main, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { stdio: 'ignore' });
+  fs.mkdirSync(main);
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'base');
+  git('worktree', 'add', '-q', '--detach', workDir);
+  const registered = path.join(main, '.git', 'worktrees', 'wt');
+  assert.deepEqual(linkedWorktreeBinds(workDir), { readOnlyBinds: [path.join(main, '.git')], writableBinds: [registered] });
+
+  const elsewhere = path.join(base, 'elsewhere', 'folder');
+  fs.mkdirSync(elsewhere, { recursive: true });
+  const said = [];
+  const write = process.stderr.write;
+  process.stderr.write = (s) => { said.push(String(s)); return true; };
+  try {
+    fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${elsewhere}\n`);
+    assert.deepEqual(linkedWorktreeBinds(workDir), { readOnlyBinds: [], writableBinds: [] });
+    const args = buildArgs({ workDir });
+    assert.equal(args.includes(elsewhere) || args.includes(path.dirname(path.dirname(elsewhere))), false);
+    // a registration the draft built inside its own folder, back-pointer and all
+    const forged = path.join(workDir, 'a', 'worktrees', 'y');
+    fs.mkdirSync(forged, { recursive: true });
+    fs.writeFileSync(path.join(forged, 'gitdir'), `${path.join(workDir, '.git')}\n`);
+    fs.writeFileSync(path.join(workDir, '.git'), `gitdir: ${forged}\n`);
+    assert.deepEqual(linkedWorktreeBinds(workDir), { readOnlyBinds: [], writableBinds: [] });
+    // the same from a command that runs in a sub-folder: the registration is outside that folder but still inside one it can write
+    const sub = path.join(workDir, 'pkg');
+    fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(sub, '.git'), `gitdir: ${forged}\n`);
+    fs.writeFileSync(path.join(forged, 'gitdir'), `${path.join(sub, '.git')}\n`);
+    assert.equal(buildArgs({ workDir: sub, writableBinds: [workDir] }).includes(path.join(workDir, 'a')), false);
+  } finally { process.stderr.write = write; }
+  assert.match(said.join(''), /no git folder is mounted/);
+});
+
+test('a sandboxed command cannot change which git folder or config the host git will use for its worktree', (t) => {
+  if (!bwrapPath()) return t.skip('bwrap not available');
+  clearBwrapPathCache();
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-locked-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const main = path.join(base, 'main');
+  const workDir = path.join(base, 'wt');
+  const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  fs.mkdirSync(main);
+  git(main, 'init', '-q');
+  git(main, 'commit', '-q', '--allow-empty', '-m', 'base');
+  git(main, 'worktree', 'add', '-q', '--detach', workDir);
+  const gitDir = path.join(main, '.git', 'worktrees', 'wt');
+  const files = [path.join(workDir, '.git'), path.join(gitDir, 'commondir'), path.join(gitDir, 'gitdir')];
+  const before = files.map((f) => fs.readFileSync(f, 'utf8'));
+  // Not there when the sandbox is built: git reads it where extensions.worktreeConfig is on, so the command must not be able to create it.
+  const ownConfig = path.join(gitDir, 'config.worktree');
+  const script = files.map((f) => `(echo changed > '${f}') 2>/dev/null; rm -f '${f}' 2>/dev/null; mv '${f}' '${f}.old' 2>/dev/null`).join('; ')
+    + `; (echo changed > '${ownConfig}') 2>/dev/null; echo new > made.txt; git status --porcelain`;
+  const run = wrapWithSandbox('/bin/sh', ['-c', script], { workDir, readOnlyBinds: ['/usr', '/bin', '/lib', '/lib64'], writableBinds: [workDir] });
+  const output = execFileSync(run.command, run.args, { encoding: 'utf8' });
+  assert.deepEqual(files.map((f) => fs.readFileSync(f, 'utf8')), before);
+  assert.equal(fs.readFileSync(ownConfig, 'utf8'), '');
+  assert.match(output, /^\?\? made\.txt$/m);
+});
+
+test('a command that runs in a sub-folder cannot replace the .git file of the worktree it may write', (t) => {
+  if (!bwrapPath()) return t.skip('bwrap not available');
+  clearBwrapPathCache();
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-sub-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const main = path.join(base, 'main');
+  const workDir = path.join(base, 'wt');
+  const git = (...args) => execFileSync('git', ['-C', main, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { stdio: 'ignore' });
+  fs.mkdirSync(main);
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'base');
+  git('worktree', 'add', '-q', '--detach', workDir);
+  fs.mkdirSync(path.join(workDir, 'pkg'));
+  const dotGit = path.join(workDir, '.git');
+  const before = fs.readFileSync(dotGit, 'utf8');
+  const script = `(echo changed > '${dotGit}') 2>/dev/null; rm -f '${dotGit}' 2>/dev/null; echo ran`;
+  const run = wrapWithSandbox('/bin/sh', ['-c', script], { workDir: path.join(workDir, 'pkg'), readOnlyBinds: ['/usr', '/bin', '/lib', '/lib64'], writableBinds: [workDir] });
+  assert.equal(execFileSync(run.command, run.args, { encoding: 'utf8' }), 'ran\n');
+  assert.equal(fs.readFileSync(dotGit, 'utf8'), before);
 });

@@ -37,6 +37,7 @@ function normalizeList(value) {
 // original text comes back in `invented` for the caller's advisory. Lookups are read-only
 // git (grep / ls-files) through execFileSync with no shell and a time limit.
 const { execFileSync } = require('child_process');
+const { exactPatchOf, exactPatchCriteria } = require('./lib/exact-patch.js');
 const INVENTED_TAG = 'invented identifier';
 const INVENTED_HINT = 'not in the request, the plan steps or the repo; meet the intent with the real name';
 const INVENTED_LOOKUP_TIMEOUT_MS = 5000;
@@ -329,8 +330,15 @@ function dropPlanScopeContradictions(task, criteria, opts) {
   if (m && !m[1].startsWith('-')) {
     const lookup = opts && typeof opts.refFiles === 'function' ? opts.refFiles : (opts && opts.repoRoot ? defaultRefFiles(opts.repoRoot) : null);
     if (lookup) {
-      try { rules.push({ name: 'diff of ' + m[1], allowed: lookup(m[1]) }); }
-      catch (e) { skipped = 'ref diff lookup failed: ' + String((e && e.message) || e); }
+      try {
+        const diffFiles = lookup(m[1]);
+        // A file named in the task text itself is allowed even when absent from the ref diff:
+        // the user's own instruction is the source of truth for what the change should touch.
+        // (2026-12-26, task 1798244486930: a plan line running a test file mentioned only in
+        // the task text was being dropped by Rule 2 because the file was not in the ref's diff.)
+        const taskFiles = declaredEditFiles(rawText);
+        rules.push({ name: 'diff of ' + m[1], allowed: [...new Set([...diffFiles, ...taskFiles])] });
+      } catch (e) { skipped = 'ref diff lookup failed: ' + String((e && e.message) || e); }
     } else {
       skipped = 'no repo root to read the ref diff from';
     }
@@ -353,7 +361,7 @@ function applyWholeSuiteFilter(criteria, promptContext) {
   return replaceWholeSuiteCriteria(criteria, asksWholeSuite);
 }
 
-// task -> { criteria: string[], source: 'promptContext' | 'plan-derived' | null, invented?: string[], inventedSkipped?: string }.
+// task -> { criteria: string[], source: 'promptContext' | 'exact-patch' | 'plan-derived' | null, invented?: string[], inventedSkipped?: string }.
 // opts.repoRoot (optional) enables the Python test-command rewrite and the invented-identifier
 // check (read-only git); opts.isInRepo (optional) replaces that git lookup. invented lists the
 // original text of each plan criterion that was tagged. The older filters (fix) run on the
@@ -381,6 +389,8 @@ function resolveAcceptanceCriteriaCore(task, opts = {}) {
       return out;
     }
   }
+  const patch = exactPatchOf(task, repoRoot);
+  if (patch) return { criteria: fix(exactPatchCriteria(patch)), source: 'exact-patch' };
   const planText = String((task && (task.planResponse || task.lastGoodPlan)) || '');
   const fromPlan = parseCriteriaBullets(planText).map(stripInventedTags).filter(Boolean);
   if (!fromPlan.length) return { criteria: [], source: null };

@@ -14,7 +14,8 @@ function subscribeFeatureCompleted(fn) {
 }
 
 function emitFeatureCompleted(featureId) {
-  emitter.emit(EVENT, featureId);
+  const payload = { featureId, status: 'complete', timestamp: new Date().toISOString() };
+  emitter.emit(EVENT, payload);
 }
 
 // True when at least one listener is subscribed. Reads the same emitter and EVENT that emitFeatureCompleted uses.

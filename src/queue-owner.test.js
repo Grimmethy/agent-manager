@@ -6,7 +6,93 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { move, update, fingerprint, find } = require('./queue-owner');
+const { move, update, fingerprint, find, withTaskMoveLock } = require('./queue-owner');
+const { acquire, release, taskMoveLockKey } = require('./single-flight-lock');
+const { spawn } = require('child_process');
+
+test('a nested call to the real writeTask inside withTaskMoveLock completes without deadlock', () => {
+  const p = mkPipeline();
+  const prev = process.env.AGENT_MANAGER_PIPELINE_DIR;
+  const prevRepo = process.env.AGENT_MANAGER_REPO_ROOT;
+  process.env.AGENT_MANAGER_PIPELINE_DIR = p;
+  process.env.AGENT_MANAGER_REPO_ROOT = p;
+  try {
+    const { writeTask } = require('./task-sources.js');
+    const file = withTaskMoveLock(p, 'T33', () => writeTask({ id: 'T33', title: 'nested', source: 'adhoc' }));
+    assert.ok(fs.existsSync(file), `writeTask must persist the record, wrote to ${file}`);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_PIPELINE_DIR;
+    else process.env.AGENT_MANAGER_PIPELINE_DIR = prev;
+    if (prevRepo === undefined) delete process.env.AGENT_MANAGER_REPO_ROOT;
+    else process.env.AGENT_MANAGER_REPO_ROOT = prevRepo;
+  }
+});
+
+test('withTaskMoveLock returns the value of fn and releases the move lock', () => {
+  const p = mkPipeline();
+  const r = withTaskMoveLock(p, 'T30', () => 42);
+  assert.equal(r, 42);
+  // a direct acquire on the same dir and key succeeds only if the lock was released
+  const h = acquire(path.join(p, 'instances'), taskMoveLockKey('T30'), { skipPriorityBackoff: true });
+  release(h);
+});
+
+test('withTaskMoveLock rethrows an error from fn and still releases the move lock', () => {
+  const p = mkPipeline();
+  assert.throws(() => withTaskMoveLock(p, 'T31', () => { throw new Error('boom'); }), /boom/);
+  const h = acquire(path.join(p, 'instances'), taskMoveLockKey('T31'), { skipPriorityBackoff: true });
+  release(h);
+});
+
+test('withTaskMoveLock throws and never runs fn while another process holds move.<id>', async () => {
+  const p = mkPipeline();
+  const instances = path.join(p, 'instances');
+  fs.mkdirSync(instances, { recursive: true });
+  const child = spawn(process.execPath, ['-e', [
+    "const m = require(process.env.LOCK_MODULE);",
+    "m.acquire(process.env.LOCK_DIR, m.taskMoveLockKey('T32'), { skipPriorityBackoff: true });",
+    "process.stdout.write('READY\\n');",
+    'setInterval(() => {}, 1000);',
+  ].join('\n')], {
+    env: { ...process.env, LOCK_MODULE: path.join(__dirname, 'single-flight-lock.js'), LOCK_DIR: instances },
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      child.stdout.on('data', (d) => { if (String(d).includes('READY')) resolve(); });
+      child.on('exit', (code) => reject(new Error(`holder exited ${code}`)));
+    });
+    const prevTimeout = process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS;
+    process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS = '1';
+    let ran = false;
+    try {
+      assert.throws(() => withTaskMoveLock(p, 'T32', () => { ran = true; }));
+    } finally {
+      if (prevTimeout === undefined) delete process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS;
+      else process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS = prevTimeout;
+    }
+    assert.equal(ran, false, 'fn must not run when the move lock cannot be taken');
+  } finally {
+    child.kill();
+  }
+});
+
+test('withTaskMoveLock releases the move lock so another process can take it', () => {
+  const { spawnSync } = require('child_process');
+  const p = mkPipeline();
+  const instances = path.join(p, 'instances');
+  withTaskMoveLock(p, 'T34', () => 1);
+  // A separate process must be able to take move.T34 once withTaskMoveLock has returned.
+  const r = spawnSync(process.execPath, ['-e', [
+    "const m = require(process.env.LOCK_MODULE);",
+    "const h = m.acquire(process.env.LOCK_DIR, m.taskMoveLockKey('T34'), { skipPriorityBackoff: true });",
+    'm.release(h);',
+  ].join('\n')], {
+    env: { ...process.env, LOCK_MODULE: path.join(__dirname, 'single-flight-lock.js'), LOCK_DIR: instances, SINGLE_FLIGHT_LOCK_TIMEOUT_SECS: '1' },
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  assert.equal(r.status, 0, `move.T34 still held after withTaskMoveLock returned: ${r.stderr}`);
+});
 
 const roots = [];
 after(() => {
@@ -177,6 +263,23 @@ test('update sets lastOutcome and fingerprint ignores volatile fields', () => {
   assert.equal(after.lastOutcome.at, '2026-01-01T00:00:00.000Z');
   assert.equal(after.lastOutcome.fingerprint, expectedFp);
   assert.equal(fingerprint({ ...after, updatedAt: 't9', heartbeat: 99, claimedAt: 'c9' }), after.lastOutcome.fingerprint);
+});
+
+test('fingerprint ignores history, lease and claim timestamps but changes on a non-volatile key', () => {
+  const base = {
+    taskId: 'F1', title: 'a', claimant: 'w1', history: [], updatedAt: 't1', heartbeat: 1,
+    pinnedWorker: 'w1', lastOutcome: { outcome: 'x' }, leaseExpiresAt: 'l1',
+  };
+  const fp = fingerprint(base);
+  assert.equal(fingerprint({ ...base, history: [{ type: 'x' }] }), fp);
+  assert.equal(fingerprint({ ...base, leaseExpiresAt: 'l2' }), fp);
+  assert.equal(fingerprint({ ...base, claimedAt: 'c' }), fp);
+  assert.equal(fingerprint({ ...base, lastOutcome: { outcome: 'y' } }), fp);
+  assert.equal(fingerprint({ ...base, updatedAt: 't9' }), fp);
+  assert.equal(fingerprint({ ...base, heartbeat: 99 }), fp);
+  assert.equal(fingerprint({ ...base, pinnedWorker: 'w9' }), fp);
+  assert.notEqual(fingerprint({ ...base, claimant: 'w2' }), fp);
+  assert.notEqual(fingerprint({ ...base, title: 'b' }), fp);
 });
 
 test('racing moves end with exactly one record', () => {

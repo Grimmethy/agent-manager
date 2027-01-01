@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import branch_git_memo as memo  # noqa: E402
+import branch_scan_progress as pm  # noqa: E402
 try:
     import app  # noqa: E402
 except ModuleNotFoundError:      # a bare interpreter without Flask (the review sandbox): the listing tests below skip, the memo unit tests still run
@@ -96,12 +97,63 @@ class MemoUnit(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_MANAGER_BRANCH_GIT_MEMO_MAX": "lots"}):
             self.assertEqual(memo.max_entries(), 8192)
 
+    def test_a_remembered_value_is_returned_without_running_compute(self):
+        memo.get("/r", "b1", "h1", "ahead", self.compute(4))
+        def boom():
+            raise RuntimeError("should not run on a hit")
+        self.assertEqual(memo.get("/r", "b1", "h1", "ahead", boom), 4)
+
+    def test_a_first_miss_returns_the_computed_value_and_not_a_stale_hit(self):
+        self.assertEqual(memo.get("/r", "b1", "h1", "ahead", self.compute(5)), 5)
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(memo.stats()["hits"], 0)
+        self.assertEqual(memo.stats()["misses"], 1)
+
+    def test_progress_is_told_hit_or_miss(self):
+        with mock.patch.object(pm, "note_memo") as note:
+            memo.get("/r", "b1", "h1", "ahead", self.compute())
+            memo.get("/r", "b1", "h1", "ahead", self.compute())
+        self.assertEqual(note.call_args_list, [mock.call(False), mock.call(True)])
+
     def test_take_delta_reports_only_what_happened_since_the_last_call(self):
         memo.get("/r", "b", "h", "k", self.compute())
         self.assertEqual(memo.take_delta(), {"hits": 0, "misses": 1})
         memo.get("/r", "b", "h", "k", self.compute())
         self.assertEqual(memo.take_delta(), {"hits": 1, "misses": 0})
         self.assertEqual(memo.take_delta(), {"hits": 0, "misses": 0})
+
+    def test_memo_hit_and_miss_are_counted_in_the_scan(self):
+        pm.begin("/r")
+        memo.get("/r", "b1", "h1", "ahead", self.compute())
+        memo.get("/r", "b1", "h1", "ahead", self.compute())
+        pm.end("/r", None)
+        rec = pm.last("/r")
+        self.assertEqual((rec["reused"], rec["fresh"]), (1, 1))
+
+    def test_a_moved_head_is_a_fresh_miss_in_the_scan(self):
+        memo.get("/r", "b1", "h1", "ahead", self.compute())
+        pm.begin("/r")
+        memo.get("/r", "b1", "h2", "ahead", self.compute())
+        pm.end("/r", None)
+        rec = pm.last("/r")
+        self.assertEqual((rec["reused"], rec["fresh"]), (0, 1))
+
+    def test_a_non_final_value_is_recomputed_and_counted_fresh(self):
+        pm.begin("/r")
+        memo.get("/r", "b1", "h1", "conflict", self.compute(None), final=lambda v: v is not None)
+        memo.get("/r", "b1", "h1", "conflict", self.compute(None), final=lambda v: v is not None)
+        pm.end("/r", None)
+        rec = pm.last("/r")
+        self.assertEqual((rec["reused"], rec["fresh"]), (0, 2))
+
+    def test_bypass_counts_as_neither_reused_nor_fresh(self):
+        pm.begin("/r")
+        with mock.patch.dict(os.environ, {"AGENT_MANAGER_BRANCH_GIT_MEMO_MAX": "0"}):
+            memo.get("/r", "b1", "h1", "ahead", self.compute())
+        memo.get("/r", "", "h1", "ahead", self.compute())
+        pm.end("/r", None)
+        rec = pm.last("/r")
+        self.assertEqual((rec["reused"], rec["fresh"]), (0, 0))
 
 
 @unittest.skipIf(app is None, 'Flask is not installed')
@@ -167,6 +219,26 @@ class ListingUsesTheMemo(unittest.TestCase):
         self.assertEqual(second, first)
         self.assertEqual(self.per_branch(), [])
         self.assertEqual(self.conflict_calls, 0)
+
+    def test_a_full_scan_reports_total_done_reused_and_fresh(self):
+        seen = []
+        plain = self.fake_git
+
+        def watching(args, cwd, timeout=30):
+            if args[0] == "rev-list":
+                seen.append(pm.snapshot(Path("/repo"))["total"])
+            return plain(args, cwd, timeout)
+
+        self.fake_git = watching
+        for _ in range(2):
+            before = dict(memo._counts)
+            self.listing()
+            rec = pm.last(Path("/repo"))
+            self.assertEqual((rec["total"], rec["done"]), (2, 2))
+            self.assertEqual((rec["reused"], rec["fresh"]), (memo._counts["hits"] - before["hits"], memo._counts["misses"] - before["misses"]))
+        self.assertEqual(set(seen), {2})
+        self.assertEqual(rec["fresh"], 0)
+        self.assertGreater(rec["reused"], 0)
 
     def test_only_the_moved_branch_is_recomputed(self):
         self.listing()
