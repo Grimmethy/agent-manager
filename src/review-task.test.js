@@ -3484,3 +3484,34 @@ test('checkBlockSymbols: a refusal whose only point is a disproved claim is appr
   assert.equal(result.verdict, 'approved');
   assert.equal(task.blockedReason, undefined);
 });
+
+// --- Out-of-scope diff check (SUBTASK 4) ---
+// A diff that deletes a file outside the task's Files list must be blocked at review,
+// with blockedReason naming that path. Uses fixtures only, no model or network calls.
+test('a diff that deletes a file outside the task Files list produces a blocked verdict naming that path', async () => {
+  const { repoRoot, secondBrainDir, domainsPath } = makeFixture();
+  const outOfScopeFile = 'src/orphan-deleted.js';
+  const task = baseTask({
+    files: ['src/in-scope.js'],
+    rawDiff: [
+      'diff --git a/src/orphan-deleted.js b/src/orphan-deleted.js',
+      'deleted file mode 100644',
+      'index 0000000..0000000',
+      '--- a/src/orphan-deleted.js',
+      '+++ /dev/null',
+      '@@ -1,3 +0,0 @@',
+      '-const orphan = true;',
+      '-module.exports = orphan;',
+      '',
+    ].join('\n'),
+  });
+  const result = await reviewTask(task, {
+    repoRoot, secondBrainDir, domainsPath,
+    localMajorityVote: async () => { throw new Error('vote must not be called for an out-of-scope diff'); },
+    recordModelOutcome: () => {},
+  });
+  assert.equal(result.succeeded, true);
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(result.blockedStage, 'review');
+  assert.match(result.blockedReason, new RegExp(`diff touches file\\(s\\) not in the task's Files list: ${outOfScopeFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+});
