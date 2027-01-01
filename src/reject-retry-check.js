@@ -812,6 +812,13 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         summary.exhausted++;
         continue;
       }
+      // A structurally-oversized draft failure that the escalation declined (already escalated since its last
+      // readmission, or no needs-clarification dir) must never reach the blind-redraft path below: a redraft
+      // would reproduce the identical turn-exhaustion timeout. Leave it parked for a human scope decision.
+      if (isStructurallyOversizedDraftFailure(task)) {
+        summary.exhausted++;
+        continue;
+      }
 
       // 2026-11-09 (task R12, confirmed live: a decompose parent with blockedStage
       // 'review' sat in queue/blocked/ for 5 minutes after review rejected the plan,
