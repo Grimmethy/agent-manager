@@ -100,6 +100,7 @@ const { localOllamaLockKey, writeTaskJson, researchClaudeStatus, isResearchDomai
 const { candidateSplitToHubEnabled } = require('./lib/candidate-split-route.js');
 const { isCandidateFulfillmentSource, refreshCandidateFetchedFiles, isEmptyApprovalSource, isAdvisoryProseSource, parseHarnessQueries, runHarnessSearch, extractCandidateSnippet, distinctiveLine, findEditFarFromAnchor } = require('./lib/harness-search.js');
 const { isOnline } = require('./connectivity-check.js');
+const { checkCargoOnce } = require('./lib/cargo-check.js');
 const { usesGroupB } = require('./lib/apply-core.js');
 const { canonicalizeEdits } = require('./lib/find-canonicalize.js');
 const { resolveDraftContext, runStalenessFastpath, draftAdhocBranch, draftResearchBranch, runUiVisibilityFastpath } = require('./lib/draft-context.js');
@@ -2913,6 +2914,14 @@ async function main() {
   } catch (e) {
     // Best-effort: a conflict check failure must never break the draft
     console.error(`Conflict check failed: ${e.message}`);
+  }
+
+  // FF-2/2a: the first claim of a task in a Rust repo checks for cargo once and records it
+  // (src/lib/cargo-check.js). A missing cargo is a task-log line only; the draft is not failed.
+  try {
+    for (const msg of checkCargoOnce({ repoRoot, pipelineDir })) appendHistoryEvent(task, 'toolchain-check', msg);
+  } catch (e) {
+    console.error(`Toolchain check failed: ${e.message}`);
   }
 
   // Defense-in-depth (2026-09-07): scripts/local-worker.sh's own claim step already
