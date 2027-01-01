@@ -47,6 +47,7 @@ const { REVIEW_LINES: REVIEW_IO_LINES } = require('./lib/io-avoidance-lines.js')
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { getConfig, ensureRegistered } = require('./config.js');
+const { findOutOfScopePaths } = require('./diff-scope.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 const { isNonAssignableHeartbeat } = require('./heartbeat.js');
 const { checkDraft, preValidateCitedPaths } = require('./fact-checker.js');
@@ -676,6 +677,16 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
   if (gated.early) return gated.early;
   const { trimmedImplResponse } = gated;
 
+  // Diff-scope check (SUBTASK 2): a draft that touches files nothing in the task's
+  // acceptance criteria named is out of scope. The check is pure (no fs/git), uses the
+  // diff --git header regex from src/diff-comment-only.js, and returns the out-of-scope
+  // paths as the blockedReason. An in-scope diff (empty result) is a no-op.
+  if (typeof task.rawDiff === 'string' && task.rawDiff && Array.isArray(task.files)) {
+    const outOfScope = findOutOfScopePaths(task.rawDiff, task.files);
+    if (outOfScope.length) {
+      return { succeeded: true, verdict: 'blocked', blockedReason: `diff touches file(s) not in the task's Files list: ${outOfScope.join(', ')}`, blockedStage: 'review', reasons: [`out-of-scope diff: ${outOfScope.join(', ')}`] };
+    }
+  }
   const preVoteBlock = runPreVoteChecks({ task, repoRoot, repoRootForCheck, pipelineDir, factCheckVerdict, recordModelOutcome, trimmedImplResponse, verifyDiffFn, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn });
   if (preVoteBlock) return preVoteBlock;
 
