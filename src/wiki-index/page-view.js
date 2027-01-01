@@ -60,9 +60,10 @@ async function openPage(requested, options = {}) {
   let timer;
   try {
     const late = new Promise((resolve) => { timer = setTimeout(resolve, options.deadlineMs || DEADLINE_MS, null); }); // poll-ok: one deadline for one request
-    const result = await Promise.race([(options.refresh || refreshFolderPage)(dir, folder), late]);
+    const result = await Promise.race([(options.refresh || refreshFolderPage)(dir, folder, { env }), late]);
     if (!result) return answer({ status: 'late', notice: 'This page may be old. Writing it again did not finish in time.' });
     if (result.status === 'removed') return answer({ status: 'removed', content: '', notice: 'This folder no longer exists. Its page was moved to the archive.' });
+    if (result.status === 'left-out') return answer({ status: 'left-out', content: '', notice: 'This folder is left out by the settings. Its page was moved to the archive.' });
     const now = pageFile(dir, name);
     if (now.file) content = fs.readFileSync(now.file, 'utf8');
     return answer({ status: result.status, writtenAt: result.writtenAt, notice: result.notice });

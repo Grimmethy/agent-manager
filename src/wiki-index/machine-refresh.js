@@ -6,7 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { walkMachine } = require('./machine-files.js');
+const { walkMachine, isLeftOut } = require('./machine-files.js');
 const { buildMachinePages, writeOnePage, pageName } = require('./machine-pages.js');
 
 const ARCHIVE_DIR = 'archive';
@@ -60,7 +60,7 @@ async function archive(dir, root) {
 async function rebuild(dir, root, pageStat, options) {
   const writtenMs = Number.isFinite(options.writtenAt) ? options.writtenAt : Date.now();
   const entries = [];
-  for await (const entry of walkMachine({ roots: [root], repoRoots: [], priority: false })) entries.push(entry);
+  for await (const entry of walkMachine({ env: options.env, roots: [root], repoRoots: [], priority: false })) entries.push(entry);
   const model = buildMachinePages(entries, { writtenAt: writtenMs });
   const page = model.pages.find((p) => p.folder === root);
   if (!page) return markStale(dir, root, pageStat, options);
@@ -69,13 +69,19 @@ async function rebuild(dir, root, pageStat, options) {
   return { status: 'rewritten', writtenAt: new Date(writtenMs).toISOString(), notice: null };
 }
 
-// options: { statFn? (default fs.promises.stat), writtenAt? (ms), writeFile?, rename? (passed to writeOnePage) }
-// -> { status: 'fresh'|'rewritten'|'removed'|'stale', writtenAt, notice }
+// options: { env? (the settings), statFn? (default fs.promises.stat), writtenAt? (ms), writeFile?, rename? (passed to writeOnePage) }
+// -> { status: 'fresh'|'rewritten'|'removed'|'left-out'|'stale', writtenAt, notice }
 async function refreshFolderPage(stateDir, folderPath, options = {}) {
   const statFn = options.statFn || fs.promises.stat;
   const dir = path.resolve(stateDir);
   const root = path.resolve(folderPath);
   const pagePath = path.join(dir, pageName(root));
+
+  // A folder the settings leave out is not looked at; an earlier page of it is moved to the archive.
+  if (isLeftOut(root, options.env || process.env)) {
+    await archive(dir, root);
+    return { status: 'left-out', writtenAt: null, notice: null };
+  }
 
   let folderStat;
   try {

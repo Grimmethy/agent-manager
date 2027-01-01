@@ -11,14 +11,15 @@
 //   machineName    this machine's name
 //   machines       every machine name, in row order (default: this machine only)
 //   machineRoots   the folders to list (machine-files.js)
+//   machineLeaveOut   folders not walked: absolute paths, and plain folder names that count anywhere (machine-files.js)
 //   machineDescriptions   off (default) | on: after the pages are written, one-line descriptions of the files go into them (machine-describe.js, local model only)
-// Pages hold names, sizes and times only: no file is opened, and nothing is sent to a model.
+// The pages hold names, sizes and times. Only machineDescriptions on opens files (those machine-secrets.js allows) and sends them to the local model.
 
 const fs = require('fs');
 const path = require('path');
 const { configPath } = require('./cloud.js');
 const state = require('./state.js');
-const { walkMachine, machineRoots } = require('./machine-files.js');
+const { walkMachine, machineRoots, machineLeaveOut } = require('./machine-files.js');
 const { buildMachinePages, writeMachinePages, MACHINE_PAGE } = require('./machine-pages.js');
 
 const SHOWN = 20;
@@ -45,7 +46,7 @@ function machineSettings(env = process.env) {
     mode: asked === 'on' || asked === 'dry-run' ? asked : 'off',
     name,
     names: listed.length ? [...new Set(listed)] : [name].filter(Boolean),
-    descriptions: config.machineDescriptions === true,
+    descriptions: config.machineDescriptions === true || text(config.machineDescriptions).toLowerCase() === 'on',
   };
 }
 
@@ -73,6 +74,10 @@ async function startMachineIndex(options = {}) {
   const roots = machineRoots(env);
   if (!roots.length) return refused(`no "machineRoots" in ${configPath(env)}`);
 
+  // A leave-out entry that cannot be used would let the walk into a folder the owner meant to keep out.
+  const { bad } = machineLeaveOut(env);
+  if (bad.length) return refused(`"machineLeaveOut" in ${configPath(env)} has entries that are neither an absolute path nor a plain folder name: ${bad.join(', ').slice(0, 300)}`);
+
   const entries = [];
   for await (const entry of walkMachine({ env, roots, priority: options.priority })) entries.push(entry);
   const model = buildMachinePages(entries, { writtenAt: Date.now() });
@@ -87,6 +92,7 @@ async function startMachineIndex(options = {}) {
       wouldWrite: { machinePage: path.join(dir, MACHINE_PAGE), systemIndex: indexPath, folderPages: model.pages.length },
       folders: model.pages.slice(0, SHOWN).map((p) => ({ folder: p.folder, page: p.name })),
       foldersNotShown: Math.max(0, model.pages.length - SHOWN),
+      leftOut: entries.filter((e) => e.kind === 'left-out').length,
       notWalked: entries.filter((e) => ['root-missing', 'unreadable', 'loop', 'link'].includes(e.kind)).length,
     };
   }
