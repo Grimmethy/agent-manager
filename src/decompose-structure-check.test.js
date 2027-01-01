@@ -211,6 +211,26 @@ test('coverage rule 3: a live-check line no piece holds blocks and is named', ()
   assert.ok(r.reason.includes('"run the importer against a sample feed"'));
 });
 
+test('coverage rule 3: a live-check line a piece names passes (null)', () => {
+  const taskText = 'Build it.\nLive check: run the importer against a sample feed';
+  const pieces = [{ title: 'a', rawText: 'Build the importer and run the importer against a sample feed.' }];
+  assert.equal(checkDecompositionCoverage(taskText, pieces), null);
+});
+
+test('coverage rule 3: runDecomposeStructureCheck blocks a decomposition that omits a named failure state', () => {
+  const task = { id: 'x', rawText: 'Build it.\nFailure states:\n- disk full\n- network down' };
+  const text = 'RESOLUTION: decompose\n```json\n[{"title":"a","rawText":"Handle disk full by stopping."}]\n```';
+  const r = runDecomposeStructureCheck(task, text);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('"network down"'));
+});
+
+test('coverage rule 3: every failure state and the live check named by one piece passes (null)', () => {
+  const taskText = 'Build it.\nFailure states:\n- disk full\n- network down\nLive check: run the importer against a sample feed';
+  const pieces = [{ title: 'a', rawText: 'Handle disk full and network down, then run the importer against a sample feed.' }];
+  assert.equal(checkDecompositionCoverage(taskText, pieces), null);
+});
+
 test('coverage rule 3: a request with neither line is unchanged', () => {
   assert.equal(checkDecompositionCoverage('Build it.', [{ title: 'a', rawText: 'Do it.' }]), null);
 });
