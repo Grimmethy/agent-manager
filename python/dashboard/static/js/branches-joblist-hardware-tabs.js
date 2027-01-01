@@ -213,6 +213,20 @@ function wireBranchCard(card) {
 // preserving exactly what was on screen. NOT used for the passive background poll below
 // (see refreshBranchesTab) -- that's what used to tear the whole list out from under a
 // viewer every 5s just because one poll was slow (or timed out).
+// One line for copies stuck by an unpushed commit (ahead AND behind), plus copies that could not be read. Data: /api/git/stuck-copies.
+async function fetchStuckCopies() {
+  try { return await fetchJson('/api/git/stuck-copies', { timeoutMs: 8000 }); } catch (e) { return null; }
+}
+
+function stuckCopiesLineHtml(list) {
+  if (!Array.isArray(list)) return '<div class="meta" style="font-size:14px">Stuck copies could not be read.</div>';
+  if (list.length === 0) return '<div class="meta" style="font-size:14px">0 copies stuck</div>';
+  const parts = list.map((r) => r.state === 'unknown'
+    ? `${escapeHtml(r.repo)} (unknown)`
+    : `${escapeHtml(r.repo)} since ${escapeHtml(String(r.since || '').slice(0, 10))}`);
+  return `<div class="meta" style="font-size:14px;overflow-wrap:anywhere">${list.length} ${list.length === 1 ? 'copy' : 'copies'} stuck: ${parts.join(', ')}</div>`;
+}
+
 async function renderBranchesTab() {
   const main = document.getElementById('main');
   let branches;
@@ -232,11 +246,13 @@ async function renderBranchesTab() {
   }
   currentBranches = branches;
   currentHeldHubs = await fetchHeldHubs();
+  const stuckLine = stuckCopiesLineHtml(await fetchStuckCopies());
   if (branches.length === 0 && currentHeldHubs.length === 0) {
-    main.innerHTML = '<div class="empty">Nothing pushed-but-unmerged -- the live copy is caught up.</div>';
+    main.innerHTML = stuckLine + '<div class="empty">Nothing pushed-but-unmerged -- the live copy is caught up.</div>';
     return;
   }
   renderBranchListInto(main, branches);
+  main.insertAdjacentHTML('afterbegin', stuckLine);
 }
 
 // Entered from the nav click handler (core-ui.js), same "own render lifecycle, not the
