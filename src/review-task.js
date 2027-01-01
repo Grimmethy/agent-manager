@@ -326,6 +326,10 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   lines.push('--- IMPLEMENT draft ---');
   lines.push(renderImplementResponseForReview(task.implementResponse));
   lines.push('');
+  // A split has no code by design. Votes kept refusing splits for having none (51 tasks in three days, 2026-12-31), while the
+  // rest of this prompt spoke of "the real content the task asked for" and of files "touched". A split gets its own words.
+  const isDecompose = task.adhocResolution === 'decompose';
+  if (isDecompose) lines.push('THIS IS A SPLIT PLAN, not an implementation: there is no code, diff or test run in it, by design. Each piece above is built later, one at a time.', '');
   // 2026-12-02 (carried by hand): a decompose's implementResponse is a NUMBERED LIST rendered from task.subTaskProposals (formatSubTaskProposalsForReview),
   // while the guidance used to say the drafter 'produced a JSON array' and to reject malformed JSON -- the reviewer rejected valid decomposes as
   // 'numbered prose, not the required JSON array' (HUB0503: 5 of 18 grimm packages; four agent-manager pieces on 2026-12-02, each with a valid 2-5 entry
@@ -433,7 +437,11 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   } else {
     lines.push('Judge whether this draft is correct, narrowly scoped, and safe to apply as-is. Reject if it is fabricated, over-broad, or the fact-check flags a real problem.');
   }
-  lines.push('Also REJECT if the draft consists mainly of meta-commentary, hedging, or a refusal ("I cannot verify this...", "I do not have enough information...", "this cannot be confirmed...") standing in for the real content the task asked for. A draft expressing uncertainty about its OWN claim is itself a reason to reject, not something to average into "seems fine." IMPORTANT EXCEPTION: this rule is about hedging PROSE, not about a genuinely EMPTY response (zero characters, or effectively so) -- several task types below are explicitly instructed to output nothing when there is nothing real to report, and that is NOT the same failure as writing evasive text instead of answering. If the draft is truly empty, judge it ONLY by the source-specific rule below (if any); do not reject an empty draft under this rule merely for containing no implementation.');
+  if (isDecompose) {
+    lines.push('Also REJECT if the sub-tasks consist mainly of meta-commentary, hedging, or a refusal ("I cannot verify this...", "I do not have enough information...", "this cannot be confirmed...") instead of saying what each piece must build. A piece that does not know what it is to build is a reason to reject, not something to average into "seems fine."');
+  } else {
+    lines.push('Also REJECT if the draft consists mainly of meta-commentary, hedging, or a refusal ("I cannot verify this...", "I do not have enough information...", "this cannot be confirmed...") standing in for the real content the task asked for. A draft expressing uncertainty about its OWN claim is itself a reason to reject, not something to average into "seems fine." IMPORTANT EXCEPTION: this rule is about hedging PROSE, not about a genuinely EMPTY response (zero characters, or effectively so) -- several task types below are explicitly instructed to output nothing when there is nothing real to report, and that is NOT the same failure as writing evasive text instead of answering. If the draft is truly empty, judge it ONLY by the source-specific rule below (if any); do not reject an empty draft under this rule merely for containing no implementation.');
+  }
   // The PLAN section is drafted BLIND for every adhoc task, and each source's own
   // judging carve-out, now live on the source's reviewGuidance (see resolveDynamicReviewField).
   // A hub-routed candidate split's coverage-guidance override (S5c) wins over the source's
@@ -464,7 +472,8 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
     || resolveDynamicReviewField(
         registeredSource && registeredSource.reviewCompletenessQuestion, task)
       || 'Does it contain real, complete code (not a bare tool-call request, not meta-commentary like "let me read the file first", not a partial fragment)?';
-  lines.push(`Before answering, check the draft against the TASK above point by point: does it touch every file/requirement the task named? ${completenessQuestion} Does anything in it contradict the real grounding source or fact-check above?`);
+  lines.push(`Before answering, check the draft against the TASK above point by point: ${isDecompose ? 'does it give every file/requirement the task named to a sub-task?' : 'does it touch every file/requirement the task named?'} ${completenessQuestion} Does anything in it contradict the real grounding source or fact-check above?`);
+  if (isDecompose) lines.push('Missing code, a missing diff or missing test output is never a reason to REJECT this split: those come from the sub-tasks. Reject for what the split leaves out, gets wrong or leaves too vague to build.');
   lines.push('Respond with EXACTLY one of these two forms, nothing else. BOTH require a concrete, specific reason -- cite an actual file name, field name, or line of the draft. A reason that just restates the verdict word ("looks correct", "seems fine", "meets requirements") is not acceptable and will be discarded as unreasoned.');
   lines.push('APPROVE: <one-sentence reason citing the specific requirement(s) you verified are met>');
   lines.push('REJECT: <one-sentence reason citing the specific problem>');
