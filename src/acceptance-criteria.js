@@ -20,6 +20,26 @@ const { frameworkAvailability } = require('./lib/test-framework.js');
 const MAX_CRITERIA = 8;
 const MAX_CRITERION_CHARS = 240;
 
+// Splits one acceptance line longer than MAX_CRITERION_CHARS into complete lines: at sentence
+// ends first, then at clause ends (';' or ','), re-packing pieces while they still fit. A line
+// with no break point comes back whole.
+function splitLongLine(s) {
+  const text = String(s).trim();
+  if (text.length <= MAX_CRITERION_CHARS) return [text];
+  const units = [];
+  for (const sentence of text.split(/(?<=[.!?])\s+/)) {
+    if (sentence.length <= MAX_CRITERION_CHARS) { units.push(sentence); continue; }
+    units.push(...sentence.split(/(?<=[;,])\s+/));
+  }
+  const lines = [];
+  for (const u of units) {
+    const last = lines.length - 1;
+    if (last >= 0 && lines[last].length + 1 + u.length <= MAX_CRITERION_CHARS) lines[last] += ' ' + u;
+    else lines.push(u);
+  }
+  return lines;
+}
+
 function normalizeList(value) {
   let items = [];
   if (Array.isArray(value)) {
@@ -27,7 +47,7 @@ function normalizeList(value) {
   } else if (typeof value === 'string') {
     items = value.split('\n').map((l) => l.replace(/^\s*(?:[-*]|\d+[.)])\s*/, '').trim());
   }
-  return items.filter(Boolean).map((s) => s.slice(0, MAX_CRITERION_CHARS)).slice(0, MAX_CRITERIA);
+  return items.filter(Boolean).flatMap(splitLongLine);
 }
 
 // Plan-time invented-identifier guard (HUB0749). A backticked identifier in a plan's

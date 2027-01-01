@@ -103,12 +103,12 @@ test('resolveAcceptanceCriteria: when every plan criterion is dropped, the task 
   assert.equal(r.source, 'plan-derived');
 });
 
-test('resolveAcceptanceCriteria: a promptContext list is capped at 8 criteria, and each criterion at 240 characters', () => {
+test('resolveAcceptanceCriteria: a promptContext list is no longer capped at 8 criteria, and a long line with no break point is kept whole', () => {
   const many = Array.from({ length: 11 }, (_, i) => 'c' + i + ' passes');
   const r = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: many } });
-  assert.deepEqual(r.criteria, many.slice(0, 8));
+  assert.deepEqual(r.criteria, many);
   const r2 = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: ['x'.repeat(300), 'y'.repeat(240)] } });
-  assert.equal(r2.criteria[0], 'x'.repeat(240));
+  assert.equal(r2.criteria[0], 'x'.repeat(300));
   assert.equal(r2.criteria[1], 'y'.repeat(240));
 });
 
