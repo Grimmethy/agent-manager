@@ -86,6 +86,19 @@ class TestWorkersTabLaneRows(unittest.TestCase):
         self.assertEqual(by_id["worker-3090"]["currentPass"], "implement")
         self.assertEqual(by_id["worker-rx580"]["currentPass"], "review")
 
+    def test_status_badge_expression_is_pinned(self):
+        # workers-tab.js line 484 is the lane status badge. Each comparison in it is a mutant target:
+        # the === on 'paused' and 'warming', the || between them, the stale branch and the null fallback.
+        js_path = Path(__file__).resolve().parent.parent / "static" / "js" / "workers-tab.js"
+        js = js_path.read_text(encoding="utf-8")
+        snippets = [
+            "inst.status === 'paused' || inst.status === 'warming' ? statusLabel(inst.status, inst.currentPass)",
+            "inst.stale ? workerStaleBadge(inst, gpuSessionActive).label",
+            "(inst.currentPass == null ? '-' : escapeHtml(inst.currentPass))",
+        ]
+        for snippet in snippets:
+            self.assertEqual(js.count(snippet), 1, snippet)
+
 
 if __name__ == "__main__":
     unittest.main()
