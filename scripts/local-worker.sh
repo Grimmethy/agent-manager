@@ -47,6 +47,21 @@ move_task_no_clobber() {
   mv -- "$src" "$dst"
 }
 
+# Move a task into queue/node-outbox/ WITHOUT overwriting and WITHOUT moving a colliding file aside. If the destination already exists, the source
+# stays where it is (drafting/) and ONE conflict line naming the task goes to stderr; returns 1 so the caller reports no success.
+move_node_outbox_or_report() {
+  local src="$1" dst="$2" task="$3"
+  if [[ -e "$dst" ]]; then
+    printf '[worker-%s] %s NOT sent to node-outbox: %s already exists; the source stays in place for a human to check\n' "${INSTANCE_ID:-?}" "$task" "$dst" >&2
+    return 1
+  fi
+  if mv -- "$src" "$dst"; then
+    return 0
+  fi
+  printf '[worker-%s] %s NOT sent to node-outbox: moving %s to %s failed; the source stays in place\n' "${INSTANCE_ID:-?}" "$task" "$src" "$dst" >&2
+  return 1
+}
+
 # Worker lanes are one per GPU, named for the GPU (src/lanes.js: worker-3090, worker-p40). Every
 # lane claims ANY pending task by priority -- there is no reasoning/worker split (2026-09-19).
 # restartTargetFor() (dead-process-check.js) restarts a lane using the same lane definition.
@@ -277,8 +292,9 @@ rm -f "$draft_out"
     # queue/needs-clarification/ and ends the lease. A wok worker files it here, as before. The is-node check runs once, in this branch.
     if node "${PACKAGE_SRC_DIR}/node-outbox.js" is-node; then
       mkdir -p "${QUEUE_DIR}/node-outbox" >/dev/null 2>&1
-      move_task_no_clobber "$wpath" "${QUEUE_DIR}/node-outbox/${name}"
-      printf '[worker-%s] %s stopped on a node with a question, ready to send to wok: %s\n' "$INSTANCE_ID" "$task_id" "$task_id" >&2
+      if move_node_outbox_or_report "$wpath" "${QUEUE_DIR}/node-outbox/${name}" "$task_id"; then
+        printf '[worker-%s] %s stopped on a node with a question, ready to send to wok: %s\n' "$INSTANCE_ID" "$task_id" "$task_id" >&2
+      fi
     else
       mkdir -p "${QUEUE_DIR}/needs-clarification" >/dev/null 2>&1
       move_task_no_clobber "$wpath" "${QUEUE_DIR}/needs-clarification/${name}"
@@ -298,9 +314,16 @@ rm -f "$draft_out"
       fi
     fi
     mkdir -p "${QUEUE_DIR}/${recorded_dest}" >/dev/null 2>&1
-    move_task_no_clobber "$wpath" "${QUEUE_DIR}/${recorded_dest}/${name}"
-    printf '[worker-%s] recorded %s -- script handler finished, no review needed: moved to %s/\n' "$INSTANCE_ID" "$task_id" "$recorded_dest" >&2
-    node "$(dirname "${BASH_SOURCE[0]}")/dispatch-cleanup.js" "$task_id" >&2 || printf '[worker-%s] dispatch-queue cleanup failed for %s (entry may remain)\n' "$INSTANCE_ID" "$task_id" >&2
+    recorded_moved=yes
+    if [[ "$recorded_dest" == "node-outbox" ]]; then
+      move_node_outbox_or_report "$wpath" "${QUEUE_DIR}/node-outbox/${name}" "$task_id" || recorded_moved=no
+    else
+      move_task_no_clobber "$wpath" "${QUEUE_DIR}/${recorded_dest}/${name}"
+    fi
+    if [[ "$recorded_moved" == "yes" ]]; then
+      printf '[worker-%s] recorded %s -- script handler finished, no review needed: moved to %s/\n' "$INSTANCE_ID" "$task_id" "$recorded_dest" >&2
+      node "$(dirname "${BASH_SOURCE[0]}")/dispatch-cleanup.js" "$task_id" >&2 || printf '[worker-%s] dispatch-queue cleanup failed for %s (entry may remain)\n' "$INSTANCE_ID" "$task_id" >&2
+    fi
     # CEO Concerns: a concern's new state decides where it really belongs (back in pending/, waiting in concerns/, or closed in done/).
     if [[ "$name" == concern-* ]]; then
       node "${PACKAGE_SRC_DIR}/concern.js" settle "${QUEUE_DIR}/done/${name}" >&2 || printf '[worker-%s] could not place concern %s; it stays in done/ and shows on the Concerns page\n' "$INSTANCE_ID" "$task_id" >&2
@@ -328,10 +351,10 @@ rm -f "$draft_out"
         *) printf '[worker-%s] draft-dest gave no usable folder for %s (got "%s"); filing to node-outbox\n' "$INSTANCE_ID" "$task_id" "$node_dest" >&2; node_dest="node-outbox" ;;
       esac
       mkdir -p "${QUEUE_DIR}/${node_dest}" >/dev/null 2>&1
-      move_task_no_clobber "$wpath" "${QUEUE_DIR}/${node_dest}/${name}"
       if [[ "$node_dest" == "node-review" ]]; then
+        move_task_no_clobber "$wpath" "${QUEUE_DIR}/node-review/${name}"
         printf '[worker-%s] draft complete on a node, waiting for review on this node: %s\n' "$INSTANCE_ID" "$task_id" >&2
-      else
+      elif move_node_outbox_or_report "$wpath" "${QUEUE_DIR}/node-outbox/${name}" "$task_id"; then
         printf '[worker-%s] draft complete on a node, ready to send to wok: %s\n' "$INSTANCE_ID" "$task_id" >&2
       fi
     fi
