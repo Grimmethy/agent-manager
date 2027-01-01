@@ -907,3 +907,96 @@ test('top-feature: a critical task still files its critical question even when t
   assert.equal(filed[0].stalledTask.topFeature, undefined);
   assert.match(filed[0].title, /^Stalled critical task: /);
 }));
+
+test('top-feature: rank 1 with the setting at 10 files one question', () => sandbox((dir) => {
+  const { filed } = runTopFeature(dir, { setting: '10', rank: 1 });
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.topFeature, true);
+  assert.equal(filed[0].stalledTask.rank, 1);
+  assert.match(filed[0].title, /^Stalled top-feature task: /);
+}));
+
+test('top-feature: rank 10 with the setting at 10 files one question', () => sandbox((dir) => {
+  const { filed } = runTopFeature(dir, { setting: '10', rank: 10 });
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.topFeature, true);
+  assert.equal(filed[0].stalledTask.rank, 10);
+  assert.match(filed[0].title, /^Stalled top-feature task: /);
+}));
+
+test('top-feature: rank 11 with the setting at 10 files no question and dismisses as not-critical', () => sandbox((dir) => {
+  const { filed, dismissed } = runTopFeature(dir, { setting: '10', rank: 11 });
+  assert.equal(filed.length, 0);
+  assert.ok(dismissed.includes('not-critical'));
+}));
+
+test('top-feature: a split step of a ranked feature is counted under its feature rank and produces a question', () => sandbox((dir) => {
+  const filed = [];
+  const logs = [];
+  // A task with decomposedFrom pointing to a parent that has a featureSlug
+  putTask(dir, 'blocked', {
+    id: 'S1',
+    title: 'Split step',
+    blockedReason: 'stuck',
+    decomposedFrom: 'P1',
+  });
+  // The parent task has a featureSlug
+  putTask(dir, 'blocked', {
+    id: 'P1',
+    title: 'Parent',
+    featureSlug: 'feature-forge:top-ranked-feature',
+  });
+  stall(dir, 'S1', 'blocked', 'stuck');
+  // rankForTask resolves the feature slug from the parent
+  const rankForTask = (record) => {
+    if (record.featureSlug) return 5;
+    if (record.decomposedFrom) return 5; // simulate resolution
+    return null;
+  };
+  const fakeQuestions = {
+    listOpen: () => [],
+    fileQuestion: (q) => { filed.push(q); return { id: `Q${filed.length}` }; },
+    restall: () => ({ ok: true }),
+  };
+  const handle = start({
+    projects: [{ pipelineDir: dir }],
+    homeDir: dir,
+    watch: () => ({ close() {}, on() {} }),
+    critical: { readCriticalList: () => [], isCritical: () => false },
+    questions: fakeQuestions,
+    log: (m) => logs.push(m),
+    topFeatures: '10',
+    rankForTask,
+  });
+  handle.stop();
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.topFeature, true);
+  assert.equal(filed[0].stalledTask.rank, 5);
+}));
+
+test('top-feature: the same stall event received twice produces one question', () => sandbox((dir) => {
+  const filed = [];
+  const logs = [];
+  putTask(dir, 'blocked', { id: 'T1', title: 'Feature task', blockedReason: 'r1' });
+  stall(dir, 'T1', 'blocked', 'r1');
+  stall(dir, 'T1', 'blocked', 'r1');
+  // Track what's been filed so listOpen can detect duplicates
+  const filedQuestions = [];
+  const fakeQuestions = {
+    listOpen: () => filedQuestions,
+    fileQuestion: (q) => { filed.push(q); filedQuestions.push(q); return { id: `Q${filed.length}` }; },
+    restall: () => ({ ok: true }),
+  };
+  const handle = start({
+    projects: [{ pipelineDir: dir }],
+    homeDir: dir,
+    watch: () => ({ close() {}, on() {} }),
+    critical: { readCriticalList: () => [], isCritical: () => false },
+    questions: fakeQuestions,
+    log: (m) => logs.push(m),
+    topFeatures: '10',
+    rankForTask: () => 5,
+  });
+  handle.stop();
+  assert.equal(filed.length, 1);
+}));
