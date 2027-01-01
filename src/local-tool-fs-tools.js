@@ -589,6 +589,17 @@ function rustToolchainBin(libDir = '/usr/lib') {
     .find((bin) => ['cargo', 'rustc'].every((tool) => fs.existsSync(path.join(bin, tool)))) || null;
 }
 
+// The host's Cargo registry cache, $HOME/.cargo/registry, when it exists as a directory; null otherwise (absent, a regular file, or not readable).
+// `home` is a test seam; the default follows $HOME via os.homedir().
+function findCargoRegistryPath(home = os.homedir()) {
+  const dir = path.join(home, '.cargo', 'registry');
+  try {
+    return fs.statSync(dir).isDirectory() ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
 // The sandboxed shell's whole environment. Explicit because --clearenv wipes it, and bash does not export its default PATH, so without
 // this every child (node, touch, ...) saw no PATH.
 function sandboxShellEnv(libDir) {
@@ -694,4 +705,4 @@ function runBashTool(a, b) {
   }
 }
 
-module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, applyLockPath, writeRootIsWorktree, resetForTests, runWithWriteLock, readRegisteredRoots, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };
+module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, applyLockPath, writeRootIsWorktree, resetForTests, runWithWriteLock, readRegisteredRoots, runBashTool, rustToolchainBin, findCargoRegistryPath, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };
