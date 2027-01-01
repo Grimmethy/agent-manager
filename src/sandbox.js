@@ -16,7 +16,7 @@
 // running uid (home /tmp/sandbox-home), so user-database lookups such as os.userInfo() answer.
 // The host's own /etc/passwd and /etc/group are never bound in.
 //
-// Scope: filesystem containment ONLY. Network stays open -- Claude's own subscription API
+// Scope: filesystem containment, plus an optional process limit and memory limit on each run (see wrapWithSandbox). Network stays open -- Claude's own subscription API
 // calls need it to function at all, and domain-scoped egress filtering (allow
 // api.anthropic.com, block everything else a Bash-invoked curl could reach) needs a real
 // proxy, out of scope for this pass. Documented here, not silently dropped.
@@ -67,6 +67,30 @@ function clearBwrapPathCache() {
   cachedBwrapPath = undefined;
 }
 
+// The two run limits, each from its own setting. Unset means no limit for that setting. A set value that is not valid is refused.
+const TASKS_MAX_SETTING = 'AGENT_MANAGER_SANDBOX_TASKS_MAX';
+const MEMORY_MAX_SETTING = 'AGENT_MANAGER_SANDBOX_MEMORY_MAX';
+
+let cachedSystemdRunPath;
+
+// The scope that holds the limits is a transient unit made by the user's service manager through systemd-run.
+function systemdRunPath() {
+  if (cachedSystemdRunPath !== undefined) return cachedSystemdRunPath;
+  cachedSystemdRunPath = findExecutableOnPath('systemd-run');
+  return cachedSystemdRunPath;
+}
+function clearSystemdRunPathCache() {
+  cachedSystemdRunPath = undefined;
+}
+
+// Returns the value of one limit setting, or null when it is unset. Throws, naming the setting, when it is set to something not valid.
+function readLimitSetting(name, pattern, description) {
+  const value = process.env[name];
+  if (value === undefined) return null;
+  if (!pattern.test(value)) throw new Error(`sandbox: ${name} is set to ${JSON.stringify(value)}, which is not valid (use ${description})`);
+  return value;
+}
+
 // If workDir is a linked git worktree (its .git is a FILE containing a "gitdir:" line,
 // not a directory), returns the two binds git needs to actually work inside a sandbox:
 // the main <repoRoot>/.git as read-only (objects/refs are shared with the main checkout
@@ -76,23 +100,31 @@ function clearBwrapPathCache() {
 // for a normal repo (.git directory), a workDir with no .git at all, or a .git file that
 // somehow lacks a "gitdir:" line (malformed -- nothing safe to derive from). buildBwrapArgs
 // then skips any of these paths that does not exist on the host, as with all other binds.
-function linkedWorktreeBinds(workDir) {
-  const gitFile = path.join(workDir, '.git');
-  let stat;
+// The git folder of the worktree at workDir, only when git itself registered it: <main>/.git/worktrees/<name> whose `gitdir` file points back
+// to workDir/.git. The `.git` file sits in the draft's own writable worktree, so what it says is never trusted on its own. null otherwise.
+function registeredWorktreeGitDir(workDir, writable = []) {
   try {
-    stat = fs.statSync(gitFile);
-  } catch (e) {
-    return { readOnlyBinds: [], writableBinds: [] };
-  }
-  if (!stat.isFile()) return { readOnlyBinds: [], writableBinds: [] };
-  const gitdirLine = fs.readFileSync(gitFile, 'utf8')
-    .split('\n')
-    .find((l) => l.startsWith('gitdir:'));
-  if (!gitdirLine) return { readOnlyBinds: [], writableBinds: [] };
-  const worktreeGitDir = gitdirLine.slice('gitdir:'.length).trim();
-  // e.g. /repo/.git/worktrees/feat-x -> /repo/.git (the two path segments above the name)
-  const mainGitDir = path.dirname(path.dirname(worktreeGitDir));
-  return { readOnlyBinds: [mainGitDir], writableBinds: [worktreeGitDir] };
+    const gitFile = path.join(workDir, '.git');
+    if (!fs.lstatSync(gitFile).isFile()) return null;
+    const line = fs.readFileSync(gitFile, 'utf8').split('\n').find((l) => l.startsWith('gitdir:'));
+    if (!line) return null;
+    const gitDir = fs.realpathSync(path.resolve(workDir, line.slice('gitdir:'.length).trim()));
+    if (path.basename(path.dirname(gitDir)) !== 'worktrees') return null;
+    // A registration inside a folder the command can write is one a draft could have written: git keeps a worktree's git folder outside the worktree.
+    // The command's folder can be a sub-folder of the worktree, so every writable folder counts, not only that one.
+    if ([workDir, ...writable.filter((p) => fs.existsSync(p))].some((root) => (gitDir + path.sep).startsWith(fs.realpathSync(root) + path.sep))) return null;
+    const back = fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim();
+    return fs.realpathSync(path.resolve(gitDir, back)) === fs.realpathSync(gitFile) ? gitDir : null;
+  } catch { return null; }
+}
+
+function linkedWorktreeBinds(workDir, writable) {
+  const worktreeGitDir = registeredWorktreeGitDir(workDir, writable);
+  if (worktreeGitDir) return { readOnlyBinds: [path.dirname(path.dirname(worktreeGitDir))], writableBinds: [worktreeGitDir] };
+  let entry = null;
+  try { entry = fs.lstatSync(path.join(workDir, '.git')); } catch { entry = null; }
+  if (entry && !entry.isDirectory()) process.stderr.write(`sandbox: ${path.join(workDir, '.git')} does not name a worktree git registered for this folder, so no git folder is mounted\n`);
+  return { readOnlyBinds: [], writableBinds: [] };
 }
 
 // Writes the sandbox's own one-line /etc/passwd and /etc/group (for the running uid, home
@@ -139,7 +171,8 @@ function sandboxUserFiles(dir = path.join(os.homedir(), '.local/state/agent-mana
 // without that, git inside the sandbox errors "not a git repository" or fails to refresh
 // the worktree's index/HEAD (adhoc-brain-dump-bd-1788863683714 acceptance criterion 4).
 function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env = {}, userFilesDir }) {
-  const wt = linkedWorktreeBinds(workDir);
+  const wt = linkedWorktreeBinds(workDir, writableBinds);
+  const callerWritable = writableBinds;
   readOnlyBinds = [...readOnlyBinds, ...wt.readOnlyBinds];
   writableBinds = [...writableBinds, ...wt.writableBinds];
   const args = [];
@@ -150,6 +183,24 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
   }
   for (const p of writableBinds) {
     if (fs.existsSync(p)) args.push('--bind', p, p);
+  }
+  // The files that tell git where its folder and config are stay read-only: the pipeline runs git on the host in this worktree, and a draft
+  // that rewrote one of them would choose the config that git obeys. Bound last, so they win over the writable binds.
+  if (wt.writableBinds.length) {
+    const [gitDir] = wt.writableBinds;
+    // git reads config.worktree where the repo turns extensions.worktreeConfig on. It must exist to be bound, or the command would create it.
+    try { fs.writeFileSync(path.join(gitDir, 'config.worktree'), '', { flag: 'a' }); } catch { /* unwritable git folder: nothing can create it either */ }
+    for (const p of [path.join(workDir, '.git'), ...['commondir', 'gitdir', 'config.worktree'].map((n) => path.join(gitDir, n))]) {
+      if (fs.existsSync(p)) args.push('--ro-bind', p, p);
+    }
+  }
+  // A command can run in a sub-folder of the worktree it may write (review runs a package's tests from the package folder), so the .git file
+  // of every writable folder is locked too, not only the command's own.
+  for (const root of callerWritable.filter((p) => p !== workDir)) {
+    const dotGit = path.join(root, '.git');
+    let entry = null;
+    try { entry = fs.lstatSync(dotGit); } catch { entry = null; }
+    if (entry && entry.isFile()) args.push('--ro-bind', dotGit, dotGit);
   }
   // The sandbox's own one-line passwd and group (see sandboxUserFiles). Added last, so they win
   // over any /etc bind a caller passed in. If the folder cannot be written, neither is bound.
@@ -199,10 +250,22 @@ function isolationFailure(r) {
  * @returns {{available: true, command: string, args: string[]} | {available: false}}
  */
 function wrapWithSandbox(bin, binArgs, opts) {
+  const tasksMax = readLimitSetting(TASKS_MAX_SETTING, /^[1-9][0-9]*$/, 'a positive whole number');
+  const memoryMax = readLimitSetting(MEMORY_MAX_SETTING, /^[1-9][0-9]*[KMGTPE]?$/, 'a positive whole number, optionally with one suffix K, M, G, T, P or E');
   const bwrap = bwrapPath();
-  if (!bwrap) return { available: false };
-  const sandboxArgs = buildBwrapArgs(opts);
-  return { available: true, command: bwrap, args: [...sandboxArgs, '--', bin, ...binArgs] };
+  if (tasksMax === null && memoryMax === null) {
+    if (!bwrap) return { available: false };
+    return { available: true, command: bwrap, args: [...buildBwrapArgs(opts), '--', bin, ...binArgs] };
+  }
+  // A limit is set, so the run must carry it. A missing tool stops the run here; it never falls back to an unlimited run.
+  if (!bwrap) throw new Error('sandbox: a process or memory limit is set but bwrap is not on PATH, so the run was not started');
+  const systemdRun = systemdRunPath();
+  if (!systemdRun) throw new Error('sandbox: a process or memory limit is set but the systemd-run scope could not be made (systemd-run is not on PATH), so the run was not started');
+  // --quiet stops systemd-run printing "Running as unit" on stderr; --expand-environment=no stops it expanding $ in the command's own arguments.
+  const scope = ['--user', '--scope', '--quiet', '--expand-environment=no'];
+  if (tasksMax !== null) scope.push('-p', `TasksMax=${tasksMax}`);
+  if (memoryMax !== null) scope.push('-p', `MemoryMax=${memoryMax}`);
+  return { available: true, command: systemdRun, args: [...scope, '--', bwrap, ...buildBwrapArgs(opts), '--', bin, ...binArgs] };
 }
 
-module.exports = { bwrapPath, wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, sandboxUserFiles };
+module.exports = { bwrapPath, wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, clearSystemdRunPathCache, linkedWorktreeBinds, registeredWorktreeGitDir, sandboxUserFiles };

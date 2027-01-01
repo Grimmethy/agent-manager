@@ -21,6 +21,7 @@ const path = require('node:path');
 const http = require('node:http');
 const { spawnSync } = require('node:child_process');
 const { waitForDrains } = require('./forge-drain-wait.js');
+const { setPause, clearPause, readPause } = require('./worker-switch.js');
 
 const MIN_AVAIL_MB = 10240;
 const MAX_IO_SOME10 = 50;
@@ -227,6 +228,14 @@ async function on({ vm = 'keep', drainWaitMs = DRAIN_WAIT_MS } = {}, io = realIo
     return fail('I/O pressure still over the limit after the drain wait');
   }
   io.log(`I/O pressure after the drain wait: ${after === null ? 'unreadable' : `${after}%`}`);
+  // Sweeps marker: forge mode holds the background sweeps too. A sweeps pause the owner already set is kept as it is (and left alone on off).
+  let sweepsSet = false;
+  if (!readPause('sweeps', env)) {
+    setPause('sweeps', { reason: 'forge mode', source: 'forge' }, env);
+    sweepsSet = true;
+    undo.push(async () => { const m = readPause('sweeps', env); if (m && m.source === 'forge') clearPause('sweeps', env); io.log('rolled back: sweeps pause removed'); });
+    io.log('step 2b: sweeps pause set (source forge)');
+  } else io.log('step 2b: sweeps already paused by its owner; left as it is');
   const acquireLimit = (io.limits && io.limits.acquire) || ACQUIRE_LIMIT_MS;
   const acq = await io.pf('POST', '/api/gpu/acquire', { owner: 'forge-mode' }, acquireLimit);
   if (acq.status !== 200) return fail(`GPU session refused (${acq.status || acq.error})`);
@@ -264,6 +273,9 @@ async function off(io = realIo(), reason = '') {
   if (rel.status !== 200) code = 1;
   try { fs.unlinkSync(markerPath(env)); } catch { /* gone */ }
   io.log('step 3: pipeline-paused marker removed (the triggers restart the drains on their next wake)');
+  const sweeps = readPause('sweeps', env);
+  if (sweeps && sweeps.source === 'forge') { clearPause('sweeps', env); io.log('step 4: sweeps pause (set by forge mode) removed'); }
+  else io.log('step 4: sweeps pause left as it is (set by its owner, or absent)');
   return code;
 }
 

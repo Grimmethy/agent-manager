@@ -97,6 +97,24 @@ class MemoUnit(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_MANAGER_BRANCH_GIT_MEMO_MAX": "lots"}):
             self.assertEqual(memo.max_entries(), 8192)
 
+    def test_a_remembered_value_is_returned_without_running_compute(self):
+        memo.get("/r", "b1", "h1", "ahead", self.compute(4))
+        def boom():
+            raise RuntimeError("should not run on a hit")
+        self.assertEqual(memo.get("/r", "b1", "h1", "ahead", boom), 4)
+
+    def test_a_first_miss_returns_the_computed_value_and_not_a_stale_hit(self):
+        self.assertEqual(memo.get("/r", "b1", "h1", "ahead", self.compute(5)), 5)
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(memo.stats()["hits"], 0)
+        self.assertEqual(memo.stats()["misses"], 1)
+
+    def test_progress_is_told_hit_or_miss(self):
+        with mock.patch.object(pm, "note_memo") as note:
+            memo.get("/r", "b1", "h1", "ahead", self.compute())
+            memo.get("/r", "b1", "h1", "ahead", self.compute())
+        self.assertEqual(note.call_args_list, [mock.call(False), mock.call(True)])
+
     def test_take_delta_reports_only_what_happened_since_the_last_call(self):
         memo.get("/r", "b", "h", "k", self.compute())
         self.assertEqual(memo.take_delta(), {"hits": 0, "misses": 1})

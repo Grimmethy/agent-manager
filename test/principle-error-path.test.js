@@ -138,3 +138,145 @@ test('module source contains no require calls', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'principle-error-path.js'), 'utf8');
   assert.doesNotMatch(src, /require\(/);
 });
+
+function singleCatchDiff(responseLine) {
+  return [
+    'diff --git a/src/t.js b/src/t.js',
+    '--- a/src/t.js',
+    '+++ b/src/t.js',
+    '@@ -1,1 +1,3 @@',
+    ' ok();',
+    '+} catch (err) {',
+    `+  ${responseLine}`,
+    '+}',
+  ].join('\n');
+}
+
+const RESPONSE_CASES = [
+  ['return', 'return x;'],
+  ['throw', "throw new Error('x');"],
+  ['res.status', 'res.status(500);'],
+  ['res.send', 'res.send(x);'],
+  ['res.json', 'res.json(x);'],
+  ['reply.end', 'reply.end();'],
+  ['res.sendStatus', 'res.sendStatus(500);'],
+  ['reject', 'reject(err);'],
+  ['next', 'next(err);'],
+  ['.status(', 'this.status(404);'],
+];
+
+for (const [name, line] of RESPONSE_CASES) {
+  test(`catch followed by a ${name} line has hasResponse true`, () => {
+    const records = findErrorPaths(singleCatchDiff(line));
+    assert.deepEqual(records[0], { file: 'src/t.js', line: 2, hasResponse: true, hasRoute: false });
+  });
+}
+
+test('catch followed only by a console.error line that mentions next( has hasResponse false', () => {
+  const records = findErrorPaths(singleCatchDiff("console.error('next(x) and return');"));
+  assert.deepEqual(records, [
+    { file: 'src/t.js', line: 2, hasResponse: false, hasRoute: false },
+  ]);
+});
+
+test('two catch blocks in one hunk: the early stop keeps the first one without a response', () => {
+  const diff = [
+    'diff --git a/src/b2.js b/src/b2.js',
+    '--- a/src/b2.js',
+    '+++ b/src/b2.js',
+    '@@ -1,1 +1,7 @@',
+    ' start();',
+    '+} catch (a) {',
+    '+  console.log(a);',
+    '+} catch (b) {',
+    '+  return null;',
+    '+}',
+  ].join('\n');
+  assert.deepEqual(findErrorPaths(diff), [
+    { file: 'src/b2.js', line: 2, hasResponse: false, hasRoute: false },
+    { file: 'src/b2.js', line: 4, hasResponse: true, hasRoute: false },
+  ]);
+});
+
+test('an added throw line is an error-path opener on its own', () => {
+  const diff = [
+    'diff --git a/src/th.js b/src/th.js',
+    '--- a/src/th.js',
+    '+++ b/src/th.js',
+    '@@ -1,1 +1,2 @@',
+    ' a();',
+    "+throw new Error('x');",
+  ].join('\n');
+  assert.deepEqual(findErrorPaths(diff), [
+    { file: 'src/th.js', line: 2, hasResponse: true, hasRoute: false },
+  ]);
+});
+
+function routeDiff(routeLine) {
+  return [
+    'diff --git a/src/r.js b/src/r.js',
+    '--- a/src/r.js',
+    '+++ b/src/r.js',
+    '@@ -0,0 +1,4 @@',
+    `+${routeLine}`,
+    '+try { go(); } catch (err) {',
+    '+  return;',
+    '+}',
+  ].join('\n');
+}
+
+test('a router.post registration sets hasRoute true', () => {
+  assert.deepEqual(findErrorPaths(routeDiff('router.post(route, (req, res) => {')), [
+    { file: 'src/r.js', line: 2, hasResponse: true, hasRoute: true },
+  ]);
+});
+
+test('a route.use registration sets hasRoute true', () => {
+  assert.deepEqual(findErrorPaths(routeDiff('route.use(logger);')), [
+    { file: 'src/r.js', line: 2, hasResponse: true, hasRoute: true },
+  ]);
+});
+
+test('hasRoute is scoped to the hunk that registers the route', () => {
+  const diff = [
+    'diff --git a/src/h.js b/src/h.js',
+    '--- a/src/h.js',
+    '+++ b/src/h.js',
+    '@@ -0,0 +1,1 @@',
+    '+app.get(route, handler);',
+    '@@ -10,0 +11,3 @@',
+    '+try { go(); } catch (err) {',
+    '+  return;',
+    '+}',
+  ].join('\n');
+  assert.deepEqual(findErrorPaths(diff), [
+    { file: 'src/h.js', line: 11, hasResponse: true, hasRoute: false },
+  ]);
+});
+
+test('a hunk header with no count gives a one-line range', () => {
+  const diff = [
+    'diff --git a/src/foo.js b/src/foo.js',
+    '--- a/src/foo.js',
+    '+++ b/src/foo.js',
+    '@@ -1 +5 @@',
+    '+const z = 1;',
+  ].join('\n');
+  const result = checkAcceptanceLineClaims('src/foo.js:5 logs the failure', diff);
+  assert.deepEqual(result.ranges, { 'src/foo.js': [{ start: 5, end: 5 }] });
+  assert.deepEqual(result.outside, []);
+});
+
+test('a hunk with a zero new-side count gets no range', () => {
+  const diff = [
+    'diff --git a/src/z.js b/src/z.js',
+    '--- a/src/z.js',
+    '+++ b/src/z.js',
+    '@@ -3,0 +4,0 @@',
+  ].join('\n');
+  const result = checkAcceptanceLineClaims('src/z.js:4 is claimed', diff);
+  assert.deepEqual(result.ranges, {});
+  assert.deepEqual(result.outside, [
+    { file: 'src/z.js', line: 4, text: 'src/z.js:4 is claimed' },
+  ]);
+});

@@ -14,6 +14,9 @@ CONTINUATION_FIELDS = (
     "priorRejectionFeedback",
 )
 
+# Captured fields written onto done/ records by the branch-pin step before the remote delete.
+REQUEUE_CAPTURED_FIELDS = ("headCommit", "keepRef")
+
 
 def plan_blocked_requeue(source, feedback, fresh):
     """Decide what a manual requeue of a blocked task keeps.
@@ -34,7 +37,11 @@ def plan_blocked_requeue(source, feedback, fresh):
     note = source.get("agenticContinuationNote")
     note = note if isinstance(note, str) else ""
 
-    if not fresh and is_continuation and has_diff:
+    keep_ref = source.get("keepRef")
+    is_requeue_origin = isinstance(keep_ref, str) and keep_ref.strip() != ""
+    head_commit = source.get("headCommit")
+
+    if not fresh and has_diff and (is_continuation or is_requeue_origin):
         carried_note = note
         if feedback:
             carried_note = (note + "\n" if note else "") + "Operator feedback: " + feedback
@@ -48,9 +55,13 @@ def plan_blocked_requeue(source, feedback, fresh):
             "priorPartialDiff": diff,
             "agenticContinuationNote": carried_note,
             "agenticContinuationCount": count,
-            "isAgenticContinuation": True,
+            "isAgenticContinuation": is_continuation,
             "priorRejectionFeedback": prior,
         }
+        if is_requeue_origin:
+            fields["keepRef"] = keep_ref
+        if isinstance(head_commit, str) and head_commit.strip():
+            fields["headCommit"] = head_commit
         return {
             "fields": fields,
             "history": [],

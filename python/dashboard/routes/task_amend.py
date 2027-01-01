@@ -15,6 +15,8 @@ from pathlib import Path
 from flask import Blueprint, jsonify, make_response, request
 from werkzeug.exceptions import HTTPException
 
+from prerequisite_repoint import moved_files, repoint_dependents
+
 task_amend_bp = Blueprint("task-amend-bp", __name__)
 
 AMEND_STATES = ("blocked", "needs-clarification")
@@ -321,6 +323,17 @@ def _settle_partial_work_for_amend(record, files):
     return ("drop", "partial work dropped: the Files line no longer lists " + ", ".join(omitted) + " from the partial diff")
 
 
+def _repoint_after_amend(qdir, task_id, old_files, new_files):
+    """Re-point unstarted dependents of the files an amend moved. Returns the outcome dict, or None when nothing moved."""
+    moved = moved_files(_files_line(old_files or []), _files_line(new_files or []))
+    if not moved:
+        return None
+    try:
+        return repoint_dependents(Path(qdir).parent, task_id, moved)
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
 @task_amend_bp.route("/api/task/<state>/<task_id>/amend", methods=["POST"])
 def api_task_amend(state, task_id):
     if state not in AMEND_STATES and state not in UNCLAIMED_STATES:
@@ -358,6 +371,7 @@ def api_task_amend(state, task_id):
         return jsonify({"ok": False, "error": f"no task '{task_id}' in {state}"}), 404
     original = record_file.read_bytes()
     record = json.loads(original.decode("utf-8"))
+    old_files = _listed_files((record.get("promptContext") or {}).get("rawText"))
     # A stored acceptance list is kept by a text-only amend and replaced by one that carries acceptanceCriteria.
     stored_list = (record.get("promptContext") or {}).get("acceptanceCriteria")
     had_stored_list = isinstance(stored_list, list) and len(stored_list) > 0
@@ -415,6 +429,7 @@ def api_task_amend(state, task_id):
     tmp = record_file.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, record_file)
+    new_files = _listed_files((record.get("promptContext") or {}).get("rawText"))
 
     # The amend write is done. If the file is no longer in the folder it was written to, a promotion moved it
     # after the write: the amendment may not be in the record, so say where the task is now instead of 200.
@@ -432,6 +447,9 @@ def api_task_amend(state, task_id):
     if state in UNCLAIMED_STATES:
         payload = {"ok": True, "id": task_id, "amended": True, "state": state}
         payload.update(kept_fields)
+        dependents = _repoint_after_amend(qdir, task_id, old_files, new_files)
+        if dependents is not None:
+            payload["dependents"] = dependents
         return jsonify(payload), 200
 
     # Delegate the requeue to the existing view (same request context; it honors ?project= like this route).
@@ -449,6 +467,13 @@ def api_task_amend(state, task_id):
         if isinstance(data, dict):
             data.update(kept_fields)
             response = make_response(jsonify(data), response.status_code)
+    if response.status_code < 400:
+        dependents = _repoint_after_amend(qdir, task_id, old_files, new_files)
+        if dependents is not None:
+            data = response.get_json(silent=True)
+            if isinstance(data, dict):
+                data["dependents"] = dependents
+                response = make_response(jsonify(data), response.status_code)
     return response
 
 

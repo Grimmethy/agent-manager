@@ -32,3 +32,13 @@ test('getDecomposePieces returns [] when promptContext, decomposedFrom or pieces
   assert.deepStrictEqual(getDecomposePieces(null), []);
   assert.deepStrictEqual(getDecomposePieces(undefined), []);
 });
+
+test('hasDecomposeContext is true when only rescopedFromDecompose is set and promptContext is empty or decomposedFrom is null', () => {
+  assert.strictEqual(hasDecomposeContext({ promptContext: {}, rescopedFromDecompose: true }), true);
+  assert.strictEqual(hasDecomposeContext({ promptContext: { decomposedFrom: null }, rescopedFromDecompose: true }), true);
+});
+
+test('getDecomposePieces returns [] when rescopedFromDecompose is set and decomposedFrom is empty or promptContext is missing', () => {
+  assert.deepStrictEqual(getDecomposePieces({ promptContext: { decomposedFrom: {} }, rescopedFromDecompose: true }), []);
+  assert.deepStrictEqual(getDecomposePieces({ rescopedFromDecompose: true }), []);
+});

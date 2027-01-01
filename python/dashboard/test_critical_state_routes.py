@@ -65,6 +65,31 @@ class PureTest(unittest.TestCase):
         self.assertEqual(code, 500)
         self.assertEqual(seen, [("status",)])
 
+    def test_clear_with_ok_that_is_not_true_is_a_500(self):
+        payload, code = route.clear(None, run=fake_run('{"ok": "yes", "cleared": null}', 0))
+        self.assertEqual(code, 500)
+
+    def test_api_clear_refuses_an_all_that_is_not_true_with_no_target_and_runs_nothing(self):
+        client = app.app.test_client()
+        for value in ("true", 1):
+            with self.subTest(all=value):
+                seen = []
+                with mock.patch.object(route, "_run_node", fake_run(seen=seen)):
+                    res = client.post("/api/critical/clear", json={"all": value})
+                self.assertEqual(res.status_code, 400)
+                self.assertEqual(res.get_json()["error"], route.NO_TARGET)
+                self.assertEqual(seen, [])
+
+    def test_api_clear_refuses_an_id_with_extra_characters_as_400_and_runs_nothing(self):
+        client = app.app.test_client()
+        for ident in ("adhoc-x-1 extra", "adhoc-x-1;rm", "adhoc-x-1 --all"):
+            with self.subTest(id=ident):
+                seen = []
+                with mock.patch.object(route, "_run_node", fake_run(seen=seen)):
+                    res = client.post("/api/critical/clear", json={"id": ident})
+                self.assertEqual(res.status_code, 400)
+                self.assertEqual(seen, [])
+
 
 class EndToEndTest(unittest.TestCase):
     """The real node command, a temporary instances folder."""

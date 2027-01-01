@@ -16,7 +16,7 @@
 // Kill switch for this rule alone: AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false.
 // Not in this file (left to the review and apply stages of the same feature): refusing the same thing at review and at apply.
 
-const { requiredNames, coverageGaps } = require('./decompose-coverage-check.js');
+const { requiredNames, coverageGaps, missingCriterionGaps } = require('./decompose-coverage-check.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
 const { withContractNames } = require('./decompose-contract-names.js');
@@ -192,6 +192,7 @@ module.exports = {
   isCrossRepoFile,
   validatePieceFiles,
   runLanguageCheck,
+  checkPieceCoverage,
 };
 
 function isEnabled() {
@@ -275,6 +276,18 @@ function invalidElementProblem(arr) {
     if (typeof el.rawText !== 'string' || !el.rawText.trim()) return `element ${i} has no non-empty string "rawText"`;
   }
   return null;
+}
+
+// DECOMPOSITION COVERAGE (chain step 2): a pure check that returns a string[] of gaps. Each gap is one line the gate will quote back to the draft.
+// Includes (a) missingCriterionGaps from the coverage module (one per numbered criterion no piece names) and (b) a code-only gap when no piece
+// lists any file the task would change in code. Returns an empty array on pass.
+function checkPieceCoverage(taskText, pieces) {
+  const gaps = missingCriterionGaps(taskText, pieces);
+  const list = Array.isArray(pieces) ? pieces.filter((p) => p && typeof p === 'object') : [];
+  if (list.length && !list.some((p) => extractPieceFiles(p.rawText).length)) {
+    gaps.push('no piece changes code');
+  }
+  return gaps;
 }
 
 // DECOMPOSITION COVERAGE (chain step 1): a pure check, not yet called by runDecomposeStructureCheck.
@@ -363,6 +376,14 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
     return {
       verdict: 'blocked',
       reason: langResult.reason,
+      excerpt,
+    };
+  }
+  const coverageGapsList = checkPieceCoverage(text, arr);
+  if (coverageGapsList.length) {
+    return {
+      verdict: 'blocked',
+      reason: 'Decomposition coverage gaps:\n' + coverageGapsList.join('\n'),
       excerpt,
     };
   }

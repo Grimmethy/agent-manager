@@ -69,6 +69,7 @@ const split = (steps, extra = {}) => task(steps, { adhocResolution: 'decompose',
 test('decisionRecorded is true only when the request text carries a HUMAN DESIGN DECISION', () => {
   assert.equal(decisionRecorded({ promptContext: { rawText: 'x\n\nHUMAN DESIGN DECISION (2026-12-15): y' } }), true);
   assert.equal(decisionRecorded({ promptContext: { body: 'HUMAN DESIGN DECISION' } }), true);
+  assert.equal(decisionRecorded({ promptContext: { rawText: 'x\n\nANSWER FROM A CHAT (c, t): y' } }), true);
   assert.equal(decisionRecorded({ promptContext: { rawText: 'plain' } }), false);
   assert.equal(decisionRecorded(null), false);
 });

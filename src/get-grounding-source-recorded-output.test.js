@@ -155,11 +155,12 @@ console.log('All tests passed!');
     assertA.ok(!out.includes('RUN_BASH_EXIT'));
   });
 
-  aliasTest('exit alias: missing or unknown stage emits no _EXIT line', () => {
+  aliasTest('exit alias: missing or unknown stage with no command falls back to the tool-name alias', () => {
     const noStage = renderOut([{ attempt: 1, tiers: [{ toolCallLog: [call('run_bash', 0)] }] }]).join('\n');
     const unknown = renderOut([tier('unknown', [call('run_bash', 0)])]).join('\n');
-    assertA.ok(!/_EXIT=/.test(noStage));
-    assertA.ok(!/_EXIT=/.test(unknown));
+    assertA.ok(noStage.includes('RUN_BASH_EXIT=0'), noStage);
+    assertA.ok(unknown.includes('RUN_BASH_EXIT=0'), unknown);
+    assertA.ok(!noStage.includes(GREP + '='));
   });
 
   aliasTest('exit alias: null call and string result do not throw', () => {

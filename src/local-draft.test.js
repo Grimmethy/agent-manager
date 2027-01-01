@@ -15,6 +15,7 @@ require('./model-stats-client.js').recordCall = () => 'stub-call-id';
 // call at all -- if it did, a real double-lock would deadlock the child node process).
 
 const test = require('node:test');
+const { afterEach } = require('node:test');
 process.env.AGENT_MANAGER_PRINCIPLES = 'false'; // a principles skill installed on this machine must not gate the stub plans
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -31,6 +32,10 @@ test.after(() => {
 });
 const path = require('path');
 const { EventEmitter } = require('events');
+const { clearModelProfileRegistry } = require('./model-profile-registry.js');
+
+// Shared model-profile registry: clear it after every test so no profile leaks between tests.
+afterEach(() => clearModelProfileRegistry());
 
 // resolveShortNameFromPlan (local-draft.js): a short name with two tracked matches is
 // resolved only when exactly one full path is named as an edit target and the file list
@@ -4216,6 +4221,18 @@ test('lane escalation: a degenerate attempt on a small-tier lane stamps avoidLan
 // --- Escalation gate (gateStoppedAttempt in local-draft.js): acceptance tests. Each drives draftTask with a model stub that throws the stop text. ---
 const GATE_CONFLICT = 'the acceptance criteria conflicts with the spec; a human decision is needed before this can be drafted';
 const GATE_MISSING = 'the data source is not in this checkout; someone needs to supply it before this can run';
+
+test('escalation gate: a draft stopped for a missing data source ends needsClarification with no further tier attempt', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    gitFixture(dir);
+    const task = gateTask('gate-clarify', 'Read the nightly export.');
+    const r = await draftTask(task, { localCall: stoppingCall(GATE_MISSING), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    assert.equal(r.needsClarification, true);
+    assert.equal(task.blockerCategory, 'missing-data-source');
+    assert.ok(task.needsClarification, 'one open clarification request is on the task');
+    assert.equal(task.draftAttempts.length, 1, 'no further tier attempt starts');
+  }));
+});
 
 function gateLog(dir) {
   const file = path.join(dir, 'instances', 'pipeline-history.log');

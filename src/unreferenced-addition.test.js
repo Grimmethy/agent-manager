@@ -48,3 +48,17 @@ test('a genuinely unused unit with no declared consumer is flagged, naming the u
   assert.ok(reason.includes(UNIT), 'the message must name the unit');
   assert.ok(reason.includes(`unit ${UNIT} is added but nothing calls it and no consumer is declared`));
 });
+
+test('a unit whose only caller is a test file is still unreferenced', () => {
+  const task = { rawDiff: unitDiff };
+  const reason = inertAdditionBlock(task, { addedFiles: [UNIT], findCallers: () => ['src/new-unit.test.js'], env: {} });
+  assert.match(reason, /^Blocked: unreferenced addition with no caller/);
+  assert.ok(reason.includes(UNIT), 'the message must name the unit');
+});
+
+test('a unit whose only caller is a markdown file is still unreferenced', () => {
+  const task = { rawDiff: unitDiff };
+  const reason = inertAdditionBlock(task, { addedFiles: [UNIT], findCallers: () => ['docs/new-unit.md'], env: {} });
+  assert.match(reason, /^Blocked: unreferenced addition with no caller/);
+  assert.ok(reason.includes(UNIT), 'the message must name the unit');
+});

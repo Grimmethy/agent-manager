@@ -97,6 +97,87 @@ class LanesAdminTest(unittest.TestCase):
         self.assertEqual(cm.exception.status, 409)
         self.assertEqual(self.bytes_now(), before)
 
+    def test_enable_on_refused_when_record_not_clean(self):
+        self.put([LANE_A])
+        before = self.bytes_now()
+        self.record([dict(LANE_A, enabled=True)], clean=False)
+        r = self.client.post('/api/lanes/worker-a/enabled', json={'enabled': True})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.bytes_now(), before)
+
+    def test_enable_on_refused_when_record_keyed_to_other_bytes(self):
+        self.put([LANE_A])
+        before = self.bytes_now()
+        self.record([dict(LANE_A, enabled=True), LANE_B], clean=True)
+        r = self.client.post('/api/lanes/worker-a/enabled', json={'enabled': True})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.bytes_now(), before)
+
+    def test_enable_on_refused_when_record_is_malformed(self):
+        self.put([LANE_A])
+        before = self.bytes_now()
+        (self.dir / la.RECORD_NAME).write_text('{not json')
+        self.assertEqual(la.read_record(), {})
+        r = self.client.post('/api/lanes/worker-a/enabled', json={'enabled': True})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.bytes_now(), before)
+
+    def test_read_entries_missing_file_is_empty(self):
+        self.assertEqual(la.read_entries(), [])
+
+    def test_read_entries_unwraps_lanes_object(self):
+        self.lanes.write_bytes(json.dumps({'lanes': [LANE_A]}).encode('utf-8'))
+        self.assertEqual(la.read_entries(), [LANE_A])
+
+    def test_read_entries_refuses_non_list(self):
+        for payload in (b'{"lanes": 5}', b'5'):
+            self.lanes.write_bytes(payload)
+            with self.assertRaises(la.LaneRefused) as cm:
+                la.read_entries()
+            self.assertEqual(cm.exception.status, 409)
+
+    def test_serialize_ends_with_newline_and_round_trips(self):
+        data = la.serialize([LANE_A])
+        self.assertTrue(data.endswith(b'\n'))
+        self.assertEqual(json.loads(data), [LANE_A])
+
+    def test_sha256_hex_matches_hashlib(self):
+        self.assertEqual(la.sha256_hex(b'abc'), hashlib.sha256(b'abc').hexdigest())
+
+    def test_norm_id_strips_and_lowercases(self):
+        self.assertEqual(la._norm_id('  Worker-A '), 'worker-a')
+        self.assertEqual(la._norm_id(None), '')
+
+    def test_host_id_matched_after_normalising(self):
+        self.put([LANE_A])
+        r = self.client.post('/api/lanes', json={'entry': dict(LANE_A, id=' WORKER-TESTHOST ')})
+        self.assertEqual(r.status_code, 403)
+
+    def test_was_enabled_defaults_true_and_rejects_non_dict(self):
+        self.assertTrue(la._was_enabled({'id': 'x'}))
+        self.assertFalse(la._was_enabled({'id': 'x', 'enabled': False}))
+        self.assertFalse(la._was_enabled('worker-a'))
+
+    def test_successful_write_stores_exact_bytes_and_no_temp(self):
+        la.write_lanes([LANE_A])
+        self.assertEqual(self.bytes_now(), la.serialize([LANE_A]))
+        self.assertEqual(glob.glob(str(self.dir / (la.TMP_PREFIX + '*'))), [])
+
+    def test_cleanup_temps_removes_stale_temp_only(self):
+        self.put([LANE_A])
+        stale = self.dir / (la.TMP_PREFIX + 'x')
+        stale.write_bytes(b'junk')
+        la._cleanup_temps(self.dir)
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.bytes_now(), la.serialize([LANE_A]))
+
+    def test_reconcile_uses_provider_when_set(self):
+        la.set_reconcile_provider(lambda: {'state': 'ok'})
+        try:
+            self.assertEqual(la.reconcile_now(), {'state': 'ok'})
+        finally:
+            la.set_reconcile_provider(None)
+
     def test_reconcile_reports_pending_without_provider(self):
         self.assertEqual(la.reconcile_now()['state'], 'pending')
         result = la.write_lanes([LANE_A])
