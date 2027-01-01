@@ -3576,6 +3576,67 @@ test('product_spec: no mode + a git repo with NO commits -> greenfield', () => {
   assert.equal(nextProductSpecTask().promptContext.specMode, 'greenfield');
 });
 
+// --- feeder alreadyPending: count only claimable pending work (HUB0804 2/4) -------------
+// Drives the real feeder CLI (task-sources.js main block) in a child process so the node
+// branch and the wok branch both run exactly as production runs them. Pending files are
+// written into a temp pipeline dir; HOME points at an empty dir so no real logs or lanes leak in.
+function runFeederCli(dir, nodeId) {
+  const { spawnSync } = require('child_process');
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'feeder-fake-home-'));
+  const env = {
+    ...process.env,
+    HOME: fakeHome,
+    AGENT_MANAGER_REPO_ROOT: dir,
+    AGENT_MANAGER_PIPELINE_DIR: dir,
+  };
+  if (nodeId === undefined) delete env.AGENT_MANAGER_NODE_ID; else env.AGENT_MANAGER_NODE_ID = nodeId;
+  delete env.AGENT_MANAGER_BRAIN_DUMP_PATH; // isolate the feeder from any inherited brain-dump file
+  const res = spawnSync(process.execPath, [path.join(__dirname, 'task-sources.js')], { env, encoding: 'utf8', cwd: dir, timeout: 60000 });
+  return { stdout: res.stdout || '', stderr: res.stderr || '', status: res.status };
+}
+
+function writePendingTask(dir, name, body) {
+  const pdir = path.join(dir, 'queue', 'pending');
+  fs.mkdirSync(pdir, { recursive: true });
+  const content = typeof body === 'string' ? body : JSON.stringify(body);
+  fs.writeFileSync(path.join(pdir, `${name}.json`), content);
+}
+
+test('feeder node branch: a pending file leased to another node is logged as unclaimable and does not block generation', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feeder-unclaimable-test-'));
+  writePendingTask(dir, 'elsewhere-1', { id: 'elsewhere-1', source: 'deep_dive', leasedTo: 'some-other-node' });
+  const out = runFeederCli(dir, 'nodeA');
+  assert.match(out.stdout + out.stderr, /pending: ignoring 1 unclaimable file\(s\) for node nodeA: elsewhere-1\.json/);
+  assert.doesNotMatch(out.stdout, /pending\/ already has work queued/, 'an unclaimable pending file must not count as blocking');
+});
+
+test('feeder node branch: an unparseable pending file still counts as blocking', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feeder-unparseable-test-'));
+  writePendingTask(dir, 'broken-1', '{not valid json');
+  const out = runFeederCli(dir, 'nodeA');
+  assert.doesNotMatch(out.stdout + out.stderr, /ignoring \d+ unclaimable file/, 'an unparseable file must not be logged as unclaimable');
+  assert.match(out.stdout, /pending\/ already has work queued/, 'an unparseable file must still block generation');
+});
+
+test('feeder node branch: the unclaimable log line caps names at 5 and reports the remainder as (+K more)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feeder-name-cap-test-'));
+  for (let i = 1; i <= 7; i++) {
+    writePendingTask(dir, `elsewhere-${i}`, { id: `elsewhere-${i}`, source: 'deep_dive', leasedTo: 'some-other-node' });
+  }
+  const out = runFeederCli(dir, 'nodeA');
+  assert.match(out.stdout + out.stderr, /pending: ignoring 7 unclaimable file\(s\) for node nodeA: .*\(\+2 more\)/);
+  const line = (out.stdout + out.stderr).split('\n').find((l) => l.startsWith('pending: ignoring 7'));
+  assert.ok(line, 'the log line must be emitted');
+  assert.equal(line.split(', ').length, 5, 'at most 5 names are listed');
+});
+
+test('feeder wok branch (no node id): an unclaimable-looking pending file never prints the unclaimable line', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feeder-wok-test-'));
+  writePendingTask(dir, 'elsewhere-1', { id: 'elsewhere-1', source: 'deep_dive', leasedTo: 'some-other-node' });
+  const out = runFeederCli(dir, undefined);
+  assert.doesNotMatch(out.stdout + out.stderr, /ignoring \d+ unclaimable file/, 'the wok branch must not print the node-only line');
+});
+
 // --- adhoc no-changes-needed review guidance (2026-08-30) -----------------------------
 test('adhoc reviewGuidance/reviewCompletenessQuestion have a dedicated no-changes-needed (coverage-check) branch', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'adhoc-nc-guidance-'));
@@ -4369,4 +4430,56 @@ test('nextBrainDumpSortTask with only machine-filed entries takes the oldest and
   const task = nextBrainDumpSortTask();
   assert.equal(task.id, 'brain-dump-sort-bd-1');
   assert.equal('ownerCaptured' in task, false);
+});
+
+// --- HUB0804 3/4: node pending gate and unleased generation skip (folded tests a-f) ---
+function writeAdhocTask(dir, name, body) {
+  const adir = path.join(dir, 'queue', 'adhoc');
+  fs.mkdirSync(adir, { recursive: true });
+  fs.writeFileSync(path.join(adir, `${name}.json`), JSON.stringify(body));
+}
+
+test('HUB0804 3/4 (a): grimm node: an unleased pending file does not block generation', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-a-'));
+  writePendingTask(dir, 'unleased-1', { id: 'unleased-1', source: 'deep_dive' });
+  const out = runFeederCli(dir, 'grimm');
+  assert.doesNotMatch(out.stdout, /pending\/ already has work queued/);
+});
+
+test('HUB0804 3/4 (b): grimm node: a pending file leased to grimm blocks generation', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-b-'));
+  writePendingTask(dir, 'mine-1', { id: 'mine-1', source: 'deep_dive', leasedTo: 'grimm' });
+  const out = runFeederCli(dir, 'grimm');
+  assert.match(out.stdout, /pending\/ already has work queued/);
+});
+
+test('HUB0804 3/4 (c): wok: an unleased pending file blocks generation as before', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-c-'));
+  writePendingTask(dir, 'unleased-1', { id: 'unleased-1', source: 'deep_dive' });
+  const out = runFeederCli(dir, undefined);
+  assert.match(out.stdout, /pending\/ already has work queued/);
+});
+
+test('HUB0804 3/4 (d): the unclaimable count line reports the exact count', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-d-'));
+  writePendingTask(dir, 'elsewhere-1', { id: 'elsewhere-1', source: 'deep_dive', leasedTo: 'some-other-node' });
+  writePendingTask(dir, 'elsewhere-2', { id: 'elsewhere-2', source: 'deep_dive', leasedTo: 'some-other-node' });
+  const out = runFeederCli(dir, 'nodeA');
+  assert.match(out.stdout + out.stderr, /pending: ignoring 2 unclaimable file\(s\) for node nodeA: /);
+});
+
+test('HUB0804 3/4 (e): a malformed pending file blocks generation on a node', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-e-'));
+  writePendingTask(dir, 'broken-1', '{not valid json');
+  const out = runFeederCli(dir, 'grimm');
+  assert.match(out.stdout, /pending\/ already has work queued/);
+});
+
+test('HUB0804 3/4 (f): an unleased generation on a node is skipped and not written to pending/', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub0804-3-f-'));
+  writeAdhocTask(dir, 'adhoc-1', { id: 'adhoc-1', title: 'unleased adhoc', source: 'manual' });
+  const out = runFeederCli(dir, 'nodeA');
+  assert.match(out.stdout + out.stderr, /generation skipped: adhoc-1 \(source manual\) is unleased on node nodeA; 1 skipped this process/);
+  assert.equal(fs.existsSync(path.join(dir, 'queue', 'pending', 'adhoc-1.json')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'queue', 'adhoc', 'adhoc-1.json')), true, 'the adhoc source file must stay in place');
 });
