@@ -109,3 +109,58 @@ test('a machine page that cannot be written is a failure and the system index is
   assert.equal(out.ok, false);
   assert.ok(!fs.existsSync(systemIndexPath(env)));
 });
+
+// A stand-in for the describe call: it returns one line per file row and records each call.
+function fakeDescribe(lineFor, calls) {
+  return async ({ rows }) => {
+    calls.push(rows.length);
+    const lines = {};
+    for (const r of rows) if (r.kind === 'file') lines[r.path] = { sha: 'stand-in', line: lineFor(r.path) };
+    return { lines, described: Object.keys(lines).length, waiting: 0, refused: false, reason: null };
+  };
+}
+
+test('descriptions off (the default): describe is not called and the answer has no descriptions', async () => {
+  const { env } = setup();
+  const calls = [];
+  const out = await run(env, { describe: fakeDescribe(() => 'x', calls) });
+  assert.equal(out.status, 'written', out.reason);
+  assert.equal(calls.length, 0);
+  assert.equal(out.descriptions, undefined);
+});
+
+test('descriptions on, real write: the lines the describe step returns are in the folder pages written after', async () => {
+  const { env } = setup({ machineDescriptions: true });
+  const calls = [];
+  const out = await run(env, { describe: fakeDescribe((p) => `line for ${path.basename(p)}`, calls) });
+  assert.equal(out.status, 'written', out.reason);
+  assert.equal(calls.length, 1);
+  assert.ok(out.descriptions.described >= 1, JSON.stringify(out.descriptions));
+  const pages = filesUnder(env.WIKI_INDEX_STATE_DIR).map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+  assert.ok(pages.includes('- todo.md: line for todo.md'), pages);
+});
+
+test('dry run with descriptions on: describe is not called, nothing is written, the answer says descriptions are on', async () => {
+  const { env, base } = setup({ machineDescriptions: true });
+  const before = snapshot(base);
+  const calls = [];
+  const out = await run(env, { dryRun: true, describe: fakeDescribe(() => 'x', calls) });
+  assert.equal(out.status, 'dry-run');
+  assert.equal(out.descriptions, true);
+  assert.equal(calls.length, 0);
+  assert.equal(snapshot(base), before);
+});
+
+test('a describe step that throws or refuses keeps the pages already written and reports it in the answer', async () => {
+  const throwing = async () => { throw new Error('model down'); };
+  const refusing = async () => ({ lines: {}, described: 0, waiting: 5, refused: true, reason: 'no local model' });
+  for (const [describe, want] of [[throwing, { described: 0, waiting: null, reason: 'describe failed: model down' }], [refusing, { described: 0, waiting: 5, reason: 'no local model' }]]) {
+    const { env } = setup({ machineDescriptions: true });
+    const out = await run(env, { describe });
+    assert.equal(out.status, 'written', out.reason);
+    assert.deepEqual(out.descriptions, want);
+    assert.ok(fs.existsSync(path.join(env.WIKI_INDEX_STATE_DIR, 'machine.md')));
+    assert.ok(fs.existsSync(systemIndexPath(env)));
+    assert.ok(filesUnder(env.WIKI_INDEX_STATE_DIR).length > 3);
+  }
+});
