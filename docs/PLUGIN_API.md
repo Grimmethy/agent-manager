@@ -415,3 +415,25 @@ everything under `src/sdk/`). That is enforced, not advisory:
 `src/no-plugin-source-names.test.js` applies the same ratchet to `python/dashboard/**/*.py`:
 the hygiene-owned task-source names may appear in no more places than its frozen
 `PYTHON_FROZEN_HITS` map allows (comments and docstrings excluded).
+
+## Brain-dump hooks (optional)
+
+`src/lib/apply-core.js` exposes two named seams for brain-dump bookkeeping. Each has today's behaviour as its default, so nothing changes until a plugin replaces one. Replace a hook with `setHook(name, impl)` and read it with `getHook(name)`. `setHook` throws `unknown hook "<name>"` for any name other than these two. `resetHooks()` restores both defaults (tests use it in teardown).
+
+### `storeAdapter` -- `closeEntry({ brainDumpPath, brainDumpEntryId, note })`
+
+- **Fires:** when an adhoc or research task resolves during an apply and carries `task.promptContext.brainDumpEntryId`. `closeOriginatingBrainDumpEntry` calls `getHook('storeAdapter').closeEntry(...)`. It does not fire for other domains: the `brain_dump_disposition` branch in `src/apply-task.js` calls `closeBrainDumpEntryResolved` directly, not through this hook.
+- **Default:** `closeBrainDumpEntryResolved` (`src/apply-group-a-brain-dump.js`). It reads `brain-dump.json` at `brainDumpPath`, sets the entry's `status` to `actioned`, and stamps `resolvedNote` and `resolvedAt`.
+- **Replace:** `setHook('storeAdapter', { closeEntry: (args) => { ... } })`. The value is an object with a `closeEntry` method, not a bare function.
+- **Failure behaviour:** `closeOriginatingBrainDumpEntry` wraps the call in a try/catch and ignores any error. A failing `closeEntry` never fails the apply, and nothing is logged, so a silently failing adapter goes unseen.
+
+### `taskResolved` -- `({ task, brainDumpPath, note })`
+
+- **Fires:** each time an apply resolves a task that came from a brain-dump entry. Both `src/apply-task.js` and `src/lib/apply-main-batch.js` reach it through `runTaskResolvedHook`, which is the only path they use to reach the brain-dump close.
+- **Default:** `closeOriginatingBrainDumpEntry(task, brainDumpPath, note)`, which is still exported from `src/lib/apply-core.js`. It does the adhoc and research check and then calls the `storeAdapter` hook.
+- **Replace:** `setHook('taskResolved', (args) => { ... })`. The argument is a plain function that receives `{ task, brainDumpPath, note }`.
+- **Failure behaviour:** best-effort. `runTaskResolvedHook` catches any throw, logs `[taskResolved hook] task <id>: <message>` with `console.error`, and returns. A failing hook never fails an apply.
+
+### Not yet on the adapter
+
+The Python dashboard (`python/dashboard/app.py`) still reads and writes `brain-dump.json` directly. It is a follow-up, not yet routed through the `storeAdapter` hook, so a plugin that replaces `storeAdapter` does not change what the dashboard reads or writes.
