@@ -1787,3 +1787,40 @@ test('bucket K: stubbed real verdict -> requeued to review with attribution reco
     assert.equal(rows[0].requeue_writer, 'needs-clarification-triage');
   } finally { db.close(); }
 });
+
+// classifyParkedQuestion tests (step 1 of 2)
+const { classifyParkedQuestion, MONEY_RE, PUBLIC_POST_RE, DELETE_RE, PERMISSION_RE, PRIVATE_DATA_RE, PRODUCT_CHOICE_RE, LOOSEN_CHECK_RE } = require('./needs-clarification-triage.js');
+
+test('classifyParkedQuestion: one sample per owner category -> owner question', () => {
+  // Money: cost/price/budget/charge/billing/pay
+  assert.equal(classifyParkedQuestion('What is the cost of this feature?'), 'owner question');
+  // Public post: public/post/publish/share/visible
+  assert.equal(classifyParkedQuestion('Should we make the repo public?'), 'owner question');
+  // Delete: delete/remove/unpublish/archive
+  assert.equal(classifyParkedQuestion('How do I delete this file?'), 'owner question');
+  // Permission: permission/access/allow/block/role
+  assert.equal(classifyParkedQuestion('Can I get permission to access this resource?'), 'owner question');
+  // Private data: private/secret/confidential/personal data
+  assert.equal(classifyParkedQuestion('Where is the secret key stored?'), 'owner question');
+  // Product choice: which/choose/select/recommend/buy
+  assert.equal(classifyParkedQuestion('Which library should I choose?'), 'owner question');
+  // Loosening a check: skip/bypass/ignore/relax/weaken
+  assert.equal(classifyParkedQuestion('Can I skip the validation step?'), 'owner question');
+});
+
+test('classifyParkedQuestion: three technical questions -> technical question, for a chat', () => {
+  // These are representative technical questions that don't match any owner category
+  assert.equal(classifyParkedQuestion('How do I implement a binary search algorithm?'), 'technical question, for a chat');
+  assert.equal(classifyParkedQuestion('What is the time complexity of this function?'), 'technical question, for a chat');
+  assert.equal(classifyParkedQuestion('Can you explain how closures work in JavaScript?'), 'technical question, for a chat');
+});
+
+test('classifyParkedQuestion: unclear question with an owner keyword -> owner question', () => {
+  // An unclear question that happens to contain an owner keyword should still produce
+  // 'owner question' (the safe direction). The test fixture marks this as unclear.
+  const questionText = 'I am not sure what to do next, but it involves the budget';
+  const record = { questionText, unclear: true };
+  const label = classifyParkedQuestion(questionText);
+  assert.equal(label, 'owner question');
+  assert.ok(record.unclear, 'the record states it was unclear');
+});
