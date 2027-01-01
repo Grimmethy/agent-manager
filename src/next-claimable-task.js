@@ -269,7 +269,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // Critical-borrow tick: a task not on the critical list is not claimable here, pinned or not (see borrowOnly above).
     if (borrowOnly && (!task || criticalRank(task, criticalList, { pipelineDir, cache: featureSlugCache }) === Infinity)) continue;
     // Hold check: a task whose own hold is active (hold.id names this task) is skipped. Predicate only skips; it never accepts a task.
-    if (task && task.hold && task.hold.active === true && task.hold.id === task.id) { skippedHeld.push(task.id); continue; }
+    if (isOnHold(task)) { skippedHeld.push(task.id); continue; }
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
     const supNote = pinnedWorker === instanceId ? null : supersededNote(task);
     if (supNote) { // flagged superseded by a merged sibling: skipped like a record pinned elsewhere, and the skip says why
@@ -623,7 +623,12 @@ function listAssignableTasks(queueDir, instanceId, opts = {}) {
   return out;
 }
 
-module.exports = { rankReason, listRankReasons, pickClaimableTasks, pickNextPendingTask, preferredLaneIsIdle, lanePreferenceGraceMs, listAssignableTasks, effectivePriority, rankPriorityOfTask, BOT_ADHOC_PRIORITY_PENALTY };
+// A task's own active hold: set and released by the dashboard's hold routes (python/dashboard/routes/task.py). A hold that names another task does not count.
+function isOnHold(task) {
+  return Boolean(task && task.hold && task.hold.active === true && task.hold.id === task.id);
+}
+
+module.exports = { isOnHold, rankReason, listRankReasons, pickClaimableTasks, pickNextPendingTask, preferredLaneIsIdle, lanePreferenceGraceMs, listAssignableTasks, effectivePriority, rankPriorityOfTask, BOT_ADHOC_PRIORITY_PENALTY };
 
 // --- CLI --------------------------------------------------------------------------
 // Two modes:
