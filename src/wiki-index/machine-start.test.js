@@ -40,6 +40,69 @@ function filesUnder(dir) {
 const snapshot = (dir) => filesUnder(dir).sort().map((f) => `${f}\n${fs.readFileSync(f, 'utf8')}\n${fs.statSync(f).mtimeMs}`).join('\n');
 const index = (env) => fs.readFileSync(systemIndexPath(env), 'utf8');
 
+// No projects list: the path given points at a file that does not exist.
+const noList = (env, more = {}) => startMachineIndex({ env: { ...env, AGENT_MANAGER_PROJECTS_PATH: path.join(path.dirname(env.WIKI_INDEX_CONFIG), 'no-projects.json') }, priority: false, fetch: false, ...more });
+
+test('no projects list: the repo rows are kept, the Machines section links this machine, and a second run changes nothing', async () => {
+  const { env } = setup();
+  write(systemIndexPath(env), '# System index\n\n- [[doc/index/sample|Sample]]\n- [[doc/index/other|Other]]\n\n## Not indexed\n\n- gone -- not indexed since 2026-01-01T00:00:00.000Z: it has no map page\n');
+  const out = await noList(env);
+  assert.equal(out.ok, true, out.reason);
+  assert.match(out.reason, /no projects list/);
+  const after = index(env);
+  assert.ok(after.startsWith('# System index\n\n- [[doc/index/sample|Sample]]\n- [[doc/index/other|Other]]\n\n## Machines\n\n'), after);
+  assert.match(after, /^- \[\[machine\|alpha\]\]$/m);
+  assert.ok(after.endsWith('\n\n## Not indexed\n\n- gone -- not indexed since 2026-01-01T00:00:00.000Z: it has no map page\n'), after);
+  const again = await noList(env);
+  assert.equal(again.ok, true, again.reason);
+  assert.equal(index(env), after);
+});
+
+test('no projects list and no system index: one with the Machines section alone is written', async () => {
+  const { env } = setup();
+  const out = await noList(env);
+  assert.equal(out.ok, true, out.reason);
+  const after = index(env);
+  assert.ok(after.startsWith('# System index\n\n## Machines\n\n'), after);
+  assert.match(after, /^- \[\[machine\|alpha\]\]$/m);
+  assert.ok(!after.includes('## Not indexed'));
+});
+
+test('an unreadable projects list still fails, with a reason', async () => {
+  const { env } = setup();
+  const list = path.join(path.dirname(env.WIKI_INDEX_CONFIG), 'bad-projects.json');
+  write(list, '[{ not json');
+  const out = await startMachineIndex({ env: { ...env, AGENT_MANAGER_PROJECTS_PATH: list }, priority: false, fetch: false });
+  assert.equal(out.ok, false);
+  assert.equal(out.status, 'failed');
+  assert.match(out.reason, /the system index was not written/);
+});
+
+test('dry run with no projects list names the case and writes nothing', async () => {
+  const { env, base } = setup();
+  const list = path.join(base, 'no-projects.json');
+  const before = snapshot(base);
+  const out = await startMachineIndex({ env: { ...env, AGENT_MANAGER_PROJECTS_PATH: list }, dryRun: true, priority: false, fetch: false });
+  assert.equal(out.status, 'dry-run', JSON.stringify(out));
+  assert.equal(out.projectsList, 'missing');
+  assert.equal(out.systemIndexCase, 'machines-only');
+  assert.equal(snapshot(base), before);
+  write(systemIndexPath(env), '# System index\n\n- [[doc/index/sample|Sample]]\n');
+  const kept = await startMachineIndex({ env: { ...env, AGENT_MANAGER_PROJECTS_PATH: list }, dryRun: true, priority: false, fetch: false });
+  assert.equal(kept.systemIndexCase, 'rows-kept');
+  assert.equal(kept.systemIndexWritable, true);
+});
+
+test('with a projects list the run writes the system index as before', async () => {
+  const { env, base } = setup();
+  const list = path.join(base, 'projects.json');
+  write(list, '[]');
+  const out = await startMachineIndex({ env: { ...env, AGENT_MANAGER_PROJECTS_PATH: list }, priority: false, fetch: false });
+  assert.equal(out.ok, true, out.reason);
+  assert.equal(out.reason, undefined);
+  assert.match(index(env), /^- \[\[machine\|alpha\]\]$/m);
+});
+
 test('switched on: the machine pages are written and the system index links this machine and lists the other', async () => {
   const { env, root } = setup();
   const out = await run(env);

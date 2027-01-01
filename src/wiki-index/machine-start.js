@@ -21,6 +21,7 @@ const { configPath } = require('./cloud.js');
 const state = require('./state.js');
 const { walkMachine, machineRoots, machineLeaveOut } = require('./machine-files.js');
 const { buildMachinePages, writeMachinePages, MACHINE_PAGE } = require('./machine-pages.js');
+const { machineRows, readLastPages, writeLastPages } = require('./machine-rows.js');
 
 const SHOWN = 20;
 const DESCRIPTIONS_FILE = 'machine-descriptions.json';
@@ -60,6 +61,72 @@ function indexMachines(env = process.env) {
   return { names, pagesByMachine: has ? { [name]: [MACHINE_PAGE] } : {} };
 }
 
+// The projects list is missing on this machine: its read fails on open with ENOENT. Any other problem with the list is not this case.
+function projectsListMissing(env) {
+  try {
+    state.registeredRepos(env);
+    return false;
+  } catch (e) {
+    return e.code === 'ENOENT' && e.syscall === 'open';
+  }
+}
+
+const plain = (text) => String(text).replace(/[[\]|#\r\n`]/g, ' ').trim();
+const trimEnd = (lines) => {
+  const out = [...lines];
+  while (out.length && out[out.length - 1] === '') out.pop();
+  return out;
+};
+
+// The Machines section as system.js writes it, and the last-pages map to store.
+function machinesSection(dir, names, pagesByMachine, now) {
+  const lastPages = readLastPages(dir);
+  const rows = machineRows({ machines: names, pagesByMachine, lastPagesByMachine: lastPages, now });
+  const machineMap = { ...lastPages };
+  const lines = ['## Machines', ''];
+  for (const row of rows) {
+    if (row.kind === 'linked') {
+      machineMap[row.machine] = now;
+      lines.push(`- [[${row.href.replace(/\.md$/, '')}|${plain(row.text)}]]`);
+    } else {
+      if (machineMap[row.machine] === undefined) machineMap[row.machine] = row.since;
+      lines.push(`- ${plain(row.machine)} -- ${row.text} since ${plain(row.since)}`);
+    }
+  }
+  return { lines, machineMap };
+}
+
+// Only the Machines section of the existing text is replaced or added; every other line stays as it is.
+function withMachinesSection(text, section) {
+  const lines = trimEnd(text.split('\n'));
+  const start = lines.indexOf('## Machines');
+  let kept = lines;
+  if (start >= 0) {
+    let end = start + 1;
+    while (end < lines.length && !lines[end].startsWith('## ')) end++;
+    kept = [...lines.slice(0, start), ...lines.slice(end)];
+  }
+  const at = kept.indexOf('## Not indexed');
+  const head = trimEnd(at >= 0 ? kept.slice(0, at) : kept);
+  const tail = at >= 0 ? kept.slice(at) : [];
+  return `${[...head, '', ...section, ...(tail.length ? ['', ...tail] : [])].join('\n')}\n`;
+}
+
+// No projects list: the existing system index keeps its repo rows and gets its Machines section rewritten, or is created with that section alone.
+function writeMachinesOnly(dir, names, pagesByMachine) {
+  const file = path.join(dir, 'system-index.md');
+  let text = null;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  const { lines, machineMap } = machinesSection(dir, names, pagesByMachine, new Date().toISOString());
+  state.writeText(file, withMachinesSection(text === null ? '# System index' : text, lines));
+  writeLastPages(dir, machineMap);
+  return { ok: true, path: file, kept: text !== null };
+}
+
 // options: { env?, dryRun?, priority? (walkMachine), writeFile?, rename? (writeMachinePages), fetch? (writeSystemIndex), repos? }
 // -> { ok, status: 'off'|'dry-run'|'written'|'refused'|'failed', reason?, ... }
 async function startMachineIndex(options = {}) {
@@ -86,9 +153,17 @@ async function startMachineIndex(options = {}) {
 
   const dir = state.stateDir(env);
   const indexPath = path.join(dir, 'system-index.md');
+  const missingList = options.repos === undefined && projectsListMissing(env);
+  const indexCase = missingList ? (fs.existsSync(indexPath) ? 'rows-kept' : 'machines-only') : null;
   if (dryRun) {
+    let indexWritable = null;
+    if (indexCase === 'rows-kept') {
+      try { fs.accessSync(indexPath, fs.constants.R_OK | fs.constants.W_OK); indexWritable = true; } catch { indexWritable = false; }
+    }
     return {
       ok: true, status: 'dry-run', machine: name, machines: names, descriptions,
+      ...(missingList ? { projectsList: 'missing', systemIndexCase: indexCase, systemIndexWritable: indexWritable } : {}),
+      ...(indexWritable === false ? { reason: `the system index cannot be read or written, so the run would fail at that step: ${indexPath}` } : {}),
       wouldWrite: { machinePage: path.join(dir, MACHINE_PAGE), systemIndex: indexPath, folderPages: model.pages.length },
       folders: model.pages.slice(0, SHOWN).map((p) => ({ folder: p.folder, page: p.name })),
       foldersNotShown: Math.max(0, model.pages.length - SHOWN),
@@ -115,12 +190,22 @@ async function startMachineIndex(options = {}) {
       described = { described: 0, waiting: null, reason: `describe failed: ${String((e && e.message) || e).slice(0, 200)}` };
     }
   }
-  const { writeSystemIndex } = require('./system.js');
-  const index = writeSystemIndex(options.repos, { env, fetch: options.fetch, machines: { names, pagesByMachine: { [name]: pages.written } } });
+  let index;
+  if (missingList) {
+    try {
+      index = writeMachinesOnly(dir, names, { [name]: pages.written });
+    } catch (e) {
+      index = { ok: false, reason: `the system index was not written: ${e.message}` };
+    }
+  } else {
+    const { writeSystemIndex } = require('./system.js');
+    index = writeSystemIndex(options.repos, { env, fetch: options.fetch, machines: { names, pagesByMachine: { [name]: pages.written } } });
+  }
   if (!index.ok) return { ok: false, status: 'failed', reason: index.reason, folderPages: pages.written.length };
   const failed = pages.failures.length;
+  const caseNote = missingList ? (index.kept ? 'no projects list: the repo rows of the system index were kept, and only its Machines section was written' : 'no projects list and no system index: wrote one with the Machines section alone') : null;
   return {
-    ok: failed === 0, status: failed ? 'failed' : 'written', ...(failed ? { reason: `${failed} folder page(s) were not written`, failures: pages.failures } : {}),
+    ok: failed === 0, status: failed ? 'failed' : 'written', ...(failed ? { reason: `${failed} folder page(s) were not written`, failures: pages.failures } : caseNote ? { reason: caseNote, projectsList: 'missing' } : {}),
     machine: name, folderPages: pages.written.length, systemIndex: index.path,
     ...(described ? { descriptions: described } : {}),
   };
