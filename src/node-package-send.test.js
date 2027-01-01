@@ -267,6 +267,38 @@ test('a 400 whose refile into node-refused fails leaves the record in the outbox
   assert.equal(fs.statSync(refusedDir).isFile(), true);
 });
 
+test('a filing record with no draft is sent once to the package url with the node token, moved to node-sent, and its content is kept', async () => {
+  const s = setup();
+  const filing = { id: 'F-1', kind: 'filing', title: 'T', note: 'x' };
+  put(s, 'f1.json', filing);
+  const calls = [];
+  const post = async (url, headers, body) => { calls.push({ url, headers, body }); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 0 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://127.0.0.1:1/package');
+  assert.equal(calls[0].headers.Authorization, `Bearer ${FAKE_NODE_TOKEN}`);
+  assert.deepEqual(JSON.parse(calls[0].body), filing);
+  assert.deepEqual(fs.readdirSync(s.outbox), []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.sent, 'f1.json'), 'utf8')), filing);
+});
+
+test('a filing whose transport throws stays in the outbox unchanged, is posted once, and is not sent to the undeliverable route', async () => {
+  const s = setup();
+  put(s, 'f2.json', { id: 'F-2', kind: 'filing', title: 'T' });
+  const before = fs.readFileSync(path.join(s.outbox, 'f2.json'), 'utf8');
+  const calls = [];
+  const post = async (url, headers, body) => { calls.push({ url, headers, body }); throw new Error('down'); };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(calls.map((c) => c.url), ['http://127.0.0.1:1/package']);
+  assert.equal(fs.readFileSync(path.join(s.outbox, 'f2.json'), 'utf8'), before);
+  assert.equal(fs.existsSync(s.sent), false);
+  assert.match(r.errs.join(''), /filing kept f2\.json/);
+});
+
 test('401, 403, 409, 503 and a thrown send are transient: the record stays in the outbox, nothing is refused, failed 1, exit 3', async () => {
   const posts = [401, 403, 409, 503].map((status) => async () => ({ status }));
   posts.push(async () => { throw new Error('down'); });
