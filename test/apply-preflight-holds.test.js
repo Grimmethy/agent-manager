@@ -73,6 +73,34 @@ test('hasOriginRemote is false when git fails or prints nothing, true when a URL
   assert.equal(hasOriginRemote(() => 'https://example.invalid/x.git\n'), true);
 });
 
+test('recoverable known path stays out of unattributable and runtimeData', () => {
+  const r = classifyDirtyPaths(' M Docs/CHANGE_REVIEW_CANDIDATES.md\n', 'storyforge');
+  assert.deepEqual(r.recoverable, ['Docs/CHANGE_REVIEW_CANDIDATES.md']);
+  assert.deepEqual(r.unattributable, []);
+  assert.deepEqual(r.runtimeData, []);
+});
+
+test('runtime file under a repo key that does not list it is unattributable', () => {
+  const r = classifyDirtyPaths(' M stories/enough.json\n', 'books');
+  assert.deepEqual(r.unattributable, ['stories/enough.json']);
+  assert.deepEqual(r.runtimeData, []);
+});
+
+test('quoted porcelain path is unquoted before classification', () => {
+  const r = classifyDirtyPaths(' M "stories/enough.json"\n', 'storyforge');
+  assert.deepEqual(r.runtimeData, ['stories/enough.json']);
+});
+
+test('runtime-data hold text names every file given, not only the first', () => {
+  const text = buildRuntimeDataHoldText(['stories/enough.json', 'stories/other.json'], '/repo');
+  assert.ok(text.includes('stories/enough.json'));
+  assert.ok(text.includes('stories/other.json'));
+});
+
+test('whitespace-only origin output counts as no origin remote', () => {
+  assert.equal(hasOriginRemote(() => ' \n'), false);
+});
+
 test('classifying and building runtime-data hold text issues no git call', () => {
   const calls = [];
   const run = (args) => { calls.push(args); throw new Error('must not run'); };
