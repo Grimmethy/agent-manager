@@ -25,7 +25,7 @@ function defaultLookup() {
 function readMarker(markerPath) {
   try {
     const parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
   }
