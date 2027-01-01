@@ -48,8 +48,9 @@ function renderFolder(f, folders, descriptions, writtenAt = null) {
     link('Machine page', MACHINE_PAGE), '',
     '## Folders', '',
   ];
-  if (f.subs.length === 0) out.push('None.');
+  if (f.subs.length === 0 && f.leftOut.length === 0) out.push('None.');
   for (const s of f.subs) out.push(`- ${link(path.basename(s), pageName(s))}`);
+  for (const s of f.leftOut) out.push(`- ${cell(path.basename(s))}: left out by the settings`);
   out.push('', '## Files', '');
   if (f.repo) {
     out.push(`This folder is a repo. Its map is ${f.map ? cell(f.map) : 'not listed'}.`);
@@ -93,7 +94,7 @@ function buildMachinePages(entries, options = {}) {
   const folderAt = (p) => {
     let f = folders.get(p);
     if (!f) {
-      f = { path: p, subs: [], files: [], repo: false, map: null, mtimeMs: 0, bulk: false, last: 0 };
+      f = { path: p, subs: [], leftOut: [], files: [], repo: false, map: null, mtimeMs: 0, bulk: false, last: 0 };
       folders.set(p, f);
     }
     return f;
@@ -112,6 +113,15 @@ function buildMachinePages(entries, options = {}) {
     } else {
       others.push(e);
     }
+  }
+
+  // A left-out folder is named on its parent's page; one whose parent is not listed (a root itself) is named on the machine page.
+  const leftOut = others.filter((e) => e.kind === 'left-out');
+  const notWalked = others.filter((e) => e.kind !== 'left-out');
+  for (const e of leftOut) {
+    const parent = folders.get(path.dirname(e.path));
+    if (parent && parent.path !== e.path) parent.leftOut.push(e.path);
+    else notWalked.push(e);
   }
 
   // Link every folder under its parent folder when that parent is one of ours; otherwise it is top-level.
@@ -166,8 +176,9 @@ function buildMachinePages(entries, options = {}) {
       out.push(`| ${link(p, pageName(p))} | ${f.subs.length} | ${f.files.length} | ${stamp(f.last)} |`);
     }
     out.push('', '## Not walked', '');
-    if (others.length === 0) out.push('None.');
-    for (const o of others) {
+    if (leftOut.length) out.push(`Left out by the settings: ${leftOut.length} folder(s), each named on its parent page or below.`, '');
+    if (notWalked.length === 0) out.push('None.');
+    for (const o of notWalked) {
       out.push(`- ${o.kind}: ${cell(o.path)}${o.reason ? ` (${cell(o.reason)})` : ''}`);
     }
     out.push('', '## Pages kept from an earlier run', '');

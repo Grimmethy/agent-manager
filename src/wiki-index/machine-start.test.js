@@ -8,6 +8,10 @@ const os = require('os');
 const path = require('path');
 const { startMachineIndex, machineSettings } = require('./machine-start.js');
 const { writeSystemIndex, systemIndexPath } = require('./system.js');
+const { walkMachine, machineLeaveOut, isLeftOut } = require('./machine-files.js');
+const { refreshFolderPage } = require('./machine-refresh.js');
+const { openPage } = require('./page-view.js');
+const { pageName } = require('./machine-pages.js');
 
 const SECRET = 'SENTINEL-do-not-copy-7f3a';
 
@@ -170,4 +174,92 @@ test('a describe step that throws or refuses keeps the pages already written and
   assert.equal(refusedOut.descriptions.reason, 'no local model');
   assert.equal(refusedOut.descriptions.waiting, 2);
   assert.ok(fs.existsSync(systemIndexPath(env)));
+});
+
+// A made-up tree with two folders of one name at two depths, one folder left out by its path, and one kept.
+function leaveOutSetup(leave) {
+  const made = setup();
+  const { root, env } = made;
+  for (const f of ['node_modules/a/x.js', 'app/lib/node_modules/b/y.js', 'scratch/deep/z.txt', 'keep/k.txt', 'keep/scratch.txt']) write(path.join(root, f), 'made up');
+  const config = JSON.parse(fs.readFileSync(env.WIKI_INDEX_CONFIG, 'utf8'));
+  write(env.WIKI_INDEX_CONFIG, JSON.stringify({ ...config, ...(leave ? { machineLeaveOut: leave(root) } : {}) }));
+  return made;
+}
+const leaveBoth = (root) => ['node_modules', path.join(root, 'scratch')];
+const walked = async (env) => { const out = []; for await (const e of walkMachine({ env, repoRoots: [], priority: false })) out.push(e); return out; };
+const pageText = (env, folder) => fs.readFileSync(path.join(env.WIKI_INDEX_STATE_DIR, pageName(folder)), 'utf8');
+const hasPage = (env, folder) => fs.existsSync(path.join(env.WIKI_INDEX_STATE_DIR, pageName(folder)));
+
+test('leave-out unset: every folder is walked, as before', async () => {
+  const { env, root } = leaveOutSetup(null);
+  const all = await walked(env);
+  assert.equal(all.filter((e) => e.kind === 'left-out').length, 0);
+  for (const d of ['node_modules/a', 'scratch/deep']) assert.ok(all.some((e) => e.kind === 'dir' && e.path === path.join(root, d)), d);
+  assert.equal(isLeftOut(path.join(root, 'node_modules'), env), false);
+});
+
+test('leave-out: a name counts anywhere and a path counts once; one entry each and nothing below', async () => {
+  const { env, root } = leaveOutSetup(leaveBoth);
+  const all = await walked(env);
+  assert.deepEqual(all.filter((e) => e.kind === 'left-out').map((e) => path.relative(root, e.path)).sort(), ['app/lib/node_modules', 'node_modules', 'scratch']);
+  assert.ok(!all.some((e) => /(node_modules|scratch)\//.test(e.path)));
+  assert.ok(all.some((e) => e.kind === 'file' && e.path === path.join(root, 'keep/scratch.txt')), 'a file with a listed name stays');
+});
+
+test('leave-out: a root that is itself left out is one entry, named on the machine page', async () => {
+  const { env, root } = leaveOutSetup((r) => [path.dirname(r)]);
+  assert.deepEqual((await walked(env)).map((e) => [e.kind, e.path]), [['left-out', root]]);
+});
+
+test('leave-out: the parent page says it, the folder gets no page, and the dry run counts it', async () => {
+  const { env, root } = leaveOutSetup(leaveBoth);
+  const dry = await run(env, { dryRun: true });
+  assert.equal(dry.leftOut, 3);
+  assert.equal(dry.notWalked, 0);
+  assert.equal((await run(env)).ok, true);
+  assert.match(pageText(env, root), /^- node_modules: left out by the settings$/m);
+  assert.match(pageText(env, root), /^- scratch: left out by the settings$/m);
+  assert.match(pageText(env, path.join(root, 'app/lib')), /^- node_modules: left out by the settings$/m);
+  for (const d of ['node_modules', 'node_modules/a', 'scratch']) assert.equal(hasPage(env, path.join(root, d)), false, d);
+  assert.match(fs.readFileSync(path.join(env.WIKI_INDEX_STATE_DIR, 'machine.md'), 'utf8'), /^Left out by the settings: 3 folder/m);
+});
+
+test('leave-out: an earlier page of a left-out folder, or of one below it, is moved to the archive and shows no content', async () => {
+  const { env, root } = leaveOutSetup(null);
+  await run(env);
+  const config = JSON.parse(fs.readFileSync(env.WIKI_INDEX_CONFIG, 'utf8'));
+  write(env.WIKI_INDEX_CONFIG, JSON.stringify({ ...config, machineLeaveOut: leaveBoth(root) }));
+  const below = path.join(root, 'node_modules/a');
+  const shown = await openPage(pageName(below), { env });
+  assert.deepEqual([shown.status, shown.content], ['left-out', '']);
+  assert.equal(hasPage(env, below), false);
+  const out = await refreshFolderPage(env.WIKI_INDEX_STATE_DIR, path.join(root, 'scratch'), { env });
+  assert.equal(out.status, 'left-out');
+  assert.equal(fs.readdirSync(path.join(env.WIKI_INDEX_STATE_DIR, 'archive')).length, 2);
+});
+
+test('leave-out: a refreshed parent page still leaves the folder out', async () => {
+  const { env, root } = leaveOutSetup(leaveBoth);
+  fs.mkdirSync(env.WIKI_INDEX_STATE_DIR, { recursive: true });
+  const out = await refreshFolderPage(env.WIKI_INDEX_STATE_DIR, root, { env });
+  assert.equal(out.status, 'rewritten');
+  assert.match(pageText(env, root), /^- scratch: left out by the settings$/m);
+});
+
+test('leave-out: an entry that cannot be used refuses the run and names it, and nothing is written', async () => {
+  for (const bad of [['a/b'], ['..'], [''], [7], 'node_modules']) {
+    const { env } = leaveOutSetup(() => bad);
+    const out = await run(env);
+    assert.equal(out.status, 'refused', JSON.stringify(bad));
+    assert.ok(out.reason.includes('machineLeaveOut'), out.reason);
+    assert.deepEqual(filesUnder(env.WIKI_INDEX_STATE_DIR), []);
+    assert.equal(machineLeaveOut(env).bad.length, 1);
+  }
+});
+
+test('machineDescriptions takes "on" as the other switches do, and still true', () => {
+  for (const [value, want] of [['on', true], [' ON ', true], [true, true], ['off', false], ['yes', false], [undefined, false]]) {
+    const { env } = setup({ machineDescriptions: value });
+    assert.equal(machineSettings(env).descriptions, want, String(value));
+  }
 });
