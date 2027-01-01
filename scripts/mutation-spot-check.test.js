@@ -210,7 +210,8 @@ function rustDeps({ cargoMissing = false, mutantsMissing = false, mutantsStatus 
     git: () => ({ status: 0, stdout: 'diff --git a/src/lib.rs b/src/lib.rs\n' }),
     run: () => { throw new Error('JS loop must not run for a Rust repo'); },
     spawn(cmd, args, cwd) {
-      calls.push({ cmd, args, cwd });
+      const diffText = args[1] === '--in-diff' ? fs.readFileSync(args[2], 'utf8') : null;
+      calls.push({ cmd, args, cwd, diffText });
       if (args[0] === '--version') return { status: cargoMissing ? null : 0 };
       if (args[1] === '--version') return { status: mutantsMissing ? 101 : 0 };
       return { status: mutantsStatus };
@@ -229,6 +230,14 @@ test('a Rust repo runs cargo mutants --in-diff with a diff file outside the repo
   assert.equal(call.cmd, 'cargo');
   assert.ok(call.args[2].endsWith('branch.diff'));
   assert.ok(!call.args[2].startsWith(RUST_OPTS.repo));
+});
+
+test('a Rust repo hands cargo mutants the branch diff text', () => {
+  const deps = rustDeps();
+  run(RUST_OPTS, deps);
+  const call = deps.calls.find((c) => c.args[0] === 'mutants' && c.args[1] === '--in-diff');
+  assert.ok(call, 'cargo mutants --in-diff was not called');
+  assert.equal(call.diffText, 'diff --git a/src/lib.rs b/src/lib.rs\n');
 });
 
 test('a Rust repo without cargo logs not run and does not fail', () => {
