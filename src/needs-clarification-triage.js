@@ -284,7 +284,8 @@ function hasFreshEscalationSince(task) {
 // The actual skip check every "already reviewed" gate below uses: still-current only when
 // the flag is set AND nothing has re-escalated the task since it was set.
 function isStillLeaveForHuman(task) {
-  return task.ncTriageDecision === 'leave-for-human' && !hasFreshEscalationSince(task);
+  const label = task.ncTriageDecision;
+  return (label === 'leave-for-human' || label === 'owner question') && !hasFreshEscalationSince(task);
 }
 
 // The drafter said, in effect, "I was handed nothing to work on". When the task's own
