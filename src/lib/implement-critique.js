@@ -266,9 +266,20 @@ async function runCritiqueAndRevision(task, {
     const revisePrompt = buildRevisionPrompt(task);
     startedAt = new Date().toISOString();
     startMs = Date.now();
-    const reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
+    let reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
     if (recordModelCall) {
       recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: reviseResult, source: task.source, stage: 'revise' });
+    }
+    // Degenerate revision: exactly ONE bounded retry through the same local call. A clean retry is used below;
+    // a degenerate retry is handled by the unresolved branch at the end of this block.
+    if (reviseResult.degenerate) {
+      appendHistoryEvent(task, 'advisory', 'revision degenerate -- retrying revision once');
+      startedAt = new Date().toISOString();
+      startMs = Date.now();
+      reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
+      if (recordModelCall) {
+        recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: reviseResult, source: task.source, stage: 'revise' });
+      }
     }
     // A revision that is not the answer SHAPE this source requires is not a revision. PF function-length-fix-ac-3 (2026-09-20): the
     // critique correctly spotted a curly-vs-straight quote mismatch, and the revise call answered with commentary about it ("The critique
@@ -282,11 +293,17 @@ async function runCritiqueAndRevision(task, {
       task.revisionDiscarded = true;
       appendHistoryEvent(task, 'advisory', `critique revision discarded: not valid edits (${String(revised || '').trim().slice(0, 80).replace(/\s+/g, ' ')}...) -- kept the original draft`);
     }
-    // Revision came back degenerate: bounded to one attempt, leave original draft
-    // intact rather than lose a working draft to a bad revision call.
+    if (reviseResult.degenerate) {
+      // Both the first revision and its one retry came back degenerate. The original draft is still kept (a working draft is not
+      // lost to a bad revision call), but the critique findings are NOT silently passed on: they are marked unresolved on the task
+      // and the attempt record, and a history event says so, so review can see the draft was never revised.
+      task.critiqueUnresolved = true;
+      task.critiqueUnresolvedReason = 'critique findings not applied: both revision attempts came back degenerate';
+      appendHistoryEvent(task, 'advisory', 'critique findings UNRESOLVED: both revision attempts came back degenerate -- original draft kept, not revised');
+    }
   }
   if (await recheckFinalEdits(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, attempt, recordModelCall })) return;
-  recordCritique(attempt, { outcome: task.critiqueOutcome, revised: !!task.revisionApplied });
+  recordCritique(attempt, { outcome: task.critiqueOutcome, revised: !!task.revisionApplied, unresolved: !!task.critiqueUnresolved });
   appendHistoryEvent(task, 'critique-done', task.revisionApplied ? `${task.critiqueOutcome}, revised` : task.critiqueOutcome);
 }
 
