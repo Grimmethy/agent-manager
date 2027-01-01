@@ -287,6 +287,30 @@ test('hasFreshEscalationSince: true when a needs-clarification event is STRICTLY
   }), true);
 });
 
+test('isStillLeaveForHuman: true for owner question label with no fresh re-escalation', () => {
+  assert.equal(isStillLeaveForHuman({
+    ncTriageDecision: 'owner question',
+    ncTriageReviewedAt: '2026-09-16T13:03:56.000Z',
+    history: [{ stage: 'needs-clarification', at: '2026-09-16T13:03:40.092Z' }],
+  }), true);
+});
+
+test('isStillLeaveForHuman: false for technical question, for a chat label (not a human skip)', () => {
+  assert.equal(isStillLeaveForHuman({
+    ncTriageDecision: 'technical question, for a chat',
+    ncTriageReviewedAt: '2026-09-16T13:03:56.000Z',
+    history: [{ stage: 'needs-clarification', at: '2026-09-16T13:03:40.092Z' }],
+  }), false);
+});
+
+test('isStillLeaveForHuman: false for owner question once a fresh re-escalation has happened', () => {
+  assert.equal(isStillLeaveForHuman({
+    ncTriageDecision: 'owner question',
+    ncTriageReviewedAt: '2026-09-16T13:03:56.000Z',
+    history: [{ stage: 'needs-clarification', at: '2026-09-18T04:05:21.408Z' }],
+  }), false);
+});
+
 test('isStillLeaveForHuman: true for a stamped decision with no fresh re-escalation', () => {
   assert.equal(isStillLeaveForHuman({
     ncTriageDecision: 'leave-for-human',
