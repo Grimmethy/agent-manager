@@ -20,7 +20,7 @@
 //   Never run destructive or history-rewriting git commands, and never pass a
 //   force flag to any git invocation.
 //
-// AGENT_MANAGER_LIVE_SYNC=on|dry-run|off (default off).
+// AGENT_MANAGER_LIVE_SYNC=on|dry-run|off (default on).
 //
 // Unit restarts (FF-3/3b): after a successful fast-forward (mode 'on') the changed paths (`git diff --name-only old..new`) go through restartActions()
 // (src/live-checkout-restart-rule.js); when units is true, each unit in AGENT_MANAGER_LIVE_SYNC_UNITS (comma separated, default
@@ -65,7 +65,9 @@ const DEFAULT_PUBLISH_GAP_MIN = 25;
 const PUBLISHED_REPO = 'agent-manager';
 
 function mode(env) {
-  const v = String(env && env.AGENT_MANAGER_LIVE_SYNC || 'off').toLowerCase();
+  // Unset or blank means on: the sync is on by default (an explicit 'off' still turns it off).
+  const raw = env ? env.AGENT_MANAGER_LIVE_SYNC : undefined;
+  const v = String(raw === undefined || raw === null || String(raw).trim() === '' ? 'on' : raw).toLowerCase();
   return v === 'on' || v === 'true' || v === '1' ? 'on' : v === 'dry-run' ? 'dry-run' : 'off';
 }
 
@@ -195,6 +197,17 @@ async function sendNotice(notifyFn, statePath, fromState, toState) {
   return result;
 }
 
+// The branch origin names as its base, detected the same way as apply-workdir detectBase: origin/HEAD first, then main or master.
+function originBase(repoDir, git) {
+  const head = git(repoDir, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']);
+  if (head.code === 0 && String(head.out || '').trim()) return String(head.out).trim().replace(/^origin\//, '');
+  for (const b of ['main', 'master']) {
+    const r = git(repoDir, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${b}`]);
+    if (r.code === 0) return b;
+  }
+  return '';
+}
+
 async function syncLiveCheckout(repoDir, options = {}) {
   const env = options.env || process.env;
   const git = options.git || defaultGit;
@@ -232,6 +245,12 @@ async function syncLiveCheckout(repoDir, options = {}) {
   }
 
   if (drift.state === 'behind') {
+    // Fast-forward only the checkout that is on origin's base branch; any other branch is left unchanged and logged.
+    const base = originBase(repoDir, git);
+    if (!base || drift.branch !== base) {
+      appendAudit(auditPath, { action: 'skipped', reason: 'other-branch', branch: drift.branch, base: base || null, behind: drift.behind, message: `checkout is on ${drift.branch}, not origin base ${base || 'unknown'}; left unchanged` });
+      return { action: 'skipped', reason: 'other-branch', branch: drift.branch };
+    }
     const status = git(repoDir, ['status', '--porcelain=v1', '-uno']);
     const dirty = status.out && status.out.trim().length > 0;
     if (dirty) {
