@@ -188,6 +188,15 @@ test('boundNames adds parameters and catch bindings, and does not treat an if() 
   assert.equal(b.has('eta'), false);
 });
 
+test('boundNames does not throw on an unbalanced parameter list and keeps the declarations around it', () => {
+  const text = 'const keptValue = 1;\nfunction runWork(a, b\n' + 'const laterValue = 2;\n';
+  let b;
+  assert.doesNotThrow(() => { b = boundNames(text); });
+  assert.ok(b.has('keptValue'));
+  assert.ok(b.has('laterValue'));
+  assert.ok(b.has('runWork'));
+});
+
 test('stripNonCode keeps line numbers and template expressions, and blanks comments and string contents', () => {
   const src = "a = 'x y';\n/* c1\nc2 */ b = `t ${inner + `n ${deep}`} u`;\n// tail\nc = 1;";
   const out = stripNonCode(src);

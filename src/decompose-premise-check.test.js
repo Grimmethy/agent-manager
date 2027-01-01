@@ -714,3 +714,20 @@ test('test/ and tools/ paths are file citations too', () => {
   const found = [...'see test/a.test.js and tools/grillbot/answer.py'.matchAll(new RegExp(PATH_RE.source, 'g'))].map((m) => m[1]);
   assert.deepEqual(found, ['test/a.test.js', 'tools/grillbot/answer.py']);
 });
+
+test('a file the shared contract gives to a later step is not a missing file; a file cited only outside the contract still is', () => {
+  const contract = 'SHARED CONTRACT (use exactly these names, do not invent others):\nrows() -> Array. DEFINED BY SUBTASK 2 in src/overseer/later-step.js. rank() -> number. DEFINED BY SUBTASK 0 in src/rank.js.';
+  const run = (rawText) => detectStaleDecomposePremise({ title: 'step 1', promptContext: { decomposedFrom: 'hub', rawText } }, {
+    repoRoot: '/r', lineCountFn: () => null, textFn: () => null, resolveFn: () => ({ status: 'none' }),
+  });
+  const inContract = run(`${contract}\n\nIn src/overseer/later-step.js, change the map near line 279.`);
+  assert.ok(inContract, 'the contract file must be recorded as suppressed');
+  assert.equal(inContract.stale, false, JSON.stringify(inContract.findings));
+  assert.ok(inContract.suppressions.some((s) => s.path === 'src/overseer/later-step.js' && s.reason === 'context-created-sibling'));
+  const ownFile = run(`${contract}\nFiles: src/gone.js\nIn src/gone.js, change the map near line 279.`);
+  assert.equal(ownFile.stale, true);
+  assert.match(ownFile.reason, /src\/gone\.js/);
+  const outside = run(`${contract}\n\nIn src/gone.js, change the map near line 279.`);
+  assert.equal(outside.stale, true);
+  assert.match(outside.reason, /src\/gone\.js/);
+});

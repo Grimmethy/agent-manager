@@ -9,10 +9,13 @@ from pathlib import Path
 
 from flask import Blueprint, jsonify, render_template, request
 
+from wiki_page_render import page_html
+
 wikilink_card_bp = Blueprint("wikilink-card-bp", __name__)
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[3]
 _CLI = _PACKAGE_ROOT / "src" / "wikilink-card.js"
+_PAGE_CLI = _PACKAGE_ROOT / "src" / "wiki-index" / "page-view.js"
 _TIMEOUT_S = 25  # as routes/concerns.py
 
 
@@ -47,3 +50,17 @@ def wikilink_card_batch():
         return jsonify({"ok": False, "detail": "expected {id, action: approve or change}"}), 400
     data = _run("answer", json.dumps({"id": body["id"], "action": body["action"], "note": body.get("note")}))
     return jsonify(data), 200 if data.get("ok") is True else 409
+
+
+@wikilink_card_bp.route("/wiki-page")
+def wiki_page():
+    """One page of the machine index; a folder page is written again first when its folder changed. ?machine= opens another configured machine's page."""
+    try:
+        done = subprocess.run(
+            ["node", str(_PAGE_CLI), request.args.get("name", ""), request.args.get("machine", "")], capture_output=True, text=True,
+            timeout=_TIMEOUT_S, cwd=str(_PACKAGE_ROOT), shell=False,
+        )
+        answer = json.loads(done.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
+        return page_html({"ok": False, "detail": ("the page script did not answer: %s" % exc)[:300]}), 500
+    return page_html(answer), 200 if answer.get("ok") is True else 404

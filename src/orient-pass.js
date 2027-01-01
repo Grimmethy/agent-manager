@@ -20,6 +20,7 @@ const { runPlanWithTools } = require('./local-tool-client.js');
 const { summariseInvestigation } = require('./agentic-draft-common.js');
 const { buildPlanGrounding, groundingCovers } = require('./plan-grounding.js');
 const { labelFor } = require('./model-provider.js');
+const { requestText } = require('./lib/request-text.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
 
 const ORIENT_TURNS = Number(process.env.AGENT_MANAGER_ADHOC_ORIENT_TURNS) || 8;
@@ -32,7 +33,7 @@ function buildOrientPrompt(task, groundingText) {
     '',
     `Title: ${task.title || ''}`,
     '',
-    ctx.rawText || JSON.stringify(ctx).slice(0, 4000),
+    requestText(ctx),
     '',
     groundingText ? `A deterministic grep already found the following -- CONFIRM it and FILL THE GAPS; do NOT re-run searches for what is already shown here:\n\n${groundingText}\n` : '',
     'Spend your turns reading the code the task actually touches. Then, as your FINAL message (no more tool calls), write the ORIENTATION REPORT in this shape:',

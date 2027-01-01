@@ -1,0 +1,13 @@
+# Run by the queue watchdog unit's OnFailure: one message when the service manager has stopped restarting it.
+# Installed beside it by scripts/watchdog-service.sh start (which fills in the @...@ values).
+[Unit]
+Description=Agent Manager queue watchdog stopped for good: tell the owner
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+EnvironmentFile=-@REPO@/agent-manager.env
+EnvironmentFile=-@STATE@/watchdog.env
+ExecStart=/usr/bin/env bash @REPO@/scripts/watchdog-service.sh on-failed
+StandardOutput=append:@LOG@
+StandardError=append:@LOG@

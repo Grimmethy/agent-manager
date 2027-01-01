@@ -160,6 +160,33 @@ test('open: the history lists the recent decisions with the time, outcome, key, 
   assert.match(buildOpen('scout', live({ recent: [{ at: null, key: 'a', outcome: null, mode: 'on', result: null, reason: null }] })), /· no outcome · a/);
 });
 
+const reportOf = (over = {}) => ({ state: 'ok', ageS: 7200, decided: 4, pass: 3, pending: 1, topCauses: [], causeCount: 0, topGroups: [], groupCount: 0, hasGroups: false, topScores: [], scoreCount: 0, scoreDropped: 0, hasScores: false, scoreLine: null, wouldPass: 0, unreadable: 0, ...over });
+
+test('the first-pass report: ok has no stale or unreadable text, stale says how old, missing and unknown states say so, and the score line needs both figures', () => {
+  const card = (report) => buildOpen('scout', live({ report }));
+  const ok = card(reportOf());
+  assert.match(ok, /First pass 75% \(3 of 4 code builds, 1 pending\)/);
+  assert.doesNotMatch(ok, /stale/);
+  assert.doesNotMatch(ok, /report unreadable/);
+  assert.doesNotMatch(ok, /no report</);
+  assert.doesNotMatch(ok, /Answer scores/);
+  assert.match(ok, /No score yet\./);
+  const stale = card(reportOf({ state: 'stale', ageS: 200000 }));
+  assert.match(stale, /stale<\/span> report written 2d 7h ago/);
+  assert.match(stale, /First pass 75%/);
+  assert.doesNotMatch(stale, /report unreadable/);
+  const missing = card(reportOf({ state: 'missing' }));
+  assert.match(missing, /no report<\/span> No report has been written yet\./);
+  assert.doesNotMatch(missing, /First pass/);
+  const bogus = card(reportOf({ state: 'bogus' }));
+  assert.match(bogus, /report unreadable<\/span> The report file cannot be read\./);
+  assert.doesNotMatch(bogus, /First pass/);
+  const partial = card(reportOf({ hasScores: true, scoreLine: { share: 0.5 } }));
+  assert.match(partial, /Answer scores\. Line not set/);
+  const full = card(reportOf({ hasScores: true, scoreLine: { share: 0.5, checks: 4 } }));
+  assert.match(full, /Answer scores\. Line: 50% of at least 4 checks/);
+});
+
 test('cards are expanded one by one', () => {
   const ctx = load();
   vm.runInContext('poWorkerExpanded.scout = true', ctx);
@@ -224,6 +251,52 @@ test('the Turn on/off button posts to the worker route, toasts a failure, and th
   card.onclick();
   assert.equal(vm.runInContext('poWorkerExpanded.checker', ctx), false);
   assert.equal(redraws, 203);
+});
+
+test('the merger card renders the batch block in each marker state', () => {
+  // none marker: 'No batch yet'
+  const none = build('merger', live({ name: 'merger', batch: { state: 'none' } }));
+  assert.match(none, /No batch yet/);
+  assert.doesNotMatch(none, /cannot be read/);
+  assert.doesNotMatch(none, /in:/);
+
+  // error marker: exactly one div (one visible line) saying the ledger cannot be read
+  const ctx = load();
+  const error = vm.runInContext(`poWorkerBatchSection(${JSON.stringify({ state: 'error' })})`, ctx);
+  assert.match(error, /The ledger cannot be read/);
+  const errorDivs = (error.match(/<div[^>]*>/g) || []).length;
+  assert.equal(errorDivs, 1, 'error block should be exactly one div, got ' + errorDivs);
+
+  // ok marker: counts, reason, clean runs, and wrapping style
+  const okPayload = live({
+    name: 'merger',
+    batch: {
+      state: 'ok',
+      mode: 'merge',
+      time: '2026-12-26T00:00:00Z',
+      inCount: 3,
+      titles: ['title-a', 'title-b'],
+      outs: [
+        { branch: 'a/very-long-branch-name-that-needs-to-wrap', reason: 'conflict' },
+        { branch: 'b/another-one', reason: 'stale' },
+      ],
+      cleanRuns: 2,
+    },
+  });
+  const ok = build('merger', okPayload);
+  assert.match(ok, /in: 3/);
+  assert.match(ok, /out: 2/);
+  assert.match(ok, /a\/very-long-branch-name-that-needs-to-wrap/);
+  assert.match(ok, /conflict/);
+  assert.match(ok, /clean runs: 2/);
+  assert.match(ok, /overflow-wrap:anywhere/);
+  assert.match(ok, /word-break:break-word/);
+
+  // other workers do not get a batch block
+  const scout = build('scout', live());
+  assert.doesNotMatch(scout, /No batch yet/);
+  assert.doesNotMatch(scout, /The ledger cannot be read/);
+  assert.doesNotMatch(scout, /in:/);
 });
 
 test('workers-tab.js fetches, renders and wires the cards, app.py registers the route and index.html loads the script after the context panel', () => {

@@ -141,6 +141,75 @@ class CriticalClearRouteTest(unittest.TestCase):
         self.assertIn("target=task-1", text)
         self.assertIn("mode=all", text)
         self.assertIn("result=ok", text)
+        self.assertIn("by=unset", text)
+
+
+def _proc(out, code=0, err=""):
+    return subprocess.CompletedProcess(["node"], code, out, err)
+
+
+class SetAndClearGuardTest(unittest.TestCase):
+    """set_critical and clear with an injected runner, so no node process runs."""
+
+    def test_set_success_with_exit_zero_is_200(self):
+        run = mock.Mock(return_value=_proc(json.dumps({"ok": True, "state": {}})))
+        payload, code = route.set_critical({"type": "task", "id": "task-9"}, run=run)
+        self.assertEqual(code, 200)
+        self.assertIs(payload["ok"], True)
+        run.assert_called_once_with("set-task", "task-9")
+
+    def test_set_ok_with_nonzero_exit_is_not_200(self):
+        run = mock.Mock(return_value=_proc(json.dumps({"ok": True}), code=1, err="boom"))
+        _, code = route.set_critical({"type": "task", "id": "task-9"}, run=run)
+        self.assertNotEqual(code, 200)
+
+    def test_refused_by_runner_is_409(self):
+        run = mock.Mock(return_value=_proc(json.dumps({"ok": False, "refused": True, "error": "full"})))
+        payload, code = route.set_critical({"type": "task", "id": "task-9"}, run=run)
+        self.assertEqual(code, 409)
+        self.assertIs(payload["refused"], True)
+
+    def test_failure_without_refusal_is_400_with_runner_error(self):
+        run = mock.Mock(return_value=_proc(json.dumps({"ok": False, "error": "nope"})))
+        payload, code = route.set_critical({"type": "task", "id": "task-9"}, run=run)
+        self.assertEqual(code, 400)
+        self.assertEqual(payload["error"], "nope")
+
+    def test_unusable_body_is_400_and_runner_is_not_called(self):
+        run = mock.Mock()
+        for body in (None, [], {"type": "bogus", "id": "task-9"}, {"type": "task", "id": ""}, {"type": "task"}):
+            _, code = route.set_critical(body, run=run)
+            self.assertEqual(code, 400, body)
+        run.assert_not_called()
+
+    def test_clear_success_with_exit_zero_is_200(self):
+        run = mock.Mock(return_value=_proc(json.dumps({"ok": True, "cleared": None})))
+        payload, code = route.clear("task-1", run=run)
+        self.assertEqual(code, 200)
+        self.assertIs(payload["ok"], True)
+        run.assert_called_once_with("clear", "task-1")
+
+    def test_clear_ok_with_nonzero_exit_is_500(self):
+        run = mock.Mock(return_value=_proc(json.dumps({"ok": True, "cleared": None}), code=1, err="boom"))
+        _, code = route.clear("task-1", run=run)
+        self.assertEqual(code, 500)
+
+    def test_clear_not_ok_with_zero_exit_is_500(self):
+        run = mock.Mock(return_value=_proc(json.dumps({"ok": False, "error": "nope"})))
+        _, code = route.clear("task-1", run=run)
+        self.assertEqual(code, 500)
+
+    def test_clear_unparseable_output_is_500(self):
+        run = mock.Mock(return_value=_proc("not json", code=0, err=""))
+        payload, code = route.clear("task-1", run=run)
+        self.assertEqual(code, 500)
+        self.assertIs(payload["ok"], False)
+
+    def test_clear_runner_exception_is_500(self):
+        run = mock.Mock(side_effect=OSError("node missing"))
+        payload, code = route.clear("task-1", run=run)
+        self.assertEqual(code, 500)
+        self.assertIn("node missing", payload["error"])
 
 
 if __name__ == "__main__":

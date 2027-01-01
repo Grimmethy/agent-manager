@@ -35,7 +35,7 @@ class Stray(unittest.TestCase):
         ):
             (self.qdir / rel).write_text(json.dumps(rec), encoding="utf-8")
         for p in (mock.patch.object(app, "queue_dir", lambda: self.qdir), mock.patch.object(app, "_brain_dump_entries_with_task_status", lambda: []),
-                  mock.patch.object(app, "list_unmerged_branches", lambda force=False: []), mock.patch.object(shared_misc, "_SUMMARY_TTL_S", 0.0)):
+                  mock.patch.object(app, "list_unmerged_branches", lambda force=False, **_: []), mock.patch.object(shared_misc, "_SUMMARY_TTL_S", 0.0)):
             p.start()
             self.addCleanup(p.stop)
         self.client = app.app.test_client()

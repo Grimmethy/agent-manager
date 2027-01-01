@@ -251,7 +251,7 @@ test('two calls with same input and now are deepEqual', () => {
 
 test('CLI round-trips a fixture and returns exit 1 for bad input', () => {
   // Write a fixture
-  const tmpDir = '/tmp/workflow-graph-test';
+  const tmpDir = path.join(require('node:os').tmpdir(), 'workflow-graph-test');
   try { require('node:fs').mkdirSync(tmpDir, { recursive: true }); } catch {}
   const fixture = {
     lanes: [makeLane({ id: 'worker-cli' })],

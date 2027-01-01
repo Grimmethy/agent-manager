@@ -32,7 +32,6 @@ work_queue_bp = Blueprint("work-queue-bp", __name__)
 
 DATA_JS = Path(__file__).resolve().parent.parent.parent.parent / "src" / "work-queue-data.js"
 PINS_JS = DATA_JS.with_name("work-queue-pins.js")
-NODE_TIMEOUT_S = 15  # as routes/feature_rank.py
 FORGE_TIMEOUT_S = 30  # as the plugin proxy's default read timeout
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a feature folder's name, as src/work-queue-data.js reads it
 
@@ -43,7 +42,7 @@ def _run_node(stdin_text, script=None):
         import app
 
         env["AGENT_MANAGER_PROJECTS_REGISTRY_PATH"] = str(app.PROJECT_REGISTRY_PATH)
-    return subprocess.run(["node", str(script or DATA_JS)], input=stdin_text, capture_output=True, text=True, timeout=NODE_TIMEOUT_S, env=env)
+    return subprocess.run(["node", str(script or DATA_JS)], input=stdin_text, capture_output=True, text=True, env=env)
 
 
 def answer(args, run=None, name="work-queue-data.js"):

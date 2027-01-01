@@ -2,11 +2,11 @@
 
 // stall-rules.js -- the plain rules that settle a stalled task with no model call.
 // Pure: no fs, no timers, no processes, no network. Returns { action, reason, rule } or null.
-// Returning null means the model steps take the case; the stall path does not call this yet (a later item wires it in).
+// Returning null means the model steps take the case. readStalledQuestion in src/question-handler.js calls this first.
 
 const { ACTIONS } = require('./manager-action');
 
-// Facts the rules read. stallFacts() does not supply these yet; FF-1 is expected to.
+// Facts the rules read. These come from ruleFacts in src/stall-rule-facts.js.
 const REQUIRED_FACTS = [
   'stage',
   'claimed',
@@ -46,6 +46,13 @@ const RULES = [
     action: 'premium',
     match: (f) => f.stage === 'unclaimed' && f.premiumPriority === false,
     reason: () => 'unclaimed and not premium',
+  },
+  {
+    // A lane keeps a task on its skip list for a short time and then tries it again by itself. Left alone once; when the same notice comes back, the model steps take it.
+    id: 'lane-skip-list',
+    action: 'leave',
+    match: (f) => f.stage === 'unclaimed' && f.premiumPriority === true && f.onSkipList === true && f.skipListLeftBefore === false,
+    reason: () => 'on one lane\'s skip list, which ends by itself; it stalls again if no lane has taken it by the next notice',
   },
 ];
 

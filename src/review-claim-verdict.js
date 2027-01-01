@@ -70,26 +70,56 @@ function namedTest(reason, covering) {
   return null;
 }
 
+// The test names a reason quotes as `not ok <N> - <name>` lines, up to a ';', the next 'not ok', or the end of the reason.
+function quotedNames(reason) {
+  const names = [];
+  for (const m of String(reason).matchAll(/\bnot ok\s+\d+\s+-\s+(.+?)\s*(?:;|\bnot ok\b|$)/g)) {
+    const name = m[1].replace(/\.+$/, '').trim();
+    if (name) names.push(name);
+  }
+  return names;
+}
+
+// True when name appears in text as a whole word, not inside a longer word.
+function wholeIn(name, text) {
+  if (!name || typeof text !== 'string') return false;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|\\W)${escaped}(?=\\W|$)`).test(text);
+}
+
+// The advisory recorded when a REJECT quotes a not-ok test name that no source contains, so its refusal is dropped.
+const QUOTED_ADVISORY = 'quoted test not found';
+
 // Drops the REJECT votes in the claim-contradicts-output category that name a covering test, when the finished-diff run passed.
 // Returns { votes, dropped: [{ by, reason }], needNewVote }. The votes come back unchanged when the run did not pass or names no test.
-function applyClaimVerification({ votes, executedVerification, testTexts } = {}) {
+function applyClaimVerification({ votes, executedVerification, testTexts, draftOutput } = {}) {
   const list = Array.isArray(votes) ? votes : [];
   const ev = executedVerification;
   const passed = !!ev && ev.ran === true && ev.result === 'passed' && !!ev.tests && ev.tests.passed === true;
-  if (!passed) return { votes: list, dropped: [], needNewVote: false };
+  if (!passed) return { votes: list, dropped: [], needNewVote: false, advisories: [] };
   const texts = testTexts && typeof testTexts === 'object' ? testTexts : {};
   const files = Array.isArray(ev.tests.ran) ? ev.tests.ran : [];
   const covering = files.filter((f) => typeof texts[f] === 'string').map((file) => ({ file, titles: titlesOf(texts[file]) }));
   const kept = [];
   const dropped = [];
+  const advisories = [];
+  const sources = [ev.output, draftOutput, ...Object.values(texts)].filter((s) => typeof s === 'string');
+  const unquoted = [];
   for (const v of list) {
+    const names = !!v && v.verdict === 'REJECT' ? quotedNames(reasonOf(v.response)) : [];
+    if (names.length && !names.some((n) => sources.some((s) => wholeIn(n, s)))) {
+      dropped.push({ by: names[0], reason: reasonOf(v.response) });
+      advisories.push(QUOTED_ADVISORY);
+    } else unquoted.push(v);
+  }
+  for (const v of unquoted) {
     const isClaim = !!v && v.verdict === 'REJECT' && categoryOfResponse(v.response).category === CLAIM_CATEGORY;
     const by = isClaim && covering.length ? namedTest(reasonOf(v.response), covering) : null;
     if (by) dropped.push({ by, reason: reasonOf(v.response) });
     else kept.push(v);
   }
   const anyReject = kept.some((v) => !!v && v.verdict === 'REJECT');
-  return { votes: kept, dropped, needNewVote: dropped.length > 0 && !anyReject };
+  return { votes: kept, dropped, needNewVote: dropped.length > 0 && !anyReject, advisories };
 }
 
 // The lines a unified diff adds (a leading '+', not '+++'), grouped by the file they belong to.
@@ -128,7 +158,17 @@ function testTextsFor(ev, repoRoot, rawDiff) {
 }
 
 // The block the verdict prompt shows above the grounding source: the result of the run on the finished diff, or why it did not run.
-function finishedDiffLines(ev) {
+// Why an inconclusive run is inconclusive, in words for the prompt. A file with no runner or that could not start is named.
+function inconclusiveReasonText(v) {
+  const file = typeof v.file === 'string' && v.file ? v.file : 'the covering file';
+  if (v.reason === 'noRunner') return `no test runner for ${file}`;
+  if (v.reason === 'couldNotStart') return `${file} could not start`;
+  if (v.reason === 'noTestRan') return 'no covering test ran';
+  if (v.reason === 'notRun') return 'executed verification did not run';
+  return 'the result is unknown';
+}
+
+function finishedDiffLines(ev, verdictIn) {
   const lines = ['RESULT ON THE FINISHED DIFF'];
   if (!ev || ev.ran !== true) {
     const why = ev && Array.isArray(ev.reasons) && ev.reasons.length ? String(ev.reasons[0]) : 'executed verification did not run';
@@ -138,9 +178,12 @@ function finishedDiffLines(ev) {
     const files = Array.isArray(tests.ran) ? tests.ran : [];
     const failed = Array.isArray(tests.failures) ? tests.failures.length : 0;
     const passedFiles = Array.isArray(tests.passedFiles) ? tests.passedFiles.length : 0;
+    const v = verdictIn || verdictOf(ev);
     lines.push(`result: ${ev.result}`);
     lines.push(`files: ${files.length ? files.join(', ') : 'none'}`);
-    lines.push(`tests passed: ${tests.passed === true ? 'yes' : 'no'}; passed file(s): ${passedFiles}; failed test(s): ${failed}`);
+    if (v.verdict === 'inconclusive') lines.push(`tests passed: not known (${inconclusiveReasonText(v)})`);
+    else if (v.basis === 'command') lines.push('basis: passed from a confirmed command (exit 0)');
+    else lines.push(`tests passed: ${v.verdict === 'passed' ? 'yes' : 'no'}; passed file(s): ${passedFiles}; failed test(s): ${failed}`);
     const pre = Array.isArray(tests.preexisting) ? tests.preexisting.map(String) : [];
     if (pre.length) lines.push(`${pre.join(', ')} also fail on the base branch, not caused by this diff`);
   }

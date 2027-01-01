@@ -231,3 +231,33 @@ test('isDue: true when never run, false right after, true again past the interva
   assert.equal(isDue(dir, new Date()), false);
   assert.equal(isDue(dir, new Date(Date.now() + 6 * 60 * 1000)), true);
 });
+
+test('indexDir: a second run reads only the record it acts on, matches the run without the index, and finds a record changed to merged', () => {
+  const root = makeRepo();
+  const sha = commitFile(root, 'a.js', 'const a = 1;\n');
+  const pipelineDir = tmpPipeline();
+  const doneDir = path.join(pipelineDir, 'queue', 'done');
+  const indexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'merged-work-sweep-index-'));
+  const instancesA = path.join(pipelineDir, 'instances-a');
+  const writeAbandoned = (id) => fs.writeFileSync(path.join(doneDir, `${id}.json`), JSON.stringify({ id, terminalDisposition: 'abandoned', history: [] }));
+  for (let i = 0; i < 10; i += 1) writeAbandoned(`abandoned-${i}`);
+  sweep({ pipelineDir, repoRoot: root, instancesDir: instancesA, indexDir });   // the first run fills the index
+  doneTask(pipelineDir, 'task-acted', { sha });                                  // the one record the next run acts on
+  const realRead = fs.readFileSync;
+  const reads = [];
+  let s2;
+  fs.readFileSync = function countingRead(p, ...rest) { reads.push(path.basename(String(p))); return realRead.call(fs, p, ...rest); };
+  try {
+    s2 = sweep({ pipelineDir, repoRoot: root, instancesDir: instancesA, indexDir });
+  } finally { fs.readFileSync = realRead; }
+  assert.equal(reads.filter((n) => n.startsWith('abandoned-')).length, 0);
+  assert.ok(reads.includes('task-acted.json'));
+  const plain = sweep({ pipelineDir, repoRoot: root, instancesDir: path.join(pipelineDir, 'instances-b') });
+  const pick = (s) => [s.scanned, s.ancestorSkipped, s.contentChecked, s.flagged, s.errors];
+  assert.deepEqual(pick(s2), pick(plain));
+  assert.deepEqual(pick(s2), [1, 1, 0, 0, 0]);
+  fs.writeFileSync(path.join(doneDir, 'abandoned-4.json'), JSON.stringify({ id: 'abandoned-4', terminalDisposition: 'merged', history: [{ stage: 'merged', at: 'x', detail: `on origin/master @ ${sha} (commit-trailer)` }] }));
+  const s3 = sweep({ pipelineDir, repoRoot: root, instancesDir: instancesA, indexDir });
+  assert.equal(s3.scanned, 1);
+  assert.equal(s3.ancestorSkipped, 1);
+});

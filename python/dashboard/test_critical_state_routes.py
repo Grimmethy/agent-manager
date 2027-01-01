@@ -52,12 +52,43 @@ class PureTest(unittest.TestCase):
         self.assertEqual(route.set_critical({"type": "task", "id": "t1"}, run=missing)[1], 500)
 
     def test_status_and_clear_pass_the_answer_through_and_a_broken_command_is_a_500(self):
-        self.assertEqual(route.status(run=fake_run('{"ok": true, "critical": null}')), ({"ok": True, "critical": None}, 200))
+        self.assertEqual(route.status(run=fake_run('{"ok": true, "critical": null}')), ({"ok": True, "critical": None, "items": [], "suggestions": []}, 200))
         full = {"ok": True, "critical": {"type": "task", "id": "t1"}, "items": [{"type": "task", "id": "t1"}], "suggestions": [{"type": "feature", "id": "f"}]}
         self.assertEqual(route.status(run=fake_run(json.dumps(full))), (full, 200))
         self.assertEqual(route.status(run=fake_run("", 1, "boom"))[1], 500)
-        self.assertEqual(route.clear(run=fake_run('{"ok": true, "cleared": null}')), ({"ok": True, "cleared": None}, 200))
-        self.assertEqual(route.clear(run=fake_run("not json"))[1], 500)
+        self.assertEqual(route.clear(None, run=fake_run('{"ok": true, "cleared": null}')), ({"ok": True, "cleared": None}, 200))
+        self.assertEqual(route.clear(None, run=fake_run("not json"))[1], 500)
+
+    def test_status_with_a_non_zero_exit_and_valid_json_is_a_500(self):
+        seen = []
+        payload, code = route.status(run=fake_run('{"ok": true, "critical": null}', 1, "", seen=seen))
+        self.assertEqual(code, 500)
+        self.assertEqual(seen, [("status",)])
+
+    def test_clear_with_ok_that_is_not_true_is_a_500(self):
+        payload, code = route.clear(None, run=fake_run('{"ok": "yes", "cleared": null}', 0))
+        self.assertEqual(code, 500)
+
+    def test_api_clear_refuses_an_all_that_is_not_true_with_no_target_and_runs_nothing(self):
+        client = app.app.test_client()
+        for value in ("true", 1):
+            with self.subTest(all=value):
+                seen = []
+                with mock.patch.object(route, "_run_node", fake_run(seen=seen)):
+                    res = client.post("/api/critical/clear", json={"all": value})
+                self.assertEqual(res.status_code, 400)
+                self.assertEqual(res.get_json()["error"], route.NO_TARGET)
+                self.assertEqual(seen, [])
+
+    def test_api_clear_refuses_an_id_with_extra_characters_as_400_and_runs_nothing(self):
+        client = app.app.test_client()
+        for ident in ("adhoc-x-1 extra", "adhoc-x-1;rm", "adhoc-x-1 --all"):
+            with self.subTest(id=ident):
+                seen = []
+                with mock.patch.object(route, "_run_node", fake_run(seen=seen)):
+                    res = client.post("/api/critical/clear", json={"id": ident})
+                self.assertEqual(res.status_code, 400)
+                self.assertEqual(seen, [])
 
 
 class EndToEndTest(unittest.TestCase):
@@ -67,7 +98,7 @@ class EndToEndTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name) / "instances"          # does not exist yet: the first set must create it
-        patcher = mock.patch.dict(os.environ, {"AGENT_MANAGER_INSTANCES_DIR": str(self.dir)})
+        patcher = mock.patch.dict(os.environ, {"AGENT_MANAGER_INSTANCES_DIR": str(self.dir), "AGENT_MANAGER_PIPELINE_DIR": tmp.name})
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("AGENT_MANAGER_CRITICAL_STATE_DIR", None)  # never the real machine-wide slot (restored by patcher.stop)
@@ -156,6 +187,11 @@ class EndToEndTest(unittest.TestCase):
 
         res = self.client.post("/api/critical/clear")
         self.assertEqual(res.status_code, 400)
+
+        self.client.post("/api/critical", json={"type": "feature", "id": "feature-a", "by": "operator-ui"})
+        res = self.client.post("/api/critical/clear", json={})
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.client.get("/api/critical").get_json()["critical"]["id"], "feature-a")
 
 
 if __name__ == "__main__":

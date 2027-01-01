@@ -44,7 +44,7 @@ function makeSrc({ conflictExit = 0, sleepMs = 0 } = {}) {
   const files = {
     'pool-projects.js': `const fs = require('fs'); const a = process.argv.slice(2);
 if (a[0] === '--all') { fs.appendFileSync(${L}, 'pool-all\\n'); if (!process.env.POOL_EMPTY) console.log(['/pipe/A', '/pipe/B'].join('\\n')); }
-else if (a[0] === '--env-args') { fs.appendFileSync(${L}, 'env-args ' + a[1] + '\\n'); if (!(process.env.POOL_NOARGS || '').split(',').includes(a[1])) console.log('POOL_MARK=' + a[1]); }`,
+else if (a[0] === '--env-args') { fs.appendFileSync(${L}, 'env-args ' + a[1] + ' ' + (a[2] || '') + '\\n'); if (!(process.env.POOL_NOARGS || '').split(',').includes(a[1])) { console.log('POOL_MARK=' + a[1]); console.log('AGENT_MANAGER_INSTANCES_DIR=' + (a[2] || '')); } }`,
     'sweep-gate.js': `const fs = require('fs'); const a = process.argv.slice(2); const pipe = a[1];
 fs.appendFileSync(${L}, 'gate ' + a.join(' ') + '\\n');
 let answer = (process.env.GATE_SKIP || '').split(',').includes(pipe) ? 'skip' : 'run';
@@ -55,6 +55,7 @@ if (process.env.GATE_RUN_THEN_SKIP === pipe) {
 process.stdout.write(answer + '\\n');`,
     'branch-conflict-readmit-sweep.js': `const fs = require('fs');
 fs.appendFileSync(${L}, 'conflict ' + (process.env.POOL_MARK || 'ACTIVE') + ' readmit=' + (process.env.AGENT_MANAGER_CONFLICT_READMIT || '-') + '\\n');
+fs.appendFileSync(${L}, 'instances ' + (process.env.POOL_MARK || 'ACTIVE') + ' ' + (process.env.AGENT_MANAGER_INSTANCES_DIR || '-') + '\\n');
 console.log('checked 0');
 setTimeout(() => { fs.writeFileSync(${E} + '/ended-conflict', ''); process.exit(${conflictExit}); }, ${sleepMs});`,
     'branch-defect-readmit-sweep.js': `const fs = require('fs');
@@ -130,6 +131,27 @@ test('a pool project with no env args gets a skip line and no sweep; the other p
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /\[readmit-sweeps\] \/pipe\/B skipped: no env args/);
   assert.deepEqual(sweeps(calls), ['conflict ACTIVE', 'defect ACTIVE', 'conflict /pipe/A', 'defect /pipe/A']);
+});
+
+test('the home instances folder given to pool-projects.js is absolute and ends in /instances, and each pool sweep sees that same path in AGENT_MANAGER_INSTANCES_DIR', () => {
+  const { r, calls } = runScript();
+  assert.equal(r.status, 0, r.stderr);
+  const homes = calls.filter((c) => c.startsWith('env-args ')).map((c) => c.split(' ')[2]);
+  assert.equal(homes.length, 2, 'one call per pool project');
+  for (const h of homes) {
+    assert.ok(path.isAbsolute(h), `${h} is absolute`);
+    assert.ok(h.endsWith('/instances'), `${h} ends in /instances`);
+  }
+  assert.ok(calls.includes(`instances /pipe/A ${homes[0]}`), 'pool A sweep sees its home folder');
+  assert.ok(calls.includes(`instances /pipe/B ${homes[1]}`), 'pool B sweep sees its home folder');
+});
+
+test('a relative AGENT_MANAGER_INSTANCES_DIR gives no home folder: each pool project is logged as skipped with no sweep, and the active project is still swept', () => {
+  const { r, calls } = runScript({ AGENT_MANAGER_INSTANCES_DIR: 'apply' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /\[readmit-sweeps\] \/pipe\/A skipped: no home instances folder/);
+  assert.match(r.stdout, /\[readmit-sweeps\] \/pipe\/B skipped: no home instances folder/);
+  assert.deepEqual(sweeps(calls), ['conflict ACTIVE', 'defect ACTIVE']);
 });
 
 test('an empty pool list (or an unreadable one) still sweeps the active project in the same run', () => {

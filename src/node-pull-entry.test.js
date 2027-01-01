@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER } = require('./node-pull-entry.js');
-const { maxTasks, countHeldTasks, heldTaskIds, REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
+const { maxTasks, countHeldTasks, heldTaskIds, inFlightTaskIds, REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
 
 test('held list: finished ids come newest file first, and a limit keeps the newest', (t) => {
   const { pipelineDir } = setup(t);
@@ -67,8 +67,84 @@ test('heldIds(log, limit) keeps the newest ids, logs the cut line once, and an u
   assert.equal(deps.heldIds(() => {}).length, 4, 'undefined limit is the default, so 4 ids are not cut');
 });
 
+const { blockedTaskDetails, planBlockedDetails } = require('./node-pull-entry.js');
+
+test('blockedTaskDetails and planBlockedDetails are exported functions', () => {
+  assert.equal(typeof blockedTaskDetails, 'function');
+  assert.equal(typeof planBlockedDetails, 'function');
+});
+
+test('blockedTaskDetails reads blockedReason and the optional fields of a queue/blocked record; invalid JSON and a missing record give { id }', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'b1', { blockedReason: 'needs a human', priorPartialDiff: 'diff --git a/x b/x', agenticContinuationCount: 2, isAgenticContinuation: false });
+  fs.writeFileSync(path.join(pipelineDir, 'queue', 'blocked', 'bad.json'), '{ not json');
+  assert.deepEqual(blockedTaskDetails(pipelineDir, ['b1', 'bad', 'missing']), [
+    { id: 'b1', blockedReason: 'needs a human', priorPartialDiff: 'diff --git a/x b/x', agenticContinuationCount: 2, isAgenticContinuation: false },
+    { id: 'bad' },
+    { id: 'missing' },
+  ]);
+  assert.deepEqual(blockedTaskDetails(pipelineDir, 'nope'), []);
+});
+
+test('planBlockedDetails skips an id whose mtime equals the acked mtime and sends a changed one', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'same', { blockedReason: 'r1' });
+  put(pipelineDir, 'blocked', 'moved', { blockedReason: 'r2' });
+  const dir = path.join(pipelineDir, 'queue', 'blocked');
+  fs.utimesSync(path.join(dir, 'same.json'), 1000, 1000);
+  fs.utimesSync(path.join(dir, 'moved.json'), 2000, 2000);
+  const plan = planBlockedDetails(pipelineDir, ['same', 'moved'], { same: 1000000, moved: 1500000 }, 100000);
+  assert.deepEqual(plan.details, [{ id: 'moved', blockedReason: 'r2' }]);
+  assert.deepEqual(plan.mtimes, { moved: 2000000 });
+  assert.deepEqual(plan.deferred, []);
+});
+
+test('planBlockedDetails sends an oversize detail with blockedReason and diffOmitted and no priorPartialDiff', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'huge', { blockedReason: 'too big to send whole', priorPartialDiff: 'x'.repeat(5000) });
+  const plan = planBlockedDetails(pipelineDir, ['huge'], {}, 300);
+  assert.deepEqual(plan.details, [{ id: 'huge', blockedReason: 'too big to send whole', diffOmitted: true }]);
+  assert.equal(Object.prototype.hasOwnProperty.call(plan.details[0], 'priorPartialDiff'), false);
+  assert.deepEqual(plan.deferred, []);
+});
+
+test('planBlockedDetails defers a detail that does not fit the remaining budget, and never cuts its priorPartialDiff', (t) => {
+  const { pipelineDir } = setup(t);
+  const diff = 'y'.repeat(150);
+  put(pipelineDir, 'blocked', 'a', { blockedReason: 'first', priorPartialDiff: diff });
+  put(pipelineDir, 'blocked', 'b', { blockedReason: 'second', priorPartialDiff: diff });
+  const plan = planBlockedDetails(pipelineDir, ['a', 'b'], {}, 300);
+  assert.equal(plan.details.length, 1);
+  assert.equal(plan.details[0].id, 'a');
+  assert.equal(plan.details[0].priorPartialDiff, diff);
+  assert.deepEqual(plan.deferred, ['b']);
+  assert.equal(plan.mtimes.b, undefined);
+});
+
+test('a detail from blockedTaskDetails carries the field the registry heartbeat reads (blockedReason)', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'reg1', { blockedReason: 'the node analysis' });
+  const payload = { blockedDetails: blockedTaskDetails(pipelineDir, ['reg1']) };
+  // Mirrors src/node-registry-server.js handleHeartbeat: find the entry by id, then read detailEntry.blockedReason.
+  const detailEntry = payload.blockedDetails.find((d) => d && d.id === 'reg1');
+  const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
+  assert.equal(reason, 'the node analysis');
+});
+
 test('REGISTRY_MAX_HELD_IDS is exported and equals 5000', () => {
   assert.equal(REGISTRY_MAX_HELD_IDS, 5000);
+});
+
+test('a record in queue/node-review/ is held and in flight; with 7 as the limit and 5 held, a claim is still allowed', (t) => {
+  const { env, pipelineDir } = setup(t, { AGENT_MANAGER_NODE_MAX_TASKS: '7' });
+  for (let i = 1; i <= 5; i += 1) put(pipelineDir, 'node-review', 'r' + i, { leasedTo: NODE });
+  const counted = countHeldTasks(pipelineDir, NODE);
+  assert.equal(counted.held_total, 5);
+  assert.equal(counted.held_counted, 5);
+  assert.deepEqual(inFlightTaskIds(pipelineDir).sort(), ['r1', 'r2', 'r3', 'r4', 'r5']);
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true, '5 held of 7');
+  assert.equal(buildDaemonDeps(env).isWorkerFree(1), true, '5 held + 1 arriving = 6, below 7');
+  assert.equal(buildDaemonDeps(env).isWorkerFree(2), false, '5 held + 2 arriving = 7, reaches 7');
 });
 
 const NODE = 'grimm';
@@ -272,6 +348,10 @@ function runDaemon(t, { paused }) {
     const tokenFile = path.join(root, 'token');
     fs.writeFileSync(tokenFile, 'tok\n');
     if (paused) fs.writeFileSync(path.join(stateDir, PAUSE_MARKER), '');
+    // A git that fails at once: no network, and no clone that outlives the killed daemon and writes into the temp folder while it is removed (ENOTEMPTY).
+    const bin = path.join(root, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const seen = [];
     const server = http.createServer((req, res) => {
       let body = '';
@@ -285,7 +365,7 @@ function runDaemon(t, { paused }) {
     server.listen(0, '127.0.0.1', () => {
       const claimUrl = 'http://127.0.0.1:' + server.address().port + '/claim';
       const child = spawn(process.execPath, [PULL, '--daemon'], {
-        env: { PATH: process.env.PATH, HOME: root, AGENT_MANAGER_CLAIM_URL: claimUrl, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile, AGENT_MANAGER_NODE_ID: NODE,
+        env: { PATH: bin + path.delimiter + process.env.PATH, HOME: root, AGENT_MANAGER_CLAIM_URL: claimUrl, AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile, AGENT_MANAGER_NODE_ID: NODE,
           AGENT_MANAGER_PIPELINE_DIR: pipelineDir, AGENT_MANAGER_STATE_DIR: stateDir, AGENT_MANAGER_NODE_REPOS_DIR: path.join(root, 'repos'), GIT_TERMINAL_PROMPT: '0' },
         stdio: 'ignore',
       });
@@ -328,6 +408,26 @@ test('with AGENT_MANAGER_NODE_MAX_TASKS=2: zero held is free, one held is free, 
   assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'one');
   put(pipelineDir, 'pending', 't2', { leasedTo: NODE });
   assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'two');
+});
+
+test('a finished draft only in queue/node-review stays held: it is no dead duplicate, and its id stays in flight so the lease is renewed', (t) => {
+  const { env, pipelineDir } = setup(t);
+  put(pipelineDir, 'node-review', 'r1', { leasedTo: NODE });
+  const entry = require('./node-pull-entry.js');
+  assert.equal(entry.isDeadDuplicate(pipelineDir, 'node-review', 'r1.json'), false);
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+  assert.deepEqual(entry.inFlightTaskIds(pipelineDir), ['r1']);
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'the default limit is 1');
+});
+
+test('a node holding AGENT_MANAGER_NODE_MAX_TASKS drafts in queue/node-review claims nothing new until one leaves', (t) => {
+  const { env, pipelineDir } = setup(t, { AGENT_MANAGER_NODE_MAX_TASKS: '2' });
+  put(pipelineDir, 'node-review', 'r1', { leasedTo: NODE });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'one of two');
+  put(pipelineDir, 'node-review', 'r2', { leasedTo: NODE });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'two of two');
+  fs.rmSync(path.join(pipelineDir, 'queue', 'node-review', 'r1.json'));
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'one left the folder');
 });
 
 test('held records add up across adhoc, pending and a drafting worker folder', (t) => {

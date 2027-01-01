@@ -15,6 +15,8 @@ const { logPipelineEvent } = require('./pipeline-history.js');
 const { laneAllowsSource } = require('./lanes.js');
 const { classifyOutcome } = require('./capability-ledger.js');
 const { laneDegraded } = require('./lane-health.js');
+const { escalateToNextDeveloper } = require('./developer-escalation-logic.js');
+const { logEscalationStep } = require('./developer-case-log.js');
 
 const HEARTBEAT_FRESH_MS = 90 * 1000;
 const SCORECARD_TTL_MS = 60 * 1000;
@@ -162,4 +164,13 @@ function escalationLane(attempt, lanes, env = process.env) {
   return (lanes || []).some((l) => l.id !== mine.id && l.tier != null && l.tier > mine.tier) ? mine.id : null;
 }
 
-module.exports = { probeEligible, probeHash, probeSelected, laneIdleFromHeartbeat, escalationLane, routingConfig, passesGate, qualification, decideReservation, laneAliveFromHeartbeat, cachedScorecard, auditReservation };
+// Developer escalation hook (FF-36): called by the caller when a developer case is unresolved at currentLevel. Synchronous: no timer, no poll.
+// Only task.escalated changes, and only when the state is 'escalate'. Each step is logged; the caller pushes each level's finding before the next call.
+function escalateUnresolvedTask(task, currentLevel, findings, { pipelineDir } = {}) {
+  const result = escalateToNextDeveloper(task, currentLevel, findings);
+  if (result.state === 'escalate') task.escalated = true;
+  logEscalationStep({ at: new Date().toISOString(), taskId: task && task.id, level: currentLevel, findings: result.findings, outcome: result.state }, pipelineDir);
+  return result;
+}
+
+module.exports = { escalateUnresolvedTask, probeEligible, probeHash, probeSelected, laneIdleFromHeartbeat, escalationLane, routingConfig, passesGate, qualification, decideReservation, laneAliveFromHeartbeat, cachedScorecard, auditReservation };

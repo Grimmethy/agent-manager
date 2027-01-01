@@ -152,3 +152,17 @@ test('premium-unclaimed: an unclaimed non-premium task decides premium through d
 test('an unknown fact makes decideByRule return null', () => {
   assert.equal(decideByRule(facts(plain(), { askedAt: undefined })), null);
 });
+
+test('the skip-list facts come from the reason the dispatcher really gives and from the history line the rule leaves', () => {
+  const source = require('node:fs').readFileSync(require('node:path').join(__dirname, 'dispatch-claim.js'), 'utf8');
+  const reason = source.match(/const REASON_SKIP_LIST = "([^"]+)"/)[1];
+  const read = (detail, why = reason) => ruleFacts({
+    record: { premiumPriority: true, history: detail ? [{ stage: 'manager-action-left-alone', at: '2026-12-27T00:00:00.000Z', detail }] : [] },
+    folder: 'pending', stalled: { stage: 'unclaimed', reason: why }, askedAt: '2026-12-27T01:00:00.000Z',
+  });
+  assert.equal(read().onSkipList, true);
+  assert.equal(read().skipListLeftBefore, false);
+  assert.equal(read('dev-manager (rule: lane-skip-list): leave: on one lane\'s skip list').skipListLeftBefore, true);
+  assert.equal(read('dev-manager (sonnet): leave: fine').skipListLeftBefore, false);
+  assert.equal(read(null, 'passed over: below a task that is not critical or pinned').onSkipList, false);
+});

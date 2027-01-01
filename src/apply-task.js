@@ -24,7 +24,8 @@ const { applyGroupB, batchContainsDeleteMode } = require('./apply-group-b.js');
 const { createRealGitRunner } = require('./git-runner.js');
 const { ungatedMainPushAllowed } = require('./lib/main-push-policy.js');
 const { appendHistoryEvent } = require('./task-history.js');
-const { recordFirstBuildHead } = require('./first-build.js');
+const { liveRecordFor } = require('./task-live-record.js');
+const { recordFirstBuildHead } = require('./first-build.js'), { announceReader } = require('./reader-announce.js');
 const { isNoopApplyDetail } = require('./task-disposition.js');
 const { newestReviewVerdict, CODE_DOMAINS } = require('./silent-noop.js');
 const { writeTaskLogFile, taskComputeForLog } = require('./task-log-store.js');
@@ -38,7 +39,7 @@ const { isNonFastForward, pushFailureResult } = require('./apply-push-rejected.j
 // throws if the base entry isn't registered yet. Order matters.
 require('./task-sources.js');
 const { refuseUnreviewedStaged, quarantinePartialWrites } = require('./lib/apply-commit-guard.js');
-const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles, emptyDigestSkip } = require('./lib/apply-core.js');
+const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, runTaskResolvedHook, assertStageableFiles, emptyDigestSkip } = require('./lib/apply-core.js');
 const { applyDirectToMainBatch, mainPartition } = require('./lib/apply-main-batch.js');
 
 ensureRegistered();
@@ -142,14 +143,25 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       } catch (pendingErr) {
         return pushFailureResult(kept, pendingErr, `push still failing for the kept branch ${kept}`);
       }
-      recordFirstBuildHead(task, gitRunner.headSha?.(kept));
+      recordFirstBuildHead(task, gitRunner.headSha?.(kept)); announceReader(task, kept, gitRunner.headSha?.(kept));
       return { succeeded: true, branch: kept, pushed: true };
     }
     // 2026-12-06: an adhoc record whose NEWEST review verdict is 'blocked' was refused by review and is never applied
     // (a review-blocked premium fix was applied as 'no diff' and moved to done/ ten seconds after the block). It goes
     // back to blocked/ with the review's own reason.
     if (task && CODE_DOMAINS.has(task.domain)) {
-      const verdict = newestReviewVerdict(task);
+      // Resolve the live record for this task id. If the approved record exists, its verdicts are the source.
+      // If liveRecordFor throws, log it and keep today's behaviour (the given record path).
+      let verdictSource = task;
+      try {
+        const live = liveRecordFor(task.id, { queueRoot: path.join(pipelineDir, 'queue') });
+        if (live && live.status === 'approved') {
+          verdictSource = JSON.parse(fs.readFileSync(live.path, 'utf8'));
+        }
+      } catch (liveErr) {
+        console.warn(`[apply-task] ${task.id}: live record lookup failed, using the given record: ${liveErr?.message ?? String(liveErr)}`);
+      }
+      const verdict = newestReviewVerdict(verdictSource);
       if (verdict && verdict.verdict === 'blocked') {
         return { succeeded: false, status: 'blocked', reason: `review blocked this draft, so it is not applied: ${verdict.detail}`.slice(0, 600) };
       }
@@ -330,7 +342,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     if (task.domain === 'research') {
       const result = applyResearchTask({ task, secondBrainDir });
       if (result.skipped) return { succeeded: true, doneMarker: result.reason };
-      closeOriginatingBrainDumpEntry(task, brainDumpPath, `Researched and filed to ${result.file} -- Task: ${task.id}`);
+      runTaskResolvedHook({ task, brainDumpPath, note: `Researched and filed to ${result.file} -- Task: ${task.id}` });
       return { succeeded: true, doneMarker: `research write-up filed to ${result.file}` };
     }
 
@@ -484,7 +496,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
         };
       }
       abandonBranch();
-      closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
+      runTaskResolvedHook({ task, brainDumpPath, note: artifact.reason });
       return { succeeded: true, doneMarker: artifact.reason };
     }
 
@@ -498,7 +510,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // implementation path below.
     if (artifact && artifact.onePiece) {
       abandonBranch();
-      closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
+      runTaskResolvedHook({ task, brainDumpPath, note: artifact.reason });
       return { succeeded: true, doneMarker: artifact.reason };
     }
     // A split request is now the last step of a chain (apply-adhoc-diff.js cutRequestIntoChain): it goes back to the queue.
@@ -508,7 +520,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     }
     if (artifact && artifact.coordinating) {
       abandonBranch();
-      closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
+      runTaskResolvedHook({ task, brainDumpPath, note: artifact.reason });
       return { coordinating: true, subTasks: artifact.subTasks, reason: artifact.reason, hubSerial: artifact.hubSerial, hubLabel: artifact.hubLabel, ownerGates: artifact.ownerGates };
     }
 
@@ -617,12 +629,12 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       return pushFailureResult(branchName, pushErr, 'push failed after commit succeeded (kept local, not rolled back)');
     }
     // task.firstBuild (first-build.js): the branch head, when the pushed change is the first build.
-    recordFirstBuildHead(task, gitRunner.headSha?.(branchName));
+    recordFirstBuildHead(task, gitRunner.headSha?.(branchName)); announceReader(task, branchName, gitRunner.headSha?.(branchName));
     if (!skipPush) {
       gitRunner.checkoutMain();
     }
 
-    closeOriginatingBrainDumpEntry(task, brainDumpPath, `Implemented and pushed to branch ${branchName} -- Task: ${task.id}`);
+    runTaskResolvedHook({ task, brainDumpPath, note: `Implemented and pushed to branch ${branchName} -- Task: ${task.id}` });
 
     // Auto-drain (2026-08-20, blocked-drain.js -- see its own header for the full
     // design): a signature-scoped fix just landed for real (this is the genuine

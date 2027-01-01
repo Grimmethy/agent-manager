@@ -34,7 +34,11 @@ check_instance_liveness "$INSTANCE_ID" || exit 1
 # Graceful stop: same reasoning as the other daemons' traps -- deferred until the current
 # foreground tick (dead-process check / reject-retry check / stale scan) returns, so this
 # never gets killed mid-restart-decision and leaves a half-restarted worker behind.
-trap 'printf "[watchdog] SIGTERM/SIGINT received -- exiting after current tick.\n" >&2; exit 0' TERM INT
+# As the main process of its user service (scripts/watchdog-service.sh) a SIGTERM that no stop asked for must count as a
+# failure, or the service manager does not start it again. systemd puts the main process's own pid in SYSTEMD_EXEC_PID.
+WATCHDOG_TERM_STATUS=0
+if [[ "${SYSTEMD_EXEC_PID:-}" == "$$" ]]; then WATCHDOG_TERM_STATUS=143; fi
+trap 'printf "[watchdog] SIGTERM/SIGINT received -- exiting after current tick.\n" >&2; exit "$WATCHDOG_TERM_STATUS"' TERM INT
 
 # Matches launch.sh's own STATE_DIR/PID_DIR exactly -- restarts here must write to the SAME
 # pidfiles launch.sh uses, or stop.sh's/is_running()'s bookkeeping goes stale the moment
@@ -49,6 +53,7 @@ FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
 SYSTEM_REPORT_LOCK="${PID_DIR}/system-report.lock"
 DERIVED_PREMISE_LOCK="${PID_DIR}/derived-premise-sweep.lock"
 READMIT_SWEEPS_LOCK="${PID_DIR}/readmit-sweeps.lock"
+PUBLISH_NODE_CODE_LOCK="${PID_DIR}/publish-node-code.lock"
 REPO_UPKEEP_LOCK="${PID_DIR}/repo-upkeep.lock"
 
 # HOME_LOGS: the watchdog's status logs. One folder reused across restarts: a fresh mktemp -d per start left every earlier run's folder (gigabytes) in /tmp.
@@ -185,6 +190,9 @@ while :; do
     # AGENT_MANAGER_GROUNDING_RECHECK=false. See grounding-recheck-sweep.js.
     grounding_recheck_result="$(node "${PACKAGE_SRC_DIR}/grounding-recheck-sweep.js" 2>>"${HOME_LOGS}/grounding-recheck-sweep.log")"
     printf '[watchdog] grounding-recheck-sweep: %s\n' "$grounding_recheck_result" >&2
+
+    # Publish the node code bundle (FF-13): detached and single-instance, so a slow fetch never holds up the tick. Its result line goes to its log.
+    start_singleton_bg "$PUBLISH_NODE_CODE_LOCK" "${HOME_LOGS}/publish-node-code.log" bash "${SCRIPT_DIR}/publish-node-code.sh"
 
     # Branch-conflict re-admission (2026-10-09, TaxHarvest): a single-task agent/* branch that conflicts with main (seen on two runs >= 10 min apart) gets
     # one redraft against current main, with a main-moved priorVerdict naming the conflicting files and telling the drafter to check first whether the change

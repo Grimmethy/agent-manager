@@ -18,8 +18,10 @@
 // the model said. See adhoc-agentic-draft.js's own comment on this.
 
 const fs = require('fs');
-const { becomeLastStep, cutsIntoChain, linkPiece, markSeparate } = require('./split-chain.js');
+const { becomeLastStep, cutLoses, cutsIntoChain, keepWhole, linkPiece, noCallerYetLine, filesOfPiece, addBeforeFiles, markSeparate, findAlreadyOnBase, alreadyOnMainLine } = require('./split-chain.js');
+const { detectDefaultBranch } = require('./git-runner.js');
 const { parentCriteria } = require('./split-covers.js');
+const { createIntentFiles } = require('./decompose-premise-check.js');
 const { allocateHubSerial, formatHubLabel, memberId, memberTitle } = require('./hub-serial.js');
 const os = require('os');
 const path = require('path');
@@ -29,9 +31,10 @@ const { ownerGateFor } = require('./owner-gates.js');
 const { validProposalFiles } = require('./proposal-files.js');
 const { targetHintForFailure } = require('./apply-target-hint.js');
 const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dependencies.js');
-const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
+const { mergeTestsOnlyFolds, foldedText, filesWithFolded, isVerificationOnlyPiece } = require('./lib/tests-only-fold.js');
 const { accountProposals } = require('./lib/proposal-accounting.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { checkRequestPaths } = require('./request-path-check.js');
 const { extractAnchors } = require('./decompose-anchor.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 
@@ -240,6 +243,67 @@ function inferMissingAfterLinks(subTasks) {
   });
 }
 
+// Dependency-wording detector: a piece that says "requires X", "needs X", "depends on X",
+// "consumes X", or "imports X" (case-insensitive) followed by a file basename. The wording
+// must be a whole-word mention of the basename (not a substring of a longer identifier).
+// Used to catch the case where a piece's text explicitly states a dependency on a sibling's
+// output without using code syntax -- e.g. "Requires src/dependency-hygiene-review.js to be
+// present" -- which `referencesFileAsCode` rejects because it isn't inside require()/import().
+function namesFileAsDependency(text, basename) {
+  const esc = basename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const depPhrase = '(?:requires|needs|depends\\s+on|consumes|imports)';
+  // Up to 80 characters of the same sentence. A period inside a file name does not end it; a period before white space, or a blank line, does.
+  const sameSentence = '(?:(?!\\.(?:\\s|$)|\\n[ \\t]*\\n)[\\s\\S]){0,80}?';
+  const re = new RegExp(`\\b${depPhrase}\\b${sameSentence}(?<![\\w-])${esc}(?![\\w-]|\\.\\w)`, 'i');
+  return re.test(String(text));
+}
+
+// The further files of a creating phrase that lists several: "create a.js and b.js", "add a.js, b.js, and c.js".
+const NEXT_LISTED_FILE_RE = /[`'"]?\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)[`'"]?([\w./-]+\.(?:js|ts|py|ps1|sh))\b/iy;
+
+function createdBasenames(text) {
+  const m = CREATED_FILE_RE.exec(text);
+  if (!m) return [];
+  const files = [m[1]];
+  NEXT_LISTED_FILE_RE.lastIndex = m.index + m[0].length;
+  for (let next = NEXT_LISTED_FILE_RE.exec(text); next; next = NEXT_LISTED_FILE_RE.exec(text)) files.push(next[1]);
+  return files.map((f) => f.split('/').pop());
+}
+
+// For each piece, scan its text for dependency phrases followed by a file basename. For each
+// matched basename, find the earliest sibling whose text creates it (via CREATED_FILE_RE). If
+// found and the sibling has a lower index, add the sibling's id to the piece's `dependsOn`
+// array (if absent). Never touches `after`. Never overrides an existing `dependsOn` entry.
+// Called from queueSubTasks after inferMissingAfterLinks so the `after`-based links are already
+// in place; this layer only ADDS edges, never removes or rewrites them.
+// `ids` is the parallel array of generated ids (same order as subTasks); needed because the
+// function writes actual ids into `dependsOn`, not indices.
+function addDependsOnFromDependencyWording(subTasks, ids) {
+  // Rebuild the createdBy map the same way inferMissingAfterLinks does, but keyed on id
+  // (not index) so the result can be written directly into dependsOn.
+  const createdBy = new Map(); // basename -> { index, id } of earliest creator
+  subTasks.forEach((sub, i) => {
+    for (const basename of createdBasenames(`${sub.title || ''} ${sub.rawText || ''}`)) {
+      if (!createdBy.has(basename)) createdBy.set(basename, { index: i, id: ids[i] });
+    }
+  });
+  return subTasks.map((sub, i) => {
+    if (typeof sub.rawText !== 'string') return sub;
+    const existingDeps = Array.isArray(sub.dependsOn) ? [...sub.dependsOn] : [];
+    let changed = false;
+    for (const [basename, creator] of createdBy) {
+      if (creator.index >= i) continue; // only earlier creators
+      if (existingDeps.includes(creator.id)) continue; // already linked
+      if (namesFileAsDependency(sub.rawText, basename)) {
+        existingDeps.push(creator.id);
+        changed = true;
+      }
+    }
+    if (!changed) return sub;
+    return { ...sub, dependsOn: existingDeps };
+  });
+}
+
 // 2026-08-24: applies a RESOLUTION: decompose draft (adhoc-agentic-draft.js) by writing
 // each proposed sub-task into queue/adhoc/, the exact schema/location queue-adhoc-task.js
 // already uses -- nextAdhocTask() (task-sources.js) force-overrides domain/source to
@@ -284,14 +348,6 @@ function inferMissingAfterLinks(subTasks) {
 // summary the decompose prompt already asks for, a far more reliable intent signal.
 // "gate"/"guard" deliberately excluded: both are extremely common NOUNS in this
 // codebase's own vocabulary ("the guard", "the gate") -- caught live via
-// "Confirm the guard rejects a duplicate event" and "Verify the gate rejects a bad
-// input", two real verification-only titles this word-boundary match cannot tell apart
-// from an actual "Gate the review on X" code-change title (which doesn't start with a
-// verification lead verb anyway, so losing this one word costs no real precision on the
-// other side).
-const CODE_CHANGE_VERB_RE = /\b(add|modify|change|fix|implement|create|write|remove|refactor|update|replace|wire|extract|rename|delete|insert|adjust|tighten|expand|introduce|migrate|split|merge|patch|restructure|drop|disable|enable)\b/i;
-const VERIFICATION_LEAD_RE = /^(run|confirm|verify|check|validate|ensure|audit|test)\b/i;
-
 // 2026-09-27 (HUB0119 2/4): a sub-task proposal whose title/description DISPOSES a
 // brain-dump entry (file/route/classify/archive/reject/approve/triage it) is a
 // brain_dump_disposition task, not adhoc work -- apply-task.js's brain_dump_disposition
@@ -310,10 +366,57 @@ const VERIFICATION_LEAD_RE = /^(run|confirm|verify|check|validate|ensure|audit|t
 // verification, evidence, note), so any other noun between the verb and the id means it is work, not a disposition.
 const BRAIN_DUMP_DISPOSITION_RE = /^\s*(?:please\s+)?(?:file|route|classify|archive|reject|approve|triage|mark|record|close|resolve|dismiss)\b(?:\s+(?:the|this|a|an|on|for|of|as|brain-dump|brain\s+dump|entry|note|verification|evidence))*\s+bd-(\d{13})\b/im;
 
-function isVerificationOnlySubTask(sub) {
-  const title = String((sub && sub.title) || '').trim();
-  if (!title) return false;
-  return VERIFICATION_LEAD_RE.test(title) && !CODE_CHANGE_VERB_RE.test(title);
+// HUB0567: overlap warning for queue writes. A new piece whose (file, route) matches an open hub piece gets a warning naming that hub, e.g. 'overlaps HUB0542 piece 02'. The matcher is find_overlaps in python/dashboard/queue_overlap.py, run as a subprocess. A warning never blocks a write. Route is the record's domain.
+const OVERLAP_CHILD_STATES = ['adhoc', 'derived', 'pending', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'research', 'drafting', 'done'];
+const { spawnSync: overlapSpawnSync } = require('child_process');
+
+function overlapFilesOf(record) {
+  const text = String((record && record.promptContext && record.promptContext.rawText) || '');
+  const m = /^Files:\s*(.+)$/im.exec(text);
+  if (!m) return [];
+  return m[1].split(',').map((f) => f.trim()).filter(Boolean);
+}
+
+function findChildRecord(pipelineDir, id) {
+  for (const state of OVERLAP_CHILD_STATES) {
+    const file = path.join(pipelineDir, 'queue', state, `${id}.json`);
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
+  }
+  return null;
+}
+
+function overlapWarningsFor(pipelineDir, newRecords) {
+  const warnings = [];
+  const coordDir = path.join(pipelineDir, 'queue', 'coordinating');
+  if (!fs.existsSync(coordDir)) return warnings;
+  const pairs = [];
+  for (const rec of newRecords) for (const f of overlapFilesOf(rec)) pairs.push([f, rec.domain || '']);
+  if (!pairs.length) return warnings;
+  const pieces = [];
+  for (const name of fs.readdirSync(coordDir).filter((n) => n.endsWith('.json'))) {
+    let hub;
+    try { hub = JSON.parse(fs.readFileSync(path.join(coordDir, name), 'utf8')); } catch (e) { warnings.push(`overlap check unavailable: skipped ${name} (${e.message})`); continue; }
+    for (const sub of Array.isArray(hub.subTasks) ? hub.subTasks : []) {
+      let child = null;
+      try { child = findChildRecord(pipelineDir, sub.id); } catch (e) { warnings.push(`overlap check unavailable: skipped ${sub.id} (${e.message})`); continue; }
+      if (!child) continue;
+      const seq = /^HUB\d{4}-(\d{2})/.exec(String(sub.id || ''));
+      for (const f of overlapFilesOf(child)) pieces.push({ hub_id: hub.id, file: f, route: child.domain || '', status: sub.status || '', seq: seq ? seq[1] : '' });
+    }
+  }
+  if (!pieces.length) return warnings;
+  const script = "import json,sys\nsys.path.insert(0, sys.argv[1])\nfrom queue_overlap import find_overlaps\nd = json.load(sys.stdin)\nres = find_overlaps([tuple(p) for p in d['pairs']], d['pieces'])\nprint(json.dumps([[h, p] for h, p in res]))\n";
+  const matcherDir = path.join(__dirname, '..', 'python', 'dashboard');
+  const run = overlapSpawnSync('python3', ['-I', '-c', script, matcherDir], { input: JSON.stringify({ pairs, pieces }), encoding: 'utf8', timeout: 10000 });
+  if (run.error || run.status !== 0) {
+    const why = run.error ? run.error.message : `exit ${run.status}: ${String(run.stderr || '').trim().slice(0, 200)}`;
+    warnings.push(`overlap check unavailable: ${why}`);
+    return warnings;
+  }
+  let matches;
+  try { matches = JSON.parse(run.stdout); } catch (e) { warnings.push(`overlap check unavailable: bad matcher output (${e.message})`); return warnings; }
+  for (const [hubId, piece] of matches) warnings.push(`overlaps ${hubId} piece ${piece.seq || '?'}`);
+  return warnings;
 }
 
 function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { plain = false } = {}) {
@@ -359,7 +462,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   // proposals in a row still lands on one real task rather than being silently dropped.
   const foldTargets = new Map(); // sub-task index -> surviving target index it folds into
   subTasks.forEach((sub, i) => {
-    if (!isVerificationOnlySubTask(sub)) return;
+    if (!isVerificationOnlyPiece(sub)) return;
     let targetIndex = Number.isInteger(sub.after) && sub.after >= 0 && sub.after < i ? sub.after : (i > 0 ? i - 1 : null);
     while (targetIndex !== null && foldTargets.has(targetIndex)) targetIndex = foldTargets.get(targetIndex);
     if (targetIndex !== null && targetIndex !== i) foldTargets.set(i, targetIndex);
@@ -369,7 +472,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   });
 
   // A tests-only piece is folded into the code piece it tests, forward when it was planned first; its text and files join the target's own (src/lib/tests-only-fold.js).
-  const { testsFolds, into: testsFoldedInto } = mergeTestsOnlyFolds(subTasks, foldTargets, isVerificationOnlySubTask);
+  const { testsFolds, into: testsFoldedInto } = mergeTestsOnlyFolds(subTasks, foldTargets, isVerificationOnlyPiece);
 
   const extraCriteria = new Map(); // surviving index -> string[] folded in from siblings
   foldTargets.forEach((targetIndex, i) => {
@@ -406,6 +509,11 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   const hubLabel = plain ? null : formatHubLabel(hubSerial);
   const stamp = Date.now();
   const ids = subTasks.map((sub, i) => (plain ? `adhoc-${slugify(sub.title).slice(0, 80)}-${stamp}-${i + 1}` : memberId(hubLabel, i + 1, slugify(sub.title))));
+  // Dependency-wording pass: a piece that says "requires X" / "needs X" / "depends on X" /
+  // "consumes X" / "imports X" followed by a file basename gets that file's creator added to
+  // its `dependsOn`. Runs after ids are computed (the function writes actual ids, not indices)
+  // and before depsOf (so the links flow into the dependsOn the record eventually gets).
+  const withDependencyLinks = addDependsOnFromDependencyWording(subTasks, ids);
   const chained = survivingIndices.length >= 2;
   const nested = parentTask && parentTask.stacked && parentTask.stacked.branch ? parentTask.stacked : null;
   const chainBranch = nested ? nested.branch : `agent/decompose-${slugify(parentTaskId)}`;
@@ -414,18 +522,26 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   const seqOf = new Map();
   const prevOf = new Map();
   // Independent pieces (parallel pieces): when the proposal gives any dependency information, each piece waits only for the pieces it names in
-  // `after` (all of them merged), plus any earlier piece that names the same file. A piece naming none starts its own branch from main. A proposal with
-  // no dependency information at all, and a nested split on a hub's shared branch, keep the chain above.
+  // `after` (all of them merged), plus any earlier piece that names the same file, plus any earlier piece whose file the piece names with dependency
+  // wording. A piece naming none starts its own branch from main. A proposal with no dependency information at all, and a nested split on a hub's
+  // shared branch, keep the chain above.
   const depsOf = new Map(); // surviving index -> surviving indices it waits for
-  const independent = !nested && survivingIndices.some((i) => afterIndices(subTasks[i]).length > 0);
+  const independent = !nested && survivingIndices.some((i) => afterIndices(withDependencyLinks[i]).length > 0);
   if (independent) {
-    const filesOf = (i) => validProposalFiles(filesWithFolded(subTasks[i], testsFoldedInto.get(i))) || [];
+    const filesOf = (i) => validProposalFiles(filesWithFolded(withDependencyLinks[i], testsFoldedInto.get(i))) || [];
     survivingIndices.forEach((i) => {
       const deps = new Set();
-      for (const a of afterIndices(subTasks[i])) {
+      for (const a of afterIndices(withDependencyLinks[i])) {
         let target = a;
         while (foldTargets.has(target)) target = foldTargets.get(target);
         if (target >= 0 && target < i) deps.add(target);
+      }
+      // Dependency-wording links: convert ids back to indices.
+      const depIds = Array.isArray(withDependencyLinks[i].dependsOn) ? withDependencyLinks[i].dependsOn : [];
+      for (const depId of depIds) {
+        let depIdx = ids.indexOf(depId);
+        while (foldTargets.has(depIdx)) depIdx = foldTargets.get(depIdx);
+        if (depIdx >= 0 && depIdx < i) deps.add(depIdx);
       }
       const mine = filesOf(i);
       for (const j of survivingIndices.filter((n) => n < i)) {
@@ -436,7 +552,12 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   }
   survivingIndices.forEach((i, k) => {
     seqOf.set(i, firstSeq + k);
-    if (independent) { if (depsOf.get(i).length) prevOf.set(i, depsOf.get(i)[0]); }
+    if (independent) {
+      // Sequential: the piece names an `after`, or it shares a file with the piece immediately before it. Only those get prevId (and so the step note).
+      const prev = k > 0 ? survivingIndices[k - 1] : null;
+      const sequential = afterIndices(withDependencyLinks[i]).length > 0 || (prev !== null && depsOf.get(i).includes(prev));
+      if (sequential && depsOf.get(i).length) prevOf.set(i, depsOf.get(i)[0]);
+    }
     else if (k > 0) prevOf.set(i, survivingIndices[k - 1]);
   });
 
@@ -461,6 +582,10 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   // Steps cut from a step stay under the original request, so its chain lists all of them.
   const chainOf = (plain && parentTask.promptContext && parentTask.promptContext.decomposedFrom) || parentTaskId;
   const queued = [];
+  // Paths every surviving piece of this split says it creates. Each piece gets the others' paths as siblingFilesToCreate, so the
+  // staleness check can suppress a citation of a file a sibling creates (the decomposedFrom field is a plain chain id, not a pieces list).
+  const allCreatedByPieces = new Set();
+  subTasks.forEach((s, i) => { if (!foldTargets.has(i)) for (const f of createIntentFiles(s.rawText)) allCreatedByPieces.add(f); });
   const ownerGates = []; // pieces that wait on the owner (owner-gates.js)
   subTasks.forEach((sub, i) => {
     if (foldTargets.has(i)) return; // folded into a sibling's acceptanceCriteria instead of becoming its own no-diff-possible task
@@ -492,6 +617,10 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
       title: solo ? sub.title : plain ? `${sub.title} (step ${survivingIndices.indexOf(i) + 1} of ${survivingIndices.length})` : memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
       promptContext: { rawText: foldedText(sub.rawText, testsFoldedInto.get(i)), decomposedFrom: chainOf },
     };
+    // Paths this piece says it will create: the staleness check reads them so a citation of a not-yet-existing file is not a stale premise.
+    record.promptContext.filesToCreate = createIntentFiles(sub.rawText);
+    const ownFiles = new Set(record.promptContext.filesToCreate);
+    record.promptContext.siblingFilesToCreate = [...allCreatedByPieces].filter((f) => !ownFiles.has(f));
     if (coveredLines.has(i)) record.promptContext.acceptanceCriteria = coveredLines.get(i);
     if (testsFoldedInto.has(i)) record.foldedTestsPieces = testsFoldedInto.get(i).map((f) => String(f.title || ''));
     // Work an earlier pass of the parent already landed (agentic-draft-common.js carriedPartialDiff): the pieces describe what REMAINS on top
@@ -542,6 +671,17 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     const pieceAnchors = extractAnchors(String(record.promptContext.rawText || ''));
     if (pieceAnchors.length) record.promptContext.anchor = pieceAnchors[0];
     if (chained && linkPiece(record, { nested, branch: chainBranch, seq: seqOf.get(i), total: chainTotal, step: survivingIndices.indexOf(i) + 1, steps: survivingIndices.length, prevId: prevOf.has(i) ? ids[prevOf.get(i)] : null })) markSeparate(parentTask);
+    // A step with no chain note whose new files a later step names says so (split-chain.js noCallerYetLine).
+    if (chained && !nested && !/of a chain/i.test(record.promptContext.rawText)) {
+      const at = survivingIndices.indexOf(i);
+      const root = record.generatedForRepoRoot || (parentTask && parentTask.generatedForRepoRoot);
+      const line = noCallerYetLine({
+        step: at + 1, steps: survivingIndices.length, files: filesOfPiece(declared, record.promptContext.rawText),
+        later: survivingIndices.slice(at + 1).map((j) => ({ text: subTasks[j].rawText, files: filesOfPiece(validProposalFiles(subTasks[j].files), subTasks[j].rawText) })),
+        exists: (f) => !!root && fs.existsSync(path.join(root, f)),
+      });
+      if (line) record.promptContext.rawText = addBeforeFiles(record.promptContext.rawText, line);
+    }
     if (independent) {
       // Every prerequisite, plus a tests-child's sibling; none when the piece is independent.
       const waits = [...new Set([...(depsOf.get(i) || []).map((j) => ids[j]), ...(testDep ? [testDep] : [])])];
@@ -573,6 +713,12 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   queued.hubLabel = hubLabel;
   queued.testDependencyUnresolved = testDependencyUnresolved;
   queued.blocked = refused;
+  // HUB0567: overlap warnings name open hub pieces that already cover the same (file, route). Never blocks the write.
+  try {
+    queued.warnings = overlapWarningsFor(pipelineDir, queued.map((t) => findChildRecord(pipelineDir, t.id)).filter(Boolean));
+  } catch (e) {
+    queued.warnings = [`overlap check unavailable: ${e.message}`];
+  }
 
   // Build the folds array for accounting: one entry per verification-folded or tests-folded proposal,
   // with title and reason in the form 'folded-into:<target title>'.
@@ -584,14 +730,8 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     const targetTitle = targetSub && targetSub.title ? targetSub.title : 'unknown';
     folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
   });
-  testsFoldedInto.forEach((targets, i) => {
-    const sub = subTasks[i];
-    if (!sub || !sub.title) return;
-    for (const t of Array.isArray(targets) ? targets : [targets]) {
-      const targetTitle = t && t.title ? t.title : 'unknown';
-      folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
-    }
-  });
+  // Tests-only folds are already in foldTargets (mergeTestsOnlyFolds), so the loop above records
+  // each one under its own title. Iterating testsFoldedInto here logged the kept code piece instead.
   queued.folds = folds;
 
   // Record dropped proposals (refused, verification-folded, tests-folded) in pipeline history.
@@ -619,17 +759,41 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
 
 const { runAcceptanceCommand } = require('./acceptance-command-gate.js');
 
-function buildDecomposedPlan(task, pipelineDir) {
+// Reads a file as the base branch has it: `git show <base>:<file>`, read-only. The branch name is looked up on each read, so no git runs until a read is needed.
+function baseFileReader(repoRoot) {
+  return (file) => execFileSync('git', ['show', `${detectDefaultBranch(repoRoot)}:${file}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function buildDecomposedPlan(task, pipelineDir, readBaseFile) {
   const subTasks = Array.isArray(task.subTaskProposals) ? task.subTaskProposals : [];
   if (!subTasks.length) {
     return { skipped: true, reason: 'RESOLUTION: decompose but no sub-task proposals survived to apply time -- nothing queued' };
+  }
+  // A piece that only builds a function the base branch already exports is dropped before anything is filed (split-chain.js findAlreadyOnBase).
+  const gate = findAlreadyOnBase(subTasks, readBaseFile);
+  const noteGate = (detail) => { task.history = [...(Array.isArray(task.history) ? task.history : []), { stage: 'already-on-main-check', at: new Date().toISOString(), detail }]; };
+  for (const d of gate.dropped) noteGate(`dropped ${d.name} in ${d.file}: already on main`);
+  for (const f of gate.readFailures) noteGate(`could not read ${f.file} on the base branch: piece for ${f.name} kept`);
+  let pieces = subTasks;
+  let alreadyLines = [];
+  if (gate.dropped.length && gate.kept.length) {
+    pieces = gate.kept;
+    alreadyLines = gate.dropped.map(alreadyOnMainLine);
+  } else if (gate.dropped.length) {
+    noteGate('every piece already on main: the split is kept as filed');
+  }
+  // A chain whose pieces lost one to the gate names its first step, so the step text reads `Step 1 of N` (the chain note names the rest).
+  if (gate.dropped.length && pieces.length > 1) {
+    const total = pieces.length;
+    pieces = pieces.map((p, i) => (i === 0 ? { ...p, rawText: `Step 1 of ${total}. ${p.rawText}` } : p));
   }
   // A hub of ONE sub-task is the same work again: it adds a lane draft, two reviews,
   // and a coordinating record, and nothing is built. When decompose yields exactly one
   // sub-task, skip the hub and proceed to implement with the sub-task's sharper text.
   // This applies to hub pieces and to ordinary pieces alike.
-  if (subTasks.length === 1) {
-    const single = subTasks[0];
+  if (pieces.length === 1) {
+    const only = pieces[0];
+    const single = alreadyLines.length ? { ...only, rawText: `${only.rawText}\n\n${alreadyLines.join('\n')}` } : only;
     return {
       kind: 'one-piece',
       subTask: single,
@@ -637,14 +801,14 @@ function buildDecomposedPlan(task, pipelineDir) {
       reason: `Decompose yielded one piece, building it directly: ${single.title}`,
     };
   }
-  if (cutsIntoChain(task)) return cutRequestIntoChain(task, subTasks, pipelineDir);
-  const queued = queueSubTasks(subTasks, pipelineDir, task.id, task);
+  if (cutsIntoChain(task)) return cutRequestIntoChain(task, pieces, pipelineDir);
+  const queued = queueSubTasks(pieces, pipelineDir, task.id, task);
   // The diff now lives on the first piece; the hub record must not keep a second, large copy.
   if (task.carriedPartialDiff) { task.carriedPartialDiffChars = task.carriedPartialDiff.length; delete task.carriedPartialDiff; }
   // Account for dropped proposals: how many came in, how many pieces went out, which were dropped and why.
   const children = queued.map((t) => ({ title: t.title }));
   const refusedForAccounting = (queued.blocked || []).map((r) => ({ title: r.title || r.excerpt || 'unknown', reason: r.reason || 'refused' }));
-  const accounting = accountProposals({ proposals: subTasks, children, refused: refusedForAccounting, folds: queued.folds || [] });
+  const accounting = accountProposals({ proposals: pieces, children, refused: refusedForAccounting, folds: queued.folds || [] });
   // The parent does NOT go to done/ -- it becomes a coordinator in queue/coordinating/,
   // tracking its children on a checklist and auto-completing (coordinator-sweep.js) once
   // every child reaches done/. See recordApplyOutcome + apply-task.sh for the routing.
@@ -661,19 +825,35 @@ function buildDecomposedPlan(task, pipelineDir) {
     proposalCount: accounting.proposalCount,
     pieceCount: accounting.pieceCount,
     proposalMismatch: accounting.mismatch,
+    warnings: queued.warnings || [],
   };
 }
 
 // Files a split request as a chain with no hub (split-chain.js): every step but the last as a new task, the request itself as the last one.
 function cutRequestIntoChain(task, subTasks, pipelineDir) {
-  const queued = queueSubTasks(subTasks, pipelineDir, task.id, task, { plain: true });
-  // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
+  // Paths the request names that no step carries are copied into the step they belong to (request-path-check.js). The request text is read here,
+  // before becomeLastStep replaces the record's promptContext.
+  const requestText = task.promptContext && task.promptContext.rawText;
+  const checked = checkRequestPaths(requestText, subTasks.map((s) => ({ text: s.rawText, Files: s.Files })));
+  task.history = [...(Array.isArray(task.history) ? task.history : []), ...checked.history];
+  const checkedSubTasks = subTasks.map((s, i) => ({ ...s, rawText: checked.pieces[i].text }));
+  const queued = queueSubTasks(checkedSubTasks, pipelineDir, task.id, task, { plain: true });
   const fileOf = (id) => path.join(pipelineDir, 'queue', 'adhoc', `${id}.json`);
-  const last = [...queued].reverse().find((t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc');
+  // A cut that lost a part of the request is withdrawn and the request is built whole (2026-12-29: the main change of a request was dropped here).
+  const loses = cutLoses(requestText, queued.map((t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).promptContext.rawText), queued.blocked);
+  if (loses) {
+    for (const t of queued) fs.rmSync(fileOf(t.id));
+    keepWhole(task);
+    return { requeue: true, reason: `Cut refused, the task is built whole: ${loses}` };
+  }
+  // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
+  const isCode = (t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc';
+  const code = queued.filter(isCode).map((t) => t.id); // only code work ends in a merge, so only that is waited for
+  const last = [...queued].reverse().find((t) => t.id === code[code.length - 1]);
   if (!last) return { skipped: true, reason: 'no proposed step is code work -- nothing left for this task to do' };
   const piece = JSON.parse(fs.readFileSync(fileOf(last.id), 'utf8'));
   fs.rmSync(fileOf(last.id));
-  becomeLastStep(task, piece);
+  becomeLastStep(task, piece, queued.map((t) => t.id).filter((id) => id !== last.id), code.slice(0, -1));
   // Steps that wait on the owner are listed on this record, where a hub would have listed them; its own is under its own id.
   const ownerGates = (queued.ownerGates || []).map((g) => (g.id === last.id ? { ...g, id: task.id } : g));
   if (ownerGates.length) task.ownerGates = ownerGates;
@@ -752,9 +932,9 @@ function restoreFilesAfterFailedApply(files, repoRoot) {
   return { restored, removed, unrestored };
 }
 
-function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
+function applyAdhocDiff({ task, repoRoot, pipelineDir, exec, readBaseFile }) {
   if (task && task.adhocResolution === 'decompose') {
-    const plan = buildDecomposedPlan(task, pipelineDir);
+    const plan = buildDecomposedPlan(task, pipelineDir, readBaseFile || baseFileReader(repoRoot));
     // One-piece case: skip hub creation, proceed with the sub-task's sharper text.
     if (plan && plan.kind === 'one-piece') {
       const { subTask, task: originalTask } = plan;
@@ -917,4 +1097,4 @@ function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
 }
 
 module.exports = {
-  afterIndices, applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, isVerificationOnlySubTask, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply, discoverExportName, prerequisiteLine };
+  afterIndices, applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply, discoverExportName, prerequisiteLine };

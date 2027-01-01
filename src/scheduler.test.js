@@ -9,7 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
-const { createScheduler, runCommand, queueTask, watchFolder, OWN_CODE } = require('./scheduler');
+const { createScheduler, runCommand, queueTask, watchFolder, OWN_CODE, codeChangeCounts } = require('./scheduler');
 const { createLedger } = require('./schedule-ledger');
 
 const REPO = path.join(__dirname, '..');
@@ -294,6 +294,39 @@ test('watchFolder calls once for a replaced file it matches, and not for another
   await until(() => calls > 0);
   await new Promise((r) => setTimeout(r, 900));
   assert.equal(calls, 1);
+});
+
+test('a loaded module of this folder restarts the scheduler too; an unloaded module or a test file does not', () => {
+  const loaded = [path.join(__dirname, 'queue-adhoc-task.js'), path.join(__dirname, 'scheduler.js')];
+  assert.equal(codeChangeCounts('queue-adhoc-task.js', loaded), true);
+  assert.equal(codeChangeCounts('some-other.js', loaded), false);
+  assert.equal(codeChangeCounts('schedule-ledger.js', []), true);
+  assert.equal(codeChangeCounts('scheduler.test.js', loaded), false);
+  assert.equal(codeChangeCounts('queue-adhoc-task.test.js', [...loaded, path.join(__dirname, 'queue-adhoc-task.test.js')]), false);
+});
+
+test('a scheduler file of this folder counts even when nothing is loaded', () => {
+  assert.equal(codeChangeCounts('scheduler.js', []), true);
+});
+
+test('a module of this folder the process has not loaded does not count', () => {
+  assert.equal(codeChangeCounts('helper.js', []), false);
+});
+
+test('a loaded module of this folder counts', () => {
+  assert.equal(codeChangeCounts('helper.js', [path.join(__dirname, 'helper.js')]), true);
+});
+
+test('a loaded non-js file never counts', () => {
+  assert.equal(codeChangeCounts('notes.md', [path.join(__dirname, 'notes.md')]), false);
+});
+
+test('a loaded test file never counts', () => {
+  assert.equal(codeChangeCounts('x.test.js', [path.join(__dirname, 'x.test.js')]), false);
+});
+
+test('the folder given is the one checked', () => {
+  assert.equal(codeChangeCounts('helper.js', [path.join('/elsewhere', 'helper.js')], '/elsewhere'), true);
 });
 
 test('the source files whose change restarts the scheduler', () => {

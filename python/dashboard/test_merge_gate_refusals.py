@@ -48,9 +48,11 @@ class MergeGateRefusalTests(unittest.TestCase):
         self.app_stub._branch_cache_lock = threading.Lock()
         self.app_stub._branch_fetch_state = {'at': 1000.0}
         self.app_stub.list_unmerged_branches = mock.MagicMock(return_value=[])
+        self.mgr_stub = types.ModuleType('merge_gate_rows')
+        self.mgr_stub.merge_gate_rows = mock.MagicMock(return_value=([], 1000.0))
         self.bp_stub = types.ModuleType('branch_projects')
         self.bp_stub.refresh_branches = mock.MagicMock(return_value=[])
-        patcher = mock.patch.dict(sys.modules, {'app': self.app_stub, 'branch_projects': self.bp_stub})
+        patcher = mock.patch.dict(sys.modules, {'app': self.app_stub, 'branch_projects': self.bp_stub, 'merge_gate_rows': self.mgr_stub})
         patcher.start()
         self.addCleanup(patcher.stop)
         for target in ('subprocess.run', 'subprocess.Popen', 'subprocess.check_output', 'socket.socket'):
@@ -60,6 +62,7 @@ class MergeGateRefusalTests(unittest.TestCase):
 
     def _call(self, branch, listed, force=False, scope=None):
         self.app_stub.list_unmerged_branches.return_value = listed
+        self.mgr_stub.merge_gate_rows.return_value = (listed, self.app_stub._branch_fetch_state['at'])
         return route._validate_and_authorize_merge(Path('/nonexistent-repo'), branch, force, scope=scope)
 
     # 1. Not listed: the branch is absent from the fresh list, so LookupError with today's text.

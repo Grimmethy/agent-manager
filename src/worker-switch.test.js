@@ -78,8 +78,8 @@ test('CLI: exit codes and output for is-disabled, disable, enable, list and dir,
 const T0 = Date.UTC(2026, 10, 11, 12, 0, 0);
 const cli = (env, ...args) => spawnSync('node', [CLI, ...args], { env: { ...process.env, ...env }, encoding: 'utf8' });
 
-test('the two pause scopes are node and global', () => {
-  assert.deepEqual(PAUSE_SCOPES, ['node', 'global']);
+test('the pause scopes are node, global and sweeps', () => {
+  assert.deepEqual(PAUSE_SCOPES, ['node', 'global', 'sweeps']);
 });
 
 test('setPause writes a marker with scope, reason, source, setAt and expiresAt, and readPause returns it', () => {
@@ -400,4 +400,65 @@ test('a site-traffic pause without lanes still lets a cloud lane work', () => {
   const deps = { laneById: (id) => (id === 'worker-cloud2' ? { cloud: true } : { cloud: false }) };
   assert.equal(nodePauseHolds('worker-cloud2', env, Date.now(), deps), false);
   assert.equal(nodePauseHolds('worker-3090', env, Date.now(), deps), true);
+});
+
+test('the sweeps scope writes _pause-sweeps, and clearing it removes that file', () => {
+  const env = tmpEnv();
+  const m = setPause('sweeps', { reason: 'maintenance', source: 'test', ttlMin: 10 }, env, T0);
+  assert.equal(m.scope, 'sweeps');
+  assert.equal(fs.existsSync(path.join(switchDir(env), '_pause-sweeps')), true);
+  assert.deepEqual(readPause('sweeps', env, T0), m);
+  assert.equal(clearPause('sweeps', env), true);
+  assert.equal(fs.existsSync(path.join(switchDir(env), '_pause-sweeps')), false);
+});
+
+test('an active sweeps pause holds no lane and sets neither the node nor the global pause', () => {
+  const sw = require('./worker-switch.js');
+  const env = tmpEnv();
+  setPause('sweeps', { reason: 'r', source: 'test' }, env, T0);
+  for (const id of ['worker-3090', 'worker-cloud', 'worker-p40']) {
+    assert.equal(sw.isDisabled(id, env, T0), false, id);
+    assert.equal(sw.isSwitchedOff(id, env, T0), false, id);
+  }
+  assert.equal(readPause('node', env, T0), null);
+  assert.equal(readPause('global', env, T0), null);
+});
+
+test('sweep-check exits 0 with no marker, and 10 with reason, time left and source when active', () => {
+  const env = tmpEnv();
+  assert.equal(cli(env, 'sweep-check').status, 0);
+  setPause('sweeps', { reason: 'maintenance window', source: 'operator', ttlMin: 60 }, env);
+  const r = cli(env, 'sweep-check');
+  assert.equal(r.status, 10, r.stderr);
+  assert.match(r.stdout, /maintenance window/);
+  assert.match(r.stdout, /min left/);
+  assert.match(r.stdout, /operator/);
+});
+
+test('sweep-check exits 2 for a malformed, non-object or bad-expiry sweeps marker', () => {
+  const env = tmpEnv();
+  fs.mkdirSync(switchDir(env), { recursive: true });
+  for (const body of ['{oops', '[1]', 'x', '{"scope":"sweeps","expiresAt":"never"}']) {
+    fs.writeFileSync(path.join(switchDir(env), '_pause-sweeps'), body);
+    const r = cli(env, 'sweep-check');
+    assert.equal(r.status, 2, body);
+    assert.match(r.stderr, /sweep-check/, body);
+  }
+});
+
+test('sweep-check exits 0 for a sweeps marker past its expiresAt, and leaves its bytes unchanged', () => {
+  const env = tmpEnv();
+  fs.mkdirSync(switchDir(env), { recursive: true });
+  const file = path.join(switchDir(env), '_pause-sweeps');
+  fs.writeFileSync(file, JSON.stringify({ scope: 'sweeps', reason: 'old', source: 'operator', setAt: '2020-01-01T00:00:00.000Z', expiresAt: '2020-01-01T01:00:00.000Z' }));
+  const before = fs.readFileSync(file);
+  assert.equal(cli(env, 'sweep-check').status, 0);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test('the CLI usage text lists sweep-check and the sweeps scope', () => {
+  const r = cli(tmpEnv(), 'bogus');
+  assert.equal(r.status, 2);
+  assert.ok(r.stderr.includes('sweep-check'));
+  assert.ok(r.stderr.includes('node|global|sweeps'));
 });

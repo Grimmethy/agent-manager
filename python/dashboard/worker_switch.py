@@ -11,6 +11,7 @@ SWITCH_JS = Path(__file__).resolve().parent.parent.parent / "src" / "worker-swit
 TIMEOUT_S = 10
 WORKER_ID_RE = re.compile(r"^worker-[a-z0-9]+$")
 PAUSE_SCOPES = ("node", "global")        # the machine pauses of src/worker-switch.js: markers `_pause-node` and `_pause-global` in the same directory
+WRITE_PAUSE_SCOPES = PAUSE_SCOPES + ("sweeps",)   # the writers also take the background sweeps' marker `_pause-sweeps` (set by the node pause and by Forge mode); the routes do not expose it
 
 
 def is_switchable(instance_id) -> bool:
@@ -142,11 +143,11 @@ def pause_status(now=None) -> dict:
     return {"node": read_pause("node", now), "global": read_pause("global", now), "workers": sorted(disabled_workers())}
 
 
-def set_pause(scope, reason=None, ttl_min=None):
+def set_pause(scope, reason=None, ttl_min=None, source="dashboard"):
     """Pause a scope (source `dashboard`, optional reason and expiry in minutes). Returns (ok, error message or '')."""
-    if scope not in PAUSE_SCOPES:
+    if scope not in WRITE_PAUSE_SCOPES:
         return False, f"'{scope}' is not a pause scope"
-    args = ["pause", scope, "--source", "dashboard"]
+    args = ["pause", scope, "--source", str(source or "dashboard")]
     if reason:
         args += ["--reason", str(reason)]
     if ttl_min is not None:
@@ -156,7 +157,7 @@ def set_pause(scope, reason=None, ttl_min=None):
 
 def clear_pause(scope):
     """Resume a scope. Returns (ok, error message or '')."""
-    if scope not in PAUSE_SCOPES:
+    if scope not in WRITE_PAUSE_SCOPES:
         return False, f"'{scope}' is not a pause scope"
     return _run_write(["resume", scope])
 

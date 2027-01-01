@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
-const { writeRootIsWorktree, applyLockPath, withApplyLock, APPLY_LOCK_PATH } = require('./local-tool-fs-tools.js');
+const { writeRootIsWorktree, applyLockPath, withApplyLock, APPLY_LOCK_PATH, resetForTests, draftCommandStallMs, resolveInsideRepo, resolveInsideRoots, RISKY_GIT_COMMAND_RE } = require('./local-tool-fs-tools.js');
 
 const MODULE = path.join(__dirname, 'local-tool-fs-tools.js');
 const tmpDirs = [];
@@ -157,6 +157,22 @@ test('while a long command runs in a worktree, another process can take the lock
   assert.equal(result.exitCode, 0);
 });
 
+test('a successful command that writes to stderr returns that text in stderr, exit code 0', async () => {
+  const { home, lockPath } = fixture();
+  const { result, err } = await startLane({ root: tmp('fs-tools-stderr-'), home, lockPath, command: 'echo warn 1>&2' }).done;
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+  assert.match(result.stderr, /warn/);
+});
+
+test('a successful command whose stderr is longer than 2000 characters returns at most 2000 of it', async () => {
+  const { home, lockPath } = fixture();
+  const { result, err } = await startLane({ root: tmp('fs-tools-stderr-long-'), home, lockPath, command: 'yes x | head -c 3000 1>&2' }).done;
+  assert.ok(result, `no result: ${err}`);
+  assert.equal(result.exitCode, 0);
+  assert.ok(result.stderr.length > 0 && result.stderr.length <= 2000, `stderr length ${result.stderr && result.stderr.length}`);
+});
+
 test('applyLockPath: AGENT_MANAGER_LOCK_DIR set gives a file in that folder', () => {
   const dir = tmp('fs-tools-applylock-');
   assert.equal(applyLockPath({ AGENT_MANAGER_LOCK_DIR: dir }), path.join(dir, 'apply-task.lock'));
@@ -205,4 +221,124 @@ test('writeRootIsWorktree: each branch', () => {
   assert.equal(writeRootIsWorktree(odd, []), false, '.git file not pointing into worktrees/');
   fs.writeFileSync(path.join(odd, '.git'), 'garbage');
   assert.equal(writeRootIsWorktree(odd, []), false, 'unparsable .git file');
+});
+
+test('writeRootIsWorktree: an unreadable registry returns false and logs exactly one line naming the registry path', () => {
+  const { worktree } = repoWithWorktree();
+  const regPath = path.join(tmp('fs-tools-reg-'), 'missing-projects.json');
+  const prevReg = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+  const prevErr = console.error;
+  const lines = [];
+  process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = regPath;
+  console.error = (...a) => lines.push(a.join(' '));
+  try {
+    resetForTests();
+    assert.equal(writeRootIsWorktree(worktree), false, 'unreadable default registry takes the lock');
+    assert.equal(writeRootIsWorktree(worktree), false);
+  } finally {
+    console.error = prevErr;
+    if (prevReg === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+    else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prevReg;
+    resetForTests();
+  }
+  assert.equal(lines.length, 1, `expected one stderr line, got ${lines.length}`);
+  assert.ok(lines[0].includes(regPath), 'the line names the registry path');
+});
+
+test('writeRootIsWorktree: a worktree I/O error propagates instead of returning false', () => {
+  const { worktree } = repoWithWorktree();
+  const origRead = fs.readFileSync;
+  fs.readFileSync = (p, ...rest) => {
+    if (String(p).endsWith('.git')) throw Object.assign(new Error('EIO: injected'), { code: 'EIO' });
+    return origRead(p, ...rest);
+  };
+  try {
+    assert.throws(() => writeRootIsWorktree(worktree, []), /EIO: injected/);
+  } finally {
+    fs.readFileSync = origRead;
+  }
+});
+
+// cargoRegistryBind: the helper that wraps findCargoRegistryPath with a read-only bind object. Only the registry folder is exposed; the parent
+// .cargo folder (and any credentials.toml beside it) is never mounted.
+const { cargoRegistryBind } = require('./local-tool-fs-tools.js');
+
+test('cargoRegistryBind returns null when no .cargo/registry exists', () => {
+  const emptyHome = tmp('fs-tools-crb-empty-');
+  const result = cargoRegistryBind(emptyHome);
+  assert.equal(result, null);
+});
+
+test('cargoRegistryBind returns null when .cargo/registry is a regular file', () => {
+  const home = tmp('fs-tools-crb-file-');
+  fs.mkdirSync(path.join(home, '.cargo'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.cargo', 'registry'), 'not a dir');
+  const result = cargoRegistryBind(home);
+  assert.equal(result, null);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('cargoRegistryBind returns null when .cargo/registry is unreadable', () => {
+  const home = tmp('fs-tools-crb-unreadable-');
+  const reg = path.join(home, '.cargo', 'registry');
+  fs.mkdirSync(reg, { recursive: true });
+  fs.chmodSync(reg, 0);
+  const result = cargoRegistryBind(home);
+  fs.chmodSync(reg, 0o755);
+  assert.equal(result, null);
+});
+
+test('cargoRegistryBind returns { src, dest: /cargo/registry, readOnly: true } when registry exists', () => {
+  const home = tmp('fs-tools-crb-good-');
+  fs.mkdirSync(path.join(home, '.cargo', 'registry'), { recursive: true });
+  const prevHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const result = cargoRegistryBind();
+    assert.ok(result, 'expected a bind object, got null');
+    assert.equal(result.dest, '/cargo/registry');
+    assert.equal(result.readOnly, true);
+    assert.equal(result.src, path.join(home, '.cargo', 'registry'));
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('draftCommandStallMs: a positive integer is the window, anything else falls back to 30000', () => {
+  assert.equal(draftCommandStallMs({ AGENT_MANAGER_DRAFT_COMMAND_STALL_MS: '45000' }), 45000);
+  assert.equal(draftCommandStallMs({ AGENT_MANAGER_DRAFT_COMMAND_STALL_MS: '0' }), 30000);
+  assert.equal(draftCommandStallMs({ AGENT_MANAGER_DRAFT_COMMAND_STALL_MS: '-5' }), 30000);
+  assert.equal(draftCommandStallMs({ AGENT_MANAGER_DRAFT_COMMAND_STALL_MS: 'abc' }), 30000);
+  assert.equal(draftCommandStallMs({}), 30000);
+});
+
+test('resolveInsideRepo: the root and paths under it are accepted; escapes and sibling names sharing the prefix are rejected', () => {
+  const root = tmp('fs-tools-contain-');
+  assert.equal(resolveInsideRepo(root, ''), root);
+  assert.equal(resolveInsideRepo(root, 'a/b.txt'), path.join(root, 'a', 'b.txt'));
+  assert.equal(resolveInsideRepo(root, '../x'), null, 'a .. escape');
+  const sibling = `${root}-evil`;
+  assert.equal(resolveInsideRepo(root, `../${path.basename(sibling)}/x`), null, 'a sibling directory sharing the name prefix');
+});
+
+test('resolveInsideRoots: a dangling link and a link leading outside the root are rejected; a real file inside is accepted', () => {
+  const root = tmp('fs-tools-link-');
+  fs.writeFileSync(path.join(root, 'real.txt'), 'x');
+  assert.ok(resolveInsideRoots([root], 'real.txt'), 'a real file inside is accepted');
+  fs.symlinkSync(path.join(root, 'nowhere'), path.join(root, 'dangling'));
+  assert.equal(resolveInsideRoots([root], 'dangling'), null, 'a dangling link');
+  const outside = tmp('fs-tools-outside-');
+  fs.symlinkSync(outside, path.join(root, 'out'));
+  assert.equal(resolveInsideRoots([root], 'out/x.txt'), null, 'a link resolving outside every root');
+});
+
+test('RISKY_GIT_COMMAND_RE: matches git merge and git push, not other git subcommands', () => {
+  for (const c of ['git merge main', 'git push origin HEAD', 'cd x && git push']) assert.ok(RISKY_GIT_COMMAND_RE.test(c), c);
+  for (const c of ['git status', 'git mergetool', 'git log --oneline', 'digit merge']) assert.equal(RISKY_GIT_COMMAND_RE.test(c), false, c);
+});
+
+test('cargoRegistryBind is exported as a function', () => {
+  assert.equal(typeof cargoRegistryBind, 'function');
 });

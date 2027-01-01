@@ -5,7 +5,7 @@
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const { getConfig } = require('./config.js');
 const { wrapWithSandbox } = require('./sandbox.js');
 const { isSecretLookingPath } = require('./accessible-roots.js');
@@ -57,17 +57,41 @@ function resolveInsideRepo(repoRoot, relPath) {
   return full;
 }
 
+// The containment check is on the REAL path: a draft can make a link inside its own checkout, and these tools run on the host, outside its sandbox.
+// Returns the path inside a root after following every link in the deepest part that exists, or null when it lands outside every root or cannot be followed.
+function realInsideRoots(roots, full) {
+  let existing = full;
+  for (;;) {
+    try { fs.lstatSync(existing); break; } catch { /* not there yet */ }
+    if (path.dirname(existing) === existing) return null;
+    existing = path.dirname(existing);
+  }
+  let real;
+  try { real = path.join(fs.realpathSync(existing), path.relative(existing, full)); } catch { return null; }   // a dangling link
+  for (const r of roots) {
+    let realRoot;
+    try { realRoot = fs.realpathSync(r); } catch { realRoot = r; }
+    if (real === realRoot || real.startsWith(realRoot + path.sep)) return path.relative(realRoot, real);
+  }
+  return null;
+}
+
 function resolveInsideRoots(allowedRoots, p) {
   const roots = allowedRoots.map((r) => path.resolve(r));
+  let full;
+  let root;
   if (p && path.isAbsolute(p)) {
-    const full = path.resolve(p);
-    const root = roots.find((r) => full === r || full.startsWith(r + path.sep));
-    return root ? { full, root } : null;
+    full = path.resolve(p);
+    root = roots.find((r) => full === r || full.startsWith(r + path.sep));
+    if (!root) return null;
+  } else {
+    root = roots[0];
+    full = path.resolve(root, p || '');
+    if (full !== root && !full.startsWith(root + path.sep)) return null;
   }
-  const root = roots[0];
-  const full = path.resolve(root, p || '');
-  if (full !== root && !full.startsWith(root + path.sep)) return null;
-  return { full, root };
+  const realRelative = realInsideRoots(roots, full);
+  if (realRelative === null) return null;
+  return { full, root, inGitFolder: realRelative.split(path.sep).includes('.git') };
 }
 
 function rootsAndArgs(a, b) {
@@ -102,6 +126,13 @@ function boundWindow(lines, off, endLine) {
   };
 }
 
+// The sibling-credential rule is asked of the path as written AND of the real path behind it, so no name for a file leads around it.
+function siblingSecret(readOnlyRoots, full) {
+  if (!Array.isArray(readOnlyRoots) || !readOnlyRoots.length) return false;
+  const real = realOrResolved(full);
+  return [full, real].some((p) => inReadOnlyRoot([...readOnlyRoots, ...readOnlyRoots.map(realOrResolved)], p) && isSecretLookingPath(p));
+}
+
 // readOnlyRoots (the implement pass's sibling repos): the optional list of roots in `allowedRoots` that are read-only. Absent for every other caller.
 function inReadOnlyRoot(readOnlyRoots, full) {
   if (!Array.isArray(readOnlyRoots) || !readOnlyRoots.length) return false;
@@ -119,7 +150,7 @@ function readFileTool(a, b) {
     return { error: `path is not inside any accessible repo, refusing to read: ${relPath}` };
   }
   const { full } = resolved;
-  if (inReadOnlyRoot(args.readOnlyRoots, full) && isSecretLookingPath(full)) {
+  if (siblingSecret(args.readOnlyRoots, full)) {
     return { error: `refusing to read a credential-looking file in a read-only sibling repo: ${relPath}` };
   }
   let raw;
@@ -168,8 +199,8 @@ function listDirectoryTool(a, b) {
     return { error: `path is not inside any accessible repo, refusing to list: ${target}` };
   }
   const { full } = resolved;
-  const siblingRead = inReadOnlyRoot(args.readOnlyRoots, full);
-  if (siblingRead && isSecretLookingPath(full)) {
+  const siblingRead = inReadOnlyRoot([...(args.readOnlyRoots || []), ...(args.readOnlyRoots || []).map(realOrResolved)], realOrResolved(full));
+  if (siblingSecret(args.readOnlyRoots, full)) {
     return { error: `refusing to list a credential-looking path in a read-only sibling repo: ${target}` };
   }
   let entries;
@@ -256,6 +287,7 @@ function writeFileTool(a, b) {
     if (readOnlySiblingHit(args.readOnlyRoots, relPath)) return { error: `${relPath} is in a read-only sibling repo, refusing to write it. Writes are limited to this task's own checkout.` };
     return { error: `path is not inside any accessible repo, refusing to write: ${relPath}` };
   }
+  if (resolved.inGitFolder) return { error: `${relPath} is git's own data, refusing to write it` };
   const { full } = resolved;
   try {
     fs.mkdirSync(path.dirname(full), { recursive: true });
@@ -426,6 +458,7 @@ function editFileTool(a, b) {
     if (readOnlySiblingHit(args.readOnlyRoots, relPath)) return { error: `${relPath} is in a read-only sibling repo, refusing to edit it. Writes are limited to this task's own checkout.` };
     return { error: `path is not inside any accessible repo, refusing to edit: ${relPath}` };
   }
+  if (resolved.inGitFolder) return { error: `${relPath} is git's own data, refusing to edit it` };
   const { full } = resolved;
   let content;
   try {
@@ -477,11 +510,26 @@ function withApplyLock(fn, lockPath = applyLockPath()) {
   }
 }
 
+// The projects registry file: AGENT_MANAGER_PROJECTS_REGISTRY_PATH, else projects.json at the package root. Read and named in the log line.
+function projectsRegistryPath() {
+  return process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || path.join(__dirname, '..', 'projects.json');
+}
+
+// Set once the first time the registry is unreadable, so a process logs that once, not per command.
+let registryWarned = false;
+function noteRegistryUnreadable(err) {
+  if (registryWarned) return;
+  registryWarned = true;
+  console.error(`[agent-manager] projects registry unreadable at ${projectsRegistryPath()}: ${err && err.message}. Shell commands will wait for each other on the machine-wide apply lock until it is fixed.`);
+}
+function resetForTests() {
+  registryWarned = false;
+}
+
 // Every live checkout the pipeline knows: projects.json repoRoots, enabled plugin repos, and the package's own checkout. THROWS when the
 // registry cannot be read or is not a list -- the caller then cannot tell a lane worktree from a live checkout and takes the lock.
 function readRegisteredRoots() {
-  const registry = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || path.join(__dirname, '..', 'projects.json');
-  const parsed = JSON.parse(fs.readFileSync(registry, 'utf8'));
+  const parsed = JSON.parse(fs.readFileSync(projectsRegistryPath(), 'utf8'));
   if (!Array.isArray(parsed)) throw new Error('projects registry is not a list');
   const roots = parsed.filter((e) => e && typeof e.repoRoot === 'string' && e.repoRoot).map((e) => e.repoRoot);
   for (const rp of enabledRegisterPaths(readPluginsManifest())) roots.push(path.dirname(rp));
@@ -495,23 +543,32 @@ function realOrResolved(p) {
 
 // True ONLY when `root` is positively a linked git worktree (its `.git` is a file pointing into <repo>/.git/worktrees/<name>) AND is not a
 // registered live checkout. A sandboxed draft can write only to its own worktree, so such a command needs no machine-wide apply lock.
-// Every other case -- a main checkout, no `.git`, an unreadable `.git`, a registered root (even a linked worktree), an unreadable or
-// malformed registry -- returns false, i.e. take the lock. `registeredRoots` is a list or a function returning one (may throw).
+// Returns false for: a main checkout, no `.git`, a registered root (even a linked worktree), a root that does not exist, and an unreadable or
+// malformed registry (which also logs once via noteRegistryUnreadable) -- i.e. take the lock. I/O errors reading the root or its `.git` THROW
+// to the caller. `registeredRoots` is a list or a function returning one (may throw).
 function writeRootIsWorktree(root, registeredRoots = readRegisteredRoots) {
+  // Only the registry read is guarded: an unreadable or non-list registry takes the lock (false) and is logged once.
+  let list;
   try {
-    const list = typeof registeredRoots === 'function' ? registeredRoots() : registeredRoots;
-    if (!Array.isArray(list)) return false;
-    const real = fs.realpathSync(root);
-    if (list.some((r) => typeof r === 'string' && realOrResolved(r) === real)) return false;
-    const dotGit = path.join(real, '.git');
-    if (!fs.lstatSync(dotGit).isFile()) return false;
-    const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
-    if (!m) return false;
-    const gitdir = path.resolve(real, m[1].trim());
-    return path.basename(path.dirname(gitdir)) === 'worktrees';
-  } catch {
+    list = typeof registeredRoots === 'function' ? registeredRoots() : registeredRoots;
+  } catch (e) {
+    noteRegistryUnreadable(e);
     return false;
   }
+  if (!Array.isArray(list)) {
+    noteRegistryUnreadable(new Error('projects registry is not a list'));
+    return false;
+  }
+  if (!fs.existsSync(root)) return false;
+  const real = fs.realpathSync(root);
+  if (list.some((r) => typeof r === 'string' && realOrResolved(r) === real)) return false;
+  const dotGit = path.join(real, '.git');
+  if (!fs.existsSync(dotGit)) return false;
+  if (!fs.lstatSync(dotGit).isFile()) return false;
+  const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+  if (!m) return false;
+  const gitdir = path.resolve(real, m[1].trim());
+  return path.basename(path.dirname(gitdir)) === 'worktrees';
 }
 
 function runWithWriteLock(root, fn, opts = {}) {
@@ -532,10 +589,30 @@ function rustToolchainBin(libDir = '/usr/lib') {
     .find((bin) => ['cargo', 'rustc'].every((tool) => fs.existsSync(path.join(bin, tool)))) || null;
 }
 
+// The host's Cargo registry cache, $HOME/.cargo/registry, when it exists as a directory; null otherwise (absent, a regular file, or not readable).
+// `home` is a test seam; the default follows $HOME via os.homedir().
+function findCargoRegistryPath(home = os.homedir()) {
+  const dir = path.join(home, '.cargo', 'registry');
+  try {
+    return fs.statSync(dir).isDirectory() ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+// The host's Cargo registry cache, bound read-only at /cargo/registry, when one exists; null otherwise. Only the registry folder is exposed —
+// the parent .cargo folder (and any credentials.toml beside it) is never mounted.
+function cargoRegistryBind() {
+  const src = findCargoRegistryPath();
+  if (!src) return null;
+  return { src, dest: '/cargo/registry', readOnly: true };
+}
+
 // The sandboxed shell's whole environment. Explicit because --clearenv wipes it, and bash does not export its default PATH, so without
 // this every child (node, touch, ...) saw no PATH.
 function sandboxShellEnv(libDir) {
-  const env = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' };
+  // OLLAMA_URL: this shell shares the network, and code without an address falls back to the real model server. Nothing listens here.
+  const env = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', OLLAMA_URL: 'http://127.0.0.1:9' };
   const rustBin = rustToolchainBin(libDir);
   if (rustBin) {
     env.PATH += `:${rustBin}`;
@@ -608,11 +685,18 @@ function runBashTool(a, b) {
     : { command: process.execPath, args: [COMMAND_SUPERVISE, String(draftCommandStallMs()), '--', wrapped.command, ...wrapped.args], limit: {} };
   try {
     // A command whose writable root is a lane's own linked worktree does not take the machine-wide apply lock; anything else does.
-    const rawStdout = runWithWriteLock(realRoots[0], () => execFileSync(run.command, run.args, {
+    const done = runWithWriteLock(realRoots[0], () => spawnSync(run.command, run.args, {
       encoding: 'utf8', maxBuffer: 1024 * 1024, ...run.limit,
     }), { lockPath: args.lockPath, registeredRoots: args.registeredRoots });
-    const { text: stdout, truncated } = capBashOutput(rawStdout);
-    return { command, stdout, exitCode: 0, truncated };
+    if (done.error || done.status !== 0) {
+      // The same failure shape execFileSync threw; the catch below reads stdout, stderr, status and signal from it.
+      const failure = done.error || new Error(`Command failed: ${run.command}`);
+      throw Object.assign(failure, { stdout: done.stdout, stderr: done.stderr, status: done.status, signal: done.signal, killed: done.signal != null });
+    }
+    const { text: stdout, truncated } = capBashOutput(done.stdout);
+    // A successful command's stderr (e.g. a test runner's summary) is returned too, capped like the failure path.
+    const stderr = (done.stderr || '').toString();
+    return { command, stdout, exitCode: 0, truncated, ...(stderr ? { stderr: stderr.slice(0, 2000) } : {}) };
   } catch (e) {
     const { text: stdout, truncated } = capBashOutput(e.stdout);
     const stderr = (e.stderr || e.message || '').toString();
@@ -629,4 +713,4 @@ function runBashTool(a, b) {
   }
 }
 
-module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, applyLockPath, writeRootIsWorktree, runWithWriteLock, readRegisteredRoots, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };
+module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, applyLockPath, writeRootIsWorktree, resetForTests, runWithWriteLock, readRegisteredRoots, runBashTool, rustToolchainBin, findCargoRegistryPath, cargoRegistryBind, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };

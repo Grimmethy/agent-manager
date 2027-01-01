@@ -200,3 +200,79 @@ test('a timed-out mutant counts as killed', { timeout: 120000 }, (t) => {
   assert.equal(result.exitCode, 0);
   assert.deepEqual(result.report, { killed: 1, survived: 0, total: 1, survivors: [] });
 });
+
+// Rust cases stub every spawn, so no real cargo runs.
+function rustDeps({ cargoMissing = false, mutantsMissing = false, mutantsStatus = 0 } = {}) {
+  const calls = [];
+  return {
+    calls,
+    isRust: () => true,
+    git: () => ({ status: 0, stdout: 'diff --git a/src/lib.rs b/src/lib.rs\n' }),
+    run: () => { throw new Error('JS loop must not run for a Rust repo'); },
+    spawn(cmd, args, cwd) {
+      const diffText = args[1] === '--in-diff' ? fs.readFileSync(args[2], 'utf8') : null;
+      calls.push({ cmd, args, cwd, diffText });
+      if (args[0] === '--version') return { status: cargoMissing ? null : 0 };
+      if (args[1] === '--version') return { status: mutantsMissing ? 101 : 0 };
+      return { status: mutantsStatus };
+    },
+  };
+}
+
+const RUST_OPTS = { repo: '/stub/rust-repo', base: 'main', tests: 'unused', max: 12, timeoutMs: 1000 };
+
+test('a Rust repo runs cargo mutants --in-diff with a diff file outside the repo', () => {
+  const deps = rustDeps();
+  const result = run(RUST_OPTS, deps);
+  assert.equal(result.exitCode, 0);
+  const call = deps.calls.find((c) => c.args[0] === 'mutants' && c.args[1] === '--in-diff');
+  assert.ok(call, 'cargo mutants --in-diff was not called');
+  assert.equal(call.cmd, 'cargo');
+  assert.ok(call.args[2].endsWith('branch.diff'));
+  assert.ok(!call.args[2].startsWith(RUST_OPTS.repo));
+});
+
+test('a Rust repo hands cargo mutants the branch diff text', () => {
+  const deps = rustDeps();
+  run(RUST_OPTS, deps);
+  const call = deps.calls.find((c) => c.args[0] === 'mutants' && c.args[1] === '--in-diff');
+  assert.ok(call, 'cargo mutants --in-diff was not called');
+  assert.equal(call.diffText, 'diff --git a/src/lib.rs b/src/lib.rs\n');
+});
+
+test('a Rust repo without cargo logs not run and does not fail', () => {
+  const deps = rustDeps({ cargoMissing: true });
+  const result = run(RUST_OPTS, deps);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.note, 'not run: cargo is not installed');
+  assert.equal(deps.calls.length, 1);
+});
+
+test('a Rust repo without cargo-mutants logs not run and does not fail', () => {
+  const deps = rustDeps({ mutantsMissing: true });
+  const result = run(RUST_OPTS, deps);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.note, 'not run: cargo-mutants is not installed');
+});
+
+test('a non-zero exit from cargo mutants --in-diff is reported as a failure', () => {
+  const deps = rustDeps({ mutantsStatus: 2 });
+  const result = run(RUST_OPTS, deps);
+  assert.equal(result.exitCode, 5);
+  assert.match(result.message, /cargo mutants --in-diff exited non-zero/);
+});
+
+test('a non-Rust repo takes the JS path and never calls cargo', { timeout: 120000 }, (t) => {
+  const { dir, base } = makeFixture(t);
+  const calls = [];
+  const deps = {
+    isRust: () => false,
+    git: realGit,
+    run: () => ({ status: 0, timedOut: false }),
+    spawn: (cmd) => { calls.push(cmd); return { status: 0 }; },
+  };
+  const result = run({ repo: dir, base, tests: TEST_CMD, max: 12, timeoutMs: 60000 }, deps);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.report.total, 1);
+  assert.deepEqual(calls, []);
+});

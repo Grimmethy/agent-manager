@@ -14,11 +14,13 @@ const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
+const { exactPatchOf, applyExactPatch } = require('./lib/exact-patch.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { copyNodeModules, copyPythonVenv } = require('./lib/draft-sandbox.js');
 const { normalizeDiffOutput } = require('./group-b-worktree-diff.js');
 const { stageDraftChanges } = require('./lib/draft-side-effects.js');
+const { captureWorktreeDiff } = require('./lib/git-diff-capture.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { adhocDiffSubstanceProblem, adhocNoChangesClaimProblem } = require('./adhoc-diff-sanity.js');
 const { checkLeftoverReferences, makeGrepBase } = require('./lib/leftover-references.js');
@@ -28,6 +30,9 @@ const { validProposalFiles } = require('./proposal-files.js');
 const { listProjects } = require('./chat-projects.js');
 const { assertOwnsPlan } = require('./adhoc-root-check.js');
 const { priorFeedbackBlock } = require('./lib/prior-feedback-block.js');
+const { hasDecomposeContext } = require('./lib/decompose-context.js');
+const { foldDraftSplit, isVerificationOnlyPiece } = require('./lib/tests-only-fold.js');
+const { logPipelineEvent } = require('./pipeline-history.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -81,8 +86,10 @@ function buildChoiceNote(question) {
 }
 
 const { healAfterGitError, describeHeal } = require('./lib/git-empty-files.js');
+const { registerDraftWorktree, draftGitCall } = require('./lib/draft-git.js');
 function runGit(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS });
+  const call = draftGitCall(args, cwd, GIT_ENV);
+  return execFileSync('git', call.args, { cwd, encoding: 'utf8', env: call.env, timeout: GIT_TIMEOUT_MS });
 }
 
 // Renders the prior-review-rejection block for an implement prompt, if any.
@@ -108,6 +115,46 @@ function groundedOnlyBlock(paths) {
 // `no-changes-needed` produce a reviewable outcome; `decompose` yields a sub-task list;
 // `needs-human-decision` routes straight to queue/needs-clarification/.
 const RESOLUTION_RE = /RESOLUTION:\s*(implemented|no-changes-needed|decompose|needs-human-decision)\b/i;
+
+// A verdict line: RESOLUTION: <verb> at the start of a line, after optional blanks and
+// markdown marks (** _ ` >). A verdict quoted mid-sentence never matches this.
+const ANCHORED_RESOLUTION_RE = /^[\s>*_`]*RESOLUTION:\s*(implemented|no-changes-needed|decompose|needs-human-decision)\b/i;
+
+// Reads the verdict from a finished pass's closing text. The last anchored verdict line
+// wins. With none, falls back to RESOLUTION_RE over the whole answer. Returns null when no
+// verdict is found, else { verdict, index, verdictLines, note, tail }: index is the chosen
+// line, verdictLines counts anchored verdict lines, note is the earlier distinct verdict
+// line when two differ, and tail is the text after the chosen line.
+function readResolution(answer) {
+  if (typeof answer !== 'string' || !answer) return null;
+  const lines = answer.split('\n');
+  const hits = [];
+  lines.forEach((line, i) => {
+    const m = ANCHORED_RESOLUTION_RE.exec(line);
+    if (m) hits.push({ i, verdict: m[1].toLowerCase(), line });
+  });
+  if (hits.length) {
+    const last = hits[hits.length - 1];
+    const distinct = hits.find((h) => h.verdict !== last.verdict);
+    return {
+      verdict: last.verdict,
+      index: last.i,
+      verdictLines: hits.length,
+      note: distinct ? distinct.line.trim() : null,
+      tail: lines.slice(last.i + 1).join('\n'),
+    };
+  }
+  const m = RESOLUTION_RE.exec(answer);
+  if (!m) return null;
+  const index = answer.slice(0, m.index).split('\n').length - 1;
+  return {
+    verdict: m[1].toLowerCase(),
+    index,
+    verdictLines: 0,
+    note: null,
+    tail: lines.slice(index + 1).join('\n'),
+  };
+}
 
 // Self-declared-partial-scope gate (2026-09-09) -- root-caused live: adhoc-brain-dump-
 // bd-1788769575997-orphaned-claim-recovery-cost-... closed RESOLUTION: implemented (and
@@ -254,7 +301,14 @@ function toolCallFailed(entry) {
   if (!entry) return false;
   if (entry.error) return true;
   const r = entry.result;
-  return !!(r && typeof r === 'object' && !Array.isArray(r) && typeof r.error === 'string' && r.error);
+  if (!(r && typeof r === 'object' && !Array.isArray(r))) return false;
+  if (typeof r.error === 'string' && r.error) return true;
+  // A bash/run_bash result carries exitCode and stderr. exitCode 0 is never a failure. exitCode null means the process never ran (a sandbox spawn failure), and a non-zero exit with stderr, or stderr naming a sandbox-spawn failure (spawnSync ... ETIMEDOUT, bwrap, EAGAIN), is a failure too.
+  if (!Object.prototype.hasOwnProperty.call(r, 'exitCode')) return false;
+  if (r.exitCode === 0) return false;
+  if (r.exitCode === null) return true;
+  const stderr = typeof r.stderr === 'string' ? r.stderr : '';
+  return stderr.trim() !== '' || /spawnSync .* ETIMEDOUT|\bbwrap\b|\bEAGAIN\b/.test(stderr);
 }
 
 // The error text of the LAST tool call when that call failed, else ''. A refusal such as 'root is not an accessible repo' is evidence of a missing or misdirected target.
@@ -263,7 +317,9 @@ function lastToolFailureText(toolCallLog) {
   const last = log[log.length - 1];
   if (!toolCallFailed(last)) return '';
   const raw = last.error || (last.result && last.result.error);
-  return typeof raw === 'string' ? raw : String((raw && raw.message) || '');
+  if (raw) return typeof raw === 'string' ? raw : String(raw.message || '');
+  // A failed bash call that wrote no error text (a sandbox spawn failure): its stderr is the evidence.
+  return last.result && typeof last.result.stderr === 'string' ? last.result.stderr : '';
 }
 
 function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
@@ -309,7 +365,7 @@ function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
   };
 }
 
-const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
+const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite|worker-infra-fault)\b/i;
 
 // 2026-11 (misdirected-task fix): when an implement pass tags BLOCKER-TYPE: infra-error,
 // the agent's own report may in fact show the failure is NOT a tool/environment fault
@@ -341,6 +397,11 @@ const MISSING_TARGET_SIGNALS = [
   /list_roots returned only the primary root/i,
   /is not an accessible (repo|root)\b/i,
   /not inside any accessible (repo|root)\b/i,
+  /refusing to read:/i,
+  /call list_roots\b/i,
+  /\b(repo|repository|path|root)\b[^.\n]{0,60}\b(refused|not accessible)\b/i,
+  /\b(tool|command|binary)\b[^.\n]{0,60}\bnot installed\b/i,
+  /\b(input|inputs|file|files)\b[^.\n]{0,60}\bnot reachable\b/i,
 ];
 
 function detectMissingTargetReport(summary) {
@@ -534,7 +595,10 @@ function configuredAdhocAnchorPaths() {
 // resolveDraftBase(mainBranch, repoRoot): returns the ref to use as the draft base. Prefers the synced local `master` (moved by the heartbeat code sync) so the
 // worktree starts from the same base the primary merges into; falls back to `origin/master` when the sync state is missing or the synced sha is not an ancestor of local master.
 // The fallback keeps the old behavior for nodes that have not yet run a sync or whose sync recorded a bad ref.
+// Only for a draft whose base IS master. A repair or a stacked child passes its own branch: local master is "ahead" of every branch cut before the last merge, so
+// comparing the two started those drafts on master, without the branch's work (2026-12-24 to 12-26: repairs answered 'the checkout is not at the branch tip').
 function resolveDraftBase(mainBranch, repoRoot) {
+  if (mainBranch !== 'master') return `origin/${mainBranch}`;
   let localMaster;
   try {
     localMaster = runGit(['rev-parse', 'master'], repoRoot).trim();
@@ -555,7 +619,7 @@ function resolveDraftBase(mainBranch, repoRoot) {
 }
 
 // `anchorPaths` (optional 5th argument) overrides the config key; undefined reads the config key.
-function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName, anchorPaths) {
+function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName, anchorPaths, groundingSha) {
   try {
     runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot);
   } catch (e) {
@@ -589,9 +653,23 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   try { runGit(['worktree', 'prune'], resolvedRepoRoot); } catch (e) { console.warn('createAdhocWorktree: pre-cleanup worktree prune failed', e.message); }
   try { runGit(['branch', '-D', branchName], resolvedRepoRoot); } catch (e) { console.warn('createAdhocWorktree: pre-cleanup branch -D failed', branchName, e.message); }
 
-  const draftBase = resolveDraftBase(mainBranch, resolvedRepoRoot);
+  // groundingSha: the commit the draft was grounded against. When recorded, the worktree is built from exactly that commit, so the tracked files match
+  // the state the diff was generated against. Without it the old origin/<main> base is kept and the result says 'base unverified'.
+  let base;
+  let baseNote = null;
+  if (typeof groundingSha === 'string' && groundingSha.trim()) {
+    try {
+      base = runGit(['rev-parse', '--verify', '--quiet', `${groundingSha.trim()}^{commit}`], resolvedRepoRoot).trim();
+    } catch (e) {
+      return { ok: false, reason: `grounding error: groundingSha ${groundingSha.trim()} is not a commit in this repository, so the draft cannot be grounded against it` };
+    }
+  } else {
+    base = resolveDraftBase(mainBranch, resolvedRepoRoot);
+    baseNote = 'base unverified';
+  }
   try {
-    runGit(['worktree', 'add', worktreeDir, '-b', branchName, draftBase], resolvedRepoRoot);
+    runGit(['worktree', 'add', worktreeDir, '-b', branchName, base], resolvedRepoRoot);
+    if (!registerDraftWorktree(resolvedRepoRoot, worktreeDir)) throw new Error('the new worktree is not listed by the repository');
   } catch (e) {
     return { ok: false, reason: `could not create adhoc scratch worktree: ${e.message}` };
   }
@@ -612,7 +690,7 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   // in #420 and made every successful PF draft read as "draft call failed" (58 wasted drafts, 4 tasks sent to needs-clarification, 2026-09-20).
   if (nodeModules.copied) console.error(`[draft-sandbox] copied node_modules into ${path.basename(worktreeDir)} (${nodeModules.sizeMb ?? '?'} MB, ${nodeModules.ms} ms)`);
   else if (nodeModules.reason && !/no package\.json/.test(nodeModules.reason)) console.error(`[draft-sandbox] no node_modules in the draft sandbox: ${nodeModules.reason}`);
-  return { ok: true, nodeModules };
+  return { ok: true, nodeModules, venv, baseNote };
 }
 
 // Applies the partial diff an earlier pass landed (task.priorPartialDiff) to the FRESH worktree as uncommitted changes, so a continuation
@@ -661,6 +739,23 @@ function applyPartialDiff(worktreeDir, diff, options = {}) {
   }
 }
 
+const diffReconcile = require('./diff-reconcile.js');
+
+// 2026-12-30: a partial diff that no longer applies because its target changed since it was made ('patch does not apply') is reconciled once
+// against the file's current contents (diff-reconcile.js) and the reconciled diff is applied. A reconcile that cannot produce an applying diff
+// returns { applied:false, reconcileReason } so the caller blocks the task with the file and hunk named.
+async function applyPartialDiffWithReconcile(worktreeDir, diff, options = {}) {
+  const first = applyPartialDiff(worktreeDir, diff, options);
+  if (first.applied || !/patch does not apply/.test(String(first.reason || ''))) return first;
+  const { file } = diffReconcile.parseApplyFailure(first.reason);
+  if (!file) return first;
+  const r = await diffReconcile.reconcileDiff({ diffText: diff, worktree: worktreeDir, file });
+  if (!r.ok) return { applied: false, chars: first.chars, reason: first.reason, reconcileReason: r.reason };
+  const second = applyPartialDiff(worktreeDir, r.diff, options);
+  if (second.applied) return { applied: true, chars: second.chars, reconciled: true };
+  return { applied: false, chars: second.chars, reason: second.reason, reconcileReason: `reconciled diff for ${file} did not apply: ${second.reason}` };
+}
+
 function cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName) {
   try { runGit(['worktree', 'remove', '--force', worktreeDir], resolvedRepoRoot); } catch (e) { console.error('[draft-cleanup] git worktree remove', worktreeDir, e.message, e.stack); }
   try { runGit(['branch', '-D', branchName], resolvedRepoRoot); } catch (e) { console.error('[draft-cleanup] git branch -D', branchName, e.message, e.stack); }
@@ -682,18 +777,33 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
   const groundingBranch = resolveGroundingRef(task, resolvedRepoRoot) || mainBranch;
   // Derive the project label for this repo root so the worktree name identifies the repo
   // (otherwise a feature-forge task gets an `agent-manager-adhoc-worktree-*` path and the
-  // model thinks it's in the wrong repo). Falls back to 'agent-manager' if no project is
-  // registered for this root (shouldn't happen in practice).
+  // model thinks it's in the wrong repo). Falls back to the repo folder name (path.basename) if no project is
+  // registered for this root (a freshly cloned repo, before the node's projects.json refresh).
   const projects = listProjects({ activeRepoRoot: resolvedRepoRoot });
-  const projectLabel = projects.find((p) => p.repoRoot === resolvedRepoRoot)?.label || 'agent-manager';
+  const projectLabel = projects.find((p) => p.repoRoot === resolvedRepoRoot)?.label || path.basename(resolvedRepoRoot);
   const { worktreeDir, branchName } = agenticWorktreePaths(task.id, projectLabel);
 
-  const prep = prepareAdhocWorktree(resolvedRepoRoot, groundingBranch, worktreeDir, branchName);
+  // The recorded groundingSha is read once here and cleared, so a stale value never survives a run (the worktree-prep failure path returns before the record is rewritten).
+  const recordedGroundingSha = task.groundingSha;
+  delete task.groundingSha;
+  const prep = prepareAdhocWorktree(resolvedRepoRoot, groundingBranch, worktreeDir, branchName, undefined, recordedGroundingSha);
   if (!prep.ok) return { succeeded: false, reason: prep.reason };
+  // Record the private .venv copy result on the task history, so a draft's venv outcome is visible. A failed write must never fail the draft.
+  try {
+    const venvInfo = prep.venv || {};
+    appendHistoryEvent(task, 'venv-copy', `copied=${venvInfo.copied ?? false} already=${venvInfo.already ?? false} ms=${venvInfo.ms ?? '?'} sizeMb=${venvInfo.sizeMb ?? '?'} reason=${venvInfo.reason ?? 'none'}`);
+  } catch (e) {
+    console.error('[agentic-draft] could not record the venv-copy history event:', e.message);
+  }
 
   try {
     // The commit the draft starts from, for task.firstBuild (first-build.js).
-    try { task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim(); } catch (e) { console.warn('[agentic-draft] could not read the draft base commit', e.message); }
+    // groundingSha: the HEAD this draft was grounded against. Unset when no SHA is available.
+    delete task.groundingSha;
+    try {
+      task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim();
+      if (task._draftBaseSha) task.groundingSha = task._draftBaseSha;
+    } catch (e) { console.warn('[agentic-draft] could not read the draft base commit', e.message); }
 
     // Continuation / carried-work: put the earlier pass's landed edits on disk before the model starts (see applyPartialDiff).
     let partialDiff = null;
@@ -705,13 +815,22 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
         versionToken: task.applyBranchVersion,
         branchName: task.stacked ? task.stacked.branch : `agent/${task.id}`,
       } : {};
-      partialDiff = applyPartialDiff(worktreeDir, task.priorPartialDiff, versionOptions);
+      partialDiff = await applyPartialDiffWithReconcile(worktreeDir, task.priorPartialDiff, versionOptions);
+      if (partialDiff.reconcileReason) return { succeeded: false, reason: `prior partial diff does not apply to the fresh worktree and could not be reconciled: ${partialDiff.reconcileReason}` };
       appendHistoryEvent(task, 'advisory', partialDiff.applied
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
     }
-    const result = await runInWorktree(worktreeDir, { partialDiff });
-    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
+    // A finished patch needs no model. Its change goes through the same checks as a model's.
+    const exact = applyExactPatch(task, worktreeDir);
+    if (exact) appendHistoryEvent(task, 'implement-started', `applied the exact patch ${exact.sha} (no model call)`);
+    const result = exact
+      ? { response: 'Applied the exact patch in the request.\nRESOLUTION: implemented', toolCallLog: [], turnsUsed: 0 }
+      : await runInWorktree(worktreeDir, { partialDiff, venv: prep.venv });
+    const verdict = resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
+    // No tools ran by design: without this an empty tool log reads as a broken worker (infra-fault-detector.js).
+    if (exact) verdict.toolSessionTelemetry = { toolsEnabled: false, toolClientInitialized: false, toolCallCount: 0, toolResultCount: 0, toolFailureReason: null };
+    return verdict;
   } finally {
     cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName);
   }
@@ -790,17 +909,21 @@ function detectPrematureStop(ctx, capturedDiff) {
   if (typeof turnsUsed !== 'number' || turnsUsed >= PREMATURE_STOP_RATIO * maxTurns) return null;
   if (!NO_TOOLS_CLAIM_RE.test(String(summary || ''))) return null;
   task.prematureStop = { turnsUsed, maxTurns };
-  task.prematureStopNote = `The previous pass stopped after ${turnsUsed} of ${maxTurns} turns without editing and then said it had no tools. It was wrong: you have file tools (read_file, run_bash, edit_file, write_file) for the whole pass. Make the edits with them before summarising; only the final summary turn runs without tools.`;
+  const ofTurns = require('./implement-stop-reason.js').hasNoTurnCap(task) ? `${turnsUsed} turns (no turn limit)` : `${turnsUsed} of ${maxTurns} turns`;
+  task.prematureStopNote = `The previous pass stopped after ${ofTurns} without editing and then said it had no tools. It was wrong: you have file tools (read_file, run_bash, edit_file, write_file) for the whole pass. Make the edits with them before summarising; only the final summary turn runs without tools.`;
   task.retryableDraftBlock = true;
-  appendHistoryEvent(task, 'premature-stop', `${turnsUsed} of ${maxTurns} turns, no edits, forced summary claimed no tools`);
+  appendHistoryEvent(task, 'premature-stop', `${ofTurns}, no edits, forced summary claimed no tools`);
   return {
     succeeded: true,
     blocked: true,
-    blockedReason: `Agentic implement pass stopped early (premature-stop): ${turnsUsed} of ${maxTurns} turns, no edits, and its forced final summary claimed it had no tools -- the pass had tools; requeued with a note, not an infra-error`,
+    blockedReason: `Agentic implement pass stopped early (premature-stop): ${ofTurns}, no edits, and its forced final summary claimed it had no tools -- the pass had tools; requeued with a note, not an infra-error`,
     ...meta,
     capturedDiff: undefined,
   };
 }
+
+// A run with no turn limit is never told it ran out of turns (implement-stop-reason.js hasNoTurnCap).
+const runUncapped = (task) => require('./implement-stop-reason.js').hasNoTurnCap(task);
 
 /** Early-exit: no RESOLUTION line, but runPlanWithTools' forced final no-tools turn produced a forced summary. */
 function resolveNoResolutionForced(ctx) {
@@ -826,7 +949,9 @@ function resolveNoResolutionForced(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass exhausted its turn budget without making any edits -- likely needs grounding or a smaller scope',
+      blockedReason: runUncapped(task)
+        ? 'Agentic implement pass stopped without making any edits -- likely needs grounding or a smaller scope'
+        : 'Agentic implement pass exhausted its turn budget without making any edits -- likely needs grounding or a smaller scope',
       ...meta,
       capturedDiff: undefined,
     };
@@ -845,14 +970,14 @@ function resolveNoResolutionForced(ctx) {
     const continuations = Number(task.agenticContinuationCount) || 0;
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS && !byContext) {
       task.agenticContinuationCount = continuations + 1;
-      task.agenticContinuationNote = 'the pass ran out of turns and its forced final turn gave no resolution; finish from the partial diff';
+      task.agenticContinuationNote = `the pass ${runUncapped(task) ? 'stopped' : 'ran out of turns'} and its forced final turn gave no resolution; finish from the partial diff`;
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass ran out of turns with partial work and no resolution -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+        blockedReason: `Agentic implement pass ${runUncapped(task) ? 'stopped' : 'ran out of turns'} with partial work and no resolution -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
         ...meta,
         capturedDiff,
       };
@@ -865,7 +990,9 @@ function resolveNoResolutionForced(ctx) {
       blocked: true,
       blockedReason: byContext
         ? 'Agentic implement pass stopped because its context filled up (not because it ran out of turns) -- not a design question; requeued to be split into smaller pieces, not run again at the same size'
-        : 'Agentic implement pass ran out of turns and its forced final turn gave no resolution -- budget exhaustion, not a design question; requeued for a smaller scope',
+        : runUncapped(task)
+          ? 'Agentic implement pass stopped and its forced final turn gave no resolution -- not a design question; requeued for a smaller scope'
+          : 'Agentic implement pass ran out of turns and its forced final turn gave no resolution -- budget exhaustion, not a design question; requeued for a smaller scope',
       ...meta,
       capturedDiff: undefined,
     };
@@ -875,7 +1002,7 @@ function resolveNoResolutionForced(ctx) {
   task.adhocResolution = 'needs-human-decision';
   task.rawDiff = '';
   task.implementResponse = summary
-    || '(the agentic implement pass ran out of turns before reaching a conclusion; see its recorded tool activity for what it had investigated)';
+    || `(the agentic implement pass ${runUncapped(task) ? 'stopped' : 'ran out of turns'} before reaching a conclusion; see its recorded tool activity for what it had investigated)`;
   // 2026-09-16, pipeline hardening: result.forcedSummaryNonCompliant means the model
   // ignored runPlanWithTools' own explicit, bounded, twice-repeated demand for a
   // RESOLUTION: line -- a mechanical gate/model-compliance failure, NOT the same kind
@@ -997,8 +1124,36 @@ function resolveDecomposeMany(ctx) {
     };
   }
 
+  // Tests-only fold (step 3 of the chain): fold the split before storing it. If exactly one
+  // code piece survives and something was dropped, the task is a normal implement build with
+  // that piece. A throw keeps the unfolded split, and the failure is logged to pipeline history.
+  let storedSplit = subTasks;
+  let foldNote = '';
+  try {
+    const { pieces, dropped } = foldDraftSplit(subTasks, isVerificationOnlyPiece);
+    if (pieces.length === 1 && dropped > 0) {
+      const { pipelineDir } = getConfig();
+      task.rawText = pieces[0].rawText;
+      task.files = pieces[0].files;
+      delete task.subTaskProposals;
+      logPipelineEvent(pipelineDir, 'split-dropped', { taskId: task.id, reason: 'split dropped: one code piece after folding its tests' });
+      // Route: requeue as a normal implement build with the surviving piece (same retry mechanism as the re-scope path).
+      task.retryableDraftBlock = true;
+      return { succeeded: true, blocked: true, blockedReason: 'Split folded to one code piece after dropping its tests; requeued as a normal implement build', ...meta };
+    }
+    storedSplit = pieces;
+  } catch (e) {
+    // Route: the unfolded split is kept, and the reason is written onto implementResponse below so the review pass sees it.
+    foldNote = `fold failed, kept unfolded split: ${e.message}`;
+    try {
+      const { pipelineDir } = getConfig();
+      logPipelineEvent(pipelineDir, 'split-fold-failed', { taskId: task.id, reason: foldNote });
+    } catch (logErr) {
+      console.warn('agentic-draft-common: could not log split-fold-failed', logErr.message);
+    }
+  }
   task.adhocResolution = resolution;
-  task.subTaskProposals = subTasks;
+  task.subTaskProposals = storedSplit;
   task.rawDiff = '';
   // The pieces were written by a pass whose worktree ALREADY HAD the partial edits, so they describe what REMAINS. Dropping the diff left
   // pieces that assume imports/calls no branch contains (PropertyForager HUB0003, 2026-09-20). The diff rides on the task as
@@ -1007,6 +1162,7 @@ function resolveDecomposeMany(ctx) {
   task.implementResponse = decomposeDiff
     ? `${summary}\n\n(NOTE: an earlier pass made partial edits before this split; they are CARRIED into the first sub-task's worktree, so the sub-tasks describe what REMAINS to be done on top of them, not the whole change.)`
     : summary;
+  if (foldNote) task.implementResponse += `\n\n(NOTE: ${foldNote})`;
   return { succeeded: true, blocked: false, ...meta };
 }
 
@@ -1072,12 +1228,15 @@ function resolveNeedsHuman(ctx) {
     const { classifyImplementStop } = require('./implement-stop-reason.js');
     const { nextRequeueRecord } = require('./implement-requeue.js');
     // The model said it stopped (endClass 'stop'); the real turn count decides whether that is budget exhaustion.
-    const stopReason = classifyImplementStop({ turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum, endClass: 'stop' });
-    const premature = stopReason !== 'budget-exhausted';
+    const { hasNoTurnCap, stripBudgetClaim } = require('./implement-stop-reason.js');
+    const noCap = hasNoTurnCap(ctx.task);
+    const stopReason = noCap ? 'uncapped-budget-claim' : classifyImplementStop({ turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum, endClass: 'stop' });
+    const premature = !noCap && stopReason !== 'budget-exhausted';
+    if (noCap) appendHistoryEvent(task, 'budget-claim-uncapped', `tagged budget-exhausted after ${turnsUsedNum} turns on a run with no turn limit -- not counted as an early stop`);
     if (premature) task.earlyStop = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum, reason: stopReason };
     if (premature) {
       task.prematureStopCount = (Number(task.prematureStopCount) || 0) + 1;
-      appendHistoryEvent(task, 'premature-budget-stop', { taskId: task.id, count: task.prematureStopCount, round: continuations });
+      appendHistoryEvent(task, 'premature-budget-stop', `early stop ${task.prematureStopCount}: ${turnsUsedNum} of ${maxTurnsNum} turns, continuation round ${continuations}`);
       if (task.prematureStopCount >= 2) {
         const prematureLimitReason = `Agentic implement pass stopped early a second time (premature-budget-stop: ${turnsUsedNum} of ${maxTurnsNum} turns) -- early stops are capped at 2 and are not requeued again; needs a human`;
         task.blockedStage = 'needs-clarification';
@@ -1093,11 +1252,11 @@ function resolveNeedsHuman(ctx) {
         };
       }
     }
-    const prematureNote = premature ? ` (stopped early: ${stopReason}, ${turnsUsedNum} of ${maxTurnsNum} turns)` : '';
+    const prematureNote = premature ? ` (stopped early: ${stopReason}, ${turnsUsedNum} of ${maxTurnsNum} turns)` : (noCap ? ` (the run had no turn limit; it stopped after ${turnsUsedNum} turns)` : '');
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       const requeue = nextRequeueRecord({ task: { continuation: continuations }, tag: stopReason, turnsUsed: turnsUsedNum, keepWork: true });
       task.agenticContinuationCount = requeue.count;
-      task.agenticContinuationNote = summary;
+      task.agenticContinuationNote = noCap ? stripBudgetClaim(summary) : summary;
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
@@ -1123,6 +1282,19 @@ function resolveNeedsHuman(ctx) {
         succeeded: true,
         blocked: true,
         blockedReason: `Agentic implement pass stopped early (${stopReason}, ${turnsUsedNum} of ${maxTurnsNum} turns) -- requeued as continuation ${requeue.label}`,
+        ...meta,
+        capturedDiff: undefined,
+      };
+    }
+    if (noCap) {
+      // Ordinary retry: no turn-budget flags, and no continuation flag, so the reject-retry cap still ends a task that keeps doing this.
+      delete task.isAgenticContinuation;
+      delete task.agenticContinuationNote;
+      task.retryableDraftBlock = true;
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedReason: `Agentic implement pass gave up after ${turnsUsedNum} turns on a run with no turn limit -- requeued for a retry`,
         ...meta,
         capturedDiff: undefined,
       };
@@ -1175,34 +1347,56 @@ function resolveNeedsHuman(ctx) {
         needsClarification: true,
       };
     }
-    // A stop with no failed call is not an environment failure: the model named the environment, but no logged call failed. Keep the model's own text and the tail of its last run_bash output for the next attempt, and set no infraErrorRetry flag. An empty or non-array log keeps the path below unchanged.
+    // No logged call failed and no missing-target signal matched: the tag is not supported by the logs, so it is not retried as a tool fault. The block is recorded with the pass's final text as the reason, for a person to read. An empty or non-array log keeps the retry path below unchanged.
     const loggedCalls = (result && result.toolCallLog) || [];
     if (Array.isArray(loggedCalls) && loggedCalls.length > 0 && !loggedCalls.some((c) => toolCallFailed(c))) {
-      const lastRun = loggedCalls.filter((c) => c && c.tool === 'run_bash').pop();
-      const runRaw = lastRun ? (lastRun.result != null ? lastRun.result : lastRun.output) : null;
-      const runText = runRaw == null ? '' : (typeof runRaw === 'string' ? runRaw : JSON.stringify(runRaw));
-      const runTail = runText.slice(-600);
-      const noFailureNote = [String(summary || '').trim(), runTail ? 'last run_bash output (tail): ' + runTail : ''].filter(Boolean).join('\n\n');
-      const noFailureReason = 'the build stopped and named the environment, but no tool failed';
-      const continued = !!capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS;
+      const finalReason = String(summary || '').replace(/\s+/g, ' ').trim().slice(0, 600) || 'the pass gave no reason';
       const detail = buildInfraErrorDetail({ toolCallLog: loggedCalls, finalText: summary, lane: null, sandbox: null });
       task.infraErrorDetail = detail;
       delete task.infraErrorRetry;
-      task.infraErrorNote = noFailureNote;
-      task.retryableDraftBlock = true;
-      if (continued) {
-        task.agenticContinuationCount = continuations + 1;
-        task.agenticContinuationNote = noFailureNote;
-        task.priorPartialDiff = capturedDiff;
-        task.isAgenticContinuation = true;
-      }
-      appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- ${noFailureReason}; requeued for a clean retry -- infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
+      delete task.infraErrorBefore;
+      task.blockedStage = 'needs-clarification';
+      task.blockedReason = `Agentic implement pass tagged BLOCKER-TYPE: infra-error but no tool call failed; its final text: ${finalReason}`;
+      appendHistoryEvent(task, 'blocked', `tagged infra-error but no tool call failed -- routed to needs-clarification with the pass's final text -- infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: noFailureReason,
+        blockedStage: 'needs-clarification',
+        blockedReason: task.blockedReason,
         ...meta,
-        capturedDiff: continued ? capturedDiff : undefined,
+        capturedDiff: undefined,
+        needsClarification: true,
+      };
+    }
+    // A sandbox spawn failure on the last tool call (the process never ran), with no partial work: requeue it through the same
+    // continuation counter, and once that is spent hand it to a person with the stderr attached. No timer or poll is added.
+    const infraLog = (result && result.toolCallLog) || [];
+    const lastInfraCall = Array.isArray(infraLog) ? infraLog[infraLog.length - 1] : null;
+    const lastInfraResult = lastInfraCall && lastInfraCall.result;
+    const sandboxSpawnFailed = !capturedDiff && toolCallFailed(lastInfraCall)
+      && !!lastInfraResult && typeof lastInfraResult === 'object' && !Array.isArray(lastInfraResult)
+      && (lastInfraResult.exitCode === null || /spawnSync .* ETIMEDOUT|\bbwrap\b|\bEAGAIN\b/.test(String(lastInfraResult.stderr || '')));
+    if (sandboxSpawnFailed) {
+      const sandboxText = (lastToolFailureText(infraLog).trim() || 'the sandbox spawn failed with no stderr text').slice(0, 400);
+      if (continuations < MAX_AGENTIC_CONTINUATIONS) {
+        task.agenticContinuationCount = continuations + 1;
+        task.retryableDraftBlock = true;
+        const sandboxRequeue = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call (${sandboxText.slice(0, 300)}) with no partial work -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`;
+        appendHistoryEvent(task, 'blocked', sandboxRequeue);
+        return { succeeded: true, blocked: true, blockedReason: sandboxRequeue, ...meta, capturedDiff: undefined };
+      }
+      const sandboxHandoff = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call, still failing after ${continuations} continuation(s); stderr: ${sandboxText}`;
+      task.blockedStage = 'needs-clarification';
+      task.blockedReason = sandboxHandoff;
+      appendHistoryEvent(task, 'blocked', sandboxHandoff);
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedStage: 'needs-clarification',
+        blockedReason: sandboxHandoff,
+        ...meta,
+        capturedDiff: undefined,
+        needsClarification: true,
       };
     }
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
@@ -1269,7 +1463,7 @@ function resolveNeedsHuman(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass ended RESOLUTION: needs-human-decision with zero edits and a re-run request -- exhausted its turn budget on orientation, not a real design question',
+      blockedReason: `Agentic implement pass ended RESOLUTION: needs-human-decision with zero edits and a re-run request -- ${runUncapped(task) ? 'it stopped during orientation' : 'exhausted its turn budget on orientation'}, not a real design question`,
       ...meta,
       capturedDiff: undefined,
     };
@@ -1286,7 +1480,7 @@ function resolveNeedsHuman(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: `Agentic implement pass ran out of turns mid-implementation with partial work landed and no real design question -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+      blockedReason: `Agentic implement pass ${runUncapped(task) ? 'stopped' : 'ran out of turns'} mid-implementation with partial work landed and no real design question -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
       ...meta,
       capturedDiff,
     };
@@ -1331,6 +1525,9 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   task.retryableDraftBlock = false;
   // premature-stop note from an earlier attempt: reject-retry-check.js already showed and deleted it; never let a stale one pick the next feedback.
   delete task.prematureStopNote;
+  // needsClarification from an earlier pass must not survive a later pass either: a clean
+  // redraft returns blocked:false, and task-level readers must not still see the old question.
+  delete task.needsClarification;
   // draft-attempt-record.js: the caller records this tier's real output, tool activity,
   // and -- on a NON-clean outcome (degenerate / no RESOLUTION line / bad decompose) where
   // resolveAgenticDraft otherwise stages nothing -- whatever the model left in the
@@ -1357,7 +1554,9 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
       // requires (corrupt binary patch at apply time), and for an ordinary text diff
       // fails to restore the exactly-one trailing newline `git apply` needs (the
       // original 2026-09-08 incident this shared helper exists to fix).
-      return normalizeDiffOutput(runGit(['diff', '--cached', '--full-index', '--binary'], worktreeDir)) || undefined;
+      // git writes the diff to a file: a diff over runGit's 1 MB stdout buffer fails with ENOBUFS.
+      const outFile = path.join(os.tmpdir(), `draft-diff-${process.pid}-${Date.now()}-best.patch`);
+      return normalizeDiffOutput(captureWorktreeDiff({ worktree: worktreeDir, revArgs: ['--cached', '--full-index', '--binary'], outFile, timeoutMs: GIT_TIMEOUT_MS })) || undefined;
     } catch {
       return undefined;
     }
@@ -1372,10 +1571,13 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
     return resolveDegenerate(ctx);
   }
 
-  const resolutionMatch = summary.match(RESOLUTION_RE);
-  let resolution = resolutionMatch ? resolutionMatch[1].toLowerCase() : null;
+  const resolutionRead = readResolution(summary);
+  let resolution = resolutionRead ? resolutionRead.verdict : null;
   if (modelLabel) task.draftModel = modelLabel;
   meta.resolution = resolution || undefined;
+  if (resolutionRead && resolutionRead.note) {
+    appendHistoryEvent(task, 'advisory', `closing text quotes another RESOLUTION verdict before its own; read as the last one. Earlier line: ${resolutionRead.note}`.slice(0, 600));
+  }
 
   if (!resolution) {
     // Fix (2026-08-31, bra-1788142124203): the run hit its turn cap and even
@@ -1390,8 +1592,17 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
     return resolveNoResolutionUnforced(ctx);
   }
 
+  if (resolution === 'decompose' && exactPatchOf(task)) {
+    // The builder may not cut an exact patch either: refused and counted like the size check's refused split, then asked of the owner.
+    const { refuseDecomposeDraft } = require('./lib/draft-context.js');
+    const verdict = refuseDecomposeDraft(task, { line: exactPatchOf(task).line });
+    if (verdict) return { ...verdict, ...meta };
+    task.retryableDraftBlock = true;
+    return { succeeded: true, blocked: true, blockedReason: 'The request carries an exact patch: apply it as it is, do not split it', ...meta, capturedDiff: bestEffortDiff() };
+  }
+
   if (resolution === 'decompose') {
-    const afterResolution = summary.slice(resolutionMatch.index + resolutionMatch[0].length);
+    const afterResolution = resolutionRead.tail;
     const subTasks = parseSubTaskProposals(afterResolution);
     const n = subTasks ? subTasks.length : 0;
     // Three sub-branches, extracted verbatim into their own per-case helpers
@@ -1415,10 +1626,13 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   try {
     // stageDraftChanges: stages everything, then unstages side-effect files (lockfiles, node_modules...) a
     // sandbox `npm install` may have rewritten -- see src/lib/draft-side-effects.js.
-    const { excluded } = stageDraftChanges({ worktreeDir, runGit, task });
+    const { excluded, savedTestRuns = [] } = stageDraftChanges({ worktreeDir, runGit, task });
     if (excluded.length) appendHistoryEvent(task, 'advisory', `excluded side-effect file(s) from the captured diff: ${excluded.join(', ')}`);
+    for (const name of savedTestRuns) appendHistoryEvent(task, 'advisory', `left out of the diff: ${name} (saved test run)`);
     // --full-index --binary: see group-b-worktree-diff.js's own note (2026-09-14).
-    rawDiff = runGit(['diff', '--cached', '--full-index', '--binary'], worktreeDir);
+    // git writes the diff to a file: a diff over runGit's 1 MB stdout buffer failed with ENOBUFS on every attempt.
+    const outFile = path.join(os.tmpdir(), `draft-diff-${process.pid}-${Date.now()}.patch`);
+    rawDiff = captureWorktreeDiff({ worktree: worktreeDir, revArgs: ['--cached', '--full-index', '--binary'], outFile, timeoutMs: GIT_TIMEOUT_MS });
   } catch (e) {
     return { succeeded: false, reason: `could not capture git diff from the worktree: ${e.message}`, ...meta };
   }
@@ -1509,6 +1723,19 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
         capturedDiff: trimmedDiff,
       };
     }
+  } else if (resolution === 'implemented') {
+    // "implemented" with nothing changed in the worktree: review refuses it for certain (review-task.js emptyAdhocDraftReason), but only after the whole wait there.
+    // Send it back now, with the reason, so the next pass writes the change (2026-12-26: two critical drafts sat in review with a summary and no diff).
+    const reason = 'the closing text says implemented, but the worktree holds no change';
+    task.retryableDraftBlock = true;
+    task.adhocDiffSubstanceFeedback = 'Your last pass said RESOLUTION: implemented, but no file in the worktree differed from the base branch, so there was nothing to review. '
+      + 'Make the change in the worktree itself (not in a copy elsewhere), do not commit or stash it, and check that `git status --short` lists your files before you finish.';
+    return {
+      succeeded: true,
+      blocked: true,
+      blockedReason: `Agentic implement pass produced no diff -- ${reason}`,
+      ...meta,
+    };
   } else if (resolution === 'no-changes-needed') {
     // Sibling of the check above: an empty diff sailed past adhocDiffSubstanceProblem
     // entirely (it early-returns on an empty diff) with zero verification, landing only on
@@ -1523,7 +1750,7 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
       // re-issue as a decompose directive (mirroring the negation of isLeafTask in
       // local-agentic-write-draft.js) UNLESS this is already a confirmed-atomic leaf
       // (decomposed from a parent or rescoped from a decompose), which must implement.
-      if (!(task.promptContext && (task.promptContext.decomposedFrom || task.rescopedFromDecompose))) {
+      if (!hasDecomposeContext(task)) {
         task.decomposeDirective = true;
       }
       return {
@@ -1538,7 +1765,7 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   }
 
   task.adhocResolution = resolution;
-  task.rawDiff = trimmedDiff;
+  require('./first-build.js').setDraftDiff(task, trimmedDiff);
   // The captured diff is cumulative (the worktree started with the prior partial diff applied), so it now carries that work.
   delete task.priorPartialDiff;
   delete task.carriedPartialDiff;
@@ -1618,9 +1845,10 @@ function summariseInvestigation(responseText, toolCallLog) {
 }
 
 module.exports = {
+  resolveNeedsHuman,
   GIT_ENV, GIT_TIMEOUT_MS, runGit, priorRejectionBlock, groundedOnlyBlock,
-  RESOLUTION_RE, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
-  agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff,
+  RESOLUTION_RE, readResolution, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
+  agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff, applyPartialDiffWithReconcile,
   runAgenticDraftInWorktree, resolveAgenticDraft,
   summariseInvestigation,
   BLOCKER_TYPE_RE,
@@ -1629,6 +1857,7 @@ module.exports = {
   detectMissingTargetReport,
   buildInfraErrorDetail,
   lastToolFailureText,
+  toolCallFailed,
   MISSING_TARGET_SIGNALS,
   detectPrematureStop, NO_TOOLS_CLAIM_RE,
   BUILD_CHOICE_RE, askBackAllowed, buildChoiceNote,

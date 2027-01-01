@@ -65,6 +65,12 @@ function decide(text, exists) {
 
 function git(repoRoot, args) {
   const r = spawnSync('git', ['-C', repoRoot, ...args], { encoding: 'utf8', timeout: 30000 });
+  if (r.error) {
+    // A spawn failure or timeout is not the same as a missing ref (a non-zero exit): callers must not read it as absent.
+    const e = new Error(`git ${args.join(' ')} failed: ${r.error.code || r.error.message}`);
+    e.gitError = true;
+    throw e;
+  }
   return r.status === 0 ? r.stdout : null;
 }
 
@@ -102,7 +108,15 @@ function checkTask(task, { repoRoot, env = process.env, gitFn = git, now = () =>
       fs.appendFileSync(file, `${JSON.stringify({ at: now().toISOString(), taskId: task.id || null, mode: m, action: m === 'on' ? 'parked' : 'would-park', files: d.files, base: reader.base, reason: result.reason })}\n`);
     } catch (_) { /* the ledger is best-effort */ }
     return result;
-  } catch (_) {
+  } catch (err) {
+    // Only git failures are recorded here, so a skipped check can be found afterwards in the ledger. Every other failure still returns null silently.
+    if (err && err.gitError && task) {
+      try {
+        const file = ledgerPath(env);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.appendFileSync(file, `${JSON.stringify({ at: now().toISOString(), taskId: task.id || null, mode: m, action: 'skipped-git-error', reason: err.message })}\n`);
+      } catch (_) { /* the ledger is best-effort */ }
+    }
     return null;
   }
 }

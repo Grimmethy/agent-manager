@@ -1,0 +1,4 @@
+[
+  { "id": "cloud-a", "cloud": true, "model": "big:cloud", "env": { "OLLAMA_URL": "https://cloud.example.invalid" } },
+  { "id": "worker", "model": "small:8b" }
+]
