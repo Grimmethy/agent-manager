@@ -2819,3 +2819,42 @@ test('diff capture: an over-1 MB diff with multi-byte text and no trailing newli
     assert.ok(task.rawDiff.includes('\\ No newline at end of file'));
   });
 });
+
+// infra-error sandbox spawn failure: requeue below the continuation limit, hand-off to a person at it (fixtures only).
+{
+  const { resolveNeedsHuman } = require('./agentic-draft-common.js');
+  const sandboxResult = { toolCallLog: [{ tool: 'run_bash', args: { command: 'node --test x.js' }, result: { exitCode: null, stderr: 'spawnSync /bin/bash ETIMEDOUT' } }], forcedSummary: false, turnsUsed: 3 };
+  const summary = 'BLOCKER-TYPE: infra-error\nthe sandbox could not start the shell';
+  const ctxFor = (count, result = sandboxResult) => ({
+    task: { id: 'fixture-sandbox', title: 'fixture', history: [], agenticContinuationCount: count },
+    result,
+    summary,
+    meta: {},
+    bestEffortDiff: () => '',
+  });
+
+  test('infra-error sandbox spawn failure with no partial work is requeued below the limit', () => {
+    const ctx = ctxFor(0);
+    const out = resolveNeedsHuman(ctx);
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /sandbox spawn failure/);
+    assert.doesNotMatch(out.blockedReason, /no tool call failed/);
+    assert.equal(out.needsClarification, undefined);
+    assert.equal(ctx.task.agenticContinuationCount, 1);
+    assert.equal(ctx.task.retryableDraftBlock, true);
+  });
+
+  test('infra-error sandbox spawn failure at the continuation limit hands off to a person with stderr attached', () => {
+    const out = resolveNeedsHuman(ctxFor(2));
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.match(out.blockedReason, /spawnSync \/bin\/bash ETIMEDOUT/);
+  });
+
+  test('infra-error whose last logged call succeeded keeps the no-tool-call-failed hand-off', () => {
+    const okResult = { toolCallLog: [{ tool: 'read_file', args: { path: 'a.js' }, result: { content: 'x' } }], forcedSummary: false, turnsUsed: 2 };
+    const out = resolveNeedsHuman(ctxFor(0, okResult));
+    assert.equal(out.needsClarification, true);
+    assert.match(out.blockedReason, /no tool call failed/);
+  });
+}

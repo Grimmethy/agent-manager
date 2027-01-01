@@ -1368,6 +1368,37 @@ function resolveNeedsHuman(ctx) {
         needsClarification: true,
       };
     }
+    // A sandbox spawn failure on the last tool call (the process never ran), with no partial work: requeue it through the same
+    // continuation counter, and once that is spent hand it to a person with the stderr attached. No timer or poll is added.
+    const infraLog = (result && result.toolCallLog) || [];
+    const lastInfraCall = Array.isArray(infraLog) ? infraLog[infraLog.length - 1] : null;
+    const lastInfraResult = lastInfraCall && lastInfraCall.result;
+    const sandboxSpawnFailed = !capturedDiff && toolCallFailed(lastInfraCall)
+      && !!lastInfraResult && typeof lastInfraResult === 'object' && !Array.isArray(lastInfraResult)
+      && (lastInfraResult.exitCode === null || /spawnSync .* ETIMEDOUT|\bbwrap\b|\bEAGAIN\b/.test(String(lastInfraResult.stderr || '')));
+    if (sandboxSpawnFailed) {
+      const sandboxText = (lastToolFailureText(infraLog).trim() || 'the sandbox spawn failed with no stderr text').slice(0, 400);
+      if (continuations < MAX_AGENTIC_CONTINUATIONS) {
+        task.agenticContinuationCount = continuations + 1;
+        task.retryableDraftBlock = true;
+        const sandboxRequeue = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call (${sandboxText.slice(0, 300)}) with no partial work -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`;
+        appendHistoryEvent(task, 'blocked', sandboxRequeue);
+        return { succeeded: true, blocked: true, blockedReason: sandboxRequeue, ...meta, capturedDiff: undefined };
+      }
+      const sandboxHandoff = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call, still failing after ${continuations} continuation(s); stderr: ${sandboxText}`;
+      task.blockedStage = 'needs-clarification';
+      task.blockedReason = sandboxHandoff;
+      appendHistoryEvent(task, 'blocked', sandboxHandoff);
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedStage: 'needs-clarification',
+        blockedReason: sandboxHandoff,
+        ...meta,
+        capturedDiff: undefined,
+        needsClarification: true,
+      };
+    }
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       task.agenticContinuationCount = continuations + 1;
       task.agenticContinuationNote = summary;
@@ -1814,6 +1845,7 @@ function summariseInvestigation(responseText, toolCallLog) {
 }
 
 module.exports = {
+  resolveNeedsHuman,
   GIT_ENV, GIT_TIMEOUT_MS, runGit, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
   agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff, applyPartialDiffWithReconcile,
