@@ -9,6 +9,8 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { detectTruncatedImplementResponse } = require('./validate-implement-truncation.js');
 const { classifyNullOutcome } = require('./advisory-null-outcome.js');
 const { isHubChildTask } = require('./review-executed-verification.js');
+const { spawnSync } = require('node:child_process');
+const { isRustRepo } = require('./lib/rust-detect.js');
 
 // A source declaring deterministicReview replaces the whole LLM majority-vote path with a
 // mechanical validate function (brain_dump_sort: parse the classification JSON, check the
@@ -138,13 +140,56 @@ function commentOnlyGate({ task, recordModelOutcome }) {
   return null;
 }
 
+// Rust gates (feature agent-manager-handles-rust-repos-well, FF-3/3a). They run only when the repo has a Cargo.toml at its root (isRustRepo).
+// Each gate first probes its tool with a version call. A tool that is missing is logged as 'not run' and never rejects the task. A tool that ran
+// and exited non-zero rejects the task. cargo runs offline (CARGO_NET_OFFLINE=true) and is spawned with an argument array, never through a shell.
+const RUST_GATES = [
+  { name: 'cargo fmt --check', tool: 'cargo fmt', probe: ['fmt', '--version'], args: ['fmt', '--check'] },
+  { name: 'cargo clippy --all-targets -- -D warnings', tool: 'cargo clippy', probe: ['clippy', '--version'], args: ['clippy', '--all-targets', '--', '-D', 'warnings'] },
+  { name: 'cargo test', tool: 'cargo test', probe: ['--version'], args: ['test'] },
+];
+const RUST_OUTPUT_TAIL = 1500;
+
+function runRustGate(spec, { task, recordModelOutcome, repoRoot, spawn = spawnSync }) {
+  const env = { ...process.env, CARGO_NET_OFFLINE: 'true' };
+  const probe = spawn('cargo', spec.probe, { encoding: 'utf8', env, cwd: repoRoot });
+  if (probe.error || probe.status !== 0) {
+    appendHistoryEvent(task, 'advisory', `gate ${spec.name}: not run: ${spec.tool} is not installed`);
+    return null;
+  }
+  const run = spawn('cargo', spec.args, { encoding: 'utf8', env, cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 });
+  if (!run.error && run.status === 0) {
+    appendHistoryEvent(task, 'advisory', `gate ${spec.name}: pass`);
+    return null;
+  }
+  const code = run.error ? `error: ${run.error.message}` : `exit code ${run.status}`;
+  const output = `${run.stdout || ''}${run.stderr || ''}`.trim();
+  const tail = output.slice(-RUST_OUTPUT_TAIL);
+  appendHistoryEvent(task, 'advisory', `gate ${spec.name}: fail (${code})`);
+  appendHistoryEvent(task, 'advisory', `gate ${spec.name} output:\n${tail}`);
+  const reason = `Deterministic Rust gate failed: ${spec.name} (${code})\n${tail}`;
+  task.reviewProvider = 'deterministic-rust-gate';
+  recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+  appendHistoryEvent(task, 'blocked', reason);
+  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict: 'skipped' };
+}
+
+function rustGates(ctx) {
+  if (!isRustRepo(ctx.repoRoot)) return null;
+  for (const spec of RUST_GATES) {
+    const result = runRustGate(spec, ctx);
+    if (result) return result;
+  }
+  return null;
+}
+
 // ctx: { task, recordModelOutcome, secondBrainDir, repoRoot }.
 function runEarlyGates(ctx) {
-  for (const gate of [truncationGuard, deterministicValidatorGate, nullOutcomeGate, commentOnlyGate]) {
+  for (const gate of [truncationGuard, deterministicValidatorGate, nullOutcomeGate, commentOnlyGate, rustGates]) {
     const result = gate(ctx);
     if (result) return result;
   }
   return null;
 }
 
-module.exports = { deterministicReviewValidator, truncationGuard, deterministicValidatorGate, nullOutcomeGate, commentOnlyGate, runEarlyGates };
+module.exports = { deterministicReviewValidator, truncationGuard, deterministicValidatorGate, nullOutcomeGate, commentOnlyGate, rustGates, runEarlyGates };
