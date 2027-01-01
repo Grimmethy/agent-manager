@@ -112,7 +112,6 @@ function recordResult({ pipelineDir, result }) {
   }
   const stored = { itemId: item.id, featureId: item.featureId, verdict, unmetSentence: unmet, proof: { kind: proof.kind || '', text: proof.text || '' }, at: new Date().toISOString() };
   if (MISSES.includes(verdict) && !stored.unmetSentence) throw new Error('goal-check: a miss needs the unmet sentence of the request');
-  store.results = store.results.filter((r) => r.itemId !== item.id);
   store.results.push(stored);
   let repair = null;
   if (MISSES.includes(verdict) && !store.repairs.some((r) => r.itemId === item.id)) {
