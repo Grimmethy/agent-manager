@@ -99,3 +99,34 @@ test('step with no dependents: returns [] and writes no file', () => {
   assert.equal(fs.existsSync(path.join(root, 'queue', 'pending')), true);
   assert.deepEqual(fs.readdirSync(path.join(root, 'queue', 'pending')), []);
 });
+
+test('dependents in adhoc, pending, needs-clarification and blocked are each repointed in place; coordinating is skipped', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dependency-discard-states-'));
+  for (const d of ['adhoc', 'pending', 'needs-clarification', 'blocked', 'coordinating', 'done']) {
+    fs.mkdirSync(path.join(root, 'queue', d), { recursive: true });
+  }
+  writeRecord(root, 'adhoc', 't-adhoc', { dependsOn: ['dep-d'], title: 'in adhoc' });
+  writeRecord(root, 'pending', 't-pending', { dependsOn: ['dep-d'], title: 'in pending' });
+  writeRecord(root, 'needs-clarification', 't-clar', { dependsOn: ['dep-d'], title: 'in needs-clarification' });
+  writeRecord(root, 'blocked', 't-blocked', { dependsOn: ['dep-d'], title: 'in blocked' });
+  writeRecord(root, 'coordinating', 't-hub', { dependsOn: ['dep-d'], title: 'hub record' });
+
+  const actions = discardActionsFor(root, 'dep-d', { reason: 'superseded', replacementId: 'adhoc-redo-3' });
+  assert.deepEqual(
+    actions.map((a) => a.taskId).sort(),
+    ['t-adhoc', 't-blocked', 't-clar', 't-pending'],
+  );
+  assert.ok(actions.every((a) => a.type === 'repoint' && a.to === 'adhoc-redo-3'));
+  applyDiscardActions(root, actions);
+
+  for (const [state, id] of [
+    ['adhoc', 't-adhoc'],
+    ['pending', 't-pending'],
+    ['needs-clarification', 't-clar'],
+    ['blocked', 't-blocked'],
+  ]) {
+    assert.ok(fs.existsSync(path.join(root, 'queue', state, `${id}.json`)), `${id} stays in ${state}`);
+    assert.deepEqual(readRecord(root, state, id).dependsOn, ['adhoc-redo-3']);
+  }
+  assert.deepEqual(readRecord(root, 'coordinating', 't-hub').dependsOn, ['dep-d']);
+});
