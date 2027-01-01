@@ -73,11 +73,68 @@ test('hasOriginRemote is false when git fails or prints nothing, true when a URL
   assert.equal(hasOriginRemote(() => 'https://example.invalid/x.git\n'), true);
 });
 
-test('classifying and building runtime-data hold text issues no git call', () => {
+test('recoverable known path stays out of unattributable and runtimeData', () => {
+  const r = classifyDirtyPaths(' M Docs/CHANGE_REVIEW_CANDIDATES.md\n', 'storyforge');
+  assert.deepEqual(r.recoverable, ['Docs/CHANGE_REVIEW_CANDIDATES.md']);
+  assert.deepEqual(r.unattributable, []);
+  assert.deepEqual(r.runtimeData, []);
+});
+
+test('runtime file with no repo key is unattributable and the runtime map is never consulted', () => {
+  const rtPath = require.resolve('../src/lib/runtime-data-paths.js');
+  const acPath = require.resolve('../src/lib/apply-clone-dirt.js');
+  const saved = require.cache[rtPath];
   const calls = [];
-  const run = (args) => { calls.push(args); throw new Error('must not run'); };
-  const r = classifyDirtyPaths(' M stories/enough.json\n', 'storyforge');
-  buildRuntimeDataHoldText(r.runtimeData, '/repo');
-  assert.deepEqual(calls, []);
-  assert.equal(typeof run, 'function');
+  const fake = { RUNTIME_DATA_PATHS: {}, isRuntimeDataPath: (k, p) => { calls.push([k, p]); return true; } };
+  require.cache[rtPath] = { id: rtPath, filename: rtPath, loaded: true, exports: fake };
+  delete require.cache[acPath];
+  try {
+    const mod = require(acPath);
+    const r = mod.classifyDirtyPaths(' M stories/enough.json\n');
+    assert.deepEqual(calls, []);
+    assert.deepEqual(r.unattributable, ['stories/enough.json']);
+    assert.deepEqual(r.runtimeData, []);
+  } finally {
+    delete require.cache[acPath];
+    if (saved) require.cache[rtPath] = saved; else delete require.cache[rtPath];
+  }
+});
+
+test('runtime file under a repo key that does not list it is unattributable', () => {
+  const r = classifyDirtyPaths(' M stories/enough.json\n', 'books');
+  assert.deepEqual(r.unattributable, ['stories/enough.json']);
+  assert.deepEqual(r.runtimeData, []);
+});
+
+test('quoted porcelain path is unquoted before classification', () => {
+  const r = classifyDirtyPaths(' M "stories/enough.json"\n', 'storyforge');
+  assert.deepEqual(r.runtimeData, ['stories/enough.json']);
+});
+
+test('hold text names every runtime file given, not only the first', () => {
+  const text = buildRuntimeDataHoldText(['stories/enough.json', 'stories/other.json'], '/repo');
+  assert.ok(text.includes('stories/enough.json'));
+  assert.ok(text.includes('stories/other.json'));
+});
+
+test('whitespace-only origin output counts as no origin remote', () => {
+  assert.equal(hasOriginRemote(() => ' \n'), false);
+});
+
+test('classifying and building runtime-data hold text issues no child_process call', () => {
+  const cp = require('child_process');
+  const names = ['execFileSync', 'spawnSync', 'execSync', 'exec', 'execFile', 'spawn'];
+  const saved = {};
+  const hits = [];
+  for (const n of names) {
+    saved[n] = cp[n];
+    cp[n] = () => { hits.push(n); throw new Error('no child_process call allowed on the hold-text path'); };
+  }
+  try {
+    const r = classifyDirtyPaths(' M stories/enough.json\n', 'storyforge');
+    buildRuntimeDataHoldText(r.runtimeData, '/repo');
+    assert.deepEqual(hits, []);
+  } finally {
+    for (const n of names) cp[n] = saved[n];
+  }
 });
