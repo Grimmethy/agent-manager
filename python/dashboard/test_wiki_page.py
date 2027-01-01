@@ -65,6 +65,29 @@ class WikiPageRoute(unittest.TestCase):
             self.assertEqual(got.status_code, 404, name)
             self.assertNotIn("OUTSIDE", got.get_data(as_text=True))
 
+    def test_links_keep_the_machine_and_the_page_names_it(self):
+        page = page_html({"ok": True, "content": "- [sub](folder-0123456789abcdef.md)\n- [[machine|alpha]]\n", "machine": "beta", "machines": ["beta", "gamma"]})
+        self.assertIn('href="/wiki-page?name=folder-0123456789abcdef.md&amp;machine=beta"', page)
+        self.assertIn('href="/wiki-page?name=machine.md&amp;machine=beta"', page)
+        self.assertIn('href="/wiki-page?machine=beta">Index start', page)
+        self.assertIn('href="/wiki-page">This dashboard', page)
+        self.assertIn('href="/wiki-page?machine=gamma">Machine gamma', page)
+        self.assertIn("<h2>Machine: beta</h2>", page)
+        self.assertNotIn("Machine beta</a>", page)
+        local = page_html({"ok": True, "content": "- [[machine|alpha]]\n", "machines": ["beta"]})
+        self.assertIn('href="/wiki-page?name=machine.md"', local)
+        self.assertIn('href="/wiki-page?machine=beta">Machine beta', local)
+
+    def test_the_route_hands_the_machine_name_on_and_an_unknown_one_is_refused(self):
+        config = self.base / "wiki-index.json"
+        config.write_text('{"machineName": "alpha", "machines": ["alpha"]}')
+        with mock.patch.dict(os.environ, {"WIKI_INDEX_CONFIG": str(config)}):
+            got = self.client.get("/wiki-page", query_string={"machine": "beta"})
+            self.assertEqual(got.status_code, 404)
+            self.assertIn("not a configured machine", got.get_data(as_text=True))
+            self.assertEqual(self.client.get("/wiki-page", query_string={"machine": "alpha"}).status_code, 200)
+            self.assertEqual(self.client.get("/wiki-page", query_string={"name": "--stdin"}).status_code, 404)
+
     def test_the_wiki_links_card_leads_to_the_view(self):
         self.assertIn('href="/wiki-page"', self.client.get("/wikilink-card").get_data(as_text=True))
 
