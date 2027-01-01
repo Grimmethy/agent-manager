@@ -31,6 +31,7 @@ const os = require('os');
 const childProcess = require('child_process'); // execFileSync looked up at call time so tests can stub `ps`
 const { hasLiveWorkerAncestor } = require('./dead-process-check.js');
 const { getLanes } = require('./lanes.js');
+const { readLogTail } = require('./audit/log-tail-reader.js');
 
 const CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly -- matches system-report.js's own hourly period, a natural fit since "completions in the last hour" IS the window this checks.
 const THROUGHPUT_WINDOW_MS = 60 * 60 * 1000;
@@ -167,27 +168,6 @@ function checkOrphanedModelCalls(ps) {
 // log (queue-watchdog.log hit this) throws ERR_STRING_TOO_LONG and the file goes unscanned.
 const LOG_TAIL_MAX_BYTES = 1024 * 1024;
 
-// Reads only the last `maxBytes` of a file. Returns the decoded text and how many leading
-// bytes were skipped (0 when the whole file fit).
-function readLogTail(filePath, maxBytes) {
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    const size = fs.fstatSync(fd).size;
-    const start = Math.max(0, size - maxBytes);
-    const length = size - start;
-    const buf = Buffer.alloc(length);
-    let read = 0;
-    while (read < length) {
-      const n = fs.readSync(fd, buf, read, length - read, start + read);
-      if (n === 0) break;
-      read += n;
-    }
-    return { text: buf.subarray(0, read).toString('utf8'), skippedBytes: start };
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
 function tailLogErrorSignatures(logDir, lines = 200, maxBytes = LOG_TAIL_MAX_BYTES) {
   const findings = [];
   let names;
@@ -202,7 +182,9 @@ function tailLogErrorSignatures(logDir, lines = 200, maxBytes = LOG_TAIL_MAX_BYT
     let content;
     let skippedBytes = 0;
     try {
-      ({ text: content, skippedBytes } = readLogTail(path.join(logDir, name), maxBytes));
+      const tail = readLogTail(path.join(logDir, name), maxBytes);
+      content = tail.text;
+      skippedBytes = tail.totalSize - Buffer.byteLength(tail.text, 'utf8');
     } catch (err) {
       console.warn(`tailLogErrorSignatures: failed to read "${name}": ${err.message} (${err.code || 'unknown'})`);
       findings.push(`${name}: unreadable (${err.message} ${err.code || 'unknown'})`);
@@ -210,8 +192,7 @@ function tailLogErrorSignatures(logDir, lines = 200, maxBytes = LOG_TAIL_MAX_BYT
     }
     if (skippedBytes > 0) findings.push(`${name}: tail read, ${skippedBytes} bytes skipped (file exceeds ${maxBytes} bytes; only the last ${maxBytes} bytes were scanned)`);
     let recentLines = content.split('\n');
-    // The first segment may be a partial line (the window started mid-line). It is still
-    // scanned: a match in its visible text is real evidence, so it is not dropped.
+    // The reader already drops a partial first line, so every remaining line is whole.
     recentLines = recentLines.slice(-lines);
     for (const sig of LOG_ERROR_SIGNATURES) {
       const hitCount = recentLines.filter((l) => sig.pattern.test(l)).length;
