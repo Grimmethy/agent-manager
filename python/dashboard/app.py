@@ -936,6 +936,17 @@ def reviewer_instance_ids() -> list[str]:
     return ids
 
 
+def lane_does_review() -> bool:
+    """True only when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true' (the same exact match as src/next-claimable-task.js). Lanes then do their own review,
+    so no separate reviewer daemon is expected or shown."""
+    return os.environ.get("AGENT_MANAGER_LANE_DOES_REVIEW") == "true"
+
+
+def is_reviewer_instance_id(instance_id: str) -> bool:
+    """True for the plain `reviewer` and every `reviewer-<gpu>` daemon id."""
+    return instance_id == "reviewer" or instance_id.startswith("reviewer-")
+
+
 def _expected_instance_ids() -> list[str]:
     """Every daemon scripts/launch.sh starts: one worker lane per GPU (worker_lane_ids()), the
     review daemons (reviewer_instance_ids()) and the queue-watchdog, which are listed only when an active repo root is set
@@ -948,7 +959,8 @@ def _expected_instance_ids() -> list[str]:
     # project (repo root) is active, so they are listed only then.
     ids = [lane["id"] for lane in worker_lane_defs() if lane.get("id")]
     if get_active_repo_root():
-        ids += reviewer_instance_ids()
+        if not lane_does_review():
+            ids += reviewer_instance_ids()
         ids.append("watchdog")
     return ids
 
@@ -3862,4 +3874,9 @@ if __name__ == "__main__":
     from reload_hold import install_gate
     install_gate()
 
-    app.run(host=host, port=port, debug=False, use_reloader=True, threaded=True, ssl_context=ssl_context)
+    # Werkzeug's stat reloader ignores test files (test_*.py anywhere under python/dashboard).
+    # Editing a test must not restart the live dashboard and cut in-flight chat turns.
+    # Every other .py file still triggers the restart as before. Werkzeug matches these
+    # patterns with fnmatch against the absolute path, so "*/test_*.py" hits only test files.
+    app.run(host=host, port=port, debug=False, use_reloader=True, threaded=True, ssl_context=ssl_context,
+            exclude_patterns=["*/test_*.py"])

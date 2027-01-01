@@ -39,6 +39,15 @@ const sweep = (f, extra = {}) => sweepBranchConflicts({
   env: { AGENT_MANAGER_QUEUE_EVENTS: 'off' }, indexDir: f.indexDir, runId: 'RUN-FALLBACK-42', ...extra,
 });
 
+// Records every git call and answers "no such branch" (code 2). The sweep reaches the branch lookup for each done record it examines and stops there,
+// so the calls show which records were examined and nothing live is touched.
+const recordingGit = (calls) => (repoRoot, args) => { calls.push(args.join(' ')); return { code: 2, out: '' }; };
+const quietly = async (fn) => {
+  const orig = console.error;
+  console.error = () => {};
+  try { return await fn(); } finally { console.error = orig; }
+};
+
 test('FINISHED_RECORDS_OPEN: the done folder is read directly and the log names the run id', async () => {
   const f = fixture();
   const err = new Error('index locked');
@@ -56,6 +65,26 @@ test('FINISHED_RECORDS_OPEN: the done folder is read directly and the log names 
   assert.ok(logs.some((l) => l.includes('RUN-FALLBACK-42')), 'the log line names the run id');
 });
 
+test('FINISHED_RECORDS_OPEN: the fallback reads the done folder, so the pending-merge record t1 is examined', async () => {
+  const f = fixture();
+  const err = new Error('index locked');
+  err.code = 'FINISHED_RECORDS_OPEN';
+  const calls = [];
+  const s = await quietly(() => withOpen(() => { throw err; }, () => sweep(f, { git: recordingGit(calls) })));
+  assert.equal(s.errors, 0);
+  assert.ok(calls.includes('rev-parse --verify origin/agent/t1'), 'the done record t1 reached the branch check (the done folder was read)');
+});
+
+test('an error with code FINISHED_RECORDS_OPEN takes the fallback whatever its message says', async () => {
+  const f = fixture();
+  const err = new Error('some unrelated wording');
+  err.code = 'FINISHED_RECORDS_OPEN';
+  const calls = [];
+  const s = await quietly(() => withOpen(() => { throw err; }, () => sweep(f, { git: recordingGit(calls) })));
+  assert.equal(s.errors, 0);
+  assert.ok(calls.includes('rev-parse --verify origin/agent/t1'), 'the fallback read the done folder');
+});
+
 test('any other error from reading the index propagates out of the sweep unchanged', async () => {
   const f = fixture();
   const err = new Error('disk gone');
@@ -64,6 +93,19 @@ test('any other error from reading the index propagates out of the sweep unchang
   let thrown = null;
   try {
     await withOpen(() => handle, () => sweep(f));
+  } catch (e) {
+    thrown = e;
+  }
+  assert.strictEqual(thrown, err);
+});
+
+test('an error whose message says FINISHED_RECORDS_OPEN but whose code differs propagates unchanged', async () => {
+  const f = fixture();
+  const err = new Error('FINISHED_RECORDS_OPEN: the wording alone is not the code');
+  err.code = 'SOMETHING_ELSE';
+  let thrown = null;
+  try {
+    await withOpen(() => { throw err; }, () => sweep(f));
   } catch (e) {
     thrown = e;
   }

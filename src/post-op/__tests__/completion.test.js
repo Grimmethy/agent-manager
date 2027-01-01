@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { onFeatureCompleted } = require('../completion.js');
 const { buildPostOpRecord } = require('../record-builder.js');
 const { setEscalationSink } = require('../escalation.js');
+const { ROLES } = require('../roles.js');
 
 afterEach(() => setEscalationSink(null));
 
@@ -87,6 +88,68 @@ test('a record-builder failure escalates once with the error attached and asks n
   assert.equal(escalations.length, 1);
   assert.strictEqual(escalations[0].error, boom);
   assert.equal(escalations[0].featureId, 'f1');
+});
+
+test('a record-builder failure escalates with stage record-build, returns null, and never dispatches or appends', async () => {
+  const escalations = [];
+  let dispatchCalls = 0;
+  let appendCalls = 0;
+  const result = await onFeatureCompleted('f1', {
+    sources,
+    client: makeClient(null),
+    buildPostOpRecord: () => { throw new Error('no record'); },
+    dispatchPostOp: async () => { dispatchCalls += 1; return {}; },
+    append: () => { appendCalls += 1; },
+    escalate: (caseInfo) => { escalations.push(caseInfo); },
+  });
+  assert.equal(result, null);
+  assert.equal(escalations.length, 1);
+  assert.equal(escalations[0].stage, 'record-build');
+  assert.equal(escalations[0].role, null);
+  assert.equal(dispatchCalls, 0);
+  assert.equal(appendCalls, 0);
+});
+
+test('each role maps to {status, answer, error} in the appended row: sent carries answer, failed carries the error message', async () => {
+  const [sentRole, failedRole, ...restRoles] = ROLES;
+  assert.ok(failedRole, 'ROLES must have at least two roles');
+  const { rows, append } = makeAppend();
+  const dispatchPostOp = async () => {
+    const statuses = {};
+    statuses[sentRole] = { status: 'sent', answer: 'ok' };
+    statuses[failedRole] = { status: 'failed', error: new Error('boom') };
+    for (const role of restRoles) statuses[role] = { status: 'sent', answer: 'ok' };
+    return statuses;
+  };
+  await onFeatureCompleted('f1', { sources, client: makeClient(null), append, dispatchPostOp, escalate: () => {} });
+  assert.equal(rows.length, 1);
+  const sent = rows[0].answers[sentRole];
+  assert.equal(sent.status, 'sent');
+  assert.equal(sent.answer, 'ok');
+  const failed = rows[0].answers[failedRole];
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.error, 'boom');
+  assert.equal(failed.answer, undefined);
+});
+
+test('each onFeatureCompleted call appends exactly one row, with injected append, client and dispatchPostOp stubs', async () => {
+  const appendCalls = [];
+  const append = (row) => appendCalls.push(row);
+  const dispatchCalls = [];
+  const dispatchPostOp = async (featureId, record, roles) => {
+    dispatchCalls.push(featureId);
+    const statuses = {};
+    for (const role of roles) statuses[role] = { status: 'sent', answer: 'ok' };
+    return statuses;
+  };
+  const client = makeClient(null);
+  await onFeatureCompleted('f1', { sources, client, append, dispatchPostOp, escalate: () => {} });
+  assert.equal(appendCalls.length, 1);
+  assert.equal(appendCalls[0].featureId, 'f1');
+  assert.equal(dispatchCalls.length, 1);
+  await onFeatureCompleted('f2', { sources, client, append, dispatchPostOp, escalate: () => {} });
+  assert.equal(appendCalls.length, 2);
+  assert.equal(appendCalls[1].featureId, 'f2');
 });
 
 test('a role that errors is escalated once, and the other role answer is in the appended row', async () => {

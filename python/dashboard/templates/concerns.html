@@ -161,6 +161,28 @@
     });
     return form;
   }
+  function dailySwitch(c) {
+    var label = el('label', undefined, 'check');
+    var input = document.createElement('input');
+    input.type = 'checkbox';
+    input.name = 'daily';
+    input.checked = c.daily === true;
+    label.appendChild(input);
+    label.appendChild(document.createTextNode(' Daily check-in'));
+    input.addEventListener('change', function () {
+      input.disabled = true;
+      request('/api/concerns/' + encodeURIComponent(c.id) + '/act', { action: 'daily', on: input.checked })
+        .then(function (card) {
+          c.daily = card.daily;
+          c.last_checkin = card.last_checkin;
+          c.checkin_line = card.checkin_line;
+          c.refusal = card.refusal;
+          draw();
+        })
+        .catch(function (e) { showError(e.message); input.checked = c.daily === true; input.disabled = false; });
+    });
+    return label;
+  }
   function card(c) {
     var box = el('div', undefined, 'card' + (attention(c) ? ' attention' : ''));
     box.appendChild(el('strong', c.title));
@@ -169,6 +191,9 @@
     if (c.refileCount) bits.push('refiled ' + c.refileCount + (c.refileCount === 1 ? ' time' : ' times'));
     if (c.premium) bits.push('premium');
     box.appendChild(el('div', bits.join(' · '), 'meta'));
+    if (c.checkin_line) box.appendChild(el('div', c.checkin_line, 'meta'));
+    if (c.refusal) box.appendChild(el('div', c.refusal, 'error'));
+    if (!CLOSED[c.state] && c.where !== 'working') box.appendChild(dailySwitch(c));
     if (c.stuck) box.appendChild(el('div', c.stuck, 'error'));
     if (c.state === 'needs-owner' && c.log.length) box.appendChild(el('div', c.log[c.log.length - 1].reason));
     var details = el('details');

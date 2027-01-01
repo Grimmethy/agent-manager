@@ -27,7 +27,7 @@ const HELD_IDS_DEFAULT = 1000;
 // Bound on the claim POST so a stuck server cannot hang a pull forever.
 const CLAIM_TIMEOUT_MS = 30000;
 const SAFETY_RECHECK_MS = 10 * 60 * 1000;
-const WATCHED_QUEUES = ['adhoc', 'pending', 'blocked', 'review', 'node-outbox'];
+const WATCHED_QUEUES = ['adhoc', 'pending', 'blocked', 'review', 'node-review', 'node-outbox'];
 const DRAFTING_DIR = 'drafting';
 
 function defaultLog(message) {
@@ -683,6 +683,10 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   };
 
   if (pipelineDir) {
+    // queue/node-review is made by the first draft that lands there; a watch on a missing folder fails and is not retried, so it is made here.
+    if (fs.existsSync(path.join(pipelineDir, 'queue'))) {
+      try { fs.mkdirSync(path.join(pipelineDir, 'queue', 'node-review'), { recursive: true }); } catch (e) { d.log(`node-pull: cannot make queue/node-review: ${errorMessage(e)}`); }
+    }
     for (const name of WATCHED_QUEUES) {
       const handle = watchDir(path.join(pipelineDir, 'queue', name), `queue/${name}`, onWatch);
       if (handle) queueWatchers.push(handle);

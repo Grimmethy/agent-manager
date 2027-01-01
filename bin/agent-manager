@@ -1,0 +1,62 @@
+#!/usr/bin/env node
+'use strict';
+
+// agent-manager command line.
+//
+//   agent-manager reopen [--dashboard-url <url>]
+//
+// `reopen` requeues the task named by the last closure row in
+// <AGENT_MANAGER_PIPELINE_DIR>/instances/closures.jsonl. Before the POST it asks the
+// dashboard where the task currently sits (GET /api/task-anywhere/<taskId>, field
+// _foundState), then POSTs /api/task/<state>/<taskId>/requeue. The dashboard base URL
+// comes from --dashboard-url or AGENT_MANAGER_DASHBOARD_URL.
+// Exit codes: 0 reopened, 1 reopen failed (ledger missing or invalid, lookup or requeue
+// failed), 2 usage. Nothing runs this by itself.
+
+const { runCli } = require('../src/closures-ledger.js');
+
+const USAGE = 'usage: agent-manager reopen [--dashboard-url <url>] (needs AGENT_MANAGER_PIPELINE_DIR and --dashboard-url or AGENT_MANAGER_DASHBOARD_URL)';
+
+function flag(argv, name) {
+  const i = argv.indexOf(name);
+  return i >= 0 ? argv[i + 1] : undefined;
+}
+
+// Builds the requeue function runCli injects: look up the state first, then POST.
+function makeRequeue(dashboardUrl, fetchFn) {
+  const base = dashboardUrl.replace(/\/+$/, '');
+  return async (taskId) => {
+    const id = encodeURIComponent(taskId);
+    const lookup = await fetchFn(`${base}/api/task-anywhere/${id}`);
+    if (!lookup.ok) throw new Error(`state lookup for ${taskId} failed: HTTP ${lookup.status}`);
+    const body = await lookup.json();
+    const state = body && body._foundState;
+    if (!state) throw new Error(`state lookup for ${taskId} returned no state`);
+    const res = await fetchFn(`${base}/api/task/${encodeURIComponent(state)}/${id}/requeue`, { method: 'POST' });
+    if (!res.ok) throw new Error(`requeue of ${taskId} from ${state} failed: HTTP ${res.status}`);
+  };
+}
+
+async function run(argv, env = process.env, deps = {}) {
+  const out = deps.out || ((s) => process.stdout.write(`${s}\n`));
+  const errOut = deps.errOut || ((s) => process.stderr.write(`${s}\n`));
+  const fetchFn = deps.fetch || globalThis.fetch;
+  if (argv[0] !== 'reopen') {
+    errOut(USAGE);
+    return 2;
+  }
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+  const dashboardUrl = flag(argv, '--dashboard-url') || String(env.AGENT_MANAGER_DASHBOARD_URL || '').trim();
+  if (!pipelineDir || !dashboardUrl) {
+    errOut(USAGE);
+    return 2;
+  }
+  const requeue = makeRequeue(dashboardUrl, fetchFn);
+  return runCli(['reopen'], { pipelineDir, requeue, out, errOut });
+}
+
+if (require.main === module) {
+  run(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+}
+
+module.exports = { run, makeRequeue };

@@ -1,0 +1,13 @@
+[Unit]
+Description=Agent Manager node registry intake
+
+[Service]
+Environment=AGENT_MANAGER_NODES_BIND={{CODE_URL}}
+Environment=AGENT_MANAGER_NODES_REGISTRY_URL={{CODE_URL}}
+Environment=AGENT_MANAGER_PIPELINE_DIR=/{{REPO_DIR}}
+Environment=AGENT_MANAGER_NOTIFY_URL={{CODE_URL}}
+ExecStart=/usr/bin/node /{{REPO_DIR}}/src/node-registry-server.js
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

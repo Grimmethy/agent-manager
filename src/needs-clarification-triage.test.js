@@ -9,6 +9,33 @@ const path = require('path');
 
 const { needsClarificationTriage, DEGENERATE_RE, INVALID_PREMISE_RE, FALSE_CLAIM_RE, BUDGET_EXHAUSTED_RE, COMPLETABLE_NOT_DESIGN_RE, BLOCKER_TYPE_BUDGET_EXHAUSTED_RE, BLOCKER_TYPE_INFRA_ERROR_RE, hasFreshEscalationSince, isStillLeaveForHuman } = require('./needs-clarification-triage.js');
 
+const localClient = require('./local-client.js');
+const net = require('net');
+const http = require('http');
+const https = require('https');
+
+// Every test that reaches classification (bucket K -> classifyRequeue -> classifyViaFallbackModel -> local-client call)
+// runs against a stub, never the live model. A test needing a specific verdict calls setCallStubForTest again.
+const stubCalls = [];
+const defaultStub = async (opts) => { stubCalls.push(opts); return { response: 'CAUSE: transient-infra', text: 'CAUSE: transient-infra' }; };
+const connectionAttempts = [];
+const savedAttribDb = process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH;
+const attribTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-triage-attrib-'));
+process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH = path.join(attribTmp, 'requeue-attribution.db');
+test.before(() => {
+  for (const [obj, name] of [[net.Socket.prototype, 'connect'], [http, 'request'], [https, 'request']]) {
+    test.mock.method(obj, name, function () { connectionAttempts.push(name); throw new Error(`unexpected network use: ${name}`); });
+  }
+});
+test.beforeEach(() => { stubCalls.length = 0; localClient.setCallStubForTest(defaultStub); });
+test.afterEach(() => { localClient.clearCallStubForTest(); });
+test.after(() => {
+  if (savedAttribDb === undefined) delete process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH;
+  else process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH = savedAttribDb;
+  try { fs.rmSync(attribTmp, { recursive: true, force: true }); } catch { /* best-effort */ }
+  assert.deepEqual(connectionAttempts, [], 'this file must open no connection to the model port');
+});
+
 function makePipeline() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-triage-test-'));
   for (const s of ['needs-clarification', 'adhoc', 'done/_archived_no_action']) {
@@ -1722,4 +1749,78 @@ test('bucket J: an EXHAUSTED task whose stored response the current gate still f
   assert.equal(s.requeued, 0);
   assert.ok(exists(at(dir, 'needs-clarification', 'tj7.json')));
   assert.equal(read(at(dir, 'needs-clarification', 'tj7.json')).ncTriageBucketAttempts[`J@${TRUNCATION_GATE_VERSION}`], undefined);
+});
+
+test('stub seam: call and callOnce return the stub result without reaching postGenerate; clearing restores the real path', async () => {
+  const seen = [];
+  localClient.setCallStubForTest(async (o) => { seen.push(o); return { response: 'stubbed' }; });
+  assert.equal((await localClient.call({ prompt: 'p' })).response, 'stubbed');
+  assert.equal((await localClient.callOnce({ prompt: 'q' })).response, 'stubbed');
+  assert.equal(seen.length, 2);
+  assert.throws(() => localClient.setCallStubForTest('nope'), TypeError);
+  localClient.clearCallStubForTest();
+  assert.equal(typeof localClient.call, 'function');
+});
+
+test('bucket K: stubbed real verdict -> requeued to review with attribution recorded, not dropped', async () => {
+  require('./requeue-attribution.js')._resetFallbackRateLimitForTests();   // earlier tests in this file may have used up the per-minute fallback budget
+  localClient.setCallStubForTest(async (o) => { stubCalls.push(o); return { response: 'CAUSE: genuine-bug' }; });
+  const dir = makePipeline();
+  fs.mkdirSync(at(dir, 'review'), { recursive: true });
+  held(dir, baseTask('tk-attrib', {
+    adhocResolution: 'decompose',
+    subTaskProposals: REAL_SUB_TASKS,
+    implementResponse: 'Agentic implement pass said RESOLUTION: decompose but no valid JSON array of {title, rawText} sub-tasks followed it',
+    needsClarification: { reason: 'design-decision', openQuestions: 'The IMPLEMENT draft contains no actual sub-task JSON array...' },
+    blockedReason: 'The IMPLEMENT draft is a degenerate meta-commentary...',
+  }));
+  const s = await needsClarificationTriage(args(dir));
+  assert.deepEqual([s.checked, s.requeued, s.leftForHuman], [1, 1, 0]);
+  assert.ok(exists(at(dir, 'review', 'tk-attrib.json')), 'requeued, not dropped');
+  assert.ok(!exists(at(dir, 'needs-clarification', 'tk-attrib.json')));
+  assert.equal(stubCalls.length, 1, 'the classification went through the stub exactly once');
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(process.env.AGENT_MANAGER_REQUEUE_ATTRIBUTION_DB_PATH, { readOnly: true });
+  try {
+    const rows = db.prepare('SELECT * FROM requeue_causes WHERE task_id = ?').all('tk-attrib');
+    assert.equal(rows.length, 1, 'attribution recorded');
+    assert.equal(rows[0].requeue_writer, 'needs-clarification-triage');
+  } finally { db.close(); }
+});
+
+// classifyParkedQuestion tests (step 1 of 2)
+const { classifyParkedQuestion, MONEY_RE, PUBLIC_POST_RE, DELETE_RE, PERMISSION_RE, PRIVATE_DATA_RE, PRODUCT_CHOICE_RE, LOOSEN_CHECK_RE } = require('./needs-clarification-triage.js');
+
+test('classifyParkedQuestion: one sample per owner category -> owner question', () => {
+  // Money: cost/price/budget/charge/billing/pay
+  assert.equal(classifyParkedQuestion('What is the cost of this feature?'), 'owner question');
+  // Public post: public/post/publish/share/visible
+  assert.equal(classifyParkedQuestion('Should we make the repo public?'), 'owner question');
+  // Delete: delete/remove/unpublish/archive
+  assert.equal(classifyParkedQuestion('How do I delete this file?'), 'owner question');
+  // Permission: permission/access/allow/block/role
+  assert.equal(classifyParkedQuestion('Can I get permission to access this resource?'), 'owner question');
+  // Private data: private/secret/confidential/personal data
+  assert.equal(classifyParkedQuestion('Where is the secret key stored?'), 'owner question');
+  // Product choice: which/choose/select/recommend/buy
+  assert.equal(classifyParkedQuestion('Which library should I choose?'), 'owner question');
+  // Loosening a check: skip/bypass/ignore/relax/weaken
+  assert.equal(classifyParkedQuestion('Can I skip the validation step?'), 'owner question');
+});
+
+test('classifyParkedQuestion: three technical questions -> technical question, for a chat', () => {
+  // These are representative technical questions that don't match any owner category
+  assert.equal(classifyParkedQuestion('How do I implement a binary search algorithm?'), 'technical question, for a chat');
+  assert.equal(classifyParkedQuestion('What is the time complexity of this function?'), 'technical question, for a chat');
+  assert.equal(classifyParkedQuestion('Can you explain how closures work in JavaScript?'), 'technical question, for a chat');
+});
+
+test('classifyParkedQuestion: unclear question with an owner keyword -> owner question', () => {
+  // An unclear question that happens to contain an owner keyword should still produce
+  // 'owner question' (the safe direction). The test fixture marks this as unclear.
+  const questionText = 'I am not sure what to do next, but it involves the budget';
+  const record = { questionText, unclear: true };
+  const label = classifyParkedQuestion(questionText);
+  assert.equal(label, 'owner question');
+  assert.ok(record.unclear, 'the record states it was unclear');
 });

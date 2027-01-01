@@ -26,7 +26,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { buildRecordPackage, sendPackage, httpPost, isStopRecord } = require('./review-package.js');
+const { buildRecordPackage, sendPackage, httpPost, isStopRecord, isRecordedResult } = require('./review-package.js');
 const { readWorkLog } = require('./work-log.js');
 
 const USAGE = 'usage: node src/node-package-send.js --url <package intake url> --token-file <file> --node-id <id> --outbox <queue/node-outbox dir>\n';
@@ -176,7 +176,7 @@ async function archiveNoDraft(outbox, apply, deps, out, err) {
   const candidates = [];
   for (const name of outboxFiles(outbox)) {
     const record = readJson(path.join(outbox, name));
-    if (record && typeof record === 'object' && !hasDraft(record)) candidates.push(name);
+    if (record && typeof record === 'object' && !hasDraft(record) && !isRecordedResult(record)) candidates.push(name);
   }
   if (!apply) { out(JSON.stringify({ archiveNoDraft: { apply: false, candidates } })); return 0; }
   const archiveDir = path.join(path.dirname(outbox), ARCHIVE_DIR);
@@ -281,7 +281,9 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
     if (backoff[name] && Number(backoff[name].nextTryAt) > now()) { backedOff += 1; continue; }
     const record = readJson(file);
     if (!record || typeof record.id !== 'string' || !record.id) { fail(name, 'not a JSON record with a string id'); continue; }
-    if (!hasDraft(record) && !isQuestionStop(record)) {
+    // A recorded result (terminalDisposition 'recorded', no diff) is the node's final answer: the primary's intake closes its original and gives the claim back, so it is
+    // sent like a draft. Kept here it would count as held for ever. An earlier run may already have marked it reportedNoQuestion; that does not stop the send.
+    if (!hasDraft(record) && !isQuestionStop(record) && !isRecordedResult(record)) {
       skippedUndrafted += 1;
       if (await reportNoQuestion(name, file, record, ctx)) reported += 1;
       continue;
@@ -299,6 +301,12 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
       err(`work log not sent ${record.id}: ${String((e && e.message) || e)}\n`);
     }
     const pkg = buildRecordPackage({ record, nodeId, now: now(), workLog });
+    // A node review (src/node-review-run.js) travels as pkg.nodeReview and never on pkg.record: the primary's reviewer must not see it.
+    if (record.nodeReview !== undefined) {
+      pkg.nodeReview = record.nodeReview;
+      pkg.record = { ...pkg.record };
+      delete pkg.record.nodeReview;
+    }
     // buildRecordPackage already fits the log to the body limit; report it when it had to shorten or remove calls.
     if (workLog !== undefined && Array.isArray(pkg.workLogSkipped) && pkg.workLogSkipped.some((s) => s.reason === 'size')) {
       err(`work log not sent ${record.id}: ${pkg.workLog ? 'shortened' : 'removed'} to fit the body limit\n`);

@@ -70,3 +70,8 @@ test('the shapes that motivated it are caught: the sync-io gate, the confidence 
   const early = fileDiff('src/local-draft.js', ['async function maybeZeroResultEarlyExit(task, appendHistoryEvent) {', "    return { blocked: true, blockedReason: reason, blockedStage: 'plan' };", '}']);
   assert.deepEqual(kinds(early), ['early-exit:src/local-draft.js']);
 });
+
+test(`a non-source file (.ts) is excluded and a .cjs source file is included`, () => {
+  assert.deepEqual(kinds(fileDiff('src/types.ts', [`status: 'archived'`])), []);
+  assert.deepEqual(kinds(fileDiff('src/lib.cjs', [`status: 'archived'`])), ['status-label:src/lib.cjs']);
+});

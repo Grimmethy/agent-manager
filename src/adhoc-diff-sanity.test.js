@@ -148,6 +148,18 @@ test('docs-only: a docs-only Files: list inside a line passes even when the next
   assert.equal(adhocDiffSubstanceProblem(t, editDiff('docs/x.md')), null);
 });
 
+test('docs-only: an inline Files: list naming a code file blocks a docs-only diff', () => {
+  const t = adhoc('Add a health check to the documentation. Files: docs/x.md, python/dashboard/app.py.');
+  const p = adhocDiffSubstanceProblem(t, editDiff('docs/x.md'));
+  assert.equal(p.code, 'docs-only', 'the inline Files: list names a code path the diff never touched -- this must still block');
+});
+
+test('docs-only: an inline Files: list with a code path first also blocks a docs-only diff', () => {
+  const t = adhoc('Add a health check to the documentation. Files: python/dashboard/app.py, docs/x.md.');
+  const p = adhocDiffSubstanceProblem(t, editDiff('docs/x.md'));
+  assert.equal(p.code, 'docs-only');
+});
+
 test('docs-only: a "Files: none" declaration is treated as no code paths declared -- not blocked', () => {
   const t = adhoc('Write a short design note.\nFiles: none.', 'Considered src/foo.js but decided against touching it.');
   const p = adhocDiffSubstanceProblem(t, createDiff('docs/adr/0031-note.md'));

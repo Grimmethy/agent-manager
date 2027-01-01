@@ -312,7 +312,11 @@ rm -f "$draft_out"
       esac
       mkdir -p "${QUEUE_DIR}/${node_dest}" >/dev/null 2>&1
       mv -n "$wpath" "${QUEUE_DIR}/${node_dest}/${name}"
-      printf '[worker-%s] draft complete on a node, ready to send to wok: %s\n' "$INSTANCE_ID" "$task_id" >&2
+      if [[ "$node_dest" == "node-review" ]]; then
+        printf '[worker-%s] draft complete on a node, waiting for review on this node: %s\n' "$INSTANCE_ID" "$task_id" >&2
+      else
+        printf '[worker-%s] draft complete on a node, ready to send to wok: %s\n' "$INSTANCE_ID" "$task_id" >&2
+      fi
     fi
   elif [[ "$draft_succeeded" == "true" ]]; then
     mkdir -p "${QUEUE_DIR}/review" >/dev/null 2>&1
@@ -745,7 +749,9 @@ release_drafting_leftovers_while_off() {
     local is_node_task=false
     if node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit((o.status==="needs-review"&&Array.isArray(o.history)&&o.history.length&&o.history[o.history.length-1].stage==="draft-attempt"&&o.history[o.history.length-1].succeeded===true)?0:1)}catch(e){process.exit(1)}' "$wpath" 2>/dev/null; then
       if [[ -n "${AGENT_MANAGER_NODE_ID:-}" ]] && node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(typeof o.nodeRepoPath==="string"?0:1)}catch(e){process.exit(1)}' "$wpath" 2>/dev/null; then
-        target_folder="node-outbox"
+        # The same destination a successful draft takes: node-review when this node reviews its own drafts, else node-outbox.
+        target_folder="$(node "${PACKAGE_SRC_DIR}/node-outbox.js" draft-dest 2>/dev/null)" || target_folder=""
+        [[ "$target_folder" == "node-review" ]] || target_folder="node-outbox"
         is_node_task=true
       fi
       if [[ "$is_node_task" == "false" ]]; then
@@ -1329,6 +1335,9 @@ while :; do                                                                     
   fi
 
   if ! "$ONCE" && ! "$PREMIUM_ONLY" && urgent_before_review_tick; then end_of_tick_pause; continue; fi   # a pinned or critical task before an ordinary review
+
+  # Node review (node_review_tick, scripts/agent-manager-common.sh; AGENT_MANAGER_NODE_REVIEWS, off by default): it never ends the tick.
+  if ! "$PREMIUM_ONLY"; then node_review_tick "$INSTANCE_ID"; fi
 
   # Cloud agents review before they draft (cloud_take_review, scripts/agent-manager-common.sh): when queue/review/ holds an item no live reviewer has claimed, this cloud lane
   # reviews ONE item and ends the tick; when every waiting review is already claimed (or there is none) it goes on to draft. A premium-only borrowed tick never reviews.

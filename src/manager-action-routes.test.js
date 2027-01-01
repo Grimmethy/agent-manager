@@ -231,3 +231,49 @@ test('the default request throws in a test run, so an action without a request f
   assert.strictEqual(out.ok, false);
   assert.match(out.reason, /test run/);
 });
+
+// Stub routes for takeAction only: pin records its calls, appendHistory returns the scripted value.
+function stubRoutes({ historyReturns } = {}) {
+  const calls = { pin: 0, appended: [] };
+  return {
+    calls,
+    readChain: () => ({ ownerOnlyKinds: [] }),
+    pin: async () => {
+      calls.pin += 1;
+      return { ok: true };
+    },
+    appendHistory: (taskId, event, fields) => {
+      calls.appended.push({ taskId, event, fields });
+      return historyReturns;
+    },
+  };
+}
+
+test('a failed history write on the success path is a failed action, not a bare ok', async () => {
+  const routes = stubRoutes({ historyReturns: false });
+  const out = await takeAction({ task: { id: 'T-H1' }, action: 'pin', reason: 'r', by: 'dm' }, routes);
+  assert.strictEqual(out.ok, false);
+  assert.strictEqual(out.refusedBy, 'history');
+  assert.strictEqual(out.historyWritten, false);
+  assert.match(out.reason, /audit history write failed/);
+  assert.strictEqual(routes.calls.pin, 1);
+});
+
+test('a history write that returns true or undefined keeps the success result with no historyWritten key', async () => {
+  for (const historyReturns of [true, undefined]) {
+    const routes = stubRoutes({ historyReturns });
+    const out = await takeAction({ task: { id: 'T-H2' }, action: 'pin', reason: 'r', by: 'dm' }, routes);
+    assert.strictEqual(out.ok, true);
+    assert.strictEqual(out.action, 'pin');
+    assert.ok(!('historyWritten' in out));
+  }
+});
+
+test('a refused name whose history write also fails keeps its name refusal and reports the line was not written', async () => {
+  const routes = stubRoutes({ historyReturns: false });
+  const out = await takeAction({ task: { id: 'T-H3' }, action: 'merge', reason: 'r', by: 'dm' }, routes);
+  assert.strictEqual(out.ok, false);
+  assert.strictEqual(out.refusedBy, 'name');
+  assert.strictEqual(out.historyWritten, false);
+  assert.strictEqual(routes.calls.pin, 0);
+});

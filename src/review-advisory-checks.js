@@ -127,7 +127,10 @@ function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutc
       && task.adhocResolution === 'implemented'
       && typeof task.rawDiff === 'string' && task.rawDiff.trim()) {
     const addedFiles = parseDiffFiles(task.rawDiff).filter((f) => f.isNew).map((f) => f.file);
-    const reason = inertAdditionBlock(task, { addedFiles, hubChild: isHubChildTask(task), findCallers, env: process.env });
+    const reason = inertAdditionBlock(task, {
+      addedFiles, hubChild: isHubChildTask(task), findCallers, env: process.env,
+      onDeclaredConsumer: (consumer, units) => appendHistoryEvent(task, 'advisory', `inert-addition check: declared consumer ${consumer} for ${units.join(', ')}; not blocked`),
+    });
     const exemptPhrase = reason ? inertExemptionPhrase(task) : null;
     if (reason && exemptPhrase) {
       appendHistoryEvent(task, 'advisory', `inert-addition check: exempt by task text ("${exemptPhrase}"); no caller for ${addedFiles.join(', ')}`);

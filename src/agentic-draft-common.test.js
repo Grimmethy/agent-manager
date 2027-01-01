@@ -17,7 +17,7 @@ const {
   parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
   runAgenticDraftInWorktree, SELF_DECLARED_PARTIAL_SCOPE_RE,
-  askBackAllowed, buildChoiceNote, BUILD_CHOICE_RE,
+  askBackAllowed, buildChoiceNote, BUILD_CHOICE_RE, detectMissingTargetReport,
 } = require('./agentic-draft-common.js');
 
 test('groundedOnlyBlock returns empty string for an empty list', () => {
@@ -84,6 +84,74 @@ test('buildChoiceNote: quotes the question, gives the choose instruction and lis
     + 'Do not ask about: weakening a check\nDo not ask about: changing an existing test\n'
     + 'Do not ask about: missing prerequisite',
   );
+});
+
+test('detectMissingTargetReport flags a path not inside any accessible repo (existing behaviour kept)', () => {
+  assert.ok(detectMissingTargetReport('the path is not inside any accessible repo') !== null);
+});
+
+test('detectMissingTargetReport flags a repo that was refused', () => {
+  assert.ok(detectMissingTargetReport('repo "books" was refused by the tool') !== null);
+});
+
+test('detectMissingTargetReport flags a repository root that is not accessible', () => {
+  assert.ok(detectMissingTargetReport('the repository root is not accessible here') !== null);
+});
+
+test('detectMissingTargetReport flags a tool that is not installed', () => {
+  assert.ok(detectMissingTargetReport('the ffmpeg tool is not installed') !== null);
+});
+
+test('detectMissingTargetReport flags input files that are not reachable', () => {
+  assert.ok(detectMissingTargetReport('input files are not reachable') !== null);
+});
+
+test('detectMissingTargetReport returns null for ordinary text with none of the new phrasings', () => {
+  assert.equal(detectMissingTargetReport('the test passed and the diff is clean'), null);
+  assert.equal(detectMissingTargetReport('network timeout reading the remote'), null);
+});
+
+// Each signal pattern in MISSING_TARGET_SIGNALS gets a sample that matches it. Short samples
+// make the excerpt window cover the whole text, so the return value is the trimmed sample.
+const MISSING_TARGET_SAMPLES = [
+  ['does not exist in any repo I can access', 'the file does not exist in any repo I can access'],
+  ['is misdirected to the wrong repository', 'the task is misdirected to the wrong repository'],
+  ['requested branch does not exist in this repository', 'the requested branch does not exist in this repository'],
+  ['target code not found', 'the target code was not found'],
+  ['file absent from checkout', 'the file is absent from checkout'],
+  ['branch does not exist ... repository', 'branch foo does not exist in the repository'],
+  ['code not present in repo', 'the code is not present in this repo'],
+  ['repository does not contain', 'the repository does not contain it'],
+  ['no matching file in this repo', 'no matching file found in this repo'],
+  ['requested path not found in', 'the requested path was not found in the tree'],
+  ['target X does not exist', 'target widget does not exist'],
+  ['the X branch does not exist', 'the foo branch does not exist'],
+  ['not registered as an accessible root', 'books is not registered as an accessible root'],
+  ['is not accessible from this session', 'the repo is not accessible from this session'],
+  ['list_roots returned only the primary root', 'list_roots returned only the primary root'],
+  ['is not an accessible repo', 'books is not an accessible repo'],
+  ['refusing to read:', 'refusing to read: secrets.txt'],
+  ['call list_roots', 'call list_roots to find the repo'],
+];
+
+for (const [label, sample] of MISSING_TARGET_SAMPLES) {
+  test(`detectMissingTargetReport flags a signal phrase (${label})`, () => {
+    assert.equal(detectMissingTargetReport(sample), sample);
+  });
+}
+
+test('detectMissingTargetReport returns a ~50-char lead-in and ~150-char tail around the match', () => {
+  const summary = 'x'.repeat(60) + 'call list_roots' + ' ' + 'y'.repeat(200);
+  const start = 60 - 50;
+  const end = 60 + 'call list_roots'.length + 150;
+  assert.equal(detectMissingTargetReport(summary), summary.slice(start, end).trim());
+  assert.equal(detectMissingTargetReport(summary).length, 50 + 'call list_roots'.length + 150);
+});
+
+test('detectMissingTargetReport returns null for non-string and empty input', () => {
+  assert.equal(detectMissingTargetReport(''), null);
+  assert.equal(detectMissingTargetReport(undefined), null);
+  assert.equal(detectMissingTargetReport(42), null);
 });
 
 test('groundedOnlyBlock renders a GROUNDED-ONLY block for a relative path', () => {
@@ -1185,6 +1253,28 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: missing-prerequis
   });
 });
 
+test('resolveAgenticDraft(needs-human-decision): a second early budget stop escalates to a human instead of requeueing', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'premature-limit-1', prematureStopCount: 1 };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nI ran out of turns on this pass.',
+        forcedSummary: false,
+        turnsUsed: 9,
+        toolCallLog: [{ tool: 'read_file' }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.match(out.blockedReason, /stopped early a second time \(premature-budget-stop: 9 of \d+ turns\)/);
+    assert.equal(task.prematureStopCount, 2);
+    assert.equal(task.blockedReason, out.blockedReason);
+    assert.ok((task.history || []).some((h) => /premature-budget-stop/.test(JSON.stringify(h))));
+  });
+});
+
 test('buildInfraErrorDetail: a successful last call is a result with a note, never an error', () => {
   const { buildInfraErrorDetail } = require('./agentic-draft-common.js');
   const ok = buildInfraErrorDetail({ toolCallLog: [{ tool: 'list_directory', args: { path: 'x' }, result: ['README.md'] }], finalText: 'listing', lane: null, sandbox: null });
@@ -1433,6 +1523,22 @@ test('buildInfraErrorDetail: an entry carrying error itself is a failure; an emp
   assert.equal(lastToolFailureText([{ tool: 'read_file', result: { error: 'root is not an accessible repo: x' } }]), 'root is not an accessible repo: x');
   assert.equal(lastToolFailureText([{ tool: 'read_file', result: { error: 'x' } }, { tool: 'grep_codebase', result: [] }]), '');
   assert.equal(lastToolFailureText(undefined), '');
+});
+
+test('toolCallFailed via buildInfraErrorDetail: a bash result with exitCode null (sandbox spawn failure, bwrap ETIMEDOUT) is failed, and its stderr is the failure text', () => {
+  const { buildInfraErrorDetail, lastToolFailureText, toolCallFailed } = require('./agentic-draft-common.js');
+  const bwrap = [{ tool: 'run_bash', args: { command: 'node -v' }, result: { exitCode: null, error: '', stderr: 'spawnSync /usr/bin/bwrap ETIMEDOUT', stdout: '' } }];
+  assert.equal(buildInfraErrorDetail({ toolCallLog: bwrap, finalText: '', lane: null, sandbox: null }).toolFailed, true);
+  assert.equal(lastToolFailureText(bwrap), 'spawnSync /usr/bin/bwrap ETIMEDOUT');
+  assert.equal(toolCallFailed(bwrap[0]), true);
+});
+
+test('toolCallFailed via buildInfraErrorDetail: a bash result with exitCode 0 is not failed, even with empty stderr', () => {
+  const { buildInfraErrorDetail, lastToolFailureText, toolCallFailed } = require('./agentic-draft-common.js');
+  const ok = [{ tool: 'run_bash', args: { command: 'node -v' }, result: { exitCode: 0, stderr: '', stdout: 'v20' } }];
+  assert.equal(buildInfraErrorDetail({ toolCallLog: ok, finalText: '', lane: null, sandbox: null }).toolFailed, false);
+  assert.equal(lastToolFailureText(ok), '');
+  assert.equal(toolCallFailed(ok[0]), false);
 });
 
 test('detectMissingTargetReport: knows the accessible-root refusals the tools give, and not a credential refusal', () => {
@@ -2009,22 +2115,30 @@ test('runAgenticDraftInWorktree applies task.priorPartialDiff before the model r
     assert.match(task.rawDiff, /edited by the earlier pass/);
     assert.match(task.rawDiff, /b\.txt/);
     assert.equal(task.priorPartialDiff, undefined, 'cleared once the cumulative diff is captured');
+    assert.equal(require('./first-build.js').diffBaseOf(task), execFileSync('git', ['rev-parse', 'origin/main'], { cwd: clone, encoding: 'utf8' }).trim(), 'the diff is on the record with the commit it was made on');
     assert.ok(task.history.some((h) => /prior partial diff .* applied to the worktree/.test(h.detail || '')));
   });
 });
 
-test('runAgenticDraftInWorktree: a prior diff that cannot be applied is reported to runInWorktree (applied:false) and the pass still runs', async () => {
+test('runAgenticDraftInWorktree: a prior diff that cannot be applied and cannot be reconciled blocks the task with the file and hunk named (the pass does not run)', async () => {
   const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const lc = require('./local-client.js');
+  let modelCalls = 0;
+  lc.setCallStubForTest(async () => { modelCalls++; return 'nothing useful'; });
   await withOriginAndClone(async (clone) => {
     const task = { id: 'cont-apply-2', priorPartialDiff: 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-not what is there\n+x\n', history: [] };
     let info = null;
-    await runAgenticDraftInWorktree(task, {
+    const result = await runAgenticDraftInWorktree(task, {
       repoRoot: clone,
       modelLabel: 'test-model',
       runInWorktree: async (wtDir, i) => { info = i; return { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nwhat now?' }; },
     });
-    assert.equal(info.partialDiff.applied, false);
-    assert.ok(task.history.some((h) => /could NOT be applied/.test(h.detail || '')));
+    lc.clearCallStubForTest();
+    assert.equal(info, null, 'the pass must not run when the prior diff cannot be reconciled');
+    assert.equal(result.succeeded, false);
+    assert.match(result.reason, /a\.txt/);
+    assert.match(result.reason, /@@ -/);
+    assert.equal(modelCalls, 1, 'reconcile asks the model exactly once');
   });
 });
 
@@ -2084,6 +2198,67 @@ test('runAgenticDraftInWorktree: a venv-copy history write that throws does not 
     assert.equal(ran, true, 'the run callback still runs');
     assert.notEqual(out.succeeded, false, `draft failed: ${out.reason}`);
   });
+});
+
+// --- venv-copy history outcomes: copied, skipped (no .venv) and copy-failed, each run through runAgenticDraftInWorktree against a throwaway clone ---
+function excludeVenvInRepo(clone) {
+  // .git/info/exclude is shared by every worktree of the repo, so .venv is gitignored in the draft worktree too.
+  fs.mkdirSync(path.join(clone, '.git', 'info'), { recursive: true });
+  fs.appendFileSync(path.join(clone, '.git', 'info', 'exclude'), '.venv/\n');
+}
+
+async function venvCopyEvents(clone, taskId) {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const task = { id: taskId, history: [] };
+  await runAgenticDraftInWorktree(task, {
+    repoRoot: clone, modelLabel: 'm',
+    runInWorktree: async () => ({ response: 'RESOLUTION: no-changes-needed\nAlready covered: none' }),
+  });
+  return task.history.filter((h) => h.stage === 'venv-copy');
+}
+
+async function withVenvEnvCleared(fn) {
+  const prev = process.env.AGENT_MANAGER_DRAFT_VENV;
+  delete process.env.AGENT_MANAGER_DRAFT_VENV;
+  try { return await fn(); } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_DRAFT_VENV; else process.env.AGENT_MANAGER_DRAFT_VENV = prev;
+  }
+}
+
+test('venv-copy history: a gitignored .venv is copied and records exactly one copied=true event', async () => {
+  await withVenvEnvCleared(() => withOriginAndClone(async (clone) => {
+    excludeVenvInRepo(clone);
+    fs.mkdirSync(path.join(clone, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(clone, '.venv', 'bin', 'python'), '#!/bin/sh\n');
+    const events = await venvCopyEvents(clone, 'venv-outcome-copied');
+    assert.equal(events.length, 1, JSON.stringify(events));
+    assert.match(events[0].detail, /^copied=true already=false ms=\d+ sizeMb=(\d+|\?) reason=none$/);
+  }));
+});
+
+test('venv-copy history: a repo with no .venv records the skipped outcome with its exact reason', async () => {
+  await withVenvEnvCleared(() => withOriginAndClone(async (clone) => {
+    const events = await venvCopyEvents(clone, 'venv-outcome-skipped');
+    assert.equal(events.length, 1, JSON.stringify(events));
+    assert.equal(events[0].detail, 'copied=false already=false ms=? sizeMb=? reason=the repo has no .venv with a python');
+  }));
+});
+
+const runningAsRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+test('venv-copy history: a .venv the copy cannot read records a copy-failed outcome with the error', { skip: runningAsRoot && 'running as root: root reads a chmod 000 file, so cp cannot be made to fail' }, async () => {
+  await withVenvEnvCleared(() => withOriginAndClone(async (clone) => {
+    excludeVenvInRepo(clone);
+    fs.mkdirSync(path.join(clone, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(clone, '.venv', 'bin', 'python'), '#!/bin/sh\n');
+    const locked = path.join(clone, '.venv', 'locked');
+    fs.writeFileSync(locked, 'x');
+    fs.chmodSync(locked, 0o000);
+    try {
+      const events = await venvCopyEvents(clone, 'venv-outcome-failed');
+      assert.equal(events.length, 1, JSON.stringify(events));
+      assert.match(events[0].detail, /^copied=false already=false ms=\? sizeMb=\? reason=copy failed: .+/);
+    } finally { fs.chmodSync(locked, 0o600); }
+  }));
 });
 
 test('parseSubTaskProposals keeps a valid prerequisiteHubs array and drops an invalid one', () => {
@@ -2541,3 +2716,145 @@ test('resolveDraftBase: a task on its own branch starts from that branch althoug
     assert.strictEqual(resolveDraftBase('agent/x', dir), 'origin/agent/x');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// Negative case: a refusal with no repo-access wording must not reach the missing-target route; it keeps the infra retry path.
+test('infra-error tag with an ordinary refusal (no repo-access wording) keeps the infra retry path', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'refusal-ordinary-1' };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe write failed.', toolCallLog: [{ tool: 'edit_file', args: { path: 'src/a.js' }, result: { error: 'permission denied' } }] },
+      worktreeDir: wt,
+    });
+    assert.notEqual(out.needsClarification, true);
+    assert.equal(task.infraErrorRetry, true);
+    assert.ok(!(task.history || []).some((h) => /misdirected-target-detected/.test(JSON.stringify(h))));
+  });
+});
+
+// A failed call that also carries output: the error text is stored, and the output is not read as the error.
+test('buildInfraErrorDetail: a failed call carrying output keeps the error text and drops the output', () => {
+  const { buildInfraErrorDetail } = require('./agentic-draft-common.js');
+  const d = buildInfraErrorDetail({ toolCallLog: [{ tool: 'run_bash', args: { command: 'x' }, result: { error: 'boom', stdout: 'partial output' } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(d.toolFailed, true);
+  assert.equal(d.error, 'boom');
+  assert.equal(d.result, undefined);
+  assert.ok(!String(d.error).includes('partial output'));
+});
+
+test('resolveAgenticDraft(implemented): a diff over 1 MB is captured whole', () => {
+  withRealRepo((wt) => {
+    const big = `${'x'.repeat(99)}\n`.repeat(30000);
+    fs.writeFileSync(path.join(wt, 'a.txt'), big);
+    const task = { id: 'tbig', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Fill a.txt.' } };
+    const out = resolveAgenticDraft(task, { result: { response: 'Filled a.txt.\n\nRESOLUTION: implemented\n\ndone' }, worktreeDir: wt });
+    assert.equal(out.blocked, false, JSON.stringify(out).slice(0, 300));
+    assert.ok(task.rawDiff.length > 3000000);
+  });
+});
+
+// --- diff capture past runGit's 1 MB stdout cap (ENOBUFS regression) ------------------
+// The captured diff is written to a file by git (--output=), not read from stdout, so a
+// diff over 1 MB (1048576 bytes, the stock execFileSync maxBuffer) must still come back
+// whole and byte-identical to git's own output.
+const { normalizeDiffOutput } = require('./group-b-worktree-diff.js');
+const ONE_MB = 1024 * 1024;
+
+function bigFileContent(lineCount, multiByte) {
+  const lines = [];
+  for (let i = 0; i < lineCount; i++) {
+    lines.push(multiByte ? `row ${i} caf\u00e9 \u20ac ${'y'.repeat(90)}` : `row ${i} ${'x'.repeat(100)}`);
+  }
+  lines.push('END-MARKER');
+  return lines.join('\n') + (multiByte ? '' : '\n');
+}
+
+function captureImplementedFile(wt, file, content) {
+  fs.mkdirSync(path.join(wt, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'src', file), content);
+  const task = { id: 'tcap-' + file, source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Add src/' + file + '.' } };
+  const out = resolveAgenticDraft(task, {
+    result: { response: 'Added src/' + file + '.\n\nRESOLUTION: implemented' }, worktreeDir: wt,
+  });
+  const expected = normalizeDiffOutput(execFileSync('git', ['diff', '--cached', '--full-index', '--binary'], {
+    cwd: wt, encoding: 'utf8', maxBuffer: 64 * ONE_MB,
+  }));
+  return { task, out, expected };
+}
+
+test('diff capture: a diff under 1 MB comes back whole and equal to git diff output', () => {
+  withRealRepo((wt) => {
+    const { task, expected } = captureImplementedFile(wt, 'under.js', bigFileContent(8000, false));
+    const bytes = Buffer.byteLength(task.rawDiff, 'utf8');
+    assert.ok(bytes < ONE_MB, `expected a diff under 1 MB, got ${bytes} bytes`);
+    assert.equal(task.rawDiff, expected);
+    assert.ok(task.rawDiff.includes('END-MARKER'));
+  });
+});
+
+test('diff capture: a diff over 1 MB is captured whole and equal to git diff output', () => {
+  withRealRepo((wt) => {
+    const { task, expected } = captureImplementedFile(wt, 'over.js', bigFileContent(12000, false));
+    const bytes = Buffer.byteLength(task.rawDiff, 'utf8');
+    assert.ok(bytes > ONE_MB, `expected a diff over 1 MB, got ${bytes} bytes`);
+    assert.equal(task.rawDiff, expected);
+    assert.ok(task.rawDiff.includes('END-MARKER'));
+  });
+});
+
+test('diff capture: a diff over 1 MB does not fail as a could-not-capture ENOBUFS error', () => {
+  withRealRepo((wt) => {
+    const { out } = captureImplementedFile(wt, 'over2.js', bigFileContent(12000, false));
+    assert.ok(!(out.reason && /could not capture git diff/.test(out.reason)), String(out.reason));
+    assert.ok(!/ENOBUFS|maxBuffer/.test(String(out.reason || '')));
+  });
+});
+
+test('diff capture: an over-1 MB diff with multi-byte text and no trailing newline stays byte-identical', () => {
+  withRealRepo((wt) => {
+    const { task, expected } = captureImplementedFile(wt, 'mb.js', bigFileContent(12000, true));
+    const bytes = Buffer.byteLength(task.rawDiff, 'utf8');
+    assert.ok(bytes > ONE_MB, `expected a diff over 1 MB, got ${bytes} bytes`);
+    assert.equal(task.rawDiff, expected);
+    assert.ok(task.rawDiff.includes('caf\u00e9 \u20ac'));
+    assert.ok(task.rawDiff.includes('\\ No newline at end of file'));
+  });
+});
+
+// infra-error sandbox spawn failure: requeue below the continuation limit, hand-off to a person at it (fixtures only).
+{
+  const { resolveNeedsHuman } = require('./agentic-draft-common.js');
+  const sandboxResult = { toolCallLog: [{ tool: 'run_bash', args: { command: 'node --test x.js' }, result: { exitCode: null, stderr: 'spawnSync /bin/bash ETIMEDOUT' } }], forcedSummary: false, turnsUsed: 3 };
+  const summary = 'BLOCKER-TYPE: infra-error\nthe sandbox could not start the shell';
+  const ctxFor = (count, result = sandboxResult) => ({
+    task: { id: 'fixture-sandbox', title: 'fixture', history: [], agenticContinuationCount: count },
+    result,
+    summary,
+    meta: {},
+    bestEffortDiff: () => '',
+  });
+
+  test('infra-error sandbox spawn failure with no partial work is requeued below the limit', () => {
+    const ctx = ctxFor(0);
+    const out = resolveNeedsHuman(ctx);
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /sandbox spawn failure/);
+    assert.doesNotMatch(out.blockedReason, /no tool call failed/);
+    assert.equal(out.needsClarification, undefined);
+    assert.equal(ctx.task.agenticContinuationCount, 1);
+    assert.equal(ctx.task.retryableDraftBlock, true);
+  });
+
+  test('infra-error sandbox spawn failure at the continuation limit hands off to a person with stderr attached', () => {
+    const out = resolveNeedsHuman(ctxFor(2));
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.match(out.blockedReason, /spawnSync \/bin\/bash ETIMEDOUT/);
+  });
+
+  test('infra-error whose last logged call succeeded keeps the no-tool-call-failed hand-off', () => {
+    const okResult = { toolCallLog: [{ tool: 'read_file', args: { path: 'a.js' }, result: { content: 'x' } }], forcedSummary: false, turnsUsed: 2 };
+    const out = resolveNeedsHuman(ctxFor(0, okResult));
+    assert.equal(out.needsClarification, true);
+    assert.match(out.blockedReason, /no tool call failed/);
+  });
+}

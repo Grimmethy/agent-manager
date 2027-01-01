@@ -101,10 +101,61 @@ test('planTransitions follows the transition rules', () => {
       stored: { alpha: 'open' },
       announce: [],
     },
+    {
+      name: 'complete with an unknown current status stays complete with a listener',
+      previous: { alpha: 'complete' },
+      current: { alpha: null },
+      hasListener: true,
+      stored: { alpha: 'complete' },
+      announce: [],
+    },
+    {
+      name: 'complete with an unknown current status stays complete without a listener',
+      previous: { alpha: 'complete' },
+      current: { alpha: null },
+      hasListener: false,
+      stored: { alpha: 'complete' },
+      announce: [],
+    },
+    {
+      name: 'a missing previous status with an unknown current status stores nothing',
+      previous: {},
+      current: { alpha: null },
+      hasListener: true,
+      stored: {},
+      announce: [],
+    },
   ];
   for (const c of cases) {
     const out = planTransitions(c.previous, c.current, c.hasListener);
     assert.deepEqual(out.stored, c.stored, c.name);
     assert.deepEqual(out.announce, c.announce, c.name);
   }
+});
+
+test('planTransitions with no current statuses stores nothing and announces nothing', () => {
+  for (const current of [undefined, null]) {
+    const out = planTransitions({ alpha: 'open' }, current, true);
+    assert.deepEqual(out, { stored: {}, announce: [] });
+  }
+});
+
+test('planTransitions treats a non-object previous as a first run', () => {
+  for (const previous of [null, ['alpha'], 'alpha']) {
+    const out = planTransitions(previous, { alpha: 'complete' }, true);
+    assert.deepEqual(out.stored, { alpha: 'complete' });
+    assert.deepEqual(out.announce, []);
+  }
+});
+
+test('an unknown current status with no stored status stores no key for it', () => {
+  const out = planTransitions({}, { alpha: null }, true);
+  assert.deepEqual(out.stored, {});
+  assert.deepEqual(out.announce, []);
+});
+
+test('a new slug does not stop the loop over the slugs after it', () => {
+  const out = planTransitions({ beta: 'open' }, { alpha: 'open', beta: 'complete', gamma: null }, true);
+  assert.deepEqual(out.stored, { alpha: 'open', beta: 'complete' });
+  assert.deepEqual(out.announce, ['beta']);
 });

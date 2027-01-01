@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote } = require('./split-chain.js');
+const { becomeLastStep, cutsIntoChain, linkPiece, markSeparate, noCallerYetLine, stepNote } = require('./split-chain.js');
 
 const SENTENCE = 'every file the earlier steps added has a caller after this step';
 
@@ -166,6 +166,102 @@ test('becomeLastStep names every sibling but waits only for the ones the caller 
   assert.match(task.promptContext.rawText, /STEP-1, NOTE-2/);
 });
 
+test('becomeLastStep uses the plain whole-request wording when the piece has no dependsOn', () => {
+  const task = request();
+  becomeLastStep(task, { promptContext: { rawText: 'Use it.\nFiles: src/c.js', acceptanceCriteria: ['the step works'] }, acceptanceCriteria: ['the step works'] }, ['STEP-1']);
+  assert.match(task.promptContext.rawText, /The whole request this chain delivers, for context only\./);
+  assert.doesNotMatch(task.promptContext.rawText, /already merged/);
+});
+
 test('markSeparate does nothing and does not throw without a parent', () => {
   assert.doesNotThrow(() => markSeparate(null));
+});
+
+test('markSeparate marks the parent and leaves its other fields alone', () => {
+  const parent = { id: 'P', title: 'keep me' };
+  markSeparate(parent);
+  assert.strictEqual(parent.decomposeHub, true);
+  assert.strictEqual(parent.title, 'keep me');
+});
+
+test('markSeparate is safe on undefined and stays true when called twice', () => {
+  assert.doesNotThrow(() => markSeparate(undefined));
+  const parent = { id: 'P' };
+  markSeparate(parent);
+  markSeparate(parent);
+  assert.strictEqual(parent.decomposeHub, true);
+});
+
+test('cutsIntoChain is false for undefined', () => {
+  assert.strictEqual(cutsIntoChain(undefined), false);
+});
+
+test('cutsIntoChain is false for a stacked piece on its own', () => {
+  assert.strictEqual(cutsIntoChain({ id: 'X', stacked: { branch: 'b', seq: 1, total: 2 } }), false);
+});
+
+test('cutsIntoChain is false for a hub record on its own', () => {
+  assert.strictEqual(cutsIntoChain({ id: 'X', decomposeHub: true }), false);
+});
+
+test('cutsIntoChain is false for a file-decompose parent on its own', () => {
+  assert.strictEqual(cutsIntoChain({ id: 'X', mode: 'file' }), false);
+});
+
+test('becomeLastStep drops a draft field that is not kept', () => {
+  const task = request();
+  task.draft = { text: 'an earlier draft' };
+  becomeLastStep(task, piece('Do the second part.' + stepNote(2, 2) + '\nFiles: src/b.js'), ['STEP-1']);
+  assert.strictEqual(task.draft, undefined);
+});
+
+test('becomeLastStep keeps the history of the request', () => {
+  const task = request();
+  task.history = [{ kind: 'advisory', text: 'earlier' }];
+  becomeLastStep(task, piece('Do the second part.' + stepNote(2, 2) + '\nFiles: src/b.js'), ['STEP-1']);
+  assert.deepStrictEqual(task.history, [{ kind: 'advisory', text: 'earlier' }]);
+});
+
+test('stepNote puts the step before the total', () => {
+  const note = stepNote(2, 3);
+  assert.ok(note.includes('Step 2 of 3 of a chain'));
+  assert.ok(!note.includes('Step 3 of 2'));
+});
+
+test('a three-piece chain: the third step depends on exactly the second', () => {
+  const record = { id: 'STEP-3', promptContext: { rawText: 'Remove the old thing.\nFiles: src/c.js' } };
+  linkPiece(record, { nested: false, branch: null, seq: 3, total: 3, step: 3, steps: 3, prevId: 'STEP-2' });
+  assert.deepStrictEqual(record.dependsOn, ['STEP-2']);
+});
+
+test('linkPiece on a non-nested piece returns true', () => {
+  const record = { id: 'STEP-2', promptContext: { rawText: 'Do the second part.' + stepNote(2, 2) + '\nFiles: src/b.js' } };
+  assert.strictEqual(linkPiece(record, { nested: false, branch: null, seq: 2, total: 2, step: 2, steps: 2, prevId: 'STEP-1' }), true);
+});
+
+test('the first-step note is not a chain step note', () => {
+  const record = { id: 'STEP-1', promptContext: { rawText: 'Do the first part.\nFiles: src/a.js' } };
+  linkPiece(record, { nested: false, branch: null, seq: 1, total: 3, step: 1, steps: 3, prevId: null });
+  assert.ok(record.promptContext.rawText.includes('first step in a chain of 3'));
+  assert.doesNotMatch(record.promptContext.rawText, /Step \d+ of \d+ of a chain/);
+  assert.match(record.promptContext.rawText, /Files: src\/a\.js$/);
+});
+
+test('noCallerYetLine returns null when a declared file already exists', () => {
+  const line = noCallerYetLine({ step: 1, steps: 2, files: ['src/new.js'], later: [{ text: 'Use src/new.js here.', files: ['src/caller.js'] }], exists: () => true });
+  assert.strictEqual(line, null);
+});
+
+test('noCallerYetLine names the later step that uses a new file', () => {
+  const line = noCallerYetLine({ step: 1, steps: 2, files: ['src/new.js'], later: [{ text: 'Use src/new.js here.', files: ['src/caller.js'] }], exists: () => false });
+  assert.match(line, /Step 2 of 2 names src\/new\.js/);
+});
+
+test('noCallerYetLine ignores a later sentence that negates the file', () => {
+  const line = noCallerYetLine({ step: 1, steps: 2, files: ['src/new.js'], later: [{ text: 'Do not touch src/new.js.', files: ['src/caller.js'] }], exists: () => false });
+  assert.strictEqual(line, null);
+});
+
+test('noCallerYetLine is null when the step declares only a test file', () => {
+  assert.strictEqual(noCallerYetLine({ step: 1, steps: 2, files: ['src/x.test.js'], later: [{ text: 'Use src/x.test.js.', files: ['src/caller.js'] }], exists: () => false }), null);
 });

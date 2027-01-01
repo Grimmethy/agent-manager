@@ -124,6 +124,13 @@ test('a Do NOT split mention only inside quotation marks behaves as today: the s
   assert.equal((task.history || []).filter((h) => /do-not-split/.test(h.detail || '')).length, 0, 'no do-not-split skip line');
 });
 
+test('a Do NOT split mention only inside backticks writes no do-not-split skip line', async () => {
+  const subs = [GRILL_CODE, GRILL_WIRE];
+  const task = { id: 'HUB0012-fixture', promptContext: { raisedFrom: 'adhoc:human-filed-task', rawText: 'Use the `Do NOT split` marker in the notes' } };
+  await runPreliminaryDecomposeGate(task, splitCtx(subs));
+  assert.equal((task.history || []).filter((h) => /do-not-split/.test(h.detail || '')).length, 0, 'no do-not-split skip line');
+});
+
 test('decomposeDraftRefusal: forbidden text gives its line, quoted-only text gives null', () => {
   assert.deepEqual(decomposeDraftRefusal({ promptContext: { rawText: 'Goal\nDo NOT split.' } }), { line: 2 });
   assert.equal(decomposeDraftRefusal({ promptContext: { rawText: 'Use the `Do NOT split` marker' } }), null);

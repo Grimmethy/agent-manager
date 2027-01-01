@@ -31,11 +31,17 @@ const { dependencyState, defaultReleaseSignals, isEmptyImplementedNoop, findMerg
 const { QUEUE_STATES, taskIdExistsInQueue, taskIdHeldOnlyByFinishedTask } = require('./queue-presence.js'); // the queue-presence cluster lives in its own leaf (roadmap P2); taskIdExistsInQueue is re-exported below
 const { nextCandidateFulfillmentTask, windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
 require('./concern-handler.js'); // CEO Concerns: registers the 'ceo_concern' source and its worker (no model-drafted diff)
+const { nextDerivedRecheckTask, defaultBranchReader } = require('./derived-recheck-source.js'); // derived_recheck: step 2 of 2, registered below
 const { applyArchDiscoveryCandidates, applyForensicsReport, applyDebriefReport, applyCapabilityDebriefReport, applySecondBrainOpportunities } = require('./apply-group-a.js');
 const { applyProductSpecOutline, OUTLINE_DOC_TITLE } = require('./product-spec-assembly.js');
 const { applyAdhocDiff } = require('./apply-adhoc-diff.js');
 const { isOnline } = require('./connectivity-check.js');
 const { appendHistoryEvent } = require('./task-history.js');
+
+// Node-only: unleased generated tasks this process refused to write to pending/ (a node cannot claim them).
+let skippedUnclaimableGen = 0;
+// The unleased-pending report runs once per process (feeder startup).
+let unleasedReportRan = false;
 const { DEFAULT_HUB_ORDER } = require('./hub-priority.js');
 const { unmetPrerequisiteHubs } = require('./hub-prerequisites.js');
 const derivedGate = require('./derived-gate.js');
@@ -459,13 +465,18 @@ function nextDerivedTask() {
 // Seeding takes one task per run and only for a project a lane happens to tick, so a ready task could wait there for days while lanes turned it away.
 // Same gates and record as seeding (seeding's node lease applies to core-scope sources only, which adhoc is not). Returns the pending file, or
 // null when the record stays where it is (no id, not in adhoc/, not ready, or already queued by another process).
-function promoteAdhocTask(taskId) {
+async function promoteAdhocTask(taskId) {
   if (!taskId) return null;   // without an id the pick below would take whichever task ranks first
-  const task = nextAdhocLikeTask({ dir: 'adhoc', sourceOverride: 'manual', onlyId: taskId });
-  if (!task || taskIdExistsInQueue(task.id)) return null;
-  const file = writeTask(task);
-  fs.rmSync(path.join(getConfig().pipelineDir, 'queue', 'adhoc', `${task.id}.json`), { force: true });   // force: seeding may have removed it
-  return file;
+  const { withLock } = require('./single-flight-lock.js');
+  // Read, pending write and adhoc removal all run under the queue lock, and the adhoc record
+  // is re-read inside the lock, so an amendment written after an unlocked read is not lost.
+  return withLock(sharedInstancesDir(getConfig().pipelineDir), async () => {
+    const task = nextAdhocLikeTask({ dir: 'adhoc', sourceOverride: 'manual', onlyId: taskId });
+    if (!task || taskIdExistsInQueue(task.id)) return null;
+    const file = writeTask(task);
+    fs.rmSync(path.join(getConfig().pipelineDir, 'queue', 'adhoc', `${task.id}.json`), { force: true });   // force: seeding may have removed it
+    return file;
+  }, 'queue');
 }
 
 // --- Source: research_task (Brain Dump #1 follow-up, 2026-08-17) -- notes brain_dump_sort
@@ -900,6 +911,9 @@ function nextDeepDiveTask() {
   for (const [slug, proj] of Object.entries(coverage.projects)) {
     if (proj.relevantToProject !== projectTag) continue;
     for (const community of proj.communities || []) {
+      // Recorded by the file-resolution loop below as having no local files to ground on -- skip
+      // without re-checking, so the next tick does not spend a graph read + file reads on it again.
+      if (community.skipReason === 'no-local-files') continue;
       candidates.push({ slug, proj, community, hotlist: !!proj.hotlist });
     }
   }
@@ -988,6 +1002,14 @@ function nextDeepDiveTask() {
     if (!c.community.consumedSlices && rankedFiles.length <= DEEP_DIVE_MAX_FILES_PER_TASK
         && taskIdExistsInQueue(`deep-dive-${c.slug}-${c.community.id}`)) continue;
     const files = collectFiles(c.proj, rankedFiles);
+    // No local file to ground on (every ranked file is missing or the community's nodes carry
+    // no usable source_file): never queue an ungroundable deep_dive task. Record the skip on the
+    // community so the candidate build below drops it on later ticks instead of re-checking it.
+    if (files.length === 0) {
+      c.community.skipReason = 'no-local-files';
+      saveCoverage();
+      continue;
+    }
 
     const totalSlices = Math.max(1, Math.ceil(files.length / DEEP_DIVE_MAX_FILES_PER_TASK));
     let id;
@@ -1561,6 +1583,22 @@ registerTaskSource('adhoc', { priority: taskPriority('adhoc', 10), next: nextAdh
 // adhoc's 10 + BOT_ADHOC_PRIORITY_PENALTY. apply/reviewGuidance mirror adhoc's for the
 // rare code path that looks this source up by its literal name.
 registerTaskSource('derived_task', { priority: taskPriority('derived_task', 48), next: nextDerivedTask, apply: applyAdhocDiff, reasoningTier: 'high', reviewGuidance: adhocReviewGuidance, reviewCompletenessQuestion: adhocReviewCompletenessQuestion, reportClass: 'housekeeping', hubOrder: DEFAULT_HUB_ORDER, dependencyRelease: DEFAULT_DEPENDENCY_RELEASE });
+// derived_recheck (step 2 of 2): re-checks old derived_task findings on a lane that lists this source in its own LANE_TASK_CLASSES, before a build lane may take them.
+// Gated per call: returns null unless the lane's LANE_TASK_CLASSES names derived_recheck (a lane without the list, and every cloud lane, never gets one).
+// listedLanesOnly: next-claimable-task.js does not let a lane without a taskClasses list claim a waiting derived_recheck task.
+function nextDerivedRecheckSource() {
+  try {
+    const classes = String(process.env.LANE_TASK_CLASSES || '').split(',').map((s) => s.trim());
+    if (!classes.includes('derived_recheck')) return null;
+    const cfg = getConfig();
+    const readFile = defaultBranchReader(process.env.AGENT_MANAGER_REPO_ROOT || cfg.repoRoot);
+    return nextDerivedRecheckTask({ queueDir: path.join(cfg.pipelineDir, 'queue'), readFile, env: process.env });
+  } catch (err) {
+    console.error(`derived_recheck: the lane list or the finding read failed (${err.message}); not offered`);
+    return null;
+  }
+}
+registerTaskSource('derived_recheck', { priority: taskPriority('derived_recheck', 48), next: nextDerivedRecheckSource, listedLanesOnly: true, reasoningTier: 'high', reportClass: 'housekeeping', hubOrder: DEFAULT_HUB_ORDER, dependencyRelease: DEFAULT_DEPENDENCY_RELEASE });
 // research_task (Brain Dump #1 follow-up, 2026-08-17): same "drop everything, personal
 // task" priority tier as adhoc. reasoningTier: 'high' keeps it on the worker-reasoning
 // lane, but research is the ONE draft path with no local implementation -- WebSearch/
@@ -3002,10 +3040,10 @@ if (require.main === module) {
 
   // `node task-sources.js --promote-adhoc <taskId>`: exit 0 when that one task moved from adhoc/ to pending/ (promoteAdhocTask), 1 when it stays.
   if (process.argv[2] === '--promote-adhoc') {
-    const file = promoteAdhocTask(process.argv[3]);
-    if (file) console.log(`queued: ${file}`);
-    process.exitCode = file ? 0 : 1;
-    return;
+    return promoteAdhocTask(process.argv[3]).then((file) => {
+      if (file) console.log(`queued: ${file}`);
+      process.exitCode = file ? 0 : 1;
+    });
   }
 
   // `node task-sources.js --pending-readiness` prints {taskId: boolean} for every task
@@ -3117,6 +3155,8 @@ if (require.main === module) {
   // Count of tasks in flight (drafting/ across every instance + pending/). The throttle is
   // bounded by the number of live lanes -- see generation-throttle.js.
   const inFlightFiles = [];
+  // Node-only: pending/ files this node can never claim (see the node branch below). 0 on the wok branch.
+  let unclaimableIgnored = 0;
   if (fs.existsSync(draftingDir)) {
     for (const entry of fs.readdirSync(draftingDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -3135,16 +3175,36 @@ if (require.main === module) {
       const { claimableOnNode } = require('./node-affinity.js');
       const { laneAllowsSource, getLanes } = require('./lanes.js');
       const localLanes = getLanes().filter((lane) => lane.local);
+      const localLaneIds = Array.isArray(localLanes) ? localLanes.map((lane) => lane.id) : [];
+      const unclaimableNames = [];
       inFlightFiles.push(...pendingFiles.filter((file) => {
         let task;
         try { task = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return true; }
         if (task === null || typeof task !== 'object') return true;
-        if (!claimableOnNode(task, nodeId)) return false;
-        return Array.isArray(localLanes) && localLanes.some((lane) => laneAllowsSource(lane, task.source));
+        if (!claimableOnNode(task, nodeId)) { unclaimableNames.push(path.basename(file)); return false; }
+        // Mirrors the claim path's skips (next-claimable-task.js): a task whose own hold is active, a task pinned to a lane not on this node,
+        // and a task no local lane may take (laneAllowsSource) are not work this node will do, so they must not block generation.
+        const heldHere = !!(task.hold && task.hold.active === true && task.hold.id === task.id);
+        const pinnedElsewhere = !!task.pinnedWorker && !localLaneIds.includes(task.pinnedWorker);
+        const laneOk = Array.isArray(localLanes) && localLanes.some((lane) => laneAllowsSource(lane, task.source));
+        if (heldHere || pinnedElsewhere || !laneOk) { unclaimableNames.push(path.basename(file)); return false; }
+        return true;
       }));
+      unclaimableIgnored = unclaimableNames.length;
+      if (unclaimableIgnored > 0) {
+        const LOG_NAME_CAP = 5;
+        const shown = unclaimableNames.slice(0, LOG_NAME_CAP).join(', ');
+        const more = unclaimableIgnored > LOG_NAME_CAP ? ` (+${unclaimableIgnored - LOG_NAME_CAP} more)` : '';
+        console.log(`pending: ignoring ${unclaimableIgnored} unclaimable file(s) for node ${nodeId}: ${shown}${more}`);
+      }
     } else {
       inFlightFiles.push(...require('./pending-in-flight.js').claimablePendingFiles(pendingFiles));
     }
+  }
+  // One-time unleased-pending report at feeder startup (read-only; logs files older than 24h with no leasedTo).
+  if (!unleasedReportRan) {
+    unleasedReportRan = true;
+    try { require('./unleased-pending-report.js').listUnleasedOld(pendingDir); } catch (err) { console.warn('[unleased-pending-report] failed:', err && err.message); }
   }
   const instancesDir = sharedInstancesDir(pipelineDir);
   const alreadyPending = generationThrottled(inFlightFiles.length, instancesDir);
@@ -3284,6 +3344,17 @@ if (require.main === module) {
       console.log(`${task.id} is already queued, not writing it again`);
     } else {
       require('./node-generated-lease.js').applyGeneratedLease(task);
+      // On a node (AGENT_MANAGER_NODE_ID set, not the ledger owner), an unleased task is one this node can never claim:
+      // do not write it. The task is not persisted, and the skip is recorded on the task object and logged. Returning here
+      // also keeps the adhoc/research source file in place (its unlink below is never reached).
+      const { workerNode: nodeOf, LEDGER_OWNER: ledgerOwner } = require('./node-affinity.js');
+      const generatingNode = process.env.AGENT_MANAGER_NODE_ID ? nodeOf(process.env.AGENT_MANAGER_NODE_ID) : null;
+      if (generatingNode && generatingNode !== ledgerOwner && !task.leasedTo) {
+        skippedUnclaimableGen++;
+        appendHistoryEvent(task, 'skipped-unclaimable', `source ${task.source}, finding key ${task.id}: node ${generatingNode} cannot claim it unleased, not written`);
+        console.log(`generation skipped: ${task.id} (source ${task.source}) is unleased on node ${generatingNode}; ${skippedUnclaimableGen} skipped this process`);
+        return { unclaimableIgnored, skippedUnclaimableGen };
+      }
       const file = writeTask(task);
       console.log(`queued: ${file}`);
       if (task.source === 'pipeline_self_audit') markPipelineSelfAuditReported(task);
@@ -3305,4 +3376,5 @@ if (require.main === module) {
       }
     }
   }
+  return { unclaimableIgnored };
 }

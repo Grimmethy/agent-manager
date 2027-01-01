@@ -214,11 +214,30 @@ function archDiscoveryPlanPrompt(task) {
 // task.draftAttempts[].plan.text / task.lastGoodPlan), hand it to the plan pass as a
 // starting point instead of cold-rolling from scratch every retry -- a reject-retry or
 // cross-repo requeue otherwise regenerates each time and can trade a good plan for a stub.
-// Returns [] (no lines) when there is no seed. Kept as trailing lines so it never displaces
-// the stable instruction text.
-function seedPlanBlock(task) {
+// Verbatim lines that start with a principle id (P-n:) from the given strings, in order.
+// Returns [] when texts is not an array.
+function exactPrincipleLines(texts) {
+  if (!Array.isArray(texts)) return [];
+  const out = [];
+  for (const text of texts) {
+    for (const line of String(text == null ? '' : text).split('\n')) {
+      if (/^P-\d+:/.test(line)) out.push(line);
+    }
+  }
+  return out;
+}
+
+// Returns [] (no lines) when there is no seed and no exactLines. Kept as trailing lines so it never displaces
+// the stable instruction text. exactLines (optional array of verbatim lines) renders under a heading after the seed block.
+function seedPlanBlock(task, exactLines) {
   const seed = task && typeof task._seedPlan === 'string' ? task._seedPlan.trim() : '';
-  if (!seed) return [];
+  const exact = Array.isArray(exactLines) ? exactLines : [];
+  const exactBlock = exact.length ? ['', 'PRINCIPLE LINES (keep these verbatim in your plan):', '', ...exact] : [];
+  if (!seed) return exactBlock;
+  return [...seedBlockLines(seed), ...exactBlock];
+}
+
+function seedBlockLines(seed) {
   return [
     '',
     'A PRIOR attempt on this exact task already produced this plan:',
@@ -355,7 +374,7 @@ function adhocPlanPrompt(task) {
     'End your PLAN with a line "CRITERIA:" followed by 2-5 bullets, each a concrete, checkable definition of done for this task that a repo command can show (a unit test, a route test through the test client, a grep that would pass, or a file that would contain X). Every bullet must meet that rule. These are what the implementation and the review will be held to.',
     'Write each criterion as BEHAVIOUR: it states what the code does, and it is checked by running tests in this repo (a grep or a file check is enough when the request changes only comments, docs or config). A criterion must not require a grep for an identifier name (a function, test or constant) that the request did not specify; if the request names no identifier, describe the behaviour instead. Every criterion must come from a sentence of the request. When the request asks to remove, rename or replace something, a "no match" grep for it over the whole files is the right check; otherwise a "no match" grep is about the lines the change ADDS, because the file may have held a match before. A criterion must be checkable by a test in this repo: not by another repo\'s command, not by a live page.',
     WHOLE_SUITE_RULE,
-    ...seedPlanBlock(task),
+    ...seedPlanBlock(task, exactPrincipleLines([task && task.promptContext && task.promptContext.rawText])),
     ...planCritiqueFeedbackBlock(task),
     ...adhocPlanSizeBlock(task),
     ...planGroundingBlock(task),
@@ -1869,7 +1888,7 @@ module.exports = {
   adhocPlanSizeBlock,
   consumerLabel, deepDivePlanPrompt,
   buildPlanPrompt, buildImplementPrompt, truncate, buildCritiquePrompt, buildRevisionPrompt, groupBJsonInstructions, candidateSplitInstructions, formatFileContents, priorRejectionBlock, priorVerdictBlock,
-  adhocHarnessSearchPlanPrompt, adhocHarnessSearchImplementPrompt, skipPathDirective, seedPlanBlock, planGroundingBlock, hubStatusGroundingBlock, planCritiqueFeedbackBlock,
+  adhocHarnessSearchPlanPrompt, adhocHarnessSearchImplementPrompt, skipPathDirective, seedPlanBlock, exactPrincipleLines, planGroundingBlock, hubStatusGroundingBlock, planCritiqueFeedbackBlock,
   pipelineForensicsPlanPrompt, pipelineForensicsImplementPrompt,
   secondBrainOpportunitiesPlanPrompt, secondBrainOpportunitiesImplementPrompt,
   pipelineDebriefPlanPrompt, pipelineDebriefImplementPrompt,

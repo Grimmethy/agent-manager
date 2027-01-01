@@ -101,6 +101,20 @@ test('level is feature-developer, general-developer or design-gap by the shared 
   }
 });
 
+test('a null needsClarification reads as no clarification, so the sweep does not throw', async () => {
+  const root = makeRoot();
+  try {
+    put(root, 'blocked', 'SYN-N1', { needsClarification: null, blockedReason: 'task stalled' });
+    const { handOff } = recorder();
+    const out = await runLegacySweep(root, { handOff });
+    assert.equal(out.cases.length, 1);
+    assert.deepEqual(out.cases[0].taskIds, ['SYN-N1']);
+    assert.equal(out.before.stalled, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('skipped state folders are never read', async () => {
   const root = makeRoot();
   try {

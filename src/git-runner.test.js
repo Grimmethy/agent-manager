@@ -98,7 +98,15 @@ test('resetToMain auto-stashes an untracked file too (stash -u), then pops it ba
   assert.equal(git(['stash', 'list'], repoDir).trim(), '');
 });
 
-test('resetToMain: fallback on stash timeout preserves work and cleans worktree', () => {
+test('resetToMain: fallback on stash timeout preserves work and cleans worktree', (t) => {
+  // Its own backup folder: the default one is a fixed folder in /tmp, which is read-only in the merge check and shared with the live runner.
+  const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stash-backup-'));
+  const oldBackupDir = process.env.AGENT_MANAGER_STASH_BACKUP_DIR;
+  process.env.AGENT_MANAGER_STASH_BACKUP_DIR = backupDir;
+  t.after(() => {
+    if (oldBackupDir === undefined) delete process.env.AGENT_MANAGER_STASH_BACKUP_DIR; else process.env.AGENT_MANAGER_STASH_BACKUP_DIR = oldBackupDir;
+    fs.rmSync(backupDir, { recursive: true, force: true });
+  });
   const { repoDir } = makeRepoWithOrigin();
   const fakeExec = (cmd, args, opts) => {
     if (cmd === 'git' && args[0] === 'stash' && args[1] === 'push') {
@@ -122,7 +130,6 @@ test('resetToMain: fallback on stash timeout preserves work and cleans worktree'
     console.error = origError;
   }
 
-  const backupDir = process.env.AGENT_MANAGER_STASH_BACKUP_DIR || '/tmp/agent-manager-stash-backup';
   const fallbackDirs = fs.readdirSync(backupDir).filter(d => d.startsWith('fallback-'));
   assert.ok(fallbackDirs.length > 0, 'a fallback directory was created');
   const fallbackDir = path.join(backupDir, fallbackDirs[fallbackDirs.length - 1]);

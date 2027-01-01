@@ -355,6 +355,35 @@ const BLOCKER_TYPE_INFRA_ERROR_RE = /BLOCKER-TYPE:\s*infra-error\b/i;
 // block", "summary claims N tests").
 const FALSE_CLAIM_RE = /\bclaims? (?:to have )?"?(?:implement|creat|verif)\w*\b|\bresolved no-changes-needed but\b|\bno "Already covered:" block\b|\bdeterministic fact-check (?:confirms|flags)\b|\bsummary claims\b/i;
 
+// Owner-category regexes for classifyParkedQuestion (step 1 of 2): a parked question
+// matching any of these is an owner question (sent to a human), otherwise it is a
+// technical question (sent to a chat). The seven categories cover the owner's most
+// common concerns: money, public visibility, deletion, permissions, private data,
+// product choice, and loosening a security check.
+const MONEY_RE = /\b(?:cost|costs|price|budget|charge|charges|billing|pay|paid|payment)\b/i;
+const PUBLIC_POST_RE = /\b(?:public|publicly|post|publish|share|visible)\b/i;
+const DELETE_RE = /\b(?:delete|deleting|remove|unpublish|archive)\b/i;
+const PERMISSION_RE = /\b(?:permission|access|allow|block|role)\b/i;
+const PRIVATE_DATA_RE = /\b(?:private|secret|confidential|personal data)\b/i;
+const PRODUCT_CHOICE_RE = /\b(?:which|choose|select|recommend|buy)\b/i;
+const LOOSEN_CHECK_RE = /\b(?:skip|bypass|ignore|relax|weaken)\b/i;
+
+// Classify a parked question as either an owner question (for a human) or a technical
+// question (for a chat). Returns 'owner question' if any owner-category regex matches,
+// otherwise 'technical question, for a chat'. Deterministic by keyword/pattern with no
+// model call.
+function classifyParkedQuestion(questionText) {
+  const text = String(questionText ?? '');
+  if (MONEY_RE.test(text)) return 'owner question';
+  if (PUBLIC_POST_RE.test(text)) return 'owner question';
+  if (DELETE_RE.test(text)) return 'owner question';
+  if (PERMISSION_RE.test(text)) return 'owner question';
+  if (PRIVATE_DATA_RE.test(text)) return 'owner question';
+  if (PRODUCT_CHOICE_RE.test(text)) return 'owner question';
+  if (LOOSEN_CHECK_RE.test(text)) return 'owner question';
+  return 'technical question, for a chat';
+}
+
 const REQUEUE_STRIP_FIELDS = [
   'needsClarification', 'localRejectCount', 'retryableDraftBlock', 'turnBudgetExhausted',
   'turnBudgetExhaustedBefore', 'adhocResolution', 'redoSplit', 'subTaskProposals', 'preDrafted',
@@ -1516,6 +1545,14 @@ module.exports = {
   COMPLETABLE_NOT_DESIGN_RE,
   BLOCKER_TYPE_BUDGET_EXHAUSTED_RE,
   BLOCKER_TYPE_INFRA_ERROR_RE,
+  MONEY_RE,
+  PUBLIC_POST_RE,
+  DELETE_RE,
+  PERMISSION_RE,
+  PRIVATE_DATA_RE,
+  PRODUCT_CHOICE_RE,
+  LOOSEN_CHECK_RE,
+  classifyParkedQuestion,
   hasFreshEscalationSince,
   isStillLeaveForHuman,
 };

@@ -217,7 +217,9 @@ function buildCliArgs({ prompt, model, effort, maxTurns, allowedTools, permissio
   if (allowedTools) {
     args.push('--allowedTools', allowedTools);
   } else {
-    args.push('--tools', '');
+    // --restricted: without it the CLI attaches a file of this machine wherever the prompt says @/path, also with no tools, and a
+    // prompt can hold a stranger's words (tried with a marker file 2026-12-29).
+    args.push('--tools', '', '--restricted');
   }
   if (MAX_BUDGET_USD) args.push('--max-budget-usd', MAX_BUDGET_USD);
   // 2026-08-24 (Chat panel, Brain Dump #153: "very similar to the claude terminal I have
@@ -415,6 +417,11 @@ function parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable }) {
     tokenLimitErr.stopReason = 'max_tokens';
     tokenLimitErr.numTurns = parsed.num_turns != null ? parsed.num_turns : null;
     throw tokenLimitErr;
+  }
+
+  // The CLI says the run failed: its result is then an error text (a usage limit, a server error), never an answer.
+  if (parsed.is_error === true) {
+    throw new Error(`claude -p reported an error: ${String(parsed.result || parsed.subtype || 'no text').slice(0, 500)}`);
   }
 
   return {
@@ -623,16 +630,7 @@ if (require.main === module) {
       if (req.mode === 'majority-vote') {
         const markers = req.classifyMarkers || [];
         const minReasoningChars = req.minReasoningChars || 0;
-        const classify = (text) => {
-          const lower = text.toLowerCase();
-          const marker = markers.find((m) => lower.includes(m.toLowerCase()));
-          if (!marker) return null;
-          if (minReasoningChars > 0) {
-            const stripped = text.replace(new RegExp(marker + '\\s*:?', 'i'), '').trim();
-            if (stripped.length < minReasoningChars) return null;
-          }
-          return marker;
-        };
+        const classify = require('./lib/vote-marker.js').voteClassifier(markers, minReasoningChars);
         const result = await majorityVote({ ...req, classify });
         process.stdout.write(JSON.stringify(result));
       } else {

@@ -84,6 +84,30 @@ test('an archived record is read from queue/done/_archived_no_action', () => {
   assert.equal(readJson(file).managerCheck.done, true);
 });
 
+test('no executedVerification: every criterion is listed as missing, without throwing', () => {
+  const dir = tempPipeline();
+  const file = writeDone(dir, 'T1', { id: 'T1', title: 'piece', acceptanceCriteria: ['npm test -- src/a.test.js passes'] });
+  const expected = { done: false, missing: ['npm test -- src/a.test.js passes'] };
+  assert.deepEqual(onPieceFinished({ pipelineDir: dir, taskId: 'T1', fs }), expected);
+  assert.deepEqual(readJson(file).managerCheck, expected);
+});
+
+test('executedVerification null: every criterion is listed as missing, without throwing', () => {
+  const dir = tempPipeline();
+  const file = writeDone(dir, 'T1', { id: 'T1', title: 'piece', acceptanceCriteria: ['npm test -- src/a.test.js passes'], executedVerification: null });
+  const expected = { done: false, missing: ['npm test -- src/a.test.js passes'] };
+  assert.deepEqual(onPieceFinished({ pipelineDir: dir, taskId: 'T1', fs }), expected);
+  assert.deepEqual(readJson(file).managerCheck, expected);
+});
+
+test('executedVerification.tests without passedFiles: every criterion is listed as missing', () => {
+  const dir = tempPipeline();
+  const file = writeDone(dir, 'T1', { id: 'T1', title: 'piece', acceptanceCriteria: ['npm test -- src/a.test.js passes'], executedVerification: { tests: {} } });
+  const expected = { done: false, missing: ['npm test -- src/a.test.js passes'] };
+  assert.deepEqual(onPieceFinished({ pipelineDir: dir, taskId: 'T1', fs }), expected);
+  assert.deepEqual(readJson(file).managerCheck, expected);
+});
+
 test('a missing record, one that is not JSON and one that is not an object all throw', () => {
   const dir = tempPipeline();
   assert.throws(() => onPieceFinished({ pipelineDir: dir, taskId: 'T1', fs }), /missing/);

@@ -89,6 +89,23 @@ test('getClkTck falls back to 100 when getconf is unavailable', () => {
   assert.equal(sampler.getClkTck({ exec: failing }), 100);
 });
 
+test('getClkTck rejects a zero or negative CLK_TCK and falls back to 100', () => {
+  assert.equal(sampler.getClkTck({ exec: () => '0\n' }), 100);
+  assert.equal(sampler.getClkTck({ exec: () => '-4\n' }), 100);
+});
+
+test('parseStatLine returns null when the closing paren has no opening paren before it', () => {
+  // a ')' with no '(' at all
+  assert.equal(sampler.parseStatLine('7 x) S 1 1 1 0 -1 0 0 0 0 0 250 50 0 0 20 0 7 0 100 0 0'), null);
+  // the only ')' comes before the only '('
+  assert.equal(sampler.parseStatLine('7 ) x ( S 1 1 1 0 -1 0 0 0 0 0 250 50 0 0 20 0 7 0 100 0 0'), null);
+});
+
+test('parseStatLine returns null when only one of utime or stime is not an integer', () => {
+  assert.equal(sampler.parseStatLine(statLine(7, 'llama-server', 'abc', 50, 7)), null);
+  assert.equal(sampler.parseStatLine(statLine(7, 'llama-server', 250, 'abc', 7)), null);
+});
+
 test('findLlamaPid finds the llama-server pid and ignores non-numeric entries', () => {
   const root = freshRoot('find');
   writeProcess(root, 11, 'bash', statLine(11, 'bash', 1, 1, 1));

@@ -116,6 +116,54 @@ test('an approval moves the reviewed copy in review/ and leaves a stale copy in 
   assert.equal(JSON.parse(fs.readFileSync(path.join(q, 'pending', 'X.json'), 'utf8')).marker, 'stale');
 });
 
+// Mutant checks: each runs the claim block (or a copy of it) and throws when the behaviour it names is wrong.
+// The mutant cases below take one branch out of a copy of the block and assert that the matching check throws on that copy.
+function blockWith(find, replace) {
+  const parts = BLOCK.split(find);
+  assert.equal(parts.length, 2, 'the branch text occurs exactly once in the claim block: ' + find);
+  return parts.join(replace);
+}
+function runClaimBlock(block, dir, body) {
+  const script = `set -u\nINSTANCES_DIR=${JSON.stringify(dir)}\nINSTANCE_ID=reviewer-p40\n${block}\n${body}`;
+  return spawnSync('bash', ['-c', script], { encoding: 'utf8' });
+}
+function checkLiveOwnerRefused(block) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-claim-mutant-live-'));
+  fs.mkdirSync(path.join(dir, 'review-claims', 'task-m1.json.d'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'review-claims', 'task-m1.json.d', 'owner'), `${process.pid} reviewer\n`);
+  const r = runClaimBlock(block, dir, 'claim_review_item task-m1.json; echo rc=$?');
+  assert.match(r.stdout, /rc=1/, 'a live owner keeps the claim: ' + r.stdout + r.stderr);
+}
+function checkReleaseOnExit(block) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-claim-mutant-release-'));
+  const r = runClaimBlock(block, dir, 'claim_review_item task-m2.json; release_current_claim; test -d "$CLAIM_DIR/task-m2.json.d" && echo still-there || echo released');
+  assert.match(r.stdout, /released/, 'a released claim is gone: ' + r.stdout + r.stderr);
+}
+function checkOneWinner(block) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-claim-mutant-race-'));
+  const script = `set -u\nINSTANCES_DIR=${JSON.stringify(dir)}\n${block}\nfor n in 1 2 3 4 5 6 7 8; do ( INSTANCE_ID=d$n; claim_review_item task-m3.json && echo "win d$n" ) & done; wait`;
+  const r = spawnSync('bash', ['-c', script], { encoding: 'utf8' });
+  assert.equal((r.stdout.match(/^win d\d/gm) || []).length, 1, r.stdout + r.stderr);
+}
+
+test('mutant: the live-owner refusal taken out of a copy of the claim block is caught by checkLiveOwnerRefused', () => {
+  const mutant = blockWith('kill -0 "$owner_pid" 2>/dev/null && return 1', 'kill -0 "$owner_pid" 2>/dev/null && :');
+  assert.throws(() => checkLiveOwnerRefused(mutant));
+  checkLiveOwnerRefused(BLOCK);
+});
+
+test('mutant: the release on item end taken out of a copy of the claim block is caught by checkReleaseOnExit', () => {
+  const mutant = blockWith('[[ -n "$CURRENT_CLAIM" ]] && rm -rf "${CLAIM_DIR}/${CURRENT_CLAIM}.d"', ':');
+  assert.throws(() => checkReleaseOnExit(mutant));
+  checkReleaseOnExit(BLOCK);
+});
+
+test('mutant: the win-only-on-rename check inverted in a copy of the claim block is caught by checkOneWinner', () => {
+  const mutant = blockWith('mv -T "$stage" "$d" 2>/dev/null && return 0', 'mv -T "$stage" "$d" 2>/dev/null; return 0');
+  assert.throws(() => checkOneWinner(mutant));
+  checkOneWinner(BLOCK);
+});
+
 // Runs the real if/else around the move for one verdict and returns what the runner logs.
 function runVerdictMove(verdict, records) {
   const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'review-refused-'));

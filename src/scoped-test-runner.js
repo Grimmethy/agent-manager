@@ -33,6 +33,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
+const { testEnv } = require('./lib/test-env.js');
 
 // Caps keep this "scoped" in fact, not just in name -- a hot shared utility (imported
 // from dozens of files) could otherwise balloon the reverse-dependency search back
@@ -189,36 +190,10 @@ function parsePyTestFailures(output) {
 // same family, defensively) so this gate's own verdict never depends on whether ITS
 // caller happens to be running under a test runner.
 //
-// 2026-09-23 (change_review backlog incident): it must ALSO never hand the child the live
-// pipeline's write targets. This runs inside the live pipeline process, so process.env carries
-// AGENT_MANAGER_APPLY_REPO_ROOT (the real agent-manager-apply clone) and the plugin registration
-// path; config.js derives every Docs/*_CANDIDATES.md path from applyRepoRoot, so a covering test
-// that reaches for getConfig() (hygiene's change-review.test.js does -- 177 fixture lines appended
-// to CHANGE_REVIEW_CANDIDATES.md in one reproduced run) writes its fixtures into the REAL apply
-// clone. A dirty apply clone aborts every `git checkout`/`git rebase` in the triage batch, which
-// blocked ~266 change_review tasks. Tests pin the roots they need themselves; anything they don't
-// pin must fall back to a default, never to the live path.
-const LIVE_PATH_ENV = [
-  'AGENT_MANAGER_APPLY_REPO_ROOT',
-  'AGENT_MANAGER_REPO_ROOT',
-  'AGENT_MANAGER_CORE_REPO_ROOT',
-  'AGENT_MANAGER_REGISTER_PATH',
-  'AGENT_MANAGER_DOMAINS_PATH',
-];
-// `sandboxRoot` (a throwaway dir the caller owns) stands in for the two roots getConfig() requires
-// at load time, so a test that pins nothing still gets a valid, harmless location.
+// The child gets only what a test needs (lib/test-env.js), so neither the caller's settings nor the live pipeline's write targets reach it (2026-09-23: a covering test
+// wrote its fixtures into the real apply clone). `sandboxRoot` (a throwaway dir the caller owns) is its HOME and stands in for the roots getConfig() requires.
 function childEnv(sandboxRoot) {
-  const env = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (k.startsWith('NODE_TEST_')) continue;
-    if (LIVE_PATH_ENV.includes(k) || /^AGENT_MANAGER_.*_(CANDIDATES|COVERAGE|CURSOR)_PATH$/.test(k)) continue;
-    env[k] = v;
-  }
-  if (sandboxRoot) {
-    env.AGENT_MANAGER_REPO_ROOT = sandboxRoot;
-    env.AGENT_MANAGER_APPLY_REPO_ROOT = sandboxRoot;
-  }
-  return env;
+  return testEnv(sandboxRoot);
 }
 
 function withSandbox(fn) {

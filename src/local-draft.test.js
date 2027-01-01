@@ -15,6 +15,7 @@ require('./model-stats-client.js').recordCall = () => 'stub-call-id';
 // call at all -- if it did, a real double-lock would deadlock the child node process).
 
 const test = require('node:test');
+const { afterEach } = require('node:test');
 process.env.AGENT_MANAGER_PRINCIPLES = 'false'; // a principles skill installed on this machine must not gate the stub plans
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -31,6 +32,10 @@ test.after(() => {
 });
 const path = require('path');
 const { EventEmitter } = require('events');
+const { clearModelProfileRegistry } = require('./model-profile-registry.js');
+
+// Shared model-profile registry: clear it after every test so no profile leaks between tests.
+afterEach(() => clearModelProfileRegistry());
 
 // resolveShortNameFromPlan (local-draft.js): a short name with two tracked matches is
 // resolved only when exactly one full path is named as an edit target and the file list
@@ -287,6 +292,43 @@ const PLAN_STUB = [
   '2. Make the smallest change that satisfies the request, staying inside the files the task names.',
   '3. Run a targeted check on what changed and hand back the resulting diff for review.',
 ].join('\n');
+
+// Generation grounding persisted on the draft record (generationGroundingText/Source).
+// buildPlanGrounding is stubbed on its module export before draftTask loads local-draft.js,
+// so the real runPlanPass path runs and the fields are asserted on the task after draftTask.
+function withStubbedPlanGrounding(result, fn) {
+  const planGrounding = require('./plan-grounding.js');
+  const orig = planGrounding.buildPlanGrounding;
+  planGrounding.buildPlanGrounding = () => result;
+  process.env.AGENT_MANAGER_ADHOC_ORIENT = 'false';
+  return Promise.resolve().then(fn).finally(() => {
+    planGrounding.buildPlanGrounding = orig;
+    delete process.env.AGENT_MANAGER_ADHOC_ORIENT;
+  });
+}
+
+const GROUNDING_TASK_TEXT = 'Change renderWidgetStore in src/a.js so it handles the empty case, then run the targeted check on that file.';
+
+test('generation grounding: a grounded plan pass persists the grounding text and source on the task', async () => {
+  await withStubbedPlanGrounding({ text: 'GROUNDED-TEXT', anchorPaths: ['src/a.js'], grepHits: [], mapPaths: [], mapStats: {} }, () =>
+    withFixtureRepo(async (draftTask) => {
+      const task = { id: 'adhoc-gg-1', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: GROUNDING_TASK_TEXT } };
+      await draftTask(task, { localCall: fakeLocalCall(PLAN_STUB), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+      assert.equal(task.generationGroundingText, 'GROUNDED-TEXT');
+      assert.equal(task.generationGroundingSource, 'src/a.js');
+    }));
+});
+
+test('generation grounding: when buildPlanGrounding returns null, neither field is set and the plan pass still completes', async () => {
+  await withStubbedPlanGrounding(null, () =>
+    withFixtureRepo(async (draftTask) => {
+      const task = { id: 'adhoc-gg-2', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: GROUNDING_TASK_TEXT } };
+      const result = await draftTask(task, { localCall: fakeLocalCall(PLAN_STUB), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+      assert.equal(task.generationGroundingText, undefined);
+      assert.equal(task.generationGroundingSource, undefined);
+      assert.ok(result && typeof result === 'object', 'draftTask returned a result');
+    }));
+});
 
 function spyLock() {
   const calls = [];
@@ -4176,6 +4218,122 @@ test('lane escalation: a degenerate attempt on a small-tier lane stamps avoidLan
   }
 });
 
+// --- Escalation gate (gateStoppedAttempt in local-draft.js): acceptance tests. Each drives draftTask with a model stub that throws the stop text. ---
+const GATE_CONFLICT = 'the acceptance criteria conflicts with the spec; a human decision is needed before this can be drafted';
+const GATE_MISSING = 'the data source is not in this checkout; someone needs to supply it before this can run';
+
+test('escalation gate: a draft stopped for a missing data source ends needsClarification with no further tier attempt', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    gitFixture(dir);
+    const task = gateTask('gate-clarify', 'Read the nightly export.');
+    const r = await draftTask(task, { localCall: stoppingCall(GATE_MISSING), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    assert.equal(r.needsClarification, true);
+    assert.equal(task.blockerCategory, 'missing-data-source');
+    assert.ok(task.needsClarification, 'one open clarification request is on the task');
+    assert.equal(task.draftAttempts.length, 1, 'no further tier attempt starts');
+  }));
+});
+
+function gateLog(dir) {
+  const file = path.join(dir, 'instances', 'pipeline-history.log');
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === 'escalation-gate');
+}
+
+function gitFixture(dir) {
+  const { execFileSync } = require('child_process');
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  fs.writeFileSync(path.join(dir, 'README.md'), 'x\n');
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'init'], { cwd: dir });
+}
+
+function stoppingCall(text) {
+  return async () => { throw new Error(text); };
+}
+
+function gateTask(id, rawText) {
+  return { id, domain: 'adhoc', source: 'manual', title: 'gate', promptContext: { rawText } };
+}
+
+async function withOneLaneEscalation(fn) {
+  const lanesFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'esc-lanes-')), 'lanes.json');
+  fs.writeFileSync(lanesFile, JSON.stringify([{ gpu: 'rx580', ollamaUrl: 'http://g:11434', model: 'small:8b' }]));
+  const saved = {};
+  const set = { AGENT_MANAGER_LANES_PATH: lanesFile, AGENT_MANAGER_LOCAL_GPU: '3090', AGENT_MANAGER_HOST_LOCAL_MODEL: 'big:27b', AGENT_MANAGER_INSTANCE_ID: 'worker-rx580' };
+  for (const k of Object.keys(set)) { saved[k] = process.env[k]; process.env[k] = set[k]; }
+  try {
+    return await fn();
+  } finally {
+    for (const k of Object.keys(set)) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  }
+}
+
+test('escalation gate: a stopped attempt writes one escalation-gate entry with tier, fingerprint, outcome, category and message', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    gitFixture(dir);
+    const task = gateTask('gate-one', 'Make the widget match the spec.');
+    await draftTask(task, { localCall: stoppingCall(GATE_CONFLICT), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    const entries = gateLog(dir);
+    assert.ok(task.draftAttempts.length >= 1, 'the stop must produce a draft attempt');
+    assert.equal(entries.length, task.draftAttempts.length, 'one escalation-gate entry per stopped attempt');
+    const e = entries[0];
+    assert.equal(e.taskId, 'gate-one');
+    assert.equal(typeof e.tier, 'number');
+    assert.match(e.fingerprint, /^[0-9a-f]{64}$/);
+    assert.equal(e.outcome, 'progress');
+    assert.equal(e.category, 'unresolved-design');
+    assert.equal(typeof e.message, 'string');
+    assert.ok(e.message.length > 0);
+  }));
+});
+
+test('escalation gate: a repeat of the same spec conflict on the same spec and HEAD is repeat-blocker and adds no avoidLanes entry; the first one does', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    gitFixture(dir);
+    const task = gateTask('gate-repeat', 'Make the widget match the spec.');
+    const deps = () => ({ localCall: stoppingCall(GATE_CONFLICT), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    await draftTask(task, deps());
+    assert.deepEqual(task.avoidLanes, ['worker-rx580'], 'the first stopped attempt escalates off its lane');
+    const before = task.avoidLanes.slice();
+    await draftTask(task, deps());
+    const entries = gateLog(dir);
+    assert.equal(entries[entries.length - 1].outcome, 'repeat-blocker');
+    assert.deepEqual(task.avoidLanes, before, 'a repeat adds no avoidLanes entry');
+  }));
+});
+
+test('escalation gate: a missing-data-source stop adds no lane and is logged clarification-request then awaiting-clarification', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    gitFixture(dir);
+    const task = gateTask('gate-missing', 'Read the nightly export.');
+    const deps = () => ({ localCall: stoppingCall(GATE_MISSING), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    await draftTask(task, deps());
+    await draftTask(task, deps());
+    const entries = gateLog(dir);
+    assert.equal(entries[0].outcome, 'clarification-request');
+    assert.equal(entries[entries.length - 1].outcome, 'awaiting-clarification');
+    assert.equal(entries.filter((e) => e.outcome === 'clarification-request').length, 1, 'the request is logged once');
+    assert.ok(!task.avoidLanes || task.avoidLanes.length === 0, 'a missing data source adds no lane');
+  }));
+});
+
+test('escalation gate: an unreadable HEAD gives a fingerprint that differs from the prior one, so the retry still moves up a tier', async () => {
+  await withOneLaneEscalation(() => withFixtureRepo(async (draftTask, dir) => {
+    // no git init: the repo HEAD cannot be read
+    const task = gateTask('gate-nohead', 'Make the widget match the spec.');
+    const deps = () => ({ localCall: stoppingCall(GATE_CONFLICT), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    await draftTask(task, deps());
+    await draftTask(task, deps());
+    const entries = gateLog(dir);
+    const first = entries[0];
+    const last = entries[entries.length - 1];
+    assert.notEqual(last.fingerprint, first.fingerprint, 'a null HEAD never matches the prior fingerprint');
+    assert.equal(last.outcome, 'progress', 'the retry is not held as a repeat');
+    assert.ok(task.avoidLanes && task.avoidLanes.includes('worker-rx580'), 'the lane is avoided so the retry moves up a tier');
+  }));
+});
+
 // --- Fix (2026-08-31, bra-1788142124203): plan-pass substance gate + prior-plan reuse ---
 
 test('runPlanPass (adhoc): a thin first plan is re-rolled once, and a substantive re-roll is kept', async () => {
@@ -4330,6 +4488,53 @@ test('runPlanPass (adhoc): two thin rolls fall back to a prior attempt\'s plan v
     assert.match(planDone.detail, /reused a prior attempt's plan/);
     assert.equal(task.draftAttempts[1].plan.seededFromPrior, true);
     assert.equal(task._seedPlan, undefined, 'the transient seed is not left on the task');
+  });
+});
+
+// Refused-seed and exact-P-n tests (step 2 of 3). A plan the principles gate refused for a
+// failing P-4 must not seed the next plan with that line; a passing plan seeds whole; an exact
+// P-4 line in the task text must reach the planner prompt verbatim.
+// local-draft.js reads AGENT_MANAGER_REPO_ROOT at load time; set a temp root when no earlier test has.
+function loadBestPriorPlan() {
+  if (!process.env.AGENT_MANAGER_REPO_ROOT) process.env.AGENT_MANAGER_REPO_ROOT = os.tmpdir();
+  return require('./local-draft.js').bestPriorPlan;
+}
+const REFUSED_SEED_PLAN = [
+  '1. Read src/a.js and confirm the current empty-case behaviour before changing anything in it.',
+  '2. Add the empty-case branch to renderWidgetStore and keep the rest of the function unchanged.',
+  '3. Run the targeted check on src/a.js and hand back the diff for review.',
+  '',
+  '## Principles',
+  'P-4: a failing refused seed passes into the next plan -> caught by test 1, goes to the implementer',
+].join('\n');
+
+test('refused seed: a lastGoodPlan refused for a failing P-4 is seeded without that line but keeps its steps', () => {
+  const bestPriorPlan = loadBestPriorPlan();
+  const task = { lastGoodPlan: REFUSED_SEED_PLAN, needsClarification: { reason: 'missing P-4 failure-state answer' } };
+  const seed = bestPriorPlan(task);
+  assert.ok(seed, 'a seed is returned');
+  assert.ok(!seed.includes('P-4: a failing refused seed'), 'the refused P-4 line is stripped from the seed');
+  assert.ok(!seed.includes('## Principles'), 'the Principles section is stripped from the refused seed');
+  assert.ok(seed.includes('2. Add the empty-case branch to renderWidgetStore'), 'the plan step text is kept');
+});
+
+test('seed: a plan that passes the principles check with no refusal reason is seeded whole, Principles section included', () => {
+  const bestPriorPlan = loadBestPriorPlan();
+  const passing = REFUSED_SEED_PLAN.replace('P-4: a failing refused seed', 'P-4: a passing seed');
+  const seed = bestPriorPlan({ lastGoodPlan: passing });
+  assert.equal(seed, passing, 'the whole plan is seeded unchanged');
+  assert.ok(seed.includes('## Principles'), 'the Principles section stays in a non-refused seed');
+});
+
+test('exact P-4 line: a P-4 line in the task text reaches the planner prompt verbatim under the principle-lines heading', () => {
+  withFixtureRepo(() => {
+    const { buildPlanPrompt } = require('./prompts.js');
+    const exact = 'P-4: the refused seed keeps its failing line -> caught by test 3, goes to the implementer';
+    const prompt = buildPlanPrompt({
+      id: 'adhoc-exact-p4-1', domain: 'adhoc', source: 'manual', title: 'test',
+      promptContext: { rawText: 'Strip refused principles from the seed.\n' + exact + '\n' },
+    });
+    assert.ok(prompt.includes('PRINCIPLE LINES (keep these verbatim in your plan):\n\n' + exact), 'the exact P-4 line is passed to the planner under the principle-lines heading');
   });
 });
 
@@ -5036,3 +5241,173 @@ test('draftTask: kill switch AGENT_MANAGER_CONTEXT_PROVENANCE=false removes the 
     }
   });
 });
+
+// Pre-implement path-existence gate for pipeline_debrief (2026-12-26, Grimmethy:
+// "move-the-existing-deterministic-file" -- the merge added a check that runs
+// missingBacktickPaths on the planResponse BEFORE the implement stage, so a
+// fabricated path never gets spent on. Three tests here kill three distinct
+// mutants: (M1) invert the truthiness check on debriefMissing.length so a
+// fabricated path is no longer blocked; (M2) drop the blockedStage field from
+// the blocked result; (M3) remove the resolveSourceName guard so the check
+// runs for every task, not just pipeline_debrief.
+test('pre-implement: pipeline_debrief with a fabricated backtick path is blocked at pre-implement', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = {
+      id: 'pre-implement-debrief-fabricated',
+      source: 'pipeline_debrief',
+      domain: 'pipeline_debrief',
+      title: 'debrief test',
+      promptContext: { rawText: 'run a debrief' },
+    };
+    // A plan that names a file that does not exist in the fixture repo.
+    task.planResponse = '1. Read `src/nonexistent-fabricated-file.js`.\n2. Update it.';
+
+    let callCount = 0;
+    const localCall = async () => {
+      callCount++;
+      // First call: plan pass. Return the plan text so planResponse is set.
+      if (callCount === 1) return { response: task.planResponse, degenerate: null, attempts: 1 };
+      // Subsequent calls should not be reached because the pre-implement check blocks first.
+      throw new Error('localCall should not be reached after pre-implement block');
+    };
+
+    const result = await draftTask(task, { localCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(result.blocked, 'the draft must be blocked');
+    assert.equal(result.succeeded, true, 'succeeded must be true for a blocked result');
+    assert.equal(result.blockedStage, 'pre-implement', 'blockedStage must be pre-implement (M2 kills)');
+    assert.match(result.blockedReason, /Pre-implement path check/, 'reason must mention the pre-implement check');
+    assert.match(result.blockedReason, /src\/nonexistent-fabricated-file\.js/, 'reason must list the fabricated path');
+    assert.equal(callCount, 1, 'no implement call should run after the block');
+  });
+});
+
+test('pre-implement: adhoc source is NOT blocked by the pipeline_debrief gate (M3 kills)', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = {
+      id: 'pre-implement-adhoc-no-block',
+      source: 'manual',
+      domain: 'adhoc',
+      title: 'adhoc test',
+      promptContext: { rawText: 'do the thing' },
+    };
+    // Same fabricated path, but source is adhoc-shaped so the gate must skip it.
+    task.planResponse = '1. Read `src/nonexistent-fabricated-file.js`.\n2. Update it.';
+
+    let implementRan = false;
+    const localCall = async () => {
+      // First call: plan pass.
+      if (callCount === 1) return { response: task.planResponse, degenerate: null, attempts: 1 };
+      // Second call: implement pass must run (the gate did not block).
+      implementRan = true;
+      return { response: 'RESOLUTION: implemented\n\nchanged the file', degenerate: null, attempts: 1 };
+    };
+    let callCount = 0;
+    const wrappedLocalCall = async () => {
+      callCount++;
+      return localCall();
+    };
+
+    const result = await draftTask(task, { localCall: wrappedLocalCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(!result.blocked, 'adhoc must not be blocked by the pipeline_debrief gate');
+    assert.ok(implementRan, 'the implement stage must run (the gate did not block)');
+  });
+});
+
+test('pre-implement: pipeline_debrief with all real paths passes the gate', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    // Create a real file in the fixture repo so the path check sees it as valid.
+    const realFile = 'src/real-file-that-exists.js';
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, realFile), "'use strict';\nmodule.exports = {};\n");
+
+    const task = {
+      id: 'pre-implement-debrief-real-paths',
+      source: 'pipeline_debrief',
+      domain: 'pipeline_debrief',
+      title: 'debrief test with real paths',
+      promptContext: { rawText: 'run a debrief' },
+    };
+    task.planResponse = `1. Read \`${realFile}\`.\n2. Update it.`;
+
+    let callCount = 0;
+    const localCall = async () => {
+      callCount++;
+      if (callCount === 1) return { response: task.planResponse, degenerate: null, attempts: 1 };
+      return { response: 'RESOLUTION: implemented\n\nchanged the file', degenerate: null, attempts: 1 };
+    };
+
+    const result = await draftTask(task, { localCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(!result.blocked, 'must not block when all paths exist');
+    assert.equal(callCount, 2, 'both plan and implement must run');
+  });
+});
+
+test('pre-implement: pipeline_debrief with no planResponse skips the gate', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = {
+      id: 'pre-implement-debrief-no-plan',
+      source: 'pipeline_debrief',
+      domain: 'pipeline_debrief',
+      title: 'debrief test no plan',
+      promptContext: { rawText: 'run a debrief' },
+      // No planResponse set.
+    };
+
+    let callCount = 0;
+    const localCall = async () => {
+      callCount++;
+      if (callCount === 1) return { response: '1. Do the thing.\n2. Done.', degenerate: null, attempts: 1 };
+      return { response: 'RESOLUTION: implemented\n\nchanged the file', degenerate: null, attempts: 1 };
+    };
+
+    const result = await draftTask(task, { localCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(!result.blocked, 'must not block when there is no planResponse');
+    assert.equal(callCount, 2, 'both plan and implement must run');
+  });
+});
+
+test('pre-implement: pipeline_debrief with empty planResponse skips the gate', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = {
+      id: 'pre-implement-debrief-empty-plan',
+      source: 'pipeline_debrief',
+      domain: 'pipeline_debrief',
+      title: 'debrief test empty plan',
+      promptContext: { rawText: 'run a debrief' },
+      planResponse: '',
+    };
+
+    let callCount = 0;
+    const localCall = async () => {
+      callCount++;
+      if (callCount === 1) return { response: '1. Do the thing.\n2. Done.', degenerate: null, attempts: 1 };
+      return { response: 'RESOLUTION: implemented\n\nchanged the file', degenerate: null, attempts: 1 };
+    };
+
+    const result = await draftTask(task, { localCall, withLockFn: async (d, fn) => fn() });
+
+    assert.ok(!result.blocked, 'must not block when planResponse is empty');
+    assert.equal(callCount, 2, 'both plan and implement must run');
+  });
+});
+
+// The one re-ask after a coverage miss: its answer is not put through the structure check again, so a list with no usable pieces must keep the block.
+const reaskCalls = (second) => {
+  const first = 'RESOLUTION: decompose\n```json\n' + JSON.stringify([{ title: 'a', rawText: 'do A', covers: [1] }, { title: 'b', rawText: 'more A', covers: [1] }]) + '\n```';
+  let n = 0;
+  return async () => { n += 1; return { response: n === 1 ? 'plan' : n === 2 ? first : second, degenerate: null, attempts: 1 }; };
+};
+for (const [label, second] of [['no rawText', 'RESOLUTION: decompose\n```json\n[{"title":"a","covers":[1]}]\n```'], ['no list', 'RESOLUTION: decompose\nDone.']]) {
+  test(`coverage re-ask that returns ${label} stays blocked`, async () => {
+    await withFixtureRepo(async (draftTask) => {
+      const task = forensicsTask(`reask-${label.replace(/ /g, '-')}`, { rawText: 'Split this.\n1. want A\n2. want B' });
+      await draftTask(task, { localCall: reaskCalls(second), withLockFn: async (dir, fn) => fn() });
+      assert.ok(task.history.some((h) => h.stage === 'implement-retry' && /coverage miss/.test(h.detail)));
+      assert.ok(task.history.some((h) => h.stage === 'blocked' && /numbered item|re-ask/.test(h.detail)));
+    });
+  });
+}

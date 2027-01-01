@@ -53,6 +53,8 @@ const STOP_STAGES = ['blocked', 'needs-clarification', 'prerequisite-stop', 'nod
 const GUARD_DETAIL = 'claim-repeat-guard';
 // A release or result record on the task (a history stage) resets the unprogressed-claim count: claims at or before the newest one no longer count.
 const RESET_STAGES = ['released', 'result'];
+// A blocked entry that says the agentic pass landed edits and was requeued as a continuation (src/agentic-draft-common.js): the claim made progress, so it is finished.
+const CONTINUATION_RE = /requeued as continuation \d+\/\d+/;
 
 // The task record, or null when it is missing or unreadable (the guard then counts every claim, as before).
 function lookupTask(taskId, pipelineDir) {
@@ -145,7 +147,14 @@ function finishedStamps(stamps, record) {
     } else if (FINISHED_REVIEW_STAGES.includes(stage) && reviewOpen) {
       done.add(sorted[i]);
       reviewOpen = false;
+    } else if (stage === 'requeued' && reviewOpen && /^review rejection/.test(typeof entry.detail === 'string' ? entry.detail : '')) {
+      // A review that rejected the draft and requeued it (src/reject-retry-check.js) is a completed review: the claim had a result, although the draft text is cleared.
+      done.add(sorted[i]);
+      reviewOpen = false;
     } else if (stage === 'draft-done' && hasDraftResult(record)) {
+      done.add(sorted[i]);
+    } else if (stage === 'blocked' && CONTINUATION_RE.test(typeof entry.detail === 'string' ? entry.detail : '')) {
+      // An agentic pass that landed edits and was requeued as a continuation made progress: its claim is finished.
       done.add(sorted[i]);
     } else if (stage === 'script-handler-done') {
       // A question's script handler that ran to the end is the claim's result, even when no draft came of it. A failed handler (script-handler-failed) is not listed here, so its claim still counts.

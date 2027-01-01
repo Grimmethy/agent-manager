@@ -32,6 +32,10 @@ const { findTaskAnywhere } = require('./task-anywhere.js');
 const { isReviewRejection } = require('./lib/reject-retry-check.js');
 const { isLeafTask } = require('./lib/task-leaf.js');
 const { stampTaskShape, shapeBlocksDecompose } = require('./task-shape.js');
+const { captureBranchState, writeKeepRef } = require('./requeue-keep.js');
+const { attemptFingerprint } = require('./attempt-blocker.js');
+const { blockerMessage } = require('./failure-signature.js');
+const { logPipelineEvent } = require('./pipeline-history.js');
 
 function readJsonSafe(fullPath) {
   try {
@@ -148,7 +152,7 @@ async function answerNeedsClarification(pipelineDir, taskId, answer) {
   const swapped = replaceFilesLine(data.promptContext.rawText || '', trimmed);
   const prior = swapped.rawText;
   data.promptContext.rawText = prior
-    + `\n\nHUMAN DESIGN DECISION (answered directly from Chat, ${nowIso()}):\n${trimmed}\n`
+    + `\n\nANSWER FROM A CHAT (the chat panel, ${nowIso()}; it settles the technical question it answers and is not the owner's approval):\n${trimmed.replace(/HUMAN\s+DESIGN\s+DECISION/gi, 'human-design-decision').replace(/OWNER\s+YES/gi, 'owner-yes')}\n`
     + 'This answer resolves the open question(s) above -- implement against it directly rather than re-asking for clarification.';
   delete data.needsClarification;
   data.history = data.history || [];
@@ -294,10 +298,62 @@ function isRejectedSplit(data, state) {
   return !shapeBlocksDecompose(probe);
 }
 
+// The base the keep-ref capture diffs against: origin/master or origin/main, whichever this repo has
+// (the same pair already-exists-check.js looks for). Falls back to origin/master, so a repo with neither fails at capture.
+function doneCaptureBase(repoRoot) {
+  for (const ref of ['origin/master', 'origin/main']) {
+    try {
+      execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/remotes/${ref}`], { cwd: repoRoot, stdio: 'pipe' });
+      return ref;
+    } catch { /* this repo does not have that base */ }
+  }
+  return 'origin/master';
+}
+
+// Default remote-branch delete, used unless a caller injects deleteRemoteBranch (tests do).
+function defaultDeleteRemoteBranch(repoRoot, branch) {
+  execFileSync('git', ['push', 'origin', '--delete', branch], { cwd: repoRoot, stdio: 'pipe' });
+}
+
+// Runs before the remote delete of a done/ record's branch: captures the head commit and the
+// diff against base, pins the head under refs/keep/<taskId>, and writes both onto the record in
+// done/ with a requeue reason. Any failure returns { ok: false, error } naming the failed step;
+// nothing is deleted and the record stays in done/.
+function pinDoneBranchBeforeDelete(srcPath, data, taskId, repoRoot, branch) {
+  let captured;
+  try {
+    captured = captureBranchState(repoRoot, branch, doneCaptureBase(repoRoot));
+  } catch (err) {
+    return { ok: false, error: `capture failed for ${branch}: ${err.message}; nothing was deleted and the record stays in done/` };
+  }
+  let keepRef;
+  try {
+    keepRef = writeKeepRef(repoRoot, taskId, captured.headCommit);
+  } catch (err) {
+    return { ok: false, error: `keep ref ${err.step || 'write'} failed for ${branch}: ${err.message}; nothing was deleted and the record stays in done/` };
+  }
+  data.priorPartialDiff = captured.diff;
+  data.headCommit = captured.headCommit;
+  data.keepRef = keepRef;
+  data.requeueReason = 'manual requeue from done/ (via Chat)';
+  data.terminalDisposition = 'abandoned';
+  data.history = data.history || [];
+  data.history.push({
+    stage: 'abandoned', at: nowIso(),
+    detail: `superseded by a manual requeue from done/ (via Chat); prior branch ${branch} removal requested; head ${captured.headCommit.slice(0, 12)} kept at ${keepRef}`,
+  });
+  try {
+    fs.writeFileSync(srcPath, JSON.stringify(data, null, 2), 'utf8');
+  } catch (err) {
+    return { ok: false, error: `record write failed for ${taskId}: ${err.message}; nothing was deleted and the record stays in done/` };
+  }
+  return { ok: true };
+}
+
 // Mirrors api_task_requeue, task.py:188-367 (state ∈ blocked/done/archived -> pending),
 // the most complex of the four -- repeated-blocker guard, superseded-branch abandonment,
 // and the exact fresh-record field allowlist, all ported.
-async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false, feedback, keepPriority = false } = {}) {
+async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false, feedback, keepPriority = false, deleteRemoteBranch = defaultDeleteRemoteBranch } = {}) {
   if (typeof taskId !== 'string' || !taskId.trim()) {
     return { ok: false, error: 'taskId is required' };
   }
@@ -367,8 +423,11 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
         detail: `requeue (via Chat) kept ${appliedBranch}: shared with ${shared.siblings.map((x) => x.id).join(', ')}; the redraft stacks on it`,
       });
     } else if (appliedBranch && repoRoot) {
+      // done/ records pin the branch head and diff (refs/keep/<taskId>) BEFORE the delete; a failed pin keeps the branch and the record.
+      const pinned = state === 'done' ? pinDoneBranchBeforeDelete(srcPath, data, taskId, repoRoot, appliedBranch) : null;
+      if (pinned && !pinned.ok) return pinned;
       try {
-        execFileSync('git', ['push', 'origin', '--delete', appliedBranch], { cwd: repoRoot, stdio: 'pipe' });
+        deleteRemoteBranch(repoRoot, appliedBranch);
         recordBranchRemoval(pipelineDir, { branch: appliedBranch, taskId: data.id, cause: 'superseded-by-requeue', detail: `requeued from ${state}/`, actor: 'chat-requeue' });
       } catch {
         // Non-fatal, same reasoning as the Python route's own try/except: already gone,
@@ -377,12 +436,14 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
         // invalidate from this Node subprocess -- the dashboard's own cache has a TTL
         // and will pick up the deletion on its next natural refresh.)
       }
-      data.history = data.history || [];
-      data.history.push({
-        stage: 'abandoned', at: nowIso(),
-        detail: `superseded by a manual requeue from ${state}/ (via Chat); prior branch ${appliedBranch} deleted`,
-      });
-      data.terminalDisposition = 'abandoned';
+      if (!pinned) {
+        data.history = data.history || [];
+        data.history.push({
+          stage: 'abandoned', at: nowIso(),
+          detail: `superseded by a manual requeue from ${state}/ (via Chat); prior branch ${appliedBranch} deleted`,
+        });
+        data.terminalDisposition = 'abandoned';
+      }
     }
   }
 
@@ -410,7 +471,11 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   // Coordination fields -- never part of the drafting/review/apply history this reset
   // clears, always carried over verbatim when present (see task.py's own docstring on
   // two real incidents this allowlist protects against).
-  for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose', 'featureSlug']) {
+  for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose', 'featureSlug', 'kind', 'blocks', 'severity']) {
+    if (key in data) fresh[key] = data[key];
+  }
+  // Branch pin fields (written only for done/ records by pinDoneBranchBeforeDelete); absent on every other record, so they add no keys there.
+  for (const key of ['priorPartialDiff', 'headCommit', 'keepRef', 'requeueReason']) {
     if (key in data) fresh[key] = data[key];
   }
   // Priority fields are dropped by default; a caller that means to keep them (the readmit sweep) passes keepPriority: true.
@@ -482,7 +547,29 @@ function withdrawTask(pipelineDir, taskId, reason) {
   return { ok: true, id: taskId, from };
 }
 
+// Records a missing-data-source stop on the in-memory task as ONE open clarification request. It moves and writes no file: the draft
+// ends with needsClarification so the usual move to needs-clarification/ happens. A second stop with the same fingerprint while a request
+// is open is refused and logged. Any other category changes nothing.
+function recordMissingDataBlocker(task, stop = {}, { pipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR } = {}) {
+  if (!task || typeof task !== 'object') return { ok: false, error: 'task is required' };
+  const { category, conflictingCriterion = null, specText, repoHead = null } = stop || {};
+  if (category !== 'missing-data-source') return { ok: false, recorded: false, reason: 'not-missing-data-source' };
+  if (typeof specText !== 'string') return { ok: false, error: 'specText is required' };
+  const fingerprint = attemptFingerprint(specText, repoHead);
+  if (task.needsClarification && task.fingerprint === fingerprint) {
+    logPipelineEvent(pipelineDir, 'needs-clarification-refused', { taskId: task.id, fingerprint, category });
+    return { ok: false, recorded: false, refused: true, fingerprint };
+  }
+  task.blockerCategory = category;
+  task.conflictingCriterion = conflictingCriterion;
+  task.fingerprint = fingerprint;
+  task.requestedAt = nowIso();
+  task.needsClarification = { reason: 'design-decision', openQuestions: blockerMessage(category, conflictingCriterion) };
+  return { ok: true, recorded: true, fingerprint };
+}
+
 module.exports = {
   answerNeedsClarification, resolveNeedsClarification, markNeedsClarificationDone, requeueBlockedTask, withdrawTask, replaceFilesLine,
   repeatedBlockerMatch, // exported for direct unit testing
+  recordMissingDataBlocker,
 };

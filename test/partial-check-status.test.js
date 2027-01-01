@@ -77,3 +77,38 @@ test('an omitted ranSteps still throws a TypeError', () => {
     TypeError
   );
 });
+
+test('a non-array requiredSteps throws a TypeError naming requiredSteps', () => {
+  assert.throws(
+    () => partialCheckStatus({ ranSteps: [], requiredSteps: 'unit', failures: [] }),
+    (err) => err instanceof TypeError && /requiredSteps must be an array/.test(err.message)
+  );
+});
+
+test('a non-array ranSteps throws a TypeError naming ranSteps', () => {
+  assert.throws(
+    () => partialCheckStatus({ ranSteps: 'lint', requiredSteps: [], failures: [] }),
+    (err) => err instanceof TypeError && /ranSteps must be an array/.test(err.message)
+  );
+});
+
+test('a failure on an optional ran step gives fail', () => {
+  assert.strictEqual(
+    partialCheckStatus({ ranSteps: ['lint', 'unit', 'docs'], requiredSteps: ['lint', 'unit'], failures: ['docs'] }),
+    'fail'
+  );
+});
+
+test('a failure on a required step that never ran gives not-checked', () => {
+  assert.strictEqual(
+    partialCheckStatus({ ranSteps: ['lint'], requiredSteps: ['lint', 'unit'], failures: ['unit'] }),
+    'not-checked'
+  );
+});
+
+test('a failure plus a missing required step gives fail', () => {
+  assert.strictEqual(
+    partialCheckStatus({ ranSteps: ['lint'], requiredSteps: ['lint', 'unit'], failures: ['lint'] }),
+    'fail'
+  );
+});

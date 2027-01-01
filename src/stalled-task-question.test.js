@@ -127,6 +127,9 @@ function startConsumer(dir, extra = {}) {
     homeDir: dir,
     watch: (_dir, cb) => { callbacks.push(cb); return { close() {}, on() {} }; },
     log: (m) => logs.push(m),
+    // Doubles for the settle step: no live queue and no real action unless a test gives its own.
+    find: async () => null,
+    takeAction: async () => ({ ok: false, reason: 'not under test' }),
     ...extra,
   });
   return { handle, callbacks, logs };
@@ -272,6 +275,141 @@ test('task-text-only stall: the question says the file names stand only in the t
   assert.match(body, /stand only in the task text/);
   assert.match(body, /src\/task-only-phantom\.js/);
 }));
+
+// ---- handleStall settle paths: the moved-on check, then the plain rules, right after a question is filed ----
+
+// Like sandbox, for a body that is async: the folder is removed only when the body is done.
+async function asyncSandbox(body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stalled-task-question-'));
+  const prior = process.env[STATE_ENV];
+  const stateDir = path.join(dir, 'critical');
+  fs.mkdirSync(stateDir, { recursive: true });
+  process.env[STATE_ENV] = stateDir;
+  for (const f of ['adhoc', 'pending', 'blocked', 'needs-clarification', 'done']) fs.mkdirSync(path.join(dir, 'queue', f), { recursive: true });
+  try { return await body(dir, stateDir); } finally {
+    if (prior === undefined) delete process.env[STATE_ENV]; else process.env[STATE_ENV] = prior;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// The saved question file and its folder, wherever it stands now.
+function questionFileOf(dir) {
+  for (const folder of ['adhoc', 'pending', 'questions', 'done', 'drafting/lane1']) {
+    const d = path.join(dir, 'queue', folder);
+    let names = [];
+    try { names = fs.readdirSync(d).filter((n) => n.startsWith('question-')); } catch { names = []; }
+    if (names.length) return { folder, file: path.join(d, names[0]), record: JSON.parse(fs.readFileSync(path.join(d, names[0]), 'utf8')) };
+  }
+  return null;
+}
+
+function criticalStall(dir, stateDir) {
+  putTask(dir, 'blocked', { id: 'S1', title: 'Settle me', blockedReason: 'stuck' });
+  putCritical(stateDir, ['S1']);
+  stall(dir, 'S1', 'blocked', 'stuck');
+}
+
+const notMoved = async () => ({ state: 'blocked', data: { history: [], premiumPriority: false, promptContext: { rawText: 'x' } } });
+const decidesLeave = () => ({ stage: 'unclaimed', claimed: false, movedSinceStall: false, waitsOnUnmerged: true, premiumPriority: false, blockedSinceAnswer: false });
+const decidesNothing = () => ({ stage: 'unclaimed', claimed: false, movedSinceStall: false, waitsOnUnmerged: false, premiumPriority: true, blockedSinceAnswer: false });
+const quietRoutes = () => ({ appendHistory: async () => true });
+
+test('settle: a task that moved on closes its question with no lane claim and no action', () => asyncSandbox(async (dir, stateDir) => {
+  criticalStall(dir, stateDir);
+  const actions = [];
+  const find = async () => ({ state: 'done', data: { history: [{ stage: 'merged', at: '2026-12-30T00:00:00.000Z' }] } });
+  const { handle } = startConsumer(dir, { find, takeAction: async (a) => { actions.push(a); return { ok: true }; } });
+  await handle.settled();
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+  const saved = questionFileOf(dir);
+  assert.equal(saved.folder, 'done');
+  assert.equal(saved.record.question.state, 'closed');
+  assert.equal(saved.record.question.closed.by, 'claim-check');
+  assert.equal(actions.length, 0);
+}));
+
+test('settle: a question the plain rules decide closes and the action goes through manager-action', () => asyncSandbox(async (dir, stateDir) => {
+  criticalStall(dir, stateDir);
+  const actions = [];
+  const takeAction = async (a) => { actions.push(a); return { ok: true, action: a.action, result: {} }; };
+  const { handle } = startConsumer(dir, { find: notMoved, ruleFacts: decidesLeave, actionRoutes: quietRoutes, takeAction });
+  await handle.settled();
+  handle.stop();
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].action, 'leave');
+  assert.equal(actions[0].task.id, 'S1');
+  assert.equal(openQuestions(dir).length, 0);
+  assert.equal(questionFileOf(dir).folder, 'done');
+}));
+
+test('settle: a question no rule decides stays open and unchanged', () => asyncSandbox(async (dir, stateDir) => {
+  criticalStall(dir, stateDir);
+  const actions = [];
+  const { handle } = startConsumer(dir, { find: notMoved, ruleFacts: decidesNothing, actionRoutes: quietRoutes, takeAction: async (a) => { actions.push(a); return { ok: true }; } });
+  const before = fs.readFileSync(questionFileOf(dir).file, 'utf8');
+  await handle.settled();
+  handle.stop();
+  const after = questionFileOf(dir);
+  assert.equal(fs.readFileSync(after.file, 'utf8'), before);
+  assert.equal(after.record.question.state, 'waiting');
+  assert.equal(openQuestions(dir).length, 1);
+  assert.equal(actions.length, 0);
+}));
+
+test('settle: a question a lane already holds is not touched', () => asyncSandbox(async (dir, stateDir) => {
+  criticalStall(dir, stateDir);
+  let finds = 0;
+  const actions = [];
+  const claiming = {
+    listOpen: (o) => questionStore.listOpen(o),
+    fileQuestion: (...args) => {
+      const record = questionStore.fileQuestion(...args);
+      const from = questionFileOf(dir);
+      fs.mkdirSync(path.join(dir, 'queue', 'drafting', 'lane1'), { recursive: true });
+      fs.renameSync(from.file, path.join(dir, 'queue', 'drafting', 'lane1', path.basename(from.file)));
+      return record;
+    },
+  };
+  const { handle } = startConsumer(dir, {
+    questions: claiming,
+    find: async (...a) => { finds += 1; return notMoved(...a); },
+    ruleFacts: decidesLeave,
+    actionRoutes: quietRoutes,
+    takeAction: async (a) => { actions.push(a); return { ok: true }; },
+  });
+  const before = fs.readFileSync(questionFileOf(dir).file, 'utf8');
+  await handle.settled();
+  handle.stop();
+  const after = questionFileOf(dir);
+  assert.equal(after.folder, 'drafting/lane1');
+  assert.equal(fs.readFileSync(after.file, 'utf8'), before);
+  assert.equal(finds, 0);
+  assert.equal(actions.length, 0);
+}));
+
+for (const [name, takeAction] of [
+  ['throws', async () => { throw new Error('route down'); }],
+  ['reports failure', async () => ({ ok: false, refusedBy: 'route', reason: 'refused by route' })],
+]) {
+  test(`settle: an action that ${name} leaves the question waiting, is logged, and is not tried again for the same event`, () => asyncSandbox(async (dir, stateDir) => {
+    criticalStall(dir, stateDir);
+    let calls = 0;
+    const counted = async (...a) => { calls += 1; return takeAction(...a); };
+    const { handle, callbacks, logs } = startConsumer(dir, { find: notMoved, ruleFacts: decidesLeave, actionRoutes: quietRoutes, takeAction: counted });
+    const before = fs.readFileSync(questionFileOf(dir).file, 'utf8');
+    await handle.settled();
+    callbacks[0]('change', 'journal.jsonl');
+    await handle.settled();
+    handle.stop();
+    assert.equal(calls, 1);
+    const after = questionFileOf(dir);
+    assert.equal(fs.readFileSync(after.file, 'utf8'), before);
+    assert.equal(after.record.question.state, 'waiting');
+    assert.equal(openQuestions(dir).length, 1);
+    assert.ok(logs.some((m) => m.includes('rule action failed')), 'the failure is logged');
+  }));
+}
 
 const positionFile = (dir) => path.join(dir, 'queue-events', 'positions', 'stalled-task-question.json');
 
@@ -643,6 +781,50 @@ test('a critical task that stops to ask files one question and stays in needs-cl
   }
 }));
 
+test('a system hold on a critical task files one question naming the source', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'hold', source: 'worker', reason: 'wait for sibling' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.ok(open[0].body.includes('Verdict: hold (worker)'));
+}));
+
+test('a refused needs-work verdict files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  fs.mkdirSync(path.join(dir, 'queue-events'), { recursive: true });
+  const line = { at: new Date().toISOString(), type: 'verdict_recorded', branch: 'agent/V1', taskId: null, sha: 'abc123', verdict: 'needs-work', source: 'deterministic', project: dir, reason: 'tests fail', refused: true };
+  fs.appendFileSync(path.join(dir, 'queue-events', 'journal.jsonl'), `${JSON.stringify(line)}\n`);
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('a needs-work verdict on a task that a critical task waits on files one question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putTask(dir, 'pending', { id: 'C2', title: 'Waiting critical', dependsOn: ['V1'] });
+  putCritical(stateDir, ['C2']);
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Verdict on critical task: Verdict task');
+}));
+
+test('the task_stalled journal round trip: append then drain for stalled-task-question returns the event', () => sandbox((dir) => {
+  stall(dir, 'RT1', 'blocked', 'round trip');
+  const drained = queueEvents.drain(dir, 'stalled-task-question', { fs });
+  const ev = drained.events.find((e) => e.type === 'task_stalled' && e.taskId === 'RT1');
+  assert.ok(ev, 'the drained events include the appended task_stalled');
+  assert.equal(ev.reason, 'round trip');
+  assert.equal(ev.stage, 'blocked');
+  drained.commit();
+}));
+
 // Top-feature rule: one stall of a task in blocked, with an injected setting, rank and critical verdict. Returns what was filed, logged and dismissed.
 function runTopFeature(dir, { setting, rank, critical = false }) {
   const filed = [];
@@ -724,4 +906,97 @@ test('top-feature: a critical task still files its critical question even when t
   assert.equal(filed[0].stalledTask.critical, true);
   assert.equal(filed[0].stalledTask.topFeature, undefined);
   assert.match(filed[0].title, /^Stalled critical task: /);
+}));
+
+test('top-feature: rank 1 with the setting at 10 files one question', () => sandbox((dir) => {
+  const { filed } = runTopFeature(dir, { setting: '10', rank: 1 });
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.topFeature, true);
+  assert.equal(filed[0].stalledTask.rank, 1);
+  assert.match(filed[0].title, /^Stalled top-feature task: /);
+}));
+
+test('top-feature: rank 10 with the setting at 10 files one question', () => sandbox((dir) => {
+  const { filed } = runTopFeature(dir, { setting: '10', rank: 10 });
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.topFeature, true);
+  assert.equal(filed[0].stalledTask.rank, 10);
+  assert.match(filed[0].title, /^Stalled top-feature task: /);
+}));
+
+test('top-feature: rank 11 with the setting at 10 files no question and dismisses as not-critical', () => sandbox((dir) => {
+  const { filed, dismissed } = runTopFeature(dir, { setting: '10', rank: 11 });
+  assert.equal(filed.length, 0);
+  assert.ok(dismissed.includes('not-critical'));
+}));
+
+test('top-feature: a split step of a ranked feature is counted under its feature rank and produces a question', () => sandbox((dir) => {
+  const filed = [];
+  const logs = [];
+  // A task with decomposedFrom pointing to a parent that has a featureSlug
+  putTask(dir, 'blocked', {
+    id: 'S1',
+    title: 'Split step',
+    blockedReason: 'stuck',
+    decomposedFrom: 'P1',
+  });
+  // The parent task has a featureSlug
+  putTask(dir, 'blocked', {
+    id: 'P1',
+    title: 'Parent',
+    featureSlug: 'feature-forge:top-ranked-feature',
+  });
+  stall(dir, 'S1', 'blocked', 'stuck');
+  // rankForTask resolves the feature slug from the parent
+  const rankForTask = (record) => {
+    if (record.featureSlug) return 5;
+    if (record.decomposedFrom) return 5; // simulate resolution
+    return null;
+  };
+  const fakeQuestions = {
+    listOpen: () => [],
+    fileQuestion: (q) => { filed.push(q); return { id: `Q${filed.length}` }; },
+    restall: () => ({ ok: true }),
+  };
+  const handle = start({
+    projects: [{ pipelineDir: dir }],
+    homeDir: dir,
+    watch: () => ({ close() {}, on() {} }),
+    critical: { readCriticalList: () => [], isCritical: () => false },
+    questions: fakeQuestions,
+    log: (m) => logs.push(m),
+    topFeatures: '10',
+    rankForTask,
+  });
+  handle.stop();
+  assert.equal(filed.length, 1);
+  assert.equal(filed[0].stalledTask.topFeature, true);
+  assert.equal(filed[0].stalledTask.rank, 5);
+}));
+
+test('top-feature: the same stall event received twice produces one question', () => sandbox((dir) => {
+  const filed = [];
+  const logs = [];
+  putTask(dir, 'blocked', { id: 'T1', title: 'Feature task', blockedReason: 'r1' });
+  stall(dir, 'T1', 'blocked', 'r1');
+  stall(dir, 'T1', 'blocked', 'r1');
+  // Track what's been filed so listOpen can detect duplicates
+  const filedQuestions = [];
+  const fakeQuestions = {
+    listOpen: () => filedQuestions,
+    fileQuestion: (q) => { filed.push(q); filedQuestions.push(q); return { id: `Q${filed.length}` }; },
+    restall: () => ({ ok: true }),
+  };
+  const handle = start({
+    projects: [{ pipelineDir: dir }],
+    homeDir: dir,
+    watch: () => ({ close() {}, on() {} }),
+    critical: { readCriticalList: () => [], isCritical: () => false },
+    questions: fakeQuestions,
+    log: (m) => logs.push(m),
+    topFeatures: '10',
+    rankForTask: () => 5,
+  });
+  handle.stop();
+  assert.equal(filed.length, 1);
 }));

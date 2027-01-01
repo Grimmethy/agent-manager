@@ -452,6 +452,30 @@ test('stalenessAuditImplementPrompt: recommending archive requires a cited commi
   assert.match(prompt, /similar NAME that acts on a DIFFERENT object/);
 });
 
+test('exactPrincipleLines returns only P-n lines verbatim, in order', () => {
+  const { exactPrincipleLines } = require('./prompts.js');
+  const got = exactPrincipleLines(['intro\nP-2: JavaScript, because x\n  P-5: not at start\nP-10: second\n', 'P-4: from second string']);
+  assert.deepEqual(got, ['P-2: JavaScript, because x', 'P-10: second', 'P-4: from second string']);
+});
+
+test('exactPrincipleLines returns [] for non-array input', () => {
+  const { exactPrincipleLines } = require('./prompts.js');
+  assert.deepEqual(exactPrincipleLines('P-1: x'), []);
+  assert.deepEqual(exactPrincipleLines(undefined), []);
+});
+
+test('seedPlanBlock appends exactLines verbatim after the seed block', () => {
+  const { exactPrincipleLines, seedPlanBlock: sb } = require('./prompts.js');
+  const lines = ['P-4: a -> caught by x, goes to y'];
+  const withSeed = sb({ _seedPlan: '1. step one' }, lines);
+  assert.deepEqual(withSeed.slice(-lines.length), lines);
+  assert.ok(withSeed.includes('1. step one'));
+  const noSeed = sb({ promptContext: {} }, lines);
+  assert.ok(noSeed.includes(lines[0]));
+  assert.deepEqual(sb({ promptContext: {} }), []);
+  assert.deepEqual(exactPrincipleLines(['P-4: a']), ['P-4: a']);
+});
+
 test('adhocPlanPrompt: no seed block when task has no _seedPlan', () => {
   const { seedPlanBlock } = require('./prompts.js');
   assert.deepEqual(seedPlanBlock({ promptContext: {} }), []);

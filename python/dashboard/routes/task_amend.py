@@ -15,6 +15,8 @@ from pathlib import Path
 from flask import Blueprint, jsonify, make_response, request
 from werkzeug.exceptions import HTTPException
 
+from prerequisite_repoint import moved_files, repoint_dependents
+
 task_amend_bp = Blueprint("task-amend-bp", __name__)
 
 AMEND_STATES = ("blocked", "needs-clarification")
@@ -274,6 +276,64 @@ def _check_blocks(value):
     return ids, None
 
 
+def _diff_file_names(diff_text):
+    """File paths named by the '+++ b/<path>' headers of a unified diff, in order, without duplicates."""
+    names = []
+    for line in str(diff_text or "").splitlines():
+        if not line.startswith("+++ "):
+            continue
+        path = line[4:].strip()
+        if path == "/dev/null":
+            continue
+        if path.startswith("b/"):
+            path = path[2:]
+        if path and path not in names:
+            names.append(path)
+    return names
+
+
+def _listed_files(text):
+    """The comma-separated names on the last 'Files:' line of a task text, or None when there is no such line."""
+    import re
+    found = re.findall(r"(?im)^Files:[ \t]*(.*)$", str(text or ""))
+    if not found:
+        return None
+    items = [item.strip() for item in found[-1].split(",") if item.strip()]
+    return items or None
+
+
+def _settle_partial_work_for_amend(record, files):
+    """Pure: decide what an amend does to a blocked continuation's partial work after its Files line was rewritten.
+
+    Returns None when there is nothing to record, otherwise (action, detail) where action is 'keep' or 'drop'.
+    'drop' names every file of the partial diff that the new Files line no longer lists. An unparseable Files line,
+    or a partial diff with no readable file names, keeps the partial work and says why (wrong drops are the risk).
+    """
+    if files is None or record.get("isAgenticContinuation") is not True or not record.get("priorPartialDiff"):
+        return None
+    diff_names = _diff_file_names(record.get("priorPartialDiff"))
+    if not diff_names:
+        return ("keep", "partial work kept: the partial diff names no file that could be checked against the Files line")
+    listed = _listed_files((record.get("promptContext") or {}).get("rawText"))
+    if listed is None:
+        return ("keep", "partial work kept: the Files line could not be parsed, so the partial diff was not checked against it")
+    omitted = [name for name in diff_names if name not in listed]
+    if not omitted:
+        return None
+    return ("drop", "partial work dropped: the Files line no longer lists " + ", ".join(omitted) + " from the partial diff")
+
+
+def _repoint_after_amend(qdir, task_id, old_files, new_files):
+    """Re-point unstarted dependents of the files an amend moved. Returns the outcome dict, or None when nothing moved."""
+    moved = moved_files(_files_line(old_files or []), _files_line(new_files or []))
+    if not moved:
+        return None
+    try:
+        return repoint_dependents(Path(qdir).parent, task_id, moved)
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
 @task_amend_bp.route("/api/task/<state>/<task_id>/amend", methods=["POST"])
 def api_task_amend(state, task_id):
     if state not in AMEND_STATES and state not in UNCLAIMED_STATES:
@@ -311,6 +371,7 @@ def api_task_amend(state, task_id):
         return jsonify({"ok": False, "error": f"no task '{task_id}' in {state}"}), 404
     original = record_file.read_bytes()
     record = json.loads(original.decode("utf-8"))
+    old_files = _listed_files((record.get("promptContext") or {}).get("rawText"))
     # A stored acceptance list is kept by a text-only amend and replaced by one that carries acceptanceCriteria.
     stored_list = (record.get("promptContext") or {}).get("acceptanceCriteria")
     had_stored_list = isinstance(stored_list, list) and len(stored_list) > 0
@@ -352,6 +413,15 @@ def api_task_amend(state, task_id):
     if raw_text and state in UNCLAIMED_STATES:
         _clean_slate_for_fresh_adhoc_attempt(record)
     _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state, acceptance=acceptance_note)
+    if state == "blocked":
+        settled = _settle_partial_work_for_amend(record, files)
+        if settled is not None:
+            action, detail = settled
+            record.setdefault("history", []).append({"stage": "partial-work", "at": datetime.now(timezone.utc).isoformat(), "detail": detail})
+            if action == "drop":
+                from routes.task import _PARTIAL_WORK_FIELDS
+                for field in _PARTIAL_WORK_FIELDS:
+                    record.pop(field, None)
     if blocks_ids is not None:
         old_blocks = record.get("blocks") or []
         record["blocks"] = blocks_ids
@@ -359,6 +429,7 @@ def api_task_amend(state, task_id):
     tmp = record_file.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, record_file)
+    new_files = _listed_files((record.get("promptContext") or {}).get("rawText"))
 
     # The amend write is done. If the file is no longer in the folder it was written to, a promotion moved it
     # after the write: the amendment may not be in the record, so say where the task is now instead of 200.
@@ -376,6 +447,9 @@ def api_task_amend(state, task_id):
     if state in UNCLAIMED_STATES:
         payload = {"ok": True, "id": task_id, "amended": True, "state": state}
         payload.update(kept_fields)
+        dependents = _repoint_after_amend(qdir, task_id, old_files, new_files)
+        if dependents is not None:
+            payload["dependents"] = dependents
         return jsonify(payload), 200
 
     # Delegate the requeue to the existing view (same request context; it honors ?project= like this route).
@@ -393,6 +467,13 @@ def api_task_amend(state, task_id):
         if isinstance(data, dict):
             data.update(kept_fields)
             response = make_response(jsonify(data), response.status_code)
+    if response.status_code < 400:
+        dependents = _repoint_after_amend(qdir, task_id, old_files, new_files)
+        if dependents is not None:
+            data = response.get_json(silent=True)
+            if isinstance(data, dict):
+                data["dependents"] = dependents
+                response = make_response(jsonify(data), response.status_code)
     return response
 
 

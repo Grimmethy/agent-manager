@@ -185,6 +185,9 @@ function plannedNewNonRustModules(planText, repoRoot) {
   return found;
 }
 
+// Capital C at the start of a sentence or list line, so "Do not create x.py" never matches.
+const CREATE_SENTENCE_RE = /(?:^|[.!?:]\s+|^\s*[-*]\s+)Create\s+(?:(?:a|the)\s+)?(?:new\s+)?(?:(?:file|module|script)\s+)?`?((?:[\w.-]+\/)*[\w.-]+\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash))\b/gm;
+
 // The new non-test, non-Rust source files the task itself names: its Files: line and task.files when present.
 // Read the same way as plannedNewNonRustModules: a path must be in the repo and must not exist in the checkout.
 function taskNamedNewModules(task, repoRoot) {
@@ -193,12 +196,14 @@ function taskNamedNewModules(task, repoRoot) {
   if (Array.isArray(task.files)) named.push(...task.files.filter((f) => typeof f === 'string'));
   const m = String((task.promptContext && task.promptContext.rawText) || '').match(/^\s*Files:\s*(.+)$/im);
   if (m) named.push(...m[1].split(','));
+  // A sentence that starts "Create <file>" names a new file too, also one at the repo root. A bare name on a Files: line stays ambiguous.
+  const told = [...String((task.promptContext && task.promptContext.rawText) || '').matchAll(CREATE_SENTENCE_RE)].map((c) => c[1]);
   const root = path.resolve(repoRoot);
   const found = [];
-  for (const raw of named) {
+  for (const raw of [...named, ...told]) {
     const token = String(raw).replace(/[`*]/g, '').trim().split(/\s+/)[0] || '';
     const file = token.replace(/^\.\//, '');
-    if (!file || file.startsWith('/') || !file.includes('/') || !P2_SOURCE_RE.test(file)) continue;
+    if (!file || file.startsWith('/') || (!file.includes('/') && !told.includes(raw)) || !P2_SOURCE_RE.test(file)) continue;
     if (isTestFile(file) || found.includes(file)) continue;
     if (!fs.existsSync(path.join(root, file))) found.push(file);
   }
@@ -439,7 +444,46 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
   return { needsClarification: false, replacement };
 }
 
+// The P- answers a person wrote in a request: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
+// Lines written after a HUMAN DESIGN DECISION heading come first, then lines of a chat's answer (ANSWER FROM A CHAT), then the request's own: a corrected line in an
+// answer wins over the old one, the newest first, and a chat's never wins over a person's.
+const NO_ANSWER_RE = /^P-\d+\s*:\s*(<[^>]*>|n\/?a|not applicable|todo|tbd)?[\s.]*$/i;
+function requestLines(rawText) {
+  const older = [];
+  const decided = [];
+  const chat = [];
+  let fence = null;   // indent of the line that opened the code block; a deeper ``` inside it (a diff's context line) does not close it
+  let into = older;
+  for (const l of String(rawText || '').split('\n')) {
+    // An answer is appended under this heading at column 0, which no diff line can start with: it is never inside a block left open above it.
+    if (/^HUMAN DESIGN DECISION\b/.test(l)) { into = decided; fence = null; }
+    else if (/^ANSWER FROM A CHAT \(/.test(l)) { into = chat; fence = null; }
+    const mark = /^(\s*)```/.exec(l);
+    if (fence !== null) { if (mark && mark[1].length <= fence) fence = null; continue; }
+    if (mark) { fence = mark[1].length; continue; }
+    if (/^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l)) into.push(l);
+  }
+  return [...decided.reverse(), ...chat.reverse(), ...older];
+}
+
+// The problem with the P-4 and P-5 lines a text already holds, as the plan check words it; a line it lacks is no problem. null when none.
+function citedLineProblem(planText, ids) {
+  const parsed = parsePrinciplesSection(planText, ids);
+  const cited = new Set(parsed.principles.map((p) => p.id));
+  const lineOf = { [P4_REASON]: 'P-4', [P5_REASON]: 'P-5' };
+  return combineProblems(planProblems(planText, ids, parsed).filter((p) => cited.has(lineOf[p.reason])));
+}
+
+// The same for a request on its way into the queue, over its own lines.
+function requestLineProblem(rawText, { repoRoot } = {}) {
+  const lines = requestLines(rawText);
+  if (!lines.length) return null;
+  const read = readPrinciples({ repoRoot });
+  if (!read || !read.principles.length) return null;
+  return citedLineProblem(['## Principles', ...lines].join('\n'), read.principles.map((p) => p.id));
+}
+
 module.exports = {
-  MISSING_REASON, P4_REASON, P5_REASON, P4_EXAMPLE, checkP4, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
+  requestLines, citedLineProblem, requestLineProblem, MISSING_REASON, P4_REASON, P5_REASON, P4_EXAMPLE, checkP4, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
   parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate, isTestFile, taskNamedNewModules,
 };

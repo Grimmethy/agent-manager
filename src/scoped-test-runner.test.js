@@ -259,7 +259,7 @@ function withEnv(vars, fn) {
   }
 }
 
-test('childEnv: live pipeline roots and path overrides are replaced/stripped, unrelated env is kept', () => {
+test('childEnv: live pipeline roots and path overrides are replaced or dropped, and nothing else of the caller is passed', () => {
   const { childEnv } = require('./scoped-test-runner.js');
   withEnv({
     AGENT_MANAGER_APPLY_REPO_ROOT: '/live/apply', AGENT_MANAGER_REPO_ROOT: '/live/repo', AGENT_MANAGER_REGISTER_PATH: '/live/register.js',
@@ -273,7 +273,7 @@ test('childEnv: live pipeline roots and path overrides are replaced/stripped, un
     assert.equal(env.AGENT_MANAGER_ARCH_CANDIDATES_PATH, undefined);
     assert.equal(env.AGENT_MANAGER_CHANGE_REVIEW_CURSOR_PATH, undefined);
     assert.equal(env.NODE_TEST_CONTEXT, undefined);
-    assert.equal(env.KEEP_ME, 'yes');
+    assert.equal(env.KEEP_ME, undefined);
   });
 });
 
@@ -286,7 +286,7 @@ test('runScopedTests: a real covering test run under a live-looking env sees a t
     "const os = require('os');",
     "test('env is sandboxed', () => {",
     "  for (const k of ['AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_REPO_ROOT']) {",
-    "    assert.ok(process.env[k].startsWith(os.tmpdir()), k + ' must be a sandbox, got ' + process.env[k]);",
+    "    assert.ok(process.env[k].startsWith(process.env.HOME), k + ' must be a sandbox, got ' + process.env[k]);",
     "    assert.notEqual(process.env[k], '/live/apply');",
     "  }",
     "  assert.equal(process.env.AGENT_MANAGER_REGISTER_PATH, undefined);",

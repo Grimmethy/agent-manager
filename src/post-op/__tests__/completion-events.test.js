@@ -14,11 +14,44 @@ test('isCompletionTransition is true only for not complete to complete', () => {
 
 test('emitFeatureCompleted calls each subscriber with the feature id, and unsubscribe stops it', () => {
   const seen = [];
-  const unsubscribe = subscribeFeatureCompleted((id) => seen.push(id));
+  const unsubscribe = subscribeFeatureCompleted((payload) => seen.push(payload));
   emitFeatureCompleted('f1');
   unsubscribe();
   emitFeatureCompleted('f2');
-  assert.deepEqual(seen, ['f1']);
+  assert.equal(seen.length, 1, 'only one event received');
+  assert.equal(seen[0].featureId, 'f1', 'featureId matches');
+  assert.equal(seen[0].status, 'complete', 'status is complete');
+  assert.equal(typeof seen[0].timestamp, 'string', 'timestamp is a string');
+});
+
+test('event payload includes featureId field', () => {
+  let received = null;
+  subscribeFeatureCompleted((payload) => { received = payload; });
+  emitFeatureCompleted('test-feature');
+  assert.ok(received !== null, 'subscriber was called');
+  assert.equal(typeof received.featureId, 'string', 'featureId is a string');
+  assert.equal(received.featureId, 'test-feature', 'featureId matches');
+});
+
+test('event payload includes status field', () => {
+  let received = null;
+  subscribeFeatureCompleted((payload) => { received = payload; });
+  emitFeatureCompleted('test-feature');
+  assert.ok(received !== null, 'subscriber was called');
+  assert.equal(typeof received.status, 'string', 'status is a string');
+  assert.equal(received.status, 'complete', 'status is complete');
+});
+
+test('event payload includes timestamp field', () => {
+  let received = null;
+  subscribeFeatureCompleted((payload) => { received = payload; });
+  const before = Date.now();
+  emitFeatureCompleted('test-feature');
+  const after = Date.now();
+  assert.ok(received !== null, 'subscriber was called');
+  assert.equal(typeof received.timestamp, 'string', 'timestamp is a string');
+  const ts = new Date(received.timestamp).getTime();
+  assert.ok(ts >= before && ts <= after, 'timestamp is within expected range');
 });
 
 test('no timer is started by emit or subscribe', () => {

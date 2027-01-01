@@ -32,8 +32,21 @@ const { resolveGrounding } = require('./grounding-resolver.js');
 const PATH_EXT_RE = /[A-Za-z0-9_.\-/\\]+\.(?:js|jsx|ts|tsx|rs|py|sh|json|md|csv)\b(?!\s*:\s*\d)(?!\()/g;
 const RELATIONSHIP_RE = /`([^`]+)`\s+(?:imports?|calls?|reads?\s+from|uses?)\s+`?([A-Za-z0-9_.]+)`?/gi;
 
+// A unified diff's header lines name a path with git's `a/` or `b/` prefix (`diff --git a/X b/X`, `--- a/X`, `+++ b/X`).
+// Left as-is, the prefixed tokens `a/X` and `b/X` were checked as separate files and flagged missing-file even when X
+// is a file the diff creates. Only those header lines are rewritten; ordinary prose like `a/real.js` is not touched.
+function stripDiffHeaderPrefixes(text) {
+  return String(text || '').split('\n').map((line) => {
+    const header = /^diff --git a\/(\S+) b\/(\S+)(\s*)$/.exec(line);
+    if (header) return `diff --git ${header[1]} ${header[2]}${header[3]}`;
+    const side = /^(--- |\+\+\+ )[ab]\/(\S+)(\s*)$/.exec(line);
+    if (side) return `${side[1]}${side[2]}${side[3]}`;
+    return line;
+  }).join('\n');
+}
+
 function extractFilePaths(text) {
-  const matches = text.match(PATH_EXT_RE) || [];
+  const matches = stripDiffHeaderPrefixes(text).match(PATH_EXT_RE) || [];
   return [...new Set(matches)];
 }
 
@@ -799,16 +812,38 @@ function extractEchoMarkers(text) {
 // In an echo/printf part a word NAME, NAME:$? or NAME=$? gives NAME. A cut preview's last part is unfinished and ignored.
 const RECORDED_PART_SPLIT_RE = /&&|\|\||;|\||\n/;
 const RECORDED_PRINT_PART_RE = /^(echo|printf)\b([\s\S]*)$/;
-const RECORDED_MARKER_TOKEN_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:[:=]\$\?)?$/;
+const RECORDED_MARKER_TOKEN_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:[:=]\$\?|=)?$/;
+// 2026-12-30: a capital label a `node -e "..."` command prints itself (`node -e "require('./x'); console.log('LOAD_OK')"`). Read only from the quoted program of a node -e that starts a
+// command, and only from a whole statement console.log('LABEL') outside any braces: a condition, a comment, a search command or a concatenation gives nothing.
+const NODE_E_PROGRAM_RE = /(?:^|&&|\|\||[;|\n])\s*node\s+-e\s+(?:"((?:[^"\\]|\\[\s\S])*)"|'([^']*)')/g;
+const NODE_PRINT_STATEMENT_RE = /^console\.log\(\s*(\\?["'])([A-Z][A-Z0-9]*_[A-Z0-9_]+)\1\s*\)$/;
+
+function nodePrintedLabels(command) {
+  const out = [];
+  for (const m of command.matchAll(NODE_E_PROGRAM_RE)) {
+    let depth = 0;
+    for (const statement of (m[1] === undefined ? m[2] : m[1]).split(/[;\n]/)) {
+      const printed = depth === 0 && NODE_PRINT_STATEMENT_RE.exec(statement.trim());
+      if (printed) out.push(printed[2]);
+      depth += (statement.match(/[{(]/g) || []).length - (statement.match(/[})]/g) || []).length;
+    }
+  }
+  return out;
+}
 
 function extractRecordedPrintMarkers(command, { cut = false } = {}) {
   const out = new Set();
   if (typeof command !== 'string' || !command) return out;
+  for (const label of nodePrintedLabels(command)) out.add(label);
   const parts = command.split(RECORDED_PART_SPLIT_RE);
   if (cut) parts.pop();
   for (const part of parts) {
-    if (/`|\$\(/.test(part)) continue;
-    const m = RECORDED_PRINT_PART_RE.exec(part.trim());
+    // Only the literal text before the first $( or backtick is read; the substitution body never counts.
+    const cutAt = part.search(/`|\$\(/);
+    let literal = cutAt < 0 ? part : part.slice(0, cutAt);
+    // A name touching the cut point (echo NAME$(...)) is not a finished word, so it is dropped.
+    if (cutAt >= 0 && /[A-Za-z0-9_]$/.test(literal)) literal = literal.replace(/\S*$/, '');
+    const m = RECORDED_PRINT_PART_RE.exec(literal.trim());
     if (!m) continue;
     for (const raw of m[2].trim().split(/\s+/)) {
       const token = raw.replace(/^["']+|["']+$/g, '');
@@ -931,17 +966,26 @@ const REPO_GREP_TIMEOUT_MS = 15_000;
 // Detailed form of the non-ref git-grep check. Same command and timeout as before, but
 // reports the outcome instead of collapsing every failure to false. 'match' = exit 0,
 // 'no-match' = exit 1, 'git-error' = any other throw (timeout, bad cwd, git missing).
-function grepLiteralInRepoDetail(value, repoRoot) {
-  const { execFileSync } = require('child_process');
+const REPO_GREP_RETRY_TIMEOUT_MS = 90_000;
+let longGrepRetriesLeft = 5;   // per process: a draft naming many invented values must not hold a reviewer for hours
+function grepLiteralInRepoDetail(value, repoRoot, run = require('child_process').execFileSync) {
+  const grep = (timeout) => run('git', ['grep', '-q', '-F', '-e', value], { cwd: repoRoot, timeout, stdio: 'ignore' });
   try {
-    execFileSync('git', ['grep', '-q', '-F', '-e', value], {
-      cwd: repoRoot, timeout: REPO_GREP_TIMEOUT_MS, stdio: 'ignore',
-    });
+    try {
+      grep(REPO_GREP_TIMEOUT_MS);
+    } catch (err) {
+      // A lookup that ran out of time has not shown that the value is absent: ask once more with longer to answer.
+      if (err.code !== 'ETIMEDOUT' || longGrepRetriesLeft <= 0) throw err;
+      longGrepRetriesLeft -= 1;
+      console.error(`[fact-check] git grep for ${value} in ${repoRoot} gave no answer in ${REPO_GREP_TIMEOUT_MS / 1000}s -- asking again`);
+      grep(REPO_GREP_RETRY_TIMEOUT_MS);
+    }
     return { found: true, outcome: 'match', errorCode: null, exitStatus: 0, signal: null };
   } catch (err) {
     if (err.status === 1 && !err.signal) {
       return { found: false, outcome: 'no-match', errorCode: null, exitStatus: 1, signal: null };
     }
+    console.error(`[fact-check] git grep for ${value} in ${repoRoot} failed (${err.code || 'exit ' + err.status}) -- not found is unproven`);
     return {
       found: false,
       outcome: 'git-error',
@@ -1335,6 +1379,8 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
   return { unconfirmedCitations, warnings };
 }
 
+const { KNOWN_PRODUCT_NAMES, findBasenameInRepo } = require('./product-names.js');
+
 // Pre-fact-check gate for project_search / arch_import (2026-09-08 brain-dump request):
 // those two sources' implement drafts are plain prose citing specific files and line
 // numbers as evidence for a claim, not a Group B diff -- checkDraft's own fabricated-path
@@ -1379,13 +1425,24 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = [], gitRef) {
     }
   }
 
+  const productNameSkips = [];
   for (const claimedPath of barePaths) {
     if (seenPaths.has(claimedPath) || createModeTargets.has(claimedPath)) continue;
+    // Product-name gate: a bare token with no directory separator and no :NN suffix whose basename is a
+    // listed product name is skipped only when no file of that name exists in the repo. A walk result of
+    // 'unknown' is treated as existing, so it is never skipped.
+    const hasDirOrLine = claimedPath.includes('/') || claimedPath.includes('\\') || /:\d+$/.test(claimedPath);
+    if (!hasDirOrLine && KNOWN_PRODUCT_NAMES.has(claimedPath.split(/[\\/]/).pop().toLowerCase())) {
+      if (findBasenameInRepo(claimedPath, repoRoot, extraRoots) === false) {
+        productNameSkips.push({ token: claimedPath, basename: claimedPath.toLowerCase(), reason: 'product-name:no-repo-file' });
+        continue;
+      }
+    }
     const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
     if (!resolvedPath) failures.push(`fabricated path: ${claimedPath}`);
   }
 
-  return { valid: failures.length === 0, failures };
+  return { valid: failures.length === 0, failures, productNameSkips };
 }
 
 // Hard pre-flight citation gate (2026-09-16): validates every file path a draft
@@ -1480,21 +1537,22 @@ function isCreateTarget(f, createModeTargets, splitCreateTargets) {
   return createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)));
 }
 
-// Step 2 of 3: the grounding text for the gate comes from resolveGrounding (adhoc tasks: the
-// task's own rawText). Returns { content, source } to check against, or { blocked: true, source }
-// when an adhoc task's grounding is missing/empty/unresolvable -- the caller turns that into a
-// block naming the source. Non-adhoc tasks with no resolvable grounding keep the old sourceText
-// path unchanged in this step.
+// The grounding text for the gate: an adhoc task's own rawText (resolveGrounding) and nothing else. A generated adhoc-domain task (project search,
+// audit, arch import) has no rawText: it is checked against sourceText, the material gathered for the drafter; from 2026-12-28 to the repair each of
+// those was refused here before any vote. Returns { content, source }, or { blocked: true, source } when an adhoc task has neither text -- the caller
+// turns that into a block naming the source.
 function resolveGateGrounding(task, sourceText) {
   const isAdhoc = !!task && typeof task === 'object' && (task.kind === 'adhoc' || task.domain === 'adhoc');
+  const missing = { blocked: true, source: 'promptContext.rawText' };
   try {
     const g = resolveGrounding(task);
     if (typeof g.content === 'string' && g.content.trim() !== '') return { content: g.content, source: g.source };
-    return { blocked: true, source: g.source };
+    missing.source = g.source;
   } catch (err) {
     if (!isAdhoc) return { content: sourceText || '', source: 'sourceText' };
-    return { blocked: true, source: 'promptContext.rawText', reason: err.message };
+    missing.reason = err.message;
   }
+  return typeof sourceText === 'string' && sourceText.trim() !== '' ? { content: sourceText, source: 'sourceText' } : missing;
 }
 
 // Returns a flat list of flags Claude's review pass should look at first. An empty
@@ -1734,9 +1792,11 @@ module.exports = {
   checkBlastRadiusBias,
   checkGroundedValues,
   extractRecordedPrintMarkers,
+  nodePrintedLabels,
   recordedPrintMarkersForGate,
   checkFileLineCitations,
   preValidateCitedPaths,
+  KNOWN_PRODUCT_NAMES,
   checkCitationsAgainstHarnessFiles,
   checkCommitClaims,
   checkRevertsAPriorFix,

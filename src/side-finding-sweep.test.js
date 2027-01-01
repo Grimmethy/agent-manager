@@ -300,3 +300,132 @@ test('two concept-less findings (no conceptId on either side) still dedup agains
   assert.equal(s.merged, 1);
   assert.equal(readBrainDump(dir).entries.length, 1);
 });
+
+function assertDecisionShape(d) {
+  assert.ok(Array.isArray(d.sharedPhrases), 'sharedPhrases must be an array');
+  assert.equal(typeof d.overallOverlap, 'number');
+  assert.equal(typeof d.threshold, 'number');
+  assert.equal(typeof d.merged, 'boolean');
+}
+
+// Regression (2026-09-16/-09-17): one shared distinctive phrase used to merge unconditionally, even when the bodies had almost nothing in common.
+test('a single shared distinctive phrase with low whole-text overlap does NOT merge, and the decision is recorded in mergeDecisions', async () => {
+  const dir = tmpPipeline();
+  writeSideFindingInbox(
+    { title: 'Liveness readiness split for worker heartbeats', body: 'Heartbeat files should carry separate liveness and readiness signals so a stalled worker can be told apart from a busy one.' },
+    { source: 'worker_orchestration_research', taskId: 'wo-1', pipelineDir: dir, conceptId: 'concept-worker-orchestration-1' },
+  );
+  await sweep({ pipelineDir: dir });
+  writeSideFindingInbox(
+    { title: 'Kubernetes liveness readiness probes', body: 'Kubernetes restarts a container on a failed liveness probe and stops routing traffic on a failed readiness probe. Pod disruption budgets are a separate concern.' },
+    { source: 'worker_orchestration_research', taskId: 'wo-2', pipelineDir: dir, conceptId: 'concept-worker-orchestration-1' },
+  );
+  const s = await sweep({ pipelineDir: dir });
+
+  assert.equal(s.created, 1, 'one shared phrase with low body overlap must file a separate entry');
+  assert.equal(s.merged, 0);
+  assert.equal(readBrainDump(dir).entries.length, 2);
+  assert.equal(s.mergeDecisions.length, 1);
+  assertDecisionShape(s.mergeDecisions[0]);
+  assert.equal(s.mergeDecisions[0].merged, false);
+  assert.ok(s.mergeDecisions[0].sharedPhrases.length > 0, 'the shared phrase must be recorded');
+});
+
+// Incident (draft-pipeline-architecture fork): a design option was absorbed into an unrelated research entry.
+test('a design option sharing a title phrase with a separate critic-pass finding stays a separate entry', async () => {
+  const dir = tmpPipeline();
+  writeSideFindingInbox(
+    { title: 'Separate critic pass for draft review', body: 'Run a second model as an independent critic over each draft before the reviewer votes.' },
+    { source: 'draft_pipeline_research', taskId: 'dp-1', pipelineDir: dir, conceptId: 'concept-draft-pipeline-architecture-1' },
+  );
+  await sweep({ pipelineDir: dir });
+  writeSideFindingInbox(
+    { title: 'Shared constrained action-interface layer for drafters', body: 'Drafters emit only typed actions through one constrained interface, so the reviewer can validate each action mechanically.' },
+    { source: 'draft_pipeline_research', taskId: 'dp-2', pipelineDir: dir, conceptId: 'concept-draft-pipeline-architecture-1' },
+  );
+  const s = await sweep({ pipelineDir: dir });
+
+  assert.equal(s.created, 1, 'the design option must not be absorbed into the separate critic-pass entry');
+  assert.equal(s.merged, 0);
+  assert.equal(readBrainDump(dir).entries.length, 2);
+});
+
+// Incident (worker-orchestration fork): a design option was absorbed into its own Kubernetes research finding.
+test('a design option sharing liveness/readiness vocabulary with a Kubernetes research finding stays a separate entry', async () => {
+  const dir = tmpPipeline();
+  writeSideFindingInbox(
+    { title: 'Kubernetes liveness readiness probes', body: 'Kubernetes separates liveness restarts from readiness traffic gating, and stops sending traffic to pods that fail readiness.' },
+    { source: 'worker_orchestration_research', taskId: 'wo-3', pipelineDir: dir, conceptId: 'concept-worker-orchestration-1' },
+  );
+  await sweep({ pipelineDir: dir });
+  writeSideFindingInbox(
+    { title: 'Split liveness readiness heartbeats with poison-pill cap', body: 'Option C: write liveness and readiness heartbeats to separate files, and quarantine a job after three consecutive crashes.' },
+    { source: 'worker_orchestration_research', taskId: 'wo-4', pipelineDir: dir, conceptId: 'concept-worker-orchestration-1' },
+  );
+  const s = await sweep({ pipelineDir: dir });
+
+  assert.equal(s.created, 1, 'the design option must not be absorbed into the Kubernetes research entry');
+  assert.equal(s.merged, 0);
+  assert.equal(readBrainDump(dir).entries.length, 2);
+});
+
+// Positive case: a near-verbatim restatement still merges, and the decision is recorded as merged:true.
+test('a near-verbatim restatement with a shared phrase merges, and mergeDecisions records merged:true', async () => {
+  const dir = tmpPipeline();
+  const finding = { title: 'Queue-watcher silently swallows bwrap timeout', body: 'The bwrap sandbox timeout error is caught and dropped without logging in the queue watcher.' };
+  writeSideFindingInbox(finding, { source: 'observability_fix', taskId: 'task-a', pipelineDir: dir });
+  await sweep({ pipelineDir: dir });
+  writeSideFindingInbox(finding, { source: 'observability_fix', taskId: 'task-b', pipelineDir: dir });
+  const s = await sweep({ pipelineDir: dir });
+
+  assert.equal(s.merged, 1);
+  assert.equal(readBrainDump(dir).entries.length, 1);
+  assert.equal(s.mergeDecisions.length, 1);
+  assertDecisionShape(s.mergeDecisions[0]);
+  assert.equal(s.mergeDecisions[0].merged, true);
+});
+
+test('two findings with one title in one batch get two ids', async () => {
+  const dir = tmpPipeline();
+  const bodies = ['The reviewer rejected the draft because a grep criterion was left failing in the notifier.', 'Planner output lacked any answer about the failure state for the merge sweep module.'];
+  for (const [i, body] of bodies.entries()) {
+    writeSideFindingInbox({ title: 'Ghost debt: unclassified failure class has no automated recovery', body }, { source: 'triage', taskId: `t-${i}`, pipelineDir: dir });
+  }
+  process.env.AGENT_MANAGER_SIDE_FINDING_SIMILARITY = '0.99';
+  try { await sweep({ pipelineDir: dir, now: 1798554033194 }); } finally { delete process.env.AGENT_MANAGER_SIDE_FINDING_SIMILARITY; }
+  const ids = readBrainDump(dir).entries.map((e) => e.id);
+  assert.equal(ids.length, 2);
+  assert.equal(new Set(ids).size, 2);
+});
+
+test('a stored repeated id is separated for the entry that still waits, and the first keeps it', async () => {
+  const dir = tmpPipeline();
+  const e = (status, rawText) => ({ id: 'bd-1-same', status, rawText });
+  fs.writeFileSync(path.join(dir, 'brain-dump.json'), JSON.stringify({ entries: [e('actioned', 'first'), e('captured', 'second'), e('actioned', 'third')] }));
+  writeSideFindingInbox({ title: 'Dead code in gpu-arbiter.js', body: 'findTicket() is never called anywhere.' }, { source: 'arch_review', taskId: 'x', pipelineDir: dir });
+  await sweep({ pipelineDir: dir });
+  const ids = readBrainDump(dir).entries.slice(0, 3).map((x) => x.id);
+  assert.deepEqual(ids, ['bd-1-same', 'bd-1-same-2', 'bd-1-same']);
+});
+
+test('a null entry in brain-dump.json does not stop a sweep from filing a new finding', async () => {
+  const dir = tmpPipeline();
+  fs.writeFileSync(path.join(dir, 'brain-dump.json'), JSON.stringify({ entries: [null] }));
+  writeSideFindingInbox({ title: 'Dead code in gpu-arbiter.js', body: 'findTicket() is never called anywhere.' }, { source: 'arch_review', taskId: 'x', pipelineDir: dir });
+  const s = await sweep({ pipelineDir: dir });
+  assert.equal(s.created, 1);
+  assert.equal(readBrainDump(dir).entries.length, 2);
+});
+
+test('captured entries stored without an id are not given one by a sweep', async () => {
+  const dir = tmpPipeline();
+  fs.writeFileSync(path.join(dir, 'brain-dump.json'), JSON.stringify({
+    entries: [{ status: 'captured', rawText: 'first hand note' }, { status: 'captured', rawText: 'second hand note' }],
+  }));
+  writeSideFindingInbox({ title: 'Dead code in gpu-arbiter.js', body: 'findTicket() is never called anywhere.' }, { source: 'arch_review', taskId: 'x', pipelineDir: dir });
+  await sweep({ pipelineDir: dir });
+  const data = readBrainDump(dir);
+  assert.equal(data.entries.length, 3);
+  assert.equal(data.entries[0].id, undefined, 'first id-less entry must stay id-less');
+  assert.equal(data.entries[1].id, undefined, 'second id-less entry must stay id-less');
+});

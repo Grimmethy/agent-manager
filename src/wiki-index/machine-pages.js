@@ -35,15 +35,22 @@ function link(text, name) {
   return `[${cell(text)}](${name})`;
 }
 
-function renderFolder(f, folders, descriptions) {
+// The folder's own write time first when known, then the newest child change on its own line.
+function lastWrittenLines(f, writtenAt) {
+  if (!writtenAt) return [`Last written: ${stamp(f.last)}`, ''];
+  return [`Last written: ${stamp(writtenAt)}`, '', `Newest change under this folder: ${stamp(f.last)}`, ''];
+}
+
+function renderFolder(f, folders, descriptions, writtenAt = null) {
   const out = [
     `# ${cell(f.path)}`, '',
-    `Last written: ${stamp(f.last)}`, '',
+    ...lastWrittenLines(f, writtenAt),
     link('Machine page', MACHINE_PAGE), '',
     '## Folders', '',
   ];
-  if (f.subs.length === 0) out.push('None.');
+  if (f.subs.length === 0 && f.leftOut.length === 0) out.push('None.');
   for (const s of f.subs) out.push(`- ${link(path.basename(s), pageName(s))}`);
+  for (const s of f.leftOut) out.push(`- ${cell(path.basename(s))}: left out by the settings`);
   out.push('', '## Files', '');
   if (f.repo) {
     out.push(`This folder is a repo. Its map is ${f.map ? cell(f.map) : 'not listed'}.`);
@@ -78,6 +85,8 @@ function buildMachinePages(entries, options = {}) {
   // options.descriptions: { path: { line } } from machine-describe.js; options.counts: { described, waiting }. Both optional.
   const descriptions = options.descriptions || null;
   const counts = options.counts || null;
+  // options.writtenAt: ms time this folder's pages are written; shown as the folder page's own Last written. Optional.
+  const writtenAt = Number.isFinite(options.writtenAt) ? options.writtenAt : null;
   const bulkExts = new Set((options.bulkExts || DEFAULT_BULK_EXTS).map((e) => e.toLowerCase()));
   const folders = new Map();
   const others = [];
@@ -85,7 +94,7 @@ function buildMachinePages(entries, options = {}) {
   const folderAt = (p) => {
     let f = folders.get(p);
     if (!f) {
-      f = { path: p, subs: [], files: [], repo: false, map: null, mtimeMs: 0, bulk: false, last: 0 };
+      f = { path: p, subs: [], leftOut: [], files: [], repo: false, map: null, mtimeMs: 0, bulk: false, last: 0 };
       folders.set(p, f);
     }
     return f;
@@ -104,6 +113,15 @@ function buildMachinePages(entries, options = {}) {
     } else {
       others.push(e);
     }
+  }
+
+  // A left-out folder is named on its parent's page; one whose parent is not listed (a root itself) is named on the machine page.
+  const leftOut = others.filter((e) => e.kind === 'left-out');
+  const notWalked = others.filter((e) => e.kind !== 'left-out');
+  for (const e of leftOut) {
+    const parent = folders.get(path.dirname(e.path));
+    if (parent && parent.path !== e.path) parent.leftOut.push(e.path);
+    else notWalked.push(e);
   }
 
   // Link every folder under its parent folder when that parent is one of ours; otherwise it is top-level.
@@ -139,7 +157,7 @@ function buildMachinePages(entries, options = {}) {
   const pages = [...folders.values()].map((f) => ({
     folder: f.path,
     name: pageName(f.path),
-    content: renderFolder(f, folders, descriptions),
+    content: renderFolder(f, folders, descriptions, writtenAt),
   }));
 
   const renderMachine = (kept = []) => {
@@ -158,8 +176,9 @@ function buildMachinePages(entries, options = {}) {
       out.push(`| ${link(p, pageName(p))} | ${f.subs.length} | ${f.files.length} | ${stamp(f.last)} |`);
     }
     out.push('', '## Not walked', '');
-    if (others.length === 0) out.push('None.');
-    for (const o of others) {
+    if (leftOut.length) out.push(`Left out by the settings: ${leftOut.length} folder(s), each named on its parent page or below.`, '');
+    if (notWalked.length === 0) out.push('None.');
+    for (const o of notWalked) {
       out.push(`- ${o.kind}: ${cell(o.path)}${o.reason ? ` (${cell(o.reason)})` : ''}`);
     }
     out.push('', '## Pages kept from an earlier run', '');
@@ -173,12 +192,29 @@ function buildMachinePages(entries, options = {}) {
   return { machineName: MACHINE_PAGE, pages, unreachable, renderMachine };
 }
 
+// Writes one page into stateDir through a temp file then a rename. The only write path into the state folder.
+// options: { writeFile?, rename? } stubs for tests. -> null on success, else the error code or message.
+async function writeOnePage(stateDir, name, content, options = {}) {
+  const writeFile = options.writeFile || fs.promises.writeFile;
+  const rename = options.rename || fs.promises.rename;
+  const root = path.resolve(stateDir);
+  const target = path.resolve(root, name);
+  if (path.dirname(target) !== root) throw new Error(`page name would leave the state folder: ${name}`);
+  const tmp = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, content);
+    await rename(tmp, target);
+    return null;
+  } catch (e) {
+    await fs.promises.unlink(tmp).catch(() => {});
+    return e.code || e.message;
+  }
+}
+
 // Writes every page into stateDir (created if missing) and nothing else. Folder pages first, then the machine page,
 // which names each folder page that could not be written and the mtime of the file it kept.
 // options: { writeFile?, rename? } stubs for tests. -> { written, failures, machine }
 async function writeMachinePages(stateDir, model, options = {}) {
-  const writeFile = options.writeFile || fs.promises.writeFile;
-  const rename = options.rename || fs.promises.rename;
   const root = path.resolve(stateDir);
   await fs.promises.mkdir(root, { recursive: true });
 
@@ -194,18 +230,7 @@ async function writeMachinePages(stateDir, model, options = {}) {
       return null;
     }
   };
-  const put = async (name, content) => {
-    const target = dest(name);
-    const tmp = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    try {
-      await writeFile(tmp, content);
-      await rename(tmp, target);
-      return null;
-    } catch (e) {
-      await fs.promises.unlink(tmp).catch(() => {});
-      return e.code || e.message;
-    }
-  };
+  const put = (name, content) => writeOnePage(stateDir, name, content, options);
 
   const written = [];
   const failures = [];
@@ -232,4 +257,4 @@ async function writeMachinePages(stateDir, model, options = {}) {
   };
 }
 
-module.exports = { buildMachinePages, writeMachinePages, pageName, MACHINE_PAGE, DEFAULT_BULK_EXTS };
+module.exports = { buildMachinePages, writeMachinePages, writeOnePage, pageName, MACHINE_PAGE, DEFAULT_BULK_EXTS };

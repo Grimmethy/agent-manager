@@ -1,20 +1,15 @@
-# Two pre-existing failing tests in the claim test file (open for owner decision)
+# Tests 1 and 3 in the claim test file: no failure reproduced (corrected)
 
-Status: OPEN. Flagged for owner review. No test has been changed, skipped, or removed. `scripts/review-runner-claim.test.js` is unchanged.
+Status: CORRECTED. Recorded runs show no failing test. `node --test scripts/review-runner-claim.test.js` gives `# pass 16 / # fail 0` on the working tree and `# pass 13 / # fail 0` on a clean checkout of HEAD. Tests 1 and 3 pass in both.
 
-## Observed behaviour
+## Earlier report (withdrawn)
 
-Tests 1 and 3 in `scripts/review-runner-claim.test.js` already fail on clean main:
+An earlier version of this note reported failures in two tests of `scripts/review-runner-claim.test.js`, one of them the test that checks a claimed item is refused to the other daemon, and one the two-daemon race test. The recorded runs above do not reproduce any failure, so that report is withdrawn.
 
-- Test 1: "a claimed item is refused to the other daemon while the owner is alive, and a released claim is gone"
-- Test 3: "two daemons racing for the same item: exactly one wins"
+## Coverage added
 
-The claim logic under test is the block in `scripts/review-runner.sh` between the `CLAIM_DIR=` and `trap release_current_claim EXIT` markers.
+The claim block in `scripts/review-runner.sh` (between the `CLAIM_DIR=` and `trap release_current_claim EXIT` markers) is now also checked by three mutant cases in `scripts/review-runner-claim.test.js`. Each takes one branch out of a copy of the block and asserts that its behaviour check throws on that copy:
 
-## Decision still open
-
-For each failing test, a person needs to decide: fix the test, rewrite it, or delete it. Nothing has been decided. The task asked only that these failures be recorded, so this note does not change either file.
-
-## Source task
-
-Brain-dump entry: "Two pre-existing failing tests in the claim test file. Tests 1 and 3 in `scripts/review-runner-claim.test.js` already fail on clean main. The task says not to fix them, so they are recorded here only so a person can decide on them."
+- live-owner refusal removed (`checkLiveOwnerRefused`)
+- release on item end removed (`checkReleaseOnExit`)
+- win-only-on-rename inverted (`checkOneWinner`)

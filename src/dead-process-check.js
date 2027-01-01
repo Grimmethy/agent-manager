@@ -308,7 +308,8 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
       // status 'restarting'. Such a worker is restarted as soon as its daemon is gone, without waiting STALE_HEARTBEAT_SECONDS (before this every planned
       // lane restart left the lane down 5 to 13 minutes). Still alive = still finishing its exit: wait. The cooldown below still applies.
       const markerPath = restartMarkerPath(instancesDir, hb.instanceId);
-      const planned = hb.instanceId.startsWith('worker-') && (hb.status === 'restarting' || fs.existsSync(markerPath));
+      // A review daemon that leaves because its scripts changed writes 'restarting' too (scripts/review-runner.sh leave_if_scripts_changed).
+      const planned = /^(worker-|reviewer(-|$))/.test(hb.instanceId) && (hb.status === 'restarting' || fs.existsSync(markerPath));
       if (planned) {
         const plannedOwnerPid = hb.daemonPid != null ? hb.daemonPid : hb.pid;
         if (isProcessAlive(plannedOwnerPid)) continue;
@@ -385,6 +386,15 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
       cooldownsChanged = true;
     } catch (e) {
       console.warn(`[dead-process-check] skipping heartbeat ${name} after a processing error: ${e.message}`);
+      // Also surface the failure in the returned report, not only stderr: the bash side reads these actions. The worker is listed by id with the error
+      // (log only, nothing is restarted for it); the remaining heartbeats are still checked.
+      actions.push({
+        instanceId: (hb && hb.instanceId) || name,
+        pid: hb && hb.pid != null ? hb.pid : null,
+        heartbeat: hb ? heartbeatOf(hb) : '',
+        action: 'flag',
+        reason: `restart check failed: ${e.message}`,
+      });
       // Malformed heartbeat contents (e.g. an unparseable lastHeartbeat) hit here --
       // read/parse failures are already caught above and skipped before this loop, same
       // "don't let one bad file stop the rest" treatment either way.

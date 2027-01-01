@@ -47,7 +47,7 @@ function parseArgs(argv) {
 }
 
 function isSourceFile(file) {
-  if (!file || !file.endsWith('.js') || file.endsWith('.test.js')) return false;
+  if (!file || !/\.m?js$/.test(file) || /\.test\.m?js$/.test(file)) return false;
   return !file.split('/').some((seg) => seg === 'test' || seg === 'tests');
 }
 
@@ -92,7 +92,7 @@ function pickMutant(text) {
 function run(opts, deps) {
   const timeoutMs = opts.timeoutMs || 60000;
   const max = opts.max || 12;
-  const diff = deps.git(['diff', '--unified=0', `${opts.base}...HEAD`, '--', '*.js'], opts.repo);
+  const diff = deps.git(['diff', '--unified=0', `${opts.base}...HEAD`, '--', '*.js', '*.mjs'], opts.repo);
   if (diff.status !== 0) return { exitCode: 2, message: `git diff failed against base ${opts.base}` };
   const sites = changedLines(diff.stdout || '');
 
@@ -126,8 +126,12 @@ function run(opts, deps) {
 
   const after = deps.git(['status', '--porcelain'], opts.repo).stdout;
   if (after !== before) return { exitCode: 4, message: 'TREE NOT RESTORED' };
+  const note = sites.length > 0 && total === 0
+    ? 'note: added source lines were found but no operator could be mutated, so nothing was tried'
+    : null;
   return {
     exitCode: 0,
+    note,
     report: { killed, survived: survivors.length, total, survivors },
   };
 }
@@ -159,6 +163,7 @@ function main() {
   }
   const result = run(opts, realDeps());
   if (result.message) process.stderr.write(`${result.message}\n`);
+  if (result.note) process.stdout.write(`${result.note}\n`);
   if (result.report) process.stdout.write(`${JSON.stringify(result.report)}\n`);
   process.exitCode = result.exitCode;
 }

@@ -53,7 +53,7 @@ function claimDirs(pipelineDir) {
 }
 
 // Sibling queues whose presence of the same file name marks an adhoc/pending record as a dead duplicate (the work already left or stopped).
-const DEAD_DUPLICATE_DIRS = ['needs-clarification', 'blocked', 'node-sent', 'node-refused', 'node-outbox'];
+const DEAD_DUPLICATE_DIRS = ['needs-clarification', 'blocked', 'node-sent', 'node-refused', 'node-review', 'node-outbox'];
 // The folders countHeldTasks looks in for a copy of a held adhoc/pending name: the dead-duplicate folders plus done/ and node-undeliverable/. Kept apart from DEAD_DUPLICATE_DIRS, which also drives isDeadDuplicate and heldTaskIds; done/ holds thousands of records, so countHeldTasks checks names by existence and never lists or reads that folder.
 const COUNT_COPY_DIRS = [...DEAD_DUPLICATE_DIRS, 'done', 'node-undeliverable'];
 

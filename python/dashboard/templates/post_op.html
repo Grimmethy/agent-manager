@@ -22,6 +22,14 @@
 <div class='post-op-panel'>
 <h1>Finished features</h1>
 <p><a href='/concerns'>Back to Profession Concerns</a></p>
+<div class='card'>
+{% if summary.error %}
+  <p class='error'>The goal-check results cannot be read. The features below are still listed; their checks show as cannot be read.</p>
+{% else %}
+  <div class='meta'>Goal check: {{ summary.checked }} of {{ summary.total }} finished features checked</div>
+  <ul>{% for label, n in summary.counts %}<li>{{ label }}: {{ n }}</li>{% endfor %}</ul>
+{% endif %}
+</div>
 {% if not cards %}
 <p class='meta'>No finished feature has been looked at yet.</p>
 {% endif %}
@@ -30,6 +38,16 @@
   <strong>{{ c.feature }}</strong>
   <div class='meta'>{{ c.date }}</div>
   <div>Pieces: {{ c.pieces }} · tries: {{ c.tries }} · passed the first time: {{ c.firstTryPasses }}</div>
+  <div class='meta'>Goal check</div>
+  <div>{{ c.check.label }}</div>
+  {% if c.check.unmet %}<div class='meta'>Request not met: {{ c.check.unmet }}</div>{% endif %}
+  {% if c.check.proof %}<div class='meta'>Proof: {{ c.check.proof }}</div>{% endif %}
+  <div class='meta'>Repairs</div>
+  {% if c.check.repairs %}
+  <ul>{% for rp in c.check.repairs %}<li>{{ rp.label }}{% if rp.unmet %}: {{ rp.unmet }}{% endif %}{% if rp.proof %} (proof: {{ rp.proof }}){% endif %}</li>{% endfor %}</ul>
+  {% else %}
+  <div class='meta'>none</div>
+  {% endif %}
   <div class='meta'>Stalls</div>
   {% if c.stalls %}
   <ul>{% for s in c.stalls %}<li>{{ s.minutes }} min, stepped in: {{ s.actor }}</li>{% endfor %}</ul>

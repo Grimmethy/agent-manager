@@ -12,7 +12,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `Docs/CHANGE_REVIEW_CANDIDATES.md` -- A review-candidates log of suspected regressions from recent commits, each with a snippet, failure scenario, and proposed fix.
 - `Docs/DEAD_CODE_CANDIDATES.md` -- Lists five dead-code removal candidates, with proposed deletions for unused functions and exports in several source files.
-- `Docs/FUNCTION_LENGTH_CANDIDATES.md` -- Proposes splitting long JavaScript functions 'applyAdhocDiff' and 'applyBrainDumpSort' into smaller helpers for routing, guarding, file loading, and patch application.
+- `Docs/FUNCTION_LENGTH_CANDIDATES.md` -- This file lists function-length decomposition candidates, each with a strength rating, affected source files, code snippets, a problem description, a proposed solution, and expected benefits.
 - `Docs/HUB0712-hit-census.md` -- This file is a census report that records uncapped 'grep' hit counts for three terms in 'src/' ('applyPartialDiff', 'covering tests', 'scratch worktree'), the combined union count, and git status checks, for HUB0712 acceptance verification.
 - `Docs/OBSERVABILITY_FIX_CANDIDATES.md` -- A backlog of candidate fixes for silent error handling in observability code, mostly in budget-monitor.js, each with a problem, proposed solution, and expected benefits.
 - `Docs/PARALLEL_HUB_BRANCHES.md` -- Maps how the dashboard's hub-branch logic ('hub_for_branch', 'readyToMerge', 'hubSiblingConflicts') resolves branches like 'agent/decompose-*' to their owning hubs across the Python and JS modules, with tests.

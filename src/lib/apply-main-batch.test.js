@@ -196,3 +196,43 @@ test('applyDirectToMainBatch: old tip is reported with task id and path', () => 
   assert.match(results[task.id].rescuedRef, /agent\/triage-queue-rescued-1234567890/, 'rescuedRef should include the old tip ref');
   assert.ok(results[task.id].reason.includes('rescued'), 'reason should mention the rescue');
 });
+
+// handleArtifactOutcome routing, driven through applyDirectToMainBatch (the exported batch
+// function that calls it). Each case pins one branch of its routing.
+
+ungatedTest('handleArtifactOutcome routing: a needsConfirmation artifact is recorded as-is and not staged', () => {
+  const confirm = { needsConfirmation: true, reason: 'needs a human look' };
+  const src = registerProbeSource('mb_confirm_probe', confirm);
+  const task = { id: 'mb-route-confirm-1', domain: 'stale_probe', source: src, title: 'confirm batch', implementResponse: '' };
+  const gitRunner = createFakeGitRunner();
+  const { results } = applyDirectToMainBatch([task], { repoRoot: REPO_ROOT, pipelineDir: REPO_ROOT, gitRunner });
+  assert.deepEqual(results[task.id], confirm);
+  assert.equal(results[task.id].needsConfirmation, true);
+  assert.ok(!gitRunner.calls.some((c) => c.name === 'commit'), 'nothing is committed for a needsConfirmation artifact');
+});
+
+ungatedTest('handleArtifactOutcome routing: a null artifact is not handled and falls through to staging (failed, not skipped)', () => {
+  const src = registerProbeSource('mb_null_probe', null);
+  const task = { id: 'mb-route-null-1', domain: 'stale_probe', source: src, title: 'null batch', implementResponse: '' };
+  const { results } = applyDirectToMainBatch([task], { repoRoot: REPO_ROOT, pipelineDir: REPO_ROOT, gitRunner: createFakeGitRunner() });
+  // Not handled by handleArtifactOutcome -> staging throws -> recorded as a failed writeArtifact.
+  assert.ok(results[task.id], 'a null artifact is recorded through the staging failure path');
+  assert.equal(results[task.id].succeeded, false);
+  assert.match(results[task.id].reason, /writeArtifact failed/);
+});
+
+ungatedTest('handleArtifactOutcome routing: an empty-object artifact is not handled and falls through to staging (failed, not skipped)', () => {
+  const src = registerProbeSource('mb_empty_obj_probe', {});
+  const task = { id: 'mb-route-empty-1', domain: 'stale_probe', source: src, title: 'empty object batch', implementResponse: '' };
+  const { results } = applyDirectToMainBatch([task], { repoRoot: REPO_ROOT, pipelineDir: REPO_ROOT, gitRunner: createFakeGitRunner() });
+  assert.ok(results[task.id], 'an empty artifact is recorded through the staging failure path');
+  assert.equal(results[task.id].succeeded, false);
+  assert.match(results[task.id].reason, /writeArtifact failed.*no target file path/);
+});
+
+ungatedTest('handleArtifactOutcome routing: a skipped artifact without stale is recorded as succeeded with its reason as doneMarker', () => {
+  const src = registerProbeSource('mb_skip_plain_probe', { skipped: true, reason: 'x' });
+  const task = { id: 'mb-route-skip-1', domain: 'stale_probe', source: src, title: 'plain skip batch', implementResponse: '' };
+  const { results } = applyDirectToMainBatch([task], { repoRoot: REPO_ROOT, pipelineDir: REPO_ROOT, gitRunner: createFakeGitRunner() });
+  assert.deepEqual(results[task.id], { succeeded: true, doneMarker: 'x' });
+});

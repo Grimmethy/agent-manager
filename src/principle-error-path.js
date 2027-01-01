@@ -3,7 +3,10 @@
 // Pure helpers for the principle error-path check: no I/O, no timers, no model calls.
 
 const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
-const ERROR_PATH_RE = /\bcatch\b|\bthrow\b/;
+// An error path opener: a catch, a throw, or an `if (err)` / `if (error)` branch.
+const ERROR_PATH_RE = /\bcatch\b|\bthrow\b|\bif\s*\(\s*(?:err|error)\b/;
+// A log-only line (console.* or logger.*) is never a response, even if its text says "return".
+const LOG_ONLY_RE = /^\s*(?:console|logger)\./;
 const RESPONSE_RE = /\breturn\b|\bthrow\b|\b(?:res|reply)\.(?:status|send|json|end|sendStatus)\b|\.status\s*\(|\breject\s*\(|\bnext\s*\(/;
 const ROUTE_RE = /\b(?:app|router|route)\.(?:get|post|put|patch|delete|all|use)\s*\(/;
 const CLAIM_RE = /((?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]+):(\d+)\b/g;
@@ -89,7 +92,7 @@ function findErrorPaths(diffText) {
       if (!ERROR_PATH_RE.test(entries[k].text)) continue;
       let hasResponse = false;
       for (let j = k; j < entries.length; j++) {
-        if (RESPONSE_RE.test(entries[j].text)) {
+        if (!LOG_ONLY_RE.test(entries[j].text) && RESPONSE_RE.test(entries[j].text)) {
           hasResponse = true;
           break;
         }

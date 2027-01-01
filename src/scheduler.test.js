@@ -305,6 +305,30 @@ test('a loaded module of this folder restarts the scheduler too; an unloaded mod
   assert.equal(codeChangeCounts('queue-adhoc-task.test.js', [...loaded, path.join(__dirname, 'queue-adhoc-task.test.js')]), false);
 });
 
+test('a scheduler file of this folder counts even when nothing is loaded', () => {
+  assert.equal(codeChangeCounts('scheduler.js', []), true);
+});
+
+test('a module of this folder the process has not loaded does not count', () => {
+  assert.equal(codeChangeCounts('helper.js', []), false);
+});
+
+test('a loaded module of this folder counts', () => {
+  assert.equal(codeChangeCounts('helper.js', [path.join(__dirname, 'helper.js')]), true);
+});
+
+test('a loaded non-js file never counts', () => {
+  assert.equal(codeChangeCounts('notes.md', [path.join(__dirname, 'notes.md')]), false);
+});
+
+test('a loaded test file never counts', () => {
+  assert.equal(codeChangeCounts('x.test.js', [path.join(__dirname, 'x.test.js')]), false);
+});
+
+test('the folder given is the one checked', () => {
+  assert.equal(codeChangeCounts('helper.js', [path.join('/elsewhere', 'helper.js')], '/elsewhere'), true);
+});
+
 test('the source files whose change restarts the scheduler', () => {
   assert.deepEqual(['scheduler.js', 'schedule-ledger.js', 'schedule-next-due.js'].filter((n) => !OWN_CODE.test(n)), []);
   assert.deepEqual(['scheduler.test.js', 'schedule-ledger.test.js', 'apply-task.js', '.schedule-loader.js.swp'].filter((n) => OWN_CODE.test(n)), []);

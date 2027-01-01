@@ -72,6 +72,20 @@ describe('silent-catch-block pre-dispatch gate', () => {
     assert.equal(getPreDispatchDismissalCounts()['silent-catch-block'], before + 1);
   });
 
+  it('investigates an intent word that appears only before the try, with an empty catch, without dismissing it', () => {
+    const before = getPreDispatchDismissalCounts();
+    const snippet = [
+      '// intentionally skipped',
+      'try {',
+      '  appendHistory(task, event);',
+      '} catch (e) {}',
+    ].join('\n');
+
+    const v = gateSilentCatchBlock(snippet);
+    assert.equal(v.verdict, 'investigate');
+    assert.deepEqual(getPreDispatchDismissalCounts(), before);
+  });
+
   it('registers a function for silent-catch-block, sync-io-in-loop and sequential-await-in-loop', () => {
     assert.equal(typeof getPreDispatchGate('silent-catch-block'), 'function');
     assert.equal(typeof getPreDispatchGate('sync-io-in-loop'), 'function');

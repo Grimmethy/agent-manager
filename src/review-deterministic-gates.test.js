@@ -161,6 +161,22 @@ test('emptyOutcomeGate: a first zero-hit empty response sets needs-regrounding a
   clearRegistry();
 });
 
+test('emptyOutcomeGate: the needs-regrounding record keeps the zero-hit query, and only the second block carries the empty-grounding prefix', () => {
+  clearRegistry();
+  registerTaskSource('dg_empty4', { priority: 5, next: () => null, emptyApproval: true });
+  const mk = () => { const task = Fx.task({ source: 'dg_empty4', implementResponse: '', promptContext: { harnessHits: 0, harnessQuery: 'zero-q-xyz' } }); return Fx.ctx({ task, trimmedImplResponse: '', effectivelyEmpty: true }); };
+  const first = mk();
+  const r1 = gates.emptyOutcomeGate(first);
+  assert.equal(first.task.emptyGrounding.zeroHitQuery, 'zero-q-xyz');
+  assert.doesNotMatch(r1.blockedReason, /^empty-grounding:/);
+  assert.match(r1.blockedReason, /zero hits/);
+  const second = mk();
+  second.task.emptyGrounding = first.task.emptyGrounding;
+  const r2 = gates.emptyOutcomeGate(second);
+  assert.equal(r2.blockedReason, 'empty-grounding:' + r1.blockedReason);
+  clearRegistry();
+});
+
 test('premiseRecheckGate approves a FALSE POSITIVE refusal when the re-scan finds nothing, using the fact-check root and extra roots', () => {
   const f = Fx.fixture();
   fs.writeFileSync(path.join(f.repoRoot, 'cited.js'), 'const fine = 1;\n');

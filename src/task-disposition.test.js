@@ -20,7 +20,7 @@ test('resolveDisposition returns null for a record that was never applied', () =
 });
 
 test('resolveDisposition returns null when a stable terminal event is already the tail', () => {
-  for (const stage of ['merged', 'filed', 'dismissed', 'noop', 'abandoned', 'applied-direct', 'superseded']) {
+  for (const stage of ['merged', 'filed', 'dismissed', 'noop', 'abandoned', 'applied-direct', 'superseded', 'aged-out', 'recorded']) {
     const r = { id: 't', history: [{ stage: 'applied', detail: 'agent/t' }, { stage, detail: 'x' }] };
     assert.equal(resolveDisposition(r, { ctx: ctx() }), null, `${stage} tail must be left alone`);
   }
@@ -573,6 +573,29 @@ test('isNoopApplyDetail: an agent/ branch name is never a no-op, whatever words 
   assert.equal(isNoopApplyDetail('False positive. The catch block is not silent.'), true);
 });
 
+test('resolveDisposition: a no-op title with a pushed branch 1 commit ahead ends pending-merge, not noop', () => {
+  const branch = 'agent/adhoc-candidate-dedupe-is-a-no-op-unless-x-1792334530880';
+  const rec = { id: 'adhoc-candidate-dedupe-is-a-no-op-unless-x-1792334530880', ...applied(branch) };
+  const out = resolveDisposition(rec, { ctx: ctx({ branches: { 'adhoc-candidate-dedupe-is-a-no-op-unless-x-1792334530880': 1 } }) });
+  assert.equal(out.stage, 'pending-merge');
+});
+
+test('isNoopApplyDetail: a branch token not at the start of the detail does not make a no-op word count', () => {
+  assert.equal(isNoopApplyDetail('pushed agent/adhoc-x-no-op-y-1792334530880'), false);
+  assert.equal(isNoopApplyDetail('pushed agent/adhoc-x-skipped-y-1792334530880 and nothing to do'), true);
+});
+
+test('resolveDisposition: a genuine no-op (no branch token, nothing ahead) is noop with a no-op verdict history line', () => {
+  const out = resolveDisposition({ id: 'adhoc-genuine-x', ...applied('nothing to do') }, { ctx: ctx() });
+  assert.equal(out.stage, 'noop');
+  assert.match(out.detail, /^no-op verdict: nothing to do/);
+});
+
+test('resolveDisposition: a bare agent/ detail with no local ref is not noop', () => {
+  const out = resolveDisposition({ id: 'adhoc-bare-x', ...applied('agent/adhoc-bare-no-op-x-1792334530880') }, { ctx: ctx() });
+  assert.notEqual(out && out.stage, 'noop');
+});
+
 test('resolveDisposition: a branch apply whose name contains a no-op word is classified by its branch, never noop', () => {
   const id = 'adhoc-premium-head-of-line-starvation-a-task-degenerated-on-1792061032268';
   const rec = { id, ...applied(NOOP_WORD_BRANCH) };
@@ -613,4 +636,17 @@ test('never-reopen guard refuses a closed tail, but allowReopenFrom lets that st
   assert.equal(resolveDisposition(r, { ctx: c }), null);
   const out = resolveDisposition(r, { ctx: c, allowReopenFrom: new Set(['filed']) });
   assert.equal(out.stage, 'merged');
+});
+
+// Pins the branch-token strip in isNoopApplyDetail: the word boundary, the global flag over every token, and the token character class.
+test('isNoopApplyDetail: a branch token needs a word boundary before agent/ (myagent/ is not stripped)', () => {
+  assert.equal(isNoopApplyDetail('pushed myagent/fix-no-op-x-1792334530880'), true);
+});
+
+test('isNoopApplyDetail: every branch token in a detail is stripped, not only the first', () => {
+  assert.equal(isNoopApplyDetail('pushed agent/a-no-op-x then agent/b-no-op-y'), false);
+});
+
+test('isNoopApplyDetail: a branch token stops at whitespace, so a no-op word after it still counts', () => {
+  assert.equal(isNoopApplyDetail('pushed agent/adhoc-x no-op'), true);
 });

@@ -91,6 +91,24 @@ function stampFirstBuild(task, attempt, { now = () => new Date().toISOString() }
   task.firstBuild = { built: true, attemptNo: attempt.attemptNo, at: now(), from, baseSha, headSha: null, sourceSha256: digest(source), files, added: total('added'), removed: total('removed') };
 }
 
+// Writes the diff a draft captured, with the commit it was made on (task._draftBaseSha, set with the worktree) in task.draftBase = { sha, diffSha256 }.
+// The digest ties the two together: a diff written later by anything else no longer matches, so a base is never read for the wrong diff.
+function setDraftDiff(task, diff) {
+  task.rawDiff = diff;
+  if (diff && task._draftBaseSha) task.draftBase = { sha: task._draftBaseSha, diffSha256: digest(diff) };
+  else delete task.draftBase;
+}
+
+// The commit the record's rawDiff was made on, or null when the record does not prove it. A record drafted before draftBase existed has it in firstBuild when
+// that build is still the diff on the record.
+function diffBaseOf(task) {
+  if (!task || typeof task.rawDiff !== 'string' || !task.rawDiff) return null;
+  const sha256 = digest(task.rawDiff);
+  const { draftBase, firstBuild } = task;
+  const sha = draftBase && draftBase.diffSha256 === sha256 ? draftBase.sha : firstBuild && firstBuild.sourceSha256 === sha256 ? firstBuild.baseSha : null;
+  return /^[0-9a-f]{40,64}$/.test(String(sha)) ? sha : null;
+}
+
 // The branch head, once, when the diff (or edit set) on the record being pushed is exactly the first build's.
 function recordFirstBuildHead(task, headSha) {
   const fb = task && task.firstBuild;
@@ -99,4 +117,4 @@ function recordFirstBuildHead(task, headSha) {
   if (typeof source === 'string' && source && digest(source) === fb.sourceSha256) fb.headSha = headSha;
 }
 
-module.exports = { summarizeDiffStat, binaryDiffPaths, startAttempt, noteAttemptDiff, stampFirstBuild, recordFirstBuildHead };
+module.exports = { summarizeDiffStat, binaryDiffPaths, startAttempt, noteAttemptDiff, stampFirstBuild, recordFirstBuildHead, setDraftDiff, diffBaseOf };

@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { buildEscalation } = require('../src/lib/escalation-record.js');
 const { presenceCheck } = require('../src/lib/plan-presence.js');
+const { decideRetry } = require('../src/lib/retry-decision.js');
 
 test('rejects an empty evidence list', () => {
   assert.throws(
@@ -202,4 +203,132 @@ test('presenceCheck: throws TypeError for a non-function search or empty targets
     () => presenceCheck({ paths: [], symbols: [] }, { search: () => 0 }),
     TypeError
   );
+});
+
+test('presenceCheck: rejects non-array symbols when paths is an array', () => {
+  assert.throws(
+    () => presenceCheck({ paths: ['src/a.js'], symbols: 'alpha' }, { search: () => 0 }),
+    /targets\.paths and targets\.symbols must be arrays/
+  );
+});
+
+test('presenceCheck: rejects non-array paths when symbols is an array', () => {
+  assert.throws(
+    () => presenceCheck({ paths: 'src/a.js', symbols: [] }, { search: () => 0 }),
+    /targets\.paths and targets\.symbols must be arrays/
+  );
+});
+
+// ---- decideRetry cases ----
+
+test('decideRetry: already-present ends with Outcome already-present and no needs-clarification state', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const presence = presenceCheck(
+      { paths: ['src/a.js'], symbols: [{ name: 'alpha', path: 'src/a.js' }] },
+      { search: fakeSearch(root, []) }
+    );
+    const r = decideRetry({ presence, goalPatterns: [], planDirectory: undefined, editCount: 0, blockers: [] });
+    assert.equal(r.outcome, 'already-present');
+    assert.equal(JSON.stringify(r).includes('needs-clarification'), false);
+  });
+});
+
+test('decideRetry: edit-free, blocker-free pass ends with Outcome no-change', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const presence = presenceCheck(
+      { paths: [], symbols: [{ name: 'delta', path: 'src/a.js' }] },
+      { search: fakeSearch(root, []) }
+    );
+    const r = decideRetry({ presence, goalPatterns: [], editCount: 0, blockers: [] });
+    assert.equal(r.outcome, 'no-change');
+  });
+});
+
+test('decideRetry: moved target records a resolution with non-empty evidence', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const presence = presenceCheck(
+      { paths: [], symbols: [{ name: 'gamma', path: 'src/a.js' }] },
+      { search: fakeSearch(root, []) }
+    );
+    assert.equal(presence.status, 'moved');
+    const r = decideRetry({ presence, goalPatterns: [], editCount: 0, blockers: [] });
+    assert.equal(r.outcome, 'resolved');
+    assert.ok(r.resolution.evidence.length > 0);
+  });
+});
+
+test('decideRetry: multi with a goal-pattern hit records a resolution with non-empty evidence', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const presence = presenceCheck(
+      { paths: [], symbols: [{ name: 'beta', path: 'src/b.js' }] },
+      { search: fakeSearch(root, []) }
+    );
+    assert.equal(presence.status, 'multi');
+    const r = decideRetry({ presence, goalPatterns: ['beta'], editCount: 1, blockers: [] });
+    assert.equal(r.outcome, 'resolved');
+    assert.ok(r.resolution.evidence.length > 0);
+  });
+});
+
+test('decideRetry: multi with a plan-directory default records a resolution with non-empty evidence', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const presence = presenceCheck(
+      { paths: [], symbols: [{ name: 'beta', path: 'src/b.js' }] },
+      { search: fakeSearch(root, []) }
+    );
+    assert.equal(presence.status, 'multi');
+    const r = decideRetry({ presence, goalPatterns: [], planDirectory: 'src', editCount: 1, blockers: [] });
+    assert.equal(r.outcome, 'resolved');
+    assert.ok(r.resolution.evidence.length > 0);
+  });
+});
+
+test('decideRetry: multi with no default escalates with exactly one decision', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const presence = presenceCheck(
+      { paths: [], symbols: [{ name: 'beta', path: 'src/b.js' }] },
+      { search: fakeSearch(root, []) }
+    );
+    const r = decideRetry({ presence, goalPatterns: [], editCount: 1, blockers: [] });
+    assert.equal(r.outcome, 'needs-human-decision');
+    assert.equal(typeof r.escalation.decision, 'string');
+    assert.ok(r.escalation.evidence.length > 0);
+  });
+});
+
+test('decideRetry: throws TypeError for an unknown presence status', () => {
+  assert.throws(
+    () => decideRetry({ presence: { status: 'bogus', evidence: [] }, goalPatterns: [], editCount: 0, blockers: [] }),
+    TypeError
+  );
+});
+
+test('decideRetry: rejects a defined non-array goalPatterns', () => {
+  const presence = { status: 'absent', evidence: [] };
+  assert.throws(
+    () => decideRetry({ presence, goalPatterns: 'src/a.js', editCount: 0, blockers: [] }),
+    /goalPatterns must be an array/
+  );
+});
+
+test('decideRetry: accepts an omitted goalPatterns and ends with Outcome no-change', () => {
+  const presence = { status: 'absent', evidence: [] };
+  const r = decideRetry({ presence, editCount: 0 });
+  assert.equal(r.outcome, 'no-change');
+});
+
+test('decideRetry: rejects a non-integer or negative editCount', () => {
+  const presence = { status: 'absent', evidence: [] };
+  for (const editCount of [1.5, -1]) {
+    assert.throws(
+      () => decideRetry({ presence, goalPatterns: [], editCount, blockers: [] }),
+      /editCount must be a non-negative integer/
+    );
+  }
 });

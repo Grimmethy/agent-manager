@@ -44,6 +44,22 @@ test('a trip moves the record to blocked with a blocked history entry and a reas
   assert.equal(notices[0].type, 'claim-repeat');
 });
 
+test('claims that ended in a rejecting review and a requeue had a result', (t) => {
+  const { pipelineDir, id } = setup(t);
+  const file = path.join(pipelineDir, 'queue', 'pending', `${id}.json`);
+  const at = (min) => new Date(T0 + min * MIN).toISOString();
+  assert.equal(noteClaim(id, { pipelineDir, env: {}, now: T0 }).trip, false);
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const rejected = (min) => [{ stage: 'draft-done', at: at(min) }, { stage: 'review-started', at: at(min) }, { stage: 'requeued', at: at(min), detail: 'review rejection -- cleared stale plan/implement state for fresh redraft' }];
+  rec.history.push(...rejected(1));
+  fs.writeFileSync(file, JSON.stringify(rec));
+  assert.equal(noteClaim(id, { pipelineDir, env: {}, now: T0 + 2 * MIN }).trip, false);
+  rec.history.push(...rejected(3));
+  fs.writeFileSync(file, JSON.stringify(rec));
+  const r = noteClaim(id, { pipelineDir, env: {}, now: T0 + 4 * MIN });
+  assert.deepEqual([r.trip, r.count], [false, 1]);
+});
+
 test('claims older than the window do not count', (t) => {
   const { pipelineDir, id } = setup(t);
   noteClaim(id, { pipelineDir, env: {}, now: T0 });
@@ -103,6 +119,50 @@ test('a corrupt ledger file is treated as empty', (t) => {
   const { pipelineDir, id } = setup(t);
   fs.writeFileSync(path.join(pipelineDir, 'queue', 'claim-ledger.json'), '{not json');
   assert.deepEqual(noteClaim(id, { pipelineDir, env: {}, now: T0 }), { trip: false, count: 1, limit: 3 });
+});
+
+test('the guard is off with limit 0 or off: four claims one minute apart keep the task pending and write no blocked record', (t) => {
+  for (const v of ['0', 'off']) {
+    const { pipelineDir, id } = setup(t, `T-OFF-${v}`);
+    const env = { AGENT_MANAGER_CLAIM_REPEAT_LIMIT: v };
+    for (let i = 0; i < 4; i += 1) assert.equal(noteClaim(id, { pipelineDir, env, now: T0 + i * MIN }).trip, false);
+    assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'pending', `${id}.json`)), true);
+    assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'blocked', `${id}.json`)), false);
+    assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'loop-notices.jsonl')), false);
+  }
+});
+
+test('limitOf takes only a positive whole number; 1.5, negatives, text and empty give the default', () => {
+  assert.equal(limitOf({ AGENT_MANAGER_CLAIM_REPEAT_LIMIT: '2' }), 2);
+  for (const v of ['1.5', 'abc', '-2', '']) assert.equal(limitOf({ AGENT_MANAGER_CLAIM_REPEAT_LIMIT: v }), DEFAULT_LIMIT);
+});
+
+test('a blocked entry requeued as a continuation finishes its claim, so the next claim does not trip', (t) => {
+  const { pipelineDir, id } = setup(t);
+  const file = path.join(pipelineDir, 'queue', 'pending', `${id}.json`);
+  const env = {};
+  noteClaim(id, { pipelineDir, env, now: T0 });
+  noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  rec.history.push({ stage: 'blocked', at: new Date(T0 + MIN + 30 * 1000).toISOString(), detail: 'requeued as continuation 1/3' });
+  fs.writeFileSync(file, JSON.stringify(rec));
+  const r = noteClaim(id, { pipelineDir, env, now: T0 + 2 * MIN });
+  assert.deepEqual([r.trip, r.count], [false, 2]);
+});
+
+test('a released or result record resets the count: claims before it no longer count', (t) => {
+  for (const stage of ['released', 'result']) {
+    const { pipelineDir, id } = setup(t, `T-RESET-${stage}`);
+    const file = path.join(pipelineDir, 'queue', 'pending', `${id}.json`);
+    const env = {};
+    noteClaim(id, { pipelineDir, env, now: T0 });
+    noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+    const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+    rec.history.push({ stage, at: new Date(T0 + MIN + 30 * 1000).toISOString() });
+    fs.writeFileSync(file, JSON.stringify(rec));
+    const r = noteClaim(id, { pipelineDir, env, now: T0 + 2 * MIN });
+    assert.deepEqual([r.trip, r.count], [false, 1]);
+  }
 });
 
 test('the CLI exits 3 on the tripping claim and 0 before it', (t) => {
@@ -445,4 +505,26 @@ test('endedInReviewedDraft: guard entries, earlier claims, empty history and non
   assert.equal(endedInReviewedDraft({ history: [] }, stamp), false);
   assert.equal(endedInReviewedDraft({}, stamp), false);
   assert.equal(endedInReviewedDraft({ history: [{ stage: 'draft-done', at: '2026-12-05T08:11:00Z' }] }, stamp), false);
+});
+
+test('a release or result record resets the count: the claim after it is the first', (t) => {
+  for (const stage of ['released', 'result']) {
+    const id = `T-RESET-${stage}`;
+    const pipelineDir = withRecord(t, id, { implementResponse: '', history: [{ stage, at: atMs(T0 + MIN + 500) }] });
+    noteClaim(id, { pipelineDir, env: {}, now: T0 });
+    noteClaim(id, { pipelineDir, env: {}, now: T0 + MIN });
+    const r = noteClaim(id, { pipelineDir, env: {}, now: T0 + 2 * MIN });
+    assert.deepEqual([r.trip, r.count], [false, 1], stage);
+  }
+});
+
+test('a changed task text after two claims starts a new count: the claim on the new text is the first', (t) => {
+  const r = claimRun(t, 'T-51', [['draft-started', 'blocked', { stage: 'amended', reason: 'the new text' }], []]);
+  assert.deepEqual([r.trip, r.count], [false, 1]);
+});
+
+test('the guard own blocked entry, even after a review-started and an approval, does not finish a claim: three claims trip', (t) => {
+  const guardApproved = { stage: 'approved', detail: 'claim-repeat-guard: claim fixture-claim had no result (3 claims in 15 min)' };
+  const r = claimRun(t, 'T-52', [['review-started', guardApproved], [], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
 });

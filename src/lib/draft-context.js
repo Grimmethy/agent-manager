@@ -373,7 +373,7 @@ async function redoUncoveredSplit(task, ctx, split) {
 }
 
 const { noSplitReason } = require('./no-split-correction.js');
-const { detectNoSplitDirective } = require('./no-split-directive.js');
+const { splitForbidden } = require('./exact-patch.js');
 const { foldDraftSplit, isVerificationOnlyPiece } = require('./tests-only-fold.js');
 
 // Apply-point refusal for a "Do NOT split" task (the split block of runPreliminaryDecomposeGate). A split is never applied while the task text forbids one:
@@ -384,7 +384,7 @@ const NO_SPLIT_REFUSAL_RE = /adhoc: decompose draft refused --/;
 // -> { line } when the task text forbids a split, else null. A failure to read the text fails closed (treated as forbidden).
 function decomposeDraftRefusal(task) {
   try {
-    const directive = detectNoSplitDirective(task.promptContext?.rawText);
+    const directive = splitForbidden(task);
     return directive.forbidden ? { line: directive.line } : null;
   } catch {
     return { line: 'unknown' };
@@ -413,7 +413,7 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     return false;
   }
   // A "Do NOT split" line in the task text is the person's own instruction to build it whole: skip the preliminary size check and record the skip, like leaf-lock.
-  const noSplit = detectNoSplitDirective(task.promptContext?.rawText);
+  const noSplit = splitForbidden(task);
   if (noSplit.forbidden) {
     appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check skipped -- do-not-split (line ${noSplit.line})`);
     delete task.redoSplit;
@@ -559,7 +559,11 @@ async function draftAdhocBranch(task, {
     // it (cheap, no LLM) so this pass starts from verified file content instead of a blind re-grep.
     try {
       const g = buildPlanGrounding(task);
-      if (g) task._priorInvestigation = `Deterministic grep grounding (no agentic exploration was run -- verify anything not shown):\n\n${g.text}`;
+      if (g) {
+        task._priorInvestigation = `Deterministic grep grounding (no agentic exploration was run -- verify anything not shown):\n\n${g.text}`;
+        task.generationGroundingText = g.text;
+        task.generationGroundingSource = (Array.isArray(g.anchorPaths) && g.anchorPaths.length) ? g.anchorPaths.join(', ') : 'plan-grounding';
+      }
     } catch { /* non-fatal */ }
   }
   // PRE-FILTER FACT-CHECK: run the same deterministic fact-checker review-task.js uses

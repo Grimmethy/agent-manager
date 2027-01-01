@@ -65,6 +65,110 @@ class Fixture:
         self.tmp.cleanup()
 
 
+class UnusedDuplicateNameCheck(unittest.TestCase):
+    """Rule 2: one new module nothing calls, whose exact file name another open branch also adds, is needs-work."""
+
+    def setUp(self):
+        self.f = Fixture()
+        self.addCleanup(self.f.cleanup)
+
+    def add_branch(self, name, files):
+        self.f.branch_from_master(name)
+        for rel in files:
+            p = self.f.work / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("export const x = 1;\n")
+        self.f.commit("add " + name)
+        self.f.push(name)
+        git(["fetch", "origin", "--prune"], self.f.work)
+
+    def verdict(self, branch):
+        # Through run_deterministic_checks, so the call site is covered too: (verdict, reasons).
+        return bv.run_deterministic_checks(self.f.work, "master", branch, run_git)
+
+    def test_same_file_name_on_another_open_branch_is_needs_work(self):
+        self.add_branch("agent/a", ["src/checks/x.js"])
+        self.add_branch("agent/b", ["lib/x.js"])
+        self.assertEqual(self.verdict("agent/a"),
+                         ("needs-work", ["unused, and another open branch adds x.js"]))
+
+    def test_same_stem_different_file_name_unchanged(self):
+        self.add_branch("agent/c", ["src/checks/x.js"])
+        self.add_branch("agent/d", ["lib/x.py"])
+        self.assertEqual(self.verdict("agent/c"), (None, []))
+
+    def test_single_unused_module_with_no_twin_unchanged(self):
+        self.add_branch("agent/e", ["src/checks/x.js"])
+        self.assertEqual(self.verdict("agent/e"), (None, []))
+
+
+class RepoNamedFolderCheck(unittest.TestCase):
+    """Rule 1: a branch adding files under a top-level folder named after the repo, which master lacks, is needs-work.
+    The clone is named 'agent-manager' so the repo name is the basename of the working directory."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.origin, self.work = root / "origin.git", root / "agent-manager"
+        git(["init", "--bare", "-b", "master", str(self.origin)], root)
+        git(["clone", str(self.origin), str(self.work)], root)
+        git(["checkout", "-b", "master"], self.work)
+        (self.work / "shared.txt").write_text("line1\n")
+        git(["add", "-A"], self.work)
+        git(["commit", "-m", "base"], self.work)
+        git(["push", "origin", "master"], self.work)
+
+    def add_branch(self, name, files):
+        git(["checkout", "-B", name, "master"], self.work)
+        for rel in files:
+            p = self.work / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n")
+        git(["add", "-A"], self.work)
+        git(["commit", "-m", "add " + name], self.work)
+        git(["push", "-f", "origin", name], self.work)
+        git(["checkout", "master"], self.work)
+        git(["fetch", "origin", "--prune"], self.work)
+
+    def verdict(self, branch):
+        return bv._check_repo_named_new_folder(run_git, self.work, "master", branch)
+
+    def test_html_script_paths_need_work(self):
+        self.add_branch("agent/HUB1048-01", [
+            "agent-manager/src/checks/html-script-parse.js",
+            "agent-manager/src/checks/html-script-parse.test.js",
+        ])
+        hit = self.verdict("agent/HUB1048-01")
+        self.assertEqual(hit, ("needs-work", [
+            "new files under a folder named after the repo: agent-manager/src/checks/html-script-parse.js; did the draft prefix the repo name?"]))
+
+    def test_verdict_path_reports_misplaced_prefix(self):
+        # Goes through run_deterministic_checks (the verdict path), so disabling the call there fails this test.
+        self.add_branch("agent/HUB1048-01-verdict", [
+            "agent-manager/src/checks/html-script-parse.js",
+            "agent-manager/src/checks/html-script-parse.test.js",
+        ])
+        verdict, reasons = bv.run_deterministic_checks(self.work, "master", "agent/HUB1048-01-verdict", run_git)
+        self.assertEqual(verdict, "needs-work")
+        self.assertIn("new files under a folder named after the repo: agent-manager/src/checks/html-script-parse.js; did the draft prefix the repo name?", reasons)
+
+    def test_normal_src_path_unchanged(self):
+        self.add_branch("agent/normal", ["src/checks/x.js"])
+        self.assertIsNone(self.verdict("agent/normal"))
+
+    def test_real_top_level_repo_named_folder_unchanged(self):
+        # master already has agent-manager/ at top level, so a branch adding under it is not a misplaced prefix.
+        git(["checkout", "-B", "master", "master"], self.work)
+        (self.work / "agent-manager").mkdir()
+        (self.work / "agent-manager" / "keep.txt").write_text("k\n")
+        git(["add", "-A"], self.work)
+        git(["commit", "-m", "real folder"], self.work)
+        git(["push", "origin", "master"], self.work)
+        self.add_branch("agent/real", ["agent-manager/src/a.js"])
+        self.assertIsNone(self.verdict("agent/real"))
+
+
 class DeterministicChecks(unittest.TestCase):
     def setUp(self):
         self.fx = Fixture()
@@ -909,4 +1013,10 @@ class SupersedeGuard(unittest.TestCase):
             with self.subTest(source=source):
                 with self.assertRaises(bv.VerdictSupersedeRefused):
                     bv.check_supersede(self.q, "agent/n", "sha8", "merge", source, replaces_time=parked["parkedAt"], supersede_reason="fixed")
+
+    def test_check_supersede_ignores_a_parked_verdict_for_a_different_head(self):
+        # Mutant check (M5): dropping the headSha == sha condition would refuse this merge, so the parked needs-work for sha7 must not block sha6.
+        import branch_verdicts_pending as bvp
+        bvp.store_pending_verdict(self.q, "agent/m", "sha7", "needs-work", ["parked defect"], "manual")
+        bv.check_supersede(self.q, "agent/m", "sha6", "merge", "manual")
 

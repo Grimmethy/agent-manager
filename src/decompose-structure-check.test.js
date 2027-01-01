@@ -22,14 +22,14 @@ afterEach(() => {
   else process.env[KEY] = saved;
 });
 
-const VALID = 'RESOLUTION: decompose\n[{"title":"p1","rawText":"first piece"},{"title":"p2","rawText":"second piece"}]\nsplit because big';
+const VALID = 'RESOLUTION: decompose\n[{"title":"p1","rawText":"Files:\\n- src/a.js\\nfirst piece"},{"title":"p2","rawText":"Files:\\n- src/b.js\\nsecond piece"}]\nsplit because big';
 
 test('a valid non-empty array of {title, rawText} passes (null)', () => {
   assert.equal(runDecomposeStructureCheck({}, VALID), null);
 });
 
 test('a valid array inside a fenced json block passes (null)', () => {
-  const text = 'RESOLUTION: decompose\n```json\n[{"title":"p1","rawText":"first"}]\n```';
+  const text = 'RESOLUTION: decompose\n```json\n[{"title":"p1","rawText":"Files:\\n- src/a.js\\nfirst"}]\n```';
   assert.equal(runDecomposeStructureCheck({}, text), null);
 });
 
@@ -52,10 +52,35 @@ test('an element missing rawText blocks', () => {
   assert.ok(v.reason.includes('rawText'));
 });
 
+test('an element with a missing or blank-string title blocks, and the reason names title', () => {
+  const missing = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"rawText":"first piece"}]');
+  assert.equal(missing.verdict, 'blocked');
+  assert.ok(missing.reason.includes('title'), missing.reason);
+  const blank = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"   ","rawText":"first piece"}]');
+  assert.equal(blank.verdict, 'blocked');
+  assert.ok(blank.reason.includes('title'), blank.reason);
+});
+
+test('an element with an empty-string rawText (non-empty title) blocks, distinct from a missing rawText', () => {
+  const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"a","rawText":""}]');
+  assert.equal(v.verdict, 'blocked');
+  assert.ok(v.reason.includes('rawText'), v.reason);
+});
+
 test('an empty array blocks', () => {
   const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[]');
   assert.equal(v.verdict, 'blocked');
   assert.ok(v.reason.includes('empty'));
+});
+
+test('a piece whose rawText names no code file yields the "no piece changes code" gap', () => {
+  const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"p1","rawText":"first piece with no file"}]');
+  assert.equal(v.verdict, 'blocked');
+  assert.ok(v.reason.includes('no piece changes code'), v.reason);
+});
+
+test('a single piece that names a code file passes (control for the no-code gap)', () => {
+  assert.equal(runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"p1","rawText":"Files:\\n- src/a.js\\nfirst piece"}]'), null);
 });
 
 test('a non-decompose resolution returns null even with a prose array', () => {
@@ -102,13 +127,18 @@ test('the kill switches: the hub rule alone, and the whole structure check', () 
   assert.equal(runDecomposeStructureCheck(piece, VALID), null);
 });
 
+test('the hub kill switch AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false lets a hub piece answering decompose with a valid array through (null)', () => {
+  process.env[HUB_KEY] = 'false';
+  assert.equal(runDecomposeStructureCheck({ id: 'p', parentHub: 'adhoc-hub-1796000000009' }, VALID), null);
+});
+
 // --- piece contract check wired in (HUB1091-03): report by default, refuse and off on request ---
 const MODE_KEY = 'AGENT_MANAGER_PIECE_CONTRACT_CHECK';
 const savedMode = process.env[MODE_KEY];
 afterEach(() => { if (savedMode === undefined) delete process.env[MODE_KEY]; else process.env[MODE_KEY] = savedMode; });
 
-const BAD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nUse the timeoutMs option to bound the call.';
-const GOOD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nCall buildIndex once per run.';
+const BAD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nUse the timeoutMs option to bound the call.\nFiles:\n- src/index.js';
+const GOOD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nCall buildIndex once per run.\nFiles:\n- src/index.js';
 const withPieces = (pieces) => `RESOLUTION: decompose\n${JSON.stringify(pieces)}\nsplit because big`;
 
 test('piece contract check, default (report): a contradictory piece passes but returns an advisory with both quotes', () => {
@@ -144,7 +174,7 @@ test('piece contract check, off (and any other value but refuse/off means report
 
 test('piece contract check: a piece without rawText or a throwing check never blocks the draft', () => {
   delete process.env[MODE_KEY];
-  assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'x', rawText: 'plain text, no contract' }])), null);
+  assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'x', rawText: 'plain text, no contract\nFiles:\n- src/x.js' }])), null);
 });
 
 // --- decomposition coverage (chain step 1): numbered items must be named by a piece's covers ---
@@ -258,7 +288,7 @@ test('language check: valid Python decomposition passes', () => {
 });
 
 test('language check: piece with no Files: block is not flagged', () => {
-  const pieces = [{ title: 'x', rawText: 'Just do the thing, no file list' }];
+  const pieces = [{ title: 'x', rawText: 'Just do the thing, no file list\nFiles:\n- tools/grillbot/x.py' }];
   const r = runDecomposeStructureCheck({}, withPieces(pieces), {
     repoProfile: PYTHON_REPO_PROFILE,
     targetRepoName: 'grillbot',
@@ -270,4 +300,11 @@ test('language check: without repoProfile option, language check is skipped', ()
   const pieces = [PY_PIECE(['src/grill-bot/answer-validate.js'])];
   const r = runDecomposeStructureCheck({}, withPieces(pieces));
   assert.equal(r, null, 'no repoProfile means no language validation');
+});
+
+test('coverage: a list that is not a set of sub-tasks is left alone', () => {
+  const text = 'File this note.\n1. Acceptance criterion one was not run';
+  assert.equal(checkDecompositionCoverage(text, ['ghost-debt', 'unclassified']), null);
+  assert.equal(checkDecompositionCoverage(text, []), null);
+  assert.equal(checkDecompositionCoverage(text, [{ title: 'a', rawText: 'x' }]).verdict, 'blocked');
 });

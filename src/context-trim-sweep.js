@@ -134,8 +134,12 @@ function reAnchorFile(repoRoot, fetched, body, task) {
 }
 
 // Compares OLD vs NEW anchoring for one file, in priority order: (a) a Snippet
-// fuzzy-match flip -- the strongest staleness signal; (b) confidence tier improved;
-// (c) a material content delta even at the same tier (the file simply moved).
+// fuzzy-match flip to fuzzy (false->true) -- the strongest staleness signal; (b) confidence
+// tier improved; (c) a material content delta even at the same tier (the file simply moved).
+// A fuzzy->clean flip (true->false) is a degradation, not an improvement: it is deliberately
+// NOT reported here, so a grounding that got worse is never requeued as if it improved
+// (AC-88, bc70977). The AC-111 doc's "fire in either direction" wording is superseded by that
+// decision (human-answered, Needs Clarification 2026-12-09).
 function describeImprovement(oldEntry, windowed) {
   const oldUsedFuzzy = !!oldEntry.usedSnippetFuzzyMatch;
   const newUsedFuzzy = windowed.usedSnippetFuzzyMatch;

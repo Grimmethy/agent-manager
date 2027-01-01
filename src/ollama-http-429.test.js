@@ -7,6 +7,11 @@ const assert = require('node:assert/strict');
 const http = require('http');
 const { postJson, classify429 } = require('./ollama-http.js');
 
+test('classify429: wording that only contains the word limit is rate-limit, not plan-limit', () => {
+  assert.equal(classify429(new Error('Ollama HTTP 429: rate limit exceeded')), 'rate-limit');
+  assert.equal(classify429(new Error('Ollama HTTP 429: limit reached for minute')), 'rate-limit');
+});
+
 test('classify429: plan-limit body -> plan-limit, any other 429 body -> rate-limit', () => {
   assert.equal(classify429(new Error('Ollama HTTP 429: You have reached your plan limit')), 'plan-limit');
   assert.equal(classify429(new Error('Ollama HTTP 429: Plan Limit exceeded')), 'plan-limit');
@@ -34,6 +39,23 @@ function reply(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'text/plain' });
   res.end(body);
 }
+
+test('429 rate-limit retry waits the fixed wait (2000 ms) before the retry, not zero', async () => {
+  const stamps = [];
+  const { server, url } = await fakeServer((n, res) => {
+    stamps.push(Date.now());
+    if (n === 1) reply(res, 429, 'slow down');
+    else reply(res, 200, JSON.stringify({ response: 'ok' }));
+  });
+  try {
+    await postJson(url, { model: 'm' }, 5000);
+    assert.equal(stamps.length, 2);
+    const gap = stamps[1] - stamps[0];
+    assert.ok(gap >= 1900, `retry came ${gap} ms after the 429; the fixed wait is 2000 ms`);
+  } finally {
+    server.close();
+  }
+});
 
 test('429 rate-limit then 200: postJson succeeds after exactly one retry', async () => {
   const { server, hits, url } = await fakeServer((n, res) => {

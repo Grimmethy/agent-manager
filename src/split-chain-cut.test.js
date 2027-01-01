@@ -1,5 +1,6 @@
 'use strict';
 require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
+process.env.AGENT_MANAGER_REPO_ROOT ||= require('os').tmpdir();   // config.js needs it at load; the merge check strips AGENT_MANAGER_* settings
 
 // A split request leaves no hub: its earlier steps are ordinary tasks and its own record is the last step.
 
@@ -235,4 +236,121 @@ test('a split without Covers lines files its steps with no stated acceptance, as
   applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
   for (const s of queued(pipelineDir)) assert.equal(s.promptContext.acceptanceCriteria, undefined);
   assert.deepEqual(task.promptContext.acceptanceCriteria, [], 'the last step gets an empty list, never the parent list');
+});
+
+const CONTRACT = 'SHARED CONTRACT\nrun(task, opts)\n\n';
+const lossy = (t, extra) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request(extra);
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  return { task, result, left: queued(pipelineDir) };
+};
+
+test('a cut whose main step was refused is withdrawn: the request is built whole and no step stays filed', (t) => {
+  const { task, result, left } = lossy(t, {
+    promptContext: { rawText: 'Repeat the files.\nFiles: src/main.js, src/forward.js, src/main.test.js' },
+    acceptanceCriteria: ['only the failed files run'],
+    subTaskProposals: [
+      { title: 'The main change', rawText: `${CONTRACT}Use the onlyFiles option in src/main.js.` },
+      { title: 'Forward the list', rawText: 'Forward it in src/forward.js, src/main.js reads it.' },
+    ],
+  });
+  assert.equal(result.requeue, true);
+  assert.match(result.reason, /^Cut refused, the task is built whole: 1 step\(s\) could not be filed/);
+  assert.deepEqual(left, []);
+  assert.match(task.promptContext.rawText, /^Repeat the files\.\nFiles: src\/main\.js/);
+  assert.deepEqual(task.acceptanceCriteria, ['only the failed files run']);
+  assert.deepEqual(task.dependsOn, ['adhoc-something-earlier']);
+  assert.equal(task.planResponse, undefined);
+  assert.equal(task.subTaskProposals, undefined);
+  assert.equal(isLeafTask(task), true, 'not cut again');
+});
+
+test('a chain of one step is never made', (t) => {
+  const { result, left } = lossy(t, {
+    subTaskProposals: [
+      { title: 'Add the new thing', rawText: 'Add it in src/a.js.\nFiles: src/a.js' },
+      { title: 'Verify the new thing works', rawText: 'Check it by hand.' },
+    ],
+  });
+  assert.match(result.reason, /built whole: only one step is left$/);
+  assert.deepEqual(left, []);
+});
+
+test('cutLoses names each file no step carries; tests and prose do not count', () => {
+  const { cutLoses } = require('./split-chain.js');
+  const text = 'See src/other.js.\nFiles: src/a.js, src/b.py, src/a.test.js, tests/test_b.py';
+  assert.equal(cutLoses(text, ['change src/a.js', 'change src/b.py']), null);
+  assert.equal(cutLoses(text, ['change src/a.js', 'x']), 'no step names src/b.py');
+  assert.equal(cutLoses('no list here', ['x', 'y']), null);
+  assert.equal(cutLoses(undefined, ['x', 'y'], undefined), null);
+});
+
+// The already-on-main gate: the base reader is a fixture, so no git runs here.
+const BASE_WORK_LOG = { 'src/work-log.js': 'module.exports = { appendTierWorkLog, mergeNodeWorkLog, readWorkLog };' };
+const ADD_MERGE = 'Add mergeNodeWorkLog(taskId, workLog, nodeId, receivedAt) to src/work-log.js.';
+
+test('a piece that only builds a function already exported on main is dropped: one ALREADY ON MAIN line, no wait on it', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({ subTaskProposals: [
+    { title: 'Add mergeNodeWorkLog', rawText: ADD_MERGE },
+    { title: 'Wire the caller', rawText: 'Wire the caller in src/main.js.' },
+  ] });
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir, readBaseFile: (f) => BASE_WORK_LOG[f] });
+  assert.equal(result.onePiece, true);
+  assert.match(task.implementResponse, /ALREADY ON MAIN, do not build again: mergeNodeWorkLog in src\/work-log\.js/);
+  assert.equal(task.implementResponse.includes('mergeNodeWorkLog(taskId'), false);
+  assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'adhoc')) ? queued(pipelineDir).length : 0, 0, 'no step is filed');
+  assert.ok(task.history.some((h) => /dropped mergeNodeWorkLog in src\/work-log\.js/.test(h.detail)), 'the drop is in task history');
+});
+
+test('three pieces with one already on main make a chain of two, step 1 and step 2 both named', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({ subTaskProposals: [
+    { title: 'Add mergeNodeWorkLog', rawText: ADD_MERGE },
+    { title: 'Move callers', rawText: 'Move them in src/main.js.' },
+    { title: 'Remove the old thing', rawText: 'Remove it in src/old.js.' },
+  ] });
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir, readBaseFile: (f) => BASE_WORK_LOG[f] });
+  assert.equal(result.requeue, true);
+  const filed = queued(pipelineDir);
+  assert.equal(filed.length, 1, 'only step 1 is a separate task');
+  assert.match(filed[0].promptContext.rawText, /Step 1 of 2/);
+  assert.match(task.promptContext.rawText, /Step 2 of 2 of a chain/);
+  assert.deepEqual(task.dependsOn, [filed[0].id]);
+});
+
+test('a Change piece for a function on main is kept', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({ subTaskProposals: [
+    { title: 'Change mergeNodeWorkLog', rawText: 'Change mergeNodeWorkLog(taskId, workLog, nodeId, receivedAt) so that it merges, in src/work-log.js.' },
+    { title: 'Wire the caller', rawText: 'Wire the caller in src/main.js.' },
+  ] });
+  applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir, readBaseFile: (f) => BASE_WORK_LOG[f] });
+  assert.equal(queued(pipelineDir).length, 1, 'both pieces are kept: one step is filed, the request is the last');
+  assert.equal(task.history.length, 1, 'nothing was dropped');
+  assert.doesNotMatch(task.promptContext.rawText, /ALREADY ON MAIN/);
+});
+
+test('a name in the base file that is not exported is kept', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({ subTaskProposals: [
+    { title: 'Add mergeNodeWorkLog', rawText: ADD_MERGE },
+    { title: 'Wire the caller', rawText: 'Wire the caller in src/main.js.' },
+  ] });
+  applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir, readBaseFile: () => 'function mergeNodeWorkLog() {} // mergeNodeWorkLog is not exported yet' });
+  assert.equal(queued(pipelineDir).length, 1, 'both pieces are kept');
+  assert.equal(task.history.length, 1, 'nothing was dropped');
+});
+
+test('an unreadable base file keeps the piece, the split goes on, and a history note is written', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({ subTaskProposals: [
+    { title: 'Add mergeNodeWorkLog', rawText: ADD_MERGE },
+    { title: 'Wire the caller', rawText: 'Wire the caller in src/main.js.' },
+  ] });
+  const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir, readBaseFile: () => { throw new Error('no such file'); } });
+  assert.equal(result.requeue, true, 'the split goes on');
+  assert.equal(queued(pipelineDir).length, 1);
+  assert.ok(task.history.some((h) => /could not read src\/work-log\.js/.test(h.detail)), 'the read failure is in task history');
 });

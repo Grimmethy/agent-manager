@@ -79,6 +79,43 @@ test('applyAdhocDiff applies a real diff that creates a new file', () => {
   assert.equal(fs.readFileSync(path.join(repoDir, 'new-file.txt'), 'utf8'), 'hello\n');
 });
 
+test('applyAdhocDiff applies a non-empty diff: result is not skipped and the file has the new content', () => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v3\n'));
+  const task = { id: 'apply-test-nonempty', rawDiff, implementResponse: 'summary', adhocResolution: 'implemented' };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+
+  assert.notEqual(result.skipped, true);
+  assert.equal(result.emptyDiff, undefined);
+  assert.deepEqual(result.files, ['tracked.txt']);
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v3\n');
+});
+
+test('applyAdhocDiff skips a whitespace-only rawDiff with a reason, whatever adhocResolution claims', () => {
+  const repoDir = makeRepo();
+  for (const adhocResolution of ['implemented', 'no-changes-needed']) {
+    const task = { id: 'apply-test-ws-' + adhocResolution, rawDiff: '  \n\t\n', implementResponse: 'summary', adhocResolution };
+    const result = applyAdhocDiff({ task, repoRoot: repoDir });
+    assert.equal(result.skipped, true, adhocResolution);
+    assert.ok(typeof result.reason === 'string' && result.reason.length > 0, adhocResolution);
+  }
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v1\n');
+});
+
+test('applyAdhocDiff throws naming the file and leaves it untouched when the diff context does not match', () => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v2\n'));
+  // Diverge the real file so the diff's v1 context is gone.
+  fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'other\n');
+  git(['add', 'tracked.txt'], repoDir);
+  git(['commit', '-m', 'diverge'], repoDir);
+  const task = { id: 'apply-test-nonapply', rawDiff, implementResponse: 'summary', adhocResolution: 'implemented' };
+
+  assert.throws(() => applyAdhocDiff({ task, repoRoot: repoDir }), (err) => /git apply failed/.test(err.message) && /tracked\.txt/.test(err.message));
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'other\n');
+});
+
 test('applyAdhocDiff returns {skipped} when task.rawDiff is empty, without touching git', () => {
   const repoDir = makeRepo();
   const task = { id: 'apply-test-3', rawDiff: '', implementResponse: 'Already resolved, no change needed.', adhocResolution: 'no-changes-needed' };
@@ -113,6 +150,17 @@ test('applyAdhocDiff does NOT set emptyDiff for adhocResolution === no-changes-n
 
   assert.equal(result.skipped, true);
   assert.equal(result.emptyDiff, false, 'no-changes-needed is a legitimate noop, emptyDiff is false');
+});
+
+test('applyAdhocDiff applies a non-empty diff even when the model claimed no-changes-needed', () => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v2\n'));
+  const task = { id: 'apply-test-nochange-with-diff', rawDiff, implementResponse: 'Claims nothing to change.', adhocResolution: 'no-changes-needed' };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+
+  assert.deepEqual(result.files, ['tracked.txt']);
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v2\n');
 });
 
 test('applyAdhocDiff does NOT set emptyDiff for a decompose parent', () => {
@@ -577,7 +625,7 @@ test('queueSubTasks: a split files separate tasks chained by dependsOn, with no 
   assert.equal(first.stacked, undefined);
   assert.equal(second.stacked, undefined);
   assert.deepEqual(second.dependsOn, [queued.find((q) => q.title === first.title).id]);
-  assert.match(first.promptContext.rawText, /Step 1 of 2 of a chain/);
+  assert.match(first.promptContext.rawText, /^add X\n\nThis is the first step in a chain of 2\./, 'the first step gets its own note');
   assert.match(second.promptContext.rawText, /Step 2 of 2 of a chain/);
   assert.equal(parent.decomposeHub, true);
 });
@@ -1134,6 +1182,21 @@ test('applyAdhocDiff: empty diff + task mentions file in Files: line → classif
   assert.equal(result.emptyDiff, true);
 });
 
+test('applyAdhocDiff: empty diff + task names a code file but claims no-changes-needed → still flagged as an empty draft', () => {
+  const repoDir = makeRepo();
+  const task = {
+    id: 'apply-test-empty-files-line-noop-claim',
+    rawDiff: '',
+    rawText: 'Fix the bug\nFiles: src/apply-task.js',
+    implementResponse: 'Already fixed, nothing to do.',
+    adhocResolution: 'no-changes-needed',
+  };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  assert.equal(result.skipped, true);
+  assert.match(result.reason, /empty draft: no diff for a task that names files to change/);
+  assert.equal(result.emptyDiff, true, 'a code-naming task with an empty diff is a failed draft even if the model claimed no-changes-needed');
+});
+
 test('applyAdhocDiff: empty diff + task says "write a doc" without naming files → legacy emptyDiff path (ambiguous intent)', () => {
   const repoDir = makeRepo();
   const task = {
@@ -1508,4 +1571,75 @@ test('queueSubTasks: a dependent piece with no declared file gets the no-file li
     /Prerequisite: no declared file on the earlier piece; find it from the task text/,
     'the dependent piece text should contain the no-file line'
   );
+});
+
+// --- a piece that says it requires a file an earlier sibling creates waits for that sibling ---
+// Each case gives some other `after`, so the link under test is not one the chain or `after` already gives.
+
+// title -> the titles it waits for. Every id waited on must be a piece that was filed.
+function filedWaits(subTasks) {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  queueSubTasks(subTasks, pipelineDir, 'parent-dep-wording', {});
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const titleOf = new Map(tasks.map((t) => [t.id, plain(t.title)]));
+  return Object.fromEntries(tasks.map((t) => [plain(t.title), (t.dependsOn || []).map((id) => titleOf.get(id) || `NEVER FILED ${id}`).sort()]));
+}
+const piece = (title, rawText, extra = {}) => ({ title, rawText, ...extra });
+
+test('queueSubTasks: "requires <file>" adds the earlier sibling that creates it', () => {
+  const waits = filedWaits([
+    piece('Reviewer', 'Create src/thing-review.js.'),
+    piece('Helper', 'Create src/helper.js.'),
+    piece('Wire', 'Edit register.js. Requires src/thing-review.js.', { after: 1 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Helper', 'Reviewer']);
+});
+
+test('queueSubTasks: a period inside a file name does not end the sentence', () => {
+  const waits = filedWaits([
+    piece('Scanner', 'Create src/scan.js.'),
+    piece('Reviewer', 'Create src/review.js.'),
+    piece('Wire', 'Edit register.js. Requires src/scan.js and src/review.js.', { after: 0 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Reviewer', 'Scanner']);
+});
+
+test('queueSubTasks: every file listed after one creating verb is a file that piece creates', () => {
+  const waits = filedWaits([
+    piece('Both', 'Create src/a.js, src/b.js, and `src/c.js`.'),
+    piece('Other', 'Edit src/other.js.'),
+    piece('Wire', 'Edit register.js. Needs src/c.js.', { after: 1 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Both', 'Other']);
+});
+
+test('queueSubTasks: a link to a piece that is folded away goes to the piece it was folded into', () => {
+  const waits = filedWaits([
+    piece('Build the scanner', 'Create src/scan.js with the scanner.'),
+    piece('Add scanner unit tests', 'Add src/scan.test.js with unit tests for the scanner.'),
+    piece('Other', 'Edit src/other.js.'),
+    piece('Wire', 'Edit register.js. Requires src/scan.test.js to pass first.', { after: 2 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Build the scanner', 'Other']);
+});
+
+test('queueSubTasks: a tests piece that says it imports a sibling file is filed, and the split with it', () => {
+  const waits = filedWaits([
+    piece('Create src/scan.js', 'Create src/scan.js exporting scan().'),
+    piece('Add tests for the scanner', 'Create src/scan.test.js. It imports src/scan.js and asserts scan() returns findings.'),
+    piece('Create src/review.js', 'Create src/review.js.'),
+    piece('Wire', 'Edit register.js. Requires src/review.js.', { after: 0 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Create src/review.js', 'Create src/scan.js']);
+});
+
+test('queueSubTasks: no link from another sentence, from a file only mirrored, from a longer file name or from a later creator', () => {
+  const waits = filedWaits([
+    piece('Early', 'Edit register.js. Requires src/late.js.'),
+    piece('Scanner', 'Create src/scan.js mirroring src/old.js.'),
+    piece('Wire', 'Requires nothing new. See src/scan.js for the pattern. It needs src/dependency-scan.js and src/old.js.', { after: 0 }),
+    piece('Late', 'Create src/late.js.'),
+  ]);
+  assert.deepEqual(waits.Early, []);
+  assert.deepEqual(waits.Wire, ['Early']);
 });

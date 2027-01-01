@@ -365,3 +365,80 @@ test('FF-41: a throwing loop reader does not stop the stalled-task notices', asy
   assert.equal(logged.length, 1);
   assert.match(logged[0], /ledger unreadable/);
 });
+
+test('FF-41: with no homeDir given, scanOnce reads loops from AGENT_MANAGER_PIPELINE_DIR', async () => {
+  const dir = tmpDir('loops-home');
+  const queueDir = path.join(dir, 'queue');
+  const seenPath = path.join(dir, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  let seenPipelineDir = null;
+  await scanOnce({
+    queueDirs: [queueDir], seenPath, notifyFn: makeNotifyFn(), readTask: (f) => fs.readFileSync(f, 'utf8'),
+    logFn: () => {},
+    readLoops: ({ pipelineDir }) => { seenPipelineDir = pipelineDir; return []; },
+    wakeForLoops: () => [],
+  });
+  assert.equal(seenPipelineDir, process.env.AGENT_MANAGER_PIPELINE_DIR);
+});
+
+test('FF-41: a loop reader that throws a non-Error value logs that value', async () => {
+  const dir = tmpDir('loops-nonerror');
+  const queueDir = path.join(dir, 'queue');
+  const seenPath = path.join(dir, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  const logged = [];
+  await scanOnce({
+    queueDirs: [queueDir], seenPath, notifyFn: makeNotifyFn(), readTask: (f) => fs.readFileSync(f, 'utf8'),
+    homeDir: dir, logFn: (l) => logged.push(l),
+    readLoops: () => { throw 'ledger down'; }, wakeForLoops: () => [],
+  });
+  assert.deepEqual(logged, ['loops: not checked for ceo: ledger down']);
+});
+
+test('FF-38: dependentsIndex counts the tasks that depend on each pending entry, via dependsOn and prerequisiteHubs', async () => {
+  const dir = tmpDir('dependents');
+  const queueDir = path.join(dir, 'queue');
+  const seenPath = path.join(dir, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  buildFixture(queueDir, {
+    'blocked/x.json': { id: 'x', title: 'X', premiumPriority: true, blockedReason: 'r' },
+    'blocked/v.json': { id: 'v', title: 'V', premiumPriority: true, blockedReason: 'r' },
+    'blocked/w.json': { id: 'w', title: 'W', premiumPriority: true, blockedReason: 'r' },
+    'pending/y.json': { id: 'y', dependsOn: ['x'] },
+    'review/z.json': { id: 'z', prerequisiteHubs: ['x'] },
+    'adhoc/q.json': { id: 'q', dependsOn: ['v'] },
+  });
+  const result = await scanOnce({
+    queueDirs: [queueDir], seenPath, notifyFn: makeNotifyFn(), readTask: (f) => fs.readFileSync(f, 'utf8'),
+    homeDir: dir, logFn: () => {}, readLoops: () => [], wakeForLoops: () => [],
+  });
+  const byId = Object.fromEntries(result.pending.map((p) => [p.id, p.dependentsIndex]));
+  assert.deepEqual(byId, { x: 2, v: 1, w: 0 });
+});
+
+test('FF-38: notice text is the blocked reason, the clarification question, or the default line', async () => {
+  const dir = tmpDir('notice-text');
+  const queueDir = path.join(dir, 'queue');
+  const seenPath = path.join(dir, 'seen.json');
+  writeJsonAtomic(seenPath, { version: 1, entries: {} });
+  buildFixture(queueDir, {
+    'blocked/r.json': { id: 'r', title: 'Rt', premiumPriority: true, blockedReason: 'waiting on x' },
+    'blocked/d.json': { id: 'd', title: 'Dt', premiumPriority: true },
+    'needs-clarification/c.json': { id: 'c', title: 'Ct', premiumPriority: true, clarificationQuestion: 'which one?' },
+    'needs-clarification/q.json': { id: 'q', title: 'Qt', premiumPriority: true, question: 'why?' },
+    'needs-clarification/n.json': { id: 'n', title: 'Nt', premiumPriority: true },
+  });
+  const notifyFn = makeNotifyFn();
+  await scanOnce({
+    queueDirs: [queueDir], seenPath, notifyFn, readTask: (f) => fs.readFileSync(f, 'utf8'),
+    homeDir: dir, logFn: () => {}, readLoops: () => [], wakeForLoops: () => [],
+  });
+  const texts = Object.fromEntries(notifyFn.calls.map((c) => [c.key, c.text]));
+  assert.deepEqual(texts, {
+    'stuck:blocked:r': 'waiting on x',
+    'stuck:blocked:d': 'blocked: Dt (premium)',
+    'stuck:needs-clarification:c': 'which one?',
+    'stuck:needs-clarification:q': 'why?',
+    'stuck:needs-clarification:n': 'needs-clarification: Nt (premium)',
+  });
+});

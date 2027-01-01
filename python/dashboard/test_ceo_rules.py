@@ -107,6 +107,23 @@ class CeoRulesRouteTest(unittest.TestCase):
         self.assertEqual(res.status_code, 502)
         self.assertTrue(res.get_json()["error"])
 
+    def test_uppercase_or_punctuated_id_answers_400_and_runs_nothing(self):
+        for bad in ("AB12", "ab_12", "xyz", "ab12g"):
+            res = self.client.post(f"/api/ceo-rules/{bad}/off", json={})
+            self.assertEqual(res.status_code, 400, bad)
+        self.assertEqual(self.calls(), [])
+
+    def test_list_with_json_but_failing_exit_answers_502(self):
+        bad = self.tmp / "failing"
+        (bad / "bin").mkdir(parents=True)
+        (bad / "bin" / "ceo-rules.js").write_text(
+            "console.log(JSON.stringify({rules: [], drafts: [], unresolved: []}));\n"
+            "console.error('list failed');\nprocess.exitCode = 1;\n", encoding="utf-8")
+        os.environ["AGENT_MANAGER_PIPELINE_OPS_DIR"] = str(bad)
+        res = self.client.get("/api/ceo-rules")
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.get_json()["error"], "list failed")
+
 
 class ConcernsPageTest(unittest.TestCase):
     def setUp(self):
@@ -124,6 +141,12 @@ class ConcernsPageTest(unittest.TestCase):
 
     def test_script_sets_no_innerHTML(self):
         self.assertNotIn("innerHTML", self.html)
+
+    def test_page_renders_each_rule_row_with_quote_date_moves_and_undo(self):
+        self.assertIn("box.appendChild(el('div', '\"' + (rule.quote || '') + '\"', 'body'));", self.html)
+        self.assertIn("[rule.date, rule.place].filter(Boolean).join(' · ')", self.html)
+        self.assertIn("'Moves: ' + ((rule.slugs || []).join(', ') || 'nothing listed')", self.html)
+        self.assertIn("if (rule.status === 'active' || rule.status === 'awaiting-owner') box.appendChild(undoControl(rule));", self.html)
 
 
 if __name__ == "__main__":

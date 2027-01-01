@@ -106,3 +106,8 @@ test('the shared .worker-card .row rule wraps and can shrink, so a wide branch c
   assert.match(row, /min-width:\s*0\b/, 'the row can shrink below its content');
   assert.match(row, /overflow-wrap:\s*anywhere/, 'a long branch name can break');
 });
+
+test('the shared .worker-card .row rule keeps its 8px gap between badges (the value the tab layout was checked at)', () => {
+  const row = baseRule('.worker-card .row') || '';
+  assert.match(row, /(?:^|[\s;])gap:\s*8px\s*;/, 'the row gap is exactly 8px');
+});

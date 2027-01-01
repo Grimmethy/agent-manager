@@ -54,6 +54,8 @@ function doneFacts(doneDir, { indexDir = null, runId = null, log = (l) => consol
 
 const STATE_FILE = 'fix-signature-state.json';
 const COORDINATION_FIELDS = ['stacked', 'dependsOn', 'prerequisiteHubs', 'softDependsOn', 'atomic', 'noDecompose', 'parentHub', 'premiumPriority', 'hubPriority', 'humanQueued'];
+// Friction and feature/premium provenance a requeue must keep. Used only by freshShape; COORDINATION_FIELDS is unchanged.
+const CARRY_FIELDS = ['kind', 'blocks', 'severity', 'featureSlug', 'premiumSetBy', 'premiumSetAt'];
 const VERDICTS_STORE = 'branch-verdicts.json';
 const VERDICT_SOURCE = 'deterministic';
 
@@ -90,6 +92,7 @@ function freshShape(task, entry, from, nowIso) {
     history: Array.isArray(task.history) ? [...task.history] : [],
   };
   for (const k of COORDINATION_FIELDS) if (k in task) fresh[k] = task[k];
+  for (const k of CARRY_FIELDS) if (k in task) fresh[k] = task[k];
   appendHistoryEvent(fresh, 'requeued', `auto-requeued from ${from}/: the fix for "${entry.id}" landed (${entry.fixedIn}) after this task failed on it`);
   return fresh;
 }
@@ -228,22 +231,26 @@ async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now
         const task = readJson(filePath);
         if (!task || typeof task !== 'object') continue;
         summary.checked += 1;
-        let ok = false;
-        try { ok = !!entry.applies(task); } catch { ok = false; }
-        if (!ok) continue;
         const already = Array.isArray(task.requeuedForFixes) && task.requeuedForFixes.includes(entry.id);
         const failedAfterFix = stuckSince(task, filePath) > liveAt;
         // A genuine design question is not a drafting failure -- only retry-exhaustion escalations are (same rule as blocked-drain.js).
         // An entry whose whole point is that the 'design-decision' label was WRONG (the pass ran out of turns and the placeholder was stamped as a question) opts out of this guard with
         // mislabeledAsDesign: true; otherwise the guard skipped all 12 tasks the 'agentic-empty-forced-summary-parked-as-design-question' entry was written for (they were never 'exhausted').
         const design = !entry.mislabeledAsDesign && task.needsClarification && isDesignDecisionReason(task.needsClarification.reason);
-        const exhausted = Array.isArray(task.history) && task.history.some((h) => (h.stage || h.status) === 'exhausted');
+        const exhausted = Array.isArray(task.history) && task.history.some((h) => h && (h.stage || h.status) === 'exhausted');
         const hasBranch = Array.isArray(task.history) && task.history.some((h) => h && h.stage === 'applied');
+        // Counts every cheap-check set-aside, whether or not the entry would match the record (read only by the CLI's skipped= log line).
         if (already || failedAfterFix || (design && !exhausted) || hasBranch || task.reviewInconclusive) { summary.skipped += 1; continue; }
         const dest = path.join(destinationDir(queueDir, task), name);
         // In pending/ or adhoc/ an existing same-name file is a real duplicate: leave it. In derived/ it is a STALE COPY of this very task: a derived task's
         // origin record stays there after it is claimed (taskIdExistsInQueue ignores that dir), so it is replaced by the fuller stuck record. Without this no
         // derived-source task could ever be drained (PF, 2026-09-20: all four victims of the draft-sandbox stdout bug had one and the dry run recovered none).
+        if (fs.existsSync(dest) && path.basename(path.dirname(dest)) !== 'derived') { summary.skipped += 1; continue; }
+        // applies() runs last: it can take seconds, so it is asked only about a record that could be released.
+        let ok = false;
+        try { ok = !!entry.applies(task); } catch { ok = false; }
+        if (!ok) continue;
+        // Asked again: applies() can take seconds, and a copy placed by another writer meanwhile must not be overwritten.
         if (fs.existsSync(dest) && path.basename(path.dirname(dest)) !== 'derived') { summary.skipped += 1; continue; }
         if (!dryRun) {
           writeJson(dest, freshShape(task, entry, dir, nowIso));

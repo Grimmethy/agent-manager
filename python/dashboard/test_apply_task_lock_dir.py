@@ -65,6 +65,19 @@ class ApplyTaskLockDirTest(unittest.TestCase):
         default_dir = os.path.join(self.home, ".local", "state", "agent-manager", "locks")
         self.assertTrue(os.path.exists(os.path.join(default_dir, LOCK_NAME)))
 
+    def test_empty_override_falls_back_to_home_default(self):
+        # An empty AGENT_MANAGER_LOCK_DIR must behave like an unset one (':-' expansion),
+        # not resolve to a relative or root-level lock path.
+        self._run("")
+        default_dir = os.path.join(self.home, ".local", "state", "agent-manager", "locks")
+        self.assertTrue(os.path.exists(os.path.join(default_dir, LOCK_NAME)))
+
+    def test_override_with_spaces_is_honoured(self):
+        spaced = os.path.join(self.override, "dir with spaces")
+        os.mkdir(spaced)
+        self._run(spaced)
+        self.assertTrue(os.path.exists(os.path.join(spaced, LOCK_NAME)))
+
 
 if __name__ == "__main__":
     unittest.main()

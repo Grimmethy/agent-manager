@@ -65,6 +65,30 @@ test('a step whose sibling cannot be found is left unchanged and logs', () => {
   assert.equal(logged[0].entry.id, 'adhoc-x-3');
 });
 
+test('a last step with no decomposedFrom is linked to the step before it, found by its own id', () => {
+  const store = makeStore([
+    step('adhoc-a-1', 1, 3, 'adhoc-c-3'),
+    step('adhoc-b-2', 2, 3, 'adhoc-c-3'),
+    step('adhoc-c-3', 3, 3, undefined),
+  ]);
+  sweepChainLinks(store, () => {});
+  assert.deepEqual(store.byId.get('adhoc-b-2').dependsOn, ['adhoc-a-1']);
+  assert.deepEqual(store.byId.get('adhoc-c-3').dependsOn, ['adhoc-b-2']);
+});
+
+test('a last step with no decomposedFrom and no matching sibling is left unchanged', () => {
+  const store = makeStore([
+    step('adhoc-a-1', 1, 3, 'other-parent'),
+    step('adhoc-c-3', 3, 3, undefined),
+  ]);
+  const before = JSON.stringify(store.byId.get('adhoc-c-3'));
+  const logged = [];
+  const changes = sweepChainLinks(store, (type) => logged.push(type));
+  assert.equal(JSON.stringify(store.byId.get('adhoc-c-3')), before);
+  assert.deepEqual(changes, []);
+  assert.ok(logged.includes('chain-link-not-found'));
+});
+
 test('ambiguous siblings count as not found and leave the record unchanged', () => {
   const store = makeStore([
     step('adhoc-b1-2', 2, 3, 'parent-2'),

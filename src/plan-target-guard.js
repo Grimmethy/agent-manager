@@ -51,6 +51,9 @@ const WRITE_FILE_PHRASE_RE = /\bwrite\s+(?:(?:the|a|an|one|single|new)\s+)+file[
 // it only matters for a path that does not exist, so "Add a summary of the problem, then edit src/x.js" still leaves src/x.js an ordinary target.
 const DIRECT_CREATE_RE = /\b(?:create|creates|creating|add|adds|adding)\s+(?:(?:the|a|an|one|single|new)\s+)*(?:file\s+)?[\s`'"*_(]*$/i;
 const ONCE_IT_EXISTS_AFTER_RE = /^[\s`'"*_)(,.;:-]{0,6}once[\s*_]+it[\s*_]+(?:exists|is[\s*_]+(?:created|written))\b/i;
+// 2026-12-30 (Cletus handler FF-29, blocked on every try): a task whose Files line says "src/x.js (new)" has said that the file is created. Only the mark directly behind
+// the path in the TASK text counts; the same mark in a plan does not, so a plan cannot excuse a path it made up.
+const NEW_MARK_AFTER_RE = /^[`'"*_]*\s*\(new(?:\s+file)?\)/i;
 // 2026-11-18 (this task: plan cites main.ts/main.tsx and instances/code-bad-sha.json as missing, both clearly create intents): broader create-signal patterns that
 // catch "make X", "generate X", "produce X", "output X", "introduce X", "build X" phrasings the tighter regexes above miss. Checked at every mention, same strict form as
 // DIRECT_CREATE_RE: the verb must sit DIRECTLY against the path (only articles, "file" and punctuation or quotes between), so "Make a summary, then edit src/x.js" still
@@ -146,7 +149,7 @@ function isDeclaredCreateTarget(planText, targetPath, taskText = '') {
   // "Files:" line that EXACTLY lists the target path AND the task title (first line) contains a create-intent verb near its start, treat the path as a create
   // target. The guard only reaches this branch for missing files, so no new exemption is added for existing files.
   if (hasFilesLineListing(task, targetPath) && hasCreateVerbInTitle(task)) return true;
-  return tIdxs.length > 0 && (CREATE_FILE_VERBS_RE.test(win(tIdxs[0])) || tIdxs.some((i) => WRITE_FILE_PHRASE_RE.test(win(i)) || DIRECT_CREATE_RE.test(win(i)) || ONCE_IT_EXISTS_AFTER_RE.test(afterWin(i))));
+  return tIdxs.length > 0 && (CREATE_FILE_VERBS_RE.test(win(tIdxs[0])) || tIdxs.some((i) => WRITE_FILE_PHRASE_RE.test(win(i)) || DIRECT_CREATE_RE.test(win(i)) || ONCE_IT_EXISTS_AFTER_RE.test(afterWin(i)) || NEW_MARK_AFTER_RE.test(afterWin(i))));
 }
 
 // 2026-11-09 (pf-lessons hub pieces): does the task text have a "Files:" line that
@@ -295,6 +298,27 @@ function correctedPath(task, claimedPath, repoRoot) {
   return last && last.action === 'corrected' && typeof last.to === 'string' && fs.existsSync(path.join(repoRoot, last.to)) ? last.to : null;
 }
 
+// 2026-12-30 (path-token filter, step 1 of 3): a glob or shell-pattern token (containing *, ?, [ or {) is not a file, and an extension-only fragment
+// cut out of one (e.g. '.test.js' from '*.test.js') is not one either. A bare leading-dot name such as '.phantom.js' is kept only when git tracks it.
+const GLOB_CHARS_RE = /[*?[{]/;
+function isLeadingDotTracked(target, repoRoot) {
+  const { execFileSync } = require('child_process');
+  try {
+    return execFileSync('git', ['-C', repoRoot, 'ls-files', '--', target], { encoding: 'utf8', timeout: 15000 }).trim().length > 0;
+  } catch {
+    return true; // lookup failed: keep the target, so a real dotfile is never dropped
+  }
+}
+function dropPatternTargets(targets, text, repoRoot) {
+  return targets.filter((t) => {
+    if (GLOB_CHARS_RE.test(t)) return false;
+    const tokens = mentionIndexes(text, t).map((i) => pathTokenAt(text, i));
+    if (tokens.length && tokens.every((tok) => GLOB_CHARS_RE.test(tok))) return false;
+    if (t.startsWith('.') && !t.includes('/')) return isLeadingDotTracked(t, repoRoot);
+    return true;
+  });
+}
+
 function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef = null) {
   let targets = [];
   try { targets = extractDeclaredTargets(task, planText); } catch { targets = []; }
@@ -314,11 +338,21 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   targets = targets.filter((t) => !isRuntimePath(t, routeText, repoRoot));
   // 2026-12-10 (HUB1194): a read-only data path written by another item is not a repo target the plan is fabricating -- it is a side-input.
   targets = targets.filter((t) => !isReadOnlyDataPath(t, planText, taskTextOf(task)));
+  // 2026-12-30 (path-token filter, step 1 of 3): drop glob/shell-pattern tokens and extension-only fragments before any existence check.
+  targets = dropPatternTargets(targets, routeText, repoRoot);
 
   if (!targets.length || !repoRoot) return { blocked: false, fromTask: [] };
 
   targets = [...new Set(targets.map((t) => correctedPath(task, t, repoRoot) || t))];
   const checked = checkFilePaths(targets.join(', '), repoRoot, extraRoots);
+  // checkFilePaths only reports names its PATH_EXT_RE whitelist matches, so a declared target with another extension (or a dotfile such as
+  // src/.no-such-rc.yml) was dropped silently and never reached targetSummary or the block/revise decision. Reconcile: every file-shaped
+  // declared target it did not return gets an entry here, checked on disk directly.
+  const returnedPaths = new Set(checked.map((entry) => entry.claimedPath));
+  for (const t of targets) {
+    if (returnedPaths.has(t) || !isFileShapedTarget(t)) continue;
+    checked.push({ claimedPath: t, exists: fs.existsSync(path.join(repoRoot, t)) });
+  }
   
   // 2026-11-08: categorize targets by type, using resolvedPath when available
   const createPaths = [];
@@ -435,6 +469,13 @@ function isNotARepoFileName(entry) {
   const name = String((entry && entry.claimedPath) || '');
   if (name.includes('/') || entry.resolvedPath || (Array.isArray(entry.candidates) && entry.candidates.length > 0)) return false;
   return PRODUCT_NAME_RE.test(name) || (/^[\w-]+(\.[\w-]+)*\.json$/.test(name) && !REPO_JSON_RE.test(name));
+}
+
+// A declared target that names a file: its last segment carries an extension, or it is a dotfile name (.env, .no-such-rc.yml). Folder
+// references (src/lib, src/checks/) and bare words are not checked as files.
+function isFileShapedTarget(t) {
+  const base = String(t).split('/').pop();
+  return /\.[A-Za-z0-9]+$/.test(base) || /^\.[\w@-][\w.@-]*$/.test(base);
 }
 
 const taskTextOf = (task) => `${(task && task.title) || ''}\n${(task && task.promptContext && task.promptContext.rawText) || ''}`;
