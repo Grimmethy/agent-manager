@@ -37,19 +37,10 @@ function revisionKeepsAnswerShape(task, revised) {
   }
 }
 
-async function runCritiqueAndRevision(task, {
-  maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, attempt, recordModelCall,
-}) {
-  // Deliberate 2026-08-25 data-driven skip, NOT dead weight: advisory-prose sources
-  // (observability_review / performance_review et al.) produce short prose verdicts, not
-  // code diffs, and critique was a measurable no-op 90.9%/94.9% of the time across
-  // 1341+453 real runs (12.2 combined hours) while the same verdict already goes through
-  // the full independent majority-vote review immediately after. Full rationale with the
-  // measured data: src/local-draft.js:956-974 (this file's pre-extraction home).
-  if (isAdvisoryProseSource(resolveSourceName(task))) {
-    return;
-  }
-
+// Advisory pre-filters run before the critique call. Both are best-effort leads for the
+// critic, never hard blocks: any failure leaves task.preFilterFlags untouched and the
+// critique proceeds unchanged. Flags are deduplicated by type + detail.
+function applyAdvisoryPreFilters(task) {
   // Advisory pre-critique fact-check on the IMPLEMENT RESPONSE (brain-dump
   // bd-1788725054994): missingFileCheck (src/draft-file-guard.js -- a pure checkDraft
   // wrapper) flags file paths the draft names that do not exist in the repo and are not
@@ -92,6 +83,23 @@ async function runCritiqueAndRevision(task, {
   } catch (err) {
     console.warn('[local-draft] pre-critique find-string check failed (advisory):', (err && err.message) || err);
   }
+}
+
+async function runCritiqueAndRevision(task, {
+  maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, attempt, recordModelCall,
+}) {
+  // Deliberate 2026-08-25 data-driven skip, NOT dead weight: advisory-prose sources
+  // (observability_review / performance_review et al.) produce short prose verdicts, not
+  // code diffs, and critique was a measurable no-op 90.9%/94.9% of the time across
+  // 1341+453 real runs (12.2 combined hours) while the same verdict already goes through
+  // the full independent majority-vote review immediately after. Full rationale with the
+  // measured data: src/local-draft.js:956-974 (this file's pre-extraction home).
+  if (isAdvisoryProseSource(resolveSourceName(task))) {
+    return;
+  }
+
+  // Advisory pre-filters (missing-file and find-string) run as one helper; see applyAdvisoryPreFilters.
+  applyAdvisoryPreFilters(task);
 
   // Test-framework gate (lib/test-framework.js, 2026-10-08): a test file this change CREATES must be written for a framework its package can run. Three
   // TaxHarvest drafts created jest / @testing-library tests in packages that have neither (the frontend has no runner at all); each was dead code that only a
@@ -673,4 +681,4 @@ function checkFindStrings(implementResponse, repoRoot) {
   return flags;
 }
 
-module.exports = { withTestConventions, recheckFinalEdits, revisionKeepsAnswerShape, runCritiqueAndRevision, computeImplementBudget, callImplementModel, checkFindStrings };
+module.exports = { withTestConventions, recheckFinalEdits, revisionKeepsAnswerShape, runCritiqueAndRevision, computeImplementBudget, callImplementModel, checkFindStrings, applyAdvisoryPreFilters };
