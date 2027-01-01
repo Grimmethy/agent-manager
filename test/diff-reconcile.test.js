@@ -134,6 +134,170 @@ test('a model answer that does not pass git apply --check is rejected with the f
   }
 });
 
+test('parseApplyFailure returns no file, no line and no flag for empty or missing stderr', () => {
+  assert.deepEqual(parseApplyFailure(''), { file: null, line: null, doesNotApply: false });
+  assert.deepEqual(parseApplyFailure(undefined), { file: null, line: null, doesNotApply: false });
+});
+
+test('parseApplyFailure flags does-not-apply without a patch failed line', () => {
+  assert.deepEqual(
+    parseApplyFailure('error: package.json: patch does not apply\n'),
+    { file: null, line: null, doesNotApply: true },
+  );
+});
+
+test('hunkOf does not match a file whose name is a suffix of another path', () => {
+  const d = [
+    'diff --git a/lib/x.js b/lib/x.js',
+    '--- a/lib/x.js',
+    '+++ b/lib/x.js',
+    '@@ -5,2 +5,2 @@',
+    ' a',
+    '-b',
+    '+c',
+  ].join('\n');
+  assert.equal(hunkOf(d, 'x.js'), null);
+  assert.equal(hunkOf(d, 'lib/x.js'), '@@ -5,2 +5,2 @@');
+});
+
+test('hunkOf returns the hunk of the named file when the diff holds two files', () => {
+  const d = [
+    'diff --git a/a.js b/a.js',
+    '--- a/a.js',
+    '+++ b/a.js',
+    '@@ -1 +1 @@',
+    '-a',
+    '+b',
+    'diff --git a/package.json b/package.json',
+    '--- a/package.json',
+    '+++ b/package.json',
+    '@@ -7,2 +7,2 @@',
+    '-c',
+    '+d',
+    '',
+  ].join('\n');
+  assert.equal(hunkOf(d, 'package.json'), '@@ -7,2 +7,2 @@');
+  assert.equal(hunkOf(d, 'a.js'), '@@ -1 +1 @@');
+});
+
+test('hunkOf finds a renamed file by its old a/ path on the diff --git line', () => {
+  const d = [
+    'diff --git a/old.js b/new.js',
+    '--- a/old.js',
+    '+++ b/new.js',
+    '@@ -1 +1 @@',
+    '-a',
+    '+b',
+    '',
+  ].join('\n');
+  assert.equal(hunkOf(d, 'old.js'), '@@ -1 +1 @@');
+});
+
+test('hunkOf does not match a file whose name is a prefix of the diff path', () => {
+  const d = [
+    'diff --git a/x.js.bak b/x.js.bak',
+    '--- a/x.js.bak',
+    '+++ b/x.js.bak',
+    '@@ -1 +1 @@',
+    '-a',
+    '+b',
+    '',
+  ].join('\n');
+  assert.equal(hunkOf(d, 'x.js'), null);
+  assert.equal(hunkOf(d, 'x.js.bak'), '@@ -1 +1 @@');
+});
+
+test('hunkOf returns the first hunk header of a multi-hunk file, not a later one', () => {
+  const d = [
+    'diff --git a/package.json b/package.json',
+    '--- a/package.json',
+    '+++ b/package.json',
+    '@@ -1,2 +1,2 @@',
+    '-a',
+    '+b',
+    '@@ -20,2 +20,2 @@',
+    '-c',
+    '+d',
+    '',
+  ].join('\n');
+  assert.equal(hunkOf(d, 'package.json'), '@@ -1,2 +1,2 @@');
+});
+
+test('hunkOf finds the hunk through the +++ b/ line when no diff --git line names the file', () => {
+  const d = ['--- a/a.js', '+++ b/a.js', '@@ -3 +3 @@', '-x', '+y'].join('\n');
+  assert.equal(hunkOf(d, 'a.js'), '@@ -3 +3 @@');
+});
+
+test('reconcileDiff strips a diff code fence from the model answer and returns the inner diff', async () => {
+  const wt = scratch(V2);
+  stubModel('Here you go:\n```diff\n' + RECONCILED + '```\n');
+  try {
+    const r = await reconcileDiff({ diffText: DIFF, worktree: wt, file: 'package.json' });
+    assert.equal(r.ok, true);
+    assert.equal(r.diff, RECONCILED);
+  } finally {
+    cleanup(wt);
+  }
+});
+
+test('reconcileDiff rejects a model answer with no @@ hunk header', async () => {
+  const wt = scratch(V2);
+  stubModel('diff --git a/package.json b/package.json\nno hunks here');
+  try {
+    const r = await reconcileDiff({ diffText: DIFF, worktree: wt, file: 'package.json' });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /model returned no diff/);
+  } finally {
+    cleanup(wt);
+  }
+});
+
+test('reconcileDiff rejects a blank file name before any model call, even when a file with that name exists', async () => {
+  const wt = scratch(V2);
+  fs.writeFileSync(path.join(wt, '  '), 'x\n');
+  const calls = stubModel(RECONCILED);
+  try {
+    const r = await reconcileDiff({ diffText: DIFF, worktree: wt, file: '  ' });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /no file named/);
+    assert.equal(calls.length, 0);
+  } finally {
+    cleanup(wt);
+  }
+});
+
+test('reconcileDiff rejects a path outside the worktree before any model call, even when that file exists', async () => {
+  const wt = scratch(V2);
+  const outside = path.join(path.dirname(wt), path.basename(wt) + '-escape.json');
+  fs.writeFileSync(outside, V2);
+  const calls = stubModel(RECONCILED);
+  try {
+    const r = await reconcileDiff({ diffText: DIFF, worktree: wt, file: '../' + path.basename(outside) });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /outside the worktree/);
+    assert.equal(calls.length, 0);
+  } finally {
+    cleanup(wt);
+    fs.rmSync(outside, { force: true });
+  }
+});
+
+test('reconcileDiff reads the model answer from a .response or .text object, not only a string', async () => {
+  const wt = scratch(V2);
+  try {
+    stubModel({ response: RECONCILED });
+    const a = await reconcileDiff({ diffText: DIFF, worktree: wt, file: 'package.json' });
+    assert.equal(a.ok, true);
+    assert.equal(a.diff, RECONCILED);
+    stubModel({ text: RECONCILED });
+    const b = await reconcileDiff({ diffText: DIFF, worktree: wt, file: 'package.json' });
+    assert.equal(b.ok, true);
+    assert.equal(b.diff, RECONCILED);
+  } finally {
+    cleanup(wt);
+  }
+});
+
 test('when reconciliation is impossible the blocked reason names the conflicting file and hunk', async () => {
   const wt = scratch(V2);
   stubModel('nothing useful');
