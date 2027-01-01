@@ -380,7 +380,8 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
     };
   }
   const decompTaskText = (task && task.promptContext && task.promptContext.rawText) || (task && task.rawText) || '';
-  const decompMiss = checkDecompositionCoverage(decompTaskText, arr);
+  // P-2: the draft stage owns this check (it re-asks the model once before it blocks), so it passes coverageByCaller and this gate leaves it alone.
+  const decompMiss = options.coverageByCaller ? null : checkDecompositionCoverage(decompTaskText, arr);
   if (decompMiss && decompMiss.verdict === 'blocked') {
     return { verdict: 'blocked', reason: decompMiss.reason, excerpt };
   }

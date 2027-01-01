@@ -2003,7 +2003,7 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   // gate it goes through the normal reject-retry loop (no reviewInconclusive). A throwing gate is advisory and never blocks a draft.
   let decomposeGate = null;
   try {
-    decomposeGate = require('./decompose-structure-check.js').runDecomposeStructureCheck(task, task.implementResponse);
+    decomposeGate = require('./decompose-structure-check.js').runDecomposeStructureCheck(task, task.implementResponse, { coverageByCaller: true });   // coverage is judged below, after one re-ask
   } catch (e) {
     decomposeGate = null;
   }
