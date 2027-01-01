@@ -31,3 +31,39 @@ function classifyImplementStop({ turnsUsed, maxTurns, endClass }) {
 }
 
 module.exports = { classifyImplementStop };
+
+// A run with no turn cap (claude-* lanes, task.implementTurns.cap === null) cannot run out of turns, so its own 'budget-exhausted' tag is not true:
+// it is not counted as an early stop, and the claim is kept out of the next prompt (2026-12-28: 44 of 46 tasks with an early stop had no cap).
+function hasNoTurnCap(task) {
+  return !!(task && task.implementTurns && task.implementTurns.cap === null);
+}
+
+const BUDGET_TAG_RE = /BLOCKER-TYPE[^a-z\n]{0,8}budget-exhausted/i;
+const BUDGET_CLAIM_RE = /\bout of (my )?(turns|turn budget)\b|\bturn[- ]budget (is |was |has been )?(exhausted|spent)/i;
+
+// Only the claim goes: the rest of its line (often what work is left) is kept. A line with nothing left after that is dropped.
+const TAG_TEXT_RE = /\**BLOCKER-TYPE[^a-z\n]{0,8}budget-exhausted\**[\s.,;:\u2013\u2014-]*/ig;
+const VERDICT_TEXT_RE = /^\W*RESOLUTION\W+needs-human-decision\**[\s.,;:\u2013\u2014-]*/i;
+const CLAUSE_END_RE = /((?<=[.;:!?,])\s+|\s+(?:--|\u2013|\u2014)\s+)/;
+
+function stripLine(line, tagged) {
+  let rest = line.replace(TAG_TEXT_RE, '');
+  if (tagged) rest = rest.replace(VERDICT_TEXT_RE, '');
+  // split() with a capture group: clauses at even places, the separator after each at the next odd place.
+  const parts = rest.split(CLAUSE_END_RE);
+  let kept = '';
+  for (let i = 0; i < parts.length; i += 2) {
+    if (!BUDGET_CLAIM_RE.test(parts[i])) kept += parts[i] + (parts[i + 1] || '');
+  }
+  if (kept === line) return line;
+  return /[a-z0-9]/i.test(kept) ? kept.replace(/\s+$/, '') : null;
+}
+
+function stripBudgetClaim(text) {
+  const s = String(text || '');
+  const tagged = BUDGET_TAG_RE.test(s);
+  return s.split('\n').map((line) => stripLine(line, tagged)).filter((line) => line !== null).join('\n').trim();
+}
+
+module.exports.hasNoTurnCap = hasNoTurnCap;
+module.exports.stripBudgetClaim = stripBudgetClaim;

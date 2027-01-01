@@ -17,7 +17,7 @@
     ['adhoc', 'Adhoc'], ['fixes', 'Fixes'], ['triage', 'Triage']
   ];
   var OLD_TABS = ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating', 'awaiting-confirm', 'done', 'adhoc'];
-  var CSS = '.wq-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.wq-bar button{min-height:40px}.wq-bar button[aria-pressed="true"]{outline:2px solid var(--link);font-weight:600}' +
+  var CSS = '.wq-bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}.wq-bar button{min-height:40px}.wq-bar button[aria-pressed="true"]{outline:2px solid var(--link);font-weight:600}' +
     '.wq-scroll{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;touch-action:pan-x;scrollbar-width:thin}.wq-scroll button{flex:0 0 auto;white-space:nowrap}' +
     '.wq-search{width:100%;box-sizing:border-box;min-height:40px;margin-bottom:8px}' +
     '.wq-pin{position:fixed;left:0;right:0;bottom:0;z-index:40;box-sizing:border-box;max-height:80vh;overflow:auto;padding:12px;background:var(--panel,var(--bg,#fff));' +

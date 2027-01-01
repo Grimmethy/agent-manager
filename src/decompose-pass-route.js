@@ -12,6 +12,8 @@
 // check, draft the task normally" rather than stall the whole adhoc lane. The preliminary-
 // decompose / give-up-backstop OPTIMIZATIONS become unavailable, not the pipeline.
 
+const { exactPatchOf } = require('./lib/exact-patch.js');
+
 let current = null;
 
 function getDecomposePassRunner() {
@@ -30,7 +32,7 @@ function setDecomposePassRunner(runner) {
 // only adds "no plugin loaded" as one more null-returning case).
 async function runDecomposePassIfAvailable(task, opts) {
   const runner = current;
-  if (!runner) return null;
+  if (!runner || exactPatchOf(task)) return null; // an exact patch is never cut
   return runner.runDecomposePass(task, opts);
 }
 

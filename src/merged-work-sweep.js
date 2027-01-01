@@ -35,6 +35,7 @@ const { execFileSync } = require('child_process');
 const { verifyMergedWorkPresent } = require('./verify-merged-work.js');
 const { writeSideFindingInbox } = require('./side-finding.js');
 const { GIT_ENV, GIT_TIMEOUT_MS } = require('./agentic-draft-common.js');
+const finishedRecords = require('./finished-records.js');
 
 const CHECK_INTERVAL_MS = (() => {
   const v = process.env.AGENT_MANAGER_MERGED_WORK_SWEEP_INTERVAL_MS;
@@ -123,15 +124,60 @@ function listMergedDoneTasks(pipelineDir) {
   return out;
 }
 
-function sweep({ pipelineDir, repoRoot, instancesDir = path.join(pipelineDir, 'instances'), now = new Date() } = {}) {
+// Facts of every record in one done folder, read straight from the files when the shared index cannot open. Same facts as the index.
+function readFolderDirectly(dir) {
+  const facts = [];
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort(); } catch { return facts; }
+  for (const name of names) {
+    let task;
+    try { task = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
+    if (task && typeof task === 'object') facts.push(finishedRecords.factsOfRecord(task, name));
+  }
+  return facts;
+}
+
+// Facts of one done folder, read through the shared finished-records index. If the index cannot open, one log line names the run and the folder is read directly.
+function doneFacts(doneDir, { indexDir, runId = null, log = (l) => console.error(l) } = {}) {
+  let handle = null;
+  try {
+    handle = finishedRecords.openFinishedRecords({ indexDir, projects: { [doneDir]: doneDir }, runId, log });
+    return handle.readFactsByProject(doneDir);
+  } catch (err) {
+    if (!err || err.code !== 'FINISHED_RECORDS_OPEN') throw err;
+    log(`[merged-work-sweep] finished-records index unavailable (run ${runId}); reading ${doneDir} directly: ${err.message}`);
+    return readFolderDirectly(doneDir);
+  } finally {
+    if (handle) handle.close();
+  }
+}
+
+function sweep({ pipelineDir, repoRoot, instancesDir = path.join(pipelineDir, 'instances'), now = new Date(), indexDir = null } = {}) {
+  const runId = `merged-work-sweep-${now.getTime()}`;
   const state = loadState(instancesDir);
   const checkedIds = new Set(state.checkedIds);
   const summary = {
     scanned: 0, ancestorSkipped: 0, noShaSkipped: 0, contentChecked: 0, present: 0, flagged: 0, errors: 0,
   };
 
-  const candidates = listMergedDoneTasks(pipelineDir).filter((t) => !checkedIds.has(t.id));
-  const batch = candidates.slice(0, MAX_CANDIDATES_PER_RUN);
+  let candidates;
+  let batch;
+  if (indexDir) {
+    // The index only chooses which records to open; each chosen record is read from disk here and must still be 'merged'.
+    const facts = doneFacts(path.join(pipelineDir, 'queue', 'done'), { indexDir, runId })
+      .filter((f) => f.terminalDisposition === 'merged' && f.id && !checkedIds.has(f.id));
+    candidates = facts;
+    batch = [];
+    for (const f of facts.slice(0, MAX_CANDIDATES_PER_RUN)) {
+      try {
+        const task = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'done', f.file), 'utf8'));
+        if (task && task.terminalDisposition === 'merged' && task.id) batch.push(task);
+      } catch { /* unreadable: left out and not marked checked, so the next run retries it */ }
+    }
+  } else {
+    candidates = listMergedDoneTasks(pipelineDir).filter((t) => !checkedIds.has(t.id));
+    batch = candidates.slice(0, MAX_CANDIDATES_PER_RUN);
+  }
 
   for (const task of batch) {
     summary.scanned += 1;
@@ -182,7 +228,7 @@ function sweep({ pipelineDir, repoRoot, instancesDir = path.join(pipelineDir, 'i
 }
 
 module.exports = {
-  sweep, isDue, extractMergedSha, isAncestorOfMain, listMergedDoneTasks,
+  sweep, doneFacts, isDue, extractMergedSha, isAncestorOfMain, listMergedDoneTasks,
   CHECK_INTERVAL_MS, MAX_CANDIDATES_PER_RUN,
 };
 
@@ -193,7 +239,7 @@ if (require.main === module) {
   if (!isDue(instancesDir)) {
     console.log('merged-work-sweep: not due yet');
   } else {
-    const s = sweep({ pipelineDir, repoRoot, instancesDir });
+    const s = sweep({ pipelineDir, repoRoot, instancesDir, indexDir: getConfig().doneRecordIndexDir });
     console.log(`merged-work-sweep: ${JSON.stringify(s)}`);
   }
 }

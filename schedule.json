@@ -4,6 +4,12 @@
       "id": "shm-scratch-sweep",
       "cadence": { "every": { "interval": "P1D" } },
       "job": { "run-command": { "command": "node", "args": ["scripts/shm-scratch-sweep.js"] } }
+    },
+    {
+      "id": "ceo-daily-check",
+      "cadence": { "at": { "time": "08:00" } },
+      "node": "wok",
+      "job": { "run-command": { "command": "node", "args": ["scripts/ceo-daily-check.js"] } }
     }
   ]
 }

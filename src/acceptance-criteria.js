@@ -3,6 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const { dropGitWriteCriteria } = require('./lib/git-ownership.js');
+const { replaceWholeSuiteCriteria } = require('./lib/whole-suite-criteria.js');
+const { taskAsksWholeSuite } = require('./scoped-test-runner.js');
 const { frameworkAvailability } = require('./lib/test-framework.js');
 
 // Per-task acceptance criteria for adhoc tasks (2026-09-04) -- component 2 of the "plan
@@ -35,6 +37,7 @@ function normalizeList(value) {
 // original text comes back in `invented` for the caller's advisory. Lookups are read-only
 // git (grep / ls-files) through execFileSync with no shell and a time limit.
 const { execFileSync } = require('child_process');
+const { exactPatchOf, exactPatchCriteria } = require('./lib/exact-patch.js');
 const INVENTED_TAG = 'invented identifier';
 const INVENTED_HINT = 'not in the request, the plan steps or the repo; meet the intent with the real name';
 const INVENTED_LOOKUP_TIMEOUT_MS = 5000;
@@ -71,7 +74,11 @@ function defaultIsInRepo(repoRoot) {
     }
     // ls-files refuses a path outside the repo (exit 128), so such a token is not looked up.
     if (!token.includes('/') || token.split('/').includes('..')) return false;
-    return execFileSync('git', ['-C', repoRoot, 'ls-files', '--', token], execOpts).trim().length > 0;
+    const rel = token.replace(/^\.\//, '');
+    if (execFileSync('git', ['-C', repoRoot, 'ls-files', '--', rel], execOpts).trim().length > 0) return true;
+    // A path not tracked where it was written is found by its file name (./x/y.js -> src/y.js).
+    const base = path.posix.basename(rel);
+    return execFileSync('git', ['-C', repoRoot, 'ls-files'], execOpts).split('\n').some((f) => path.posix.basename(f) === base);
   };
 }
 
@@ -89,6 +96,32 @@ function isKnownToken(token, requestText, lookup) {
   const last = token.split('.').pop();
   return Boolean(last) && (mentionedIn(requestText, last) || lookup(last));
 }
+
+// A name the criterion says must not appear (no, not, never, without) in its clause is not
+// invented. A quoted sample value (an example, input, argument or role given in quote marks)
+// is not invented either. Both are read from the criterion text, not the whole plan.
+const NOT_CLAUSE_RE = /\b(?:no|not|never|without)\b/i;
+const SAMPLE_CUE_RE = /\b(?:example|e\.g\.|for instance|such as|sample|given|input|argument|role)/i;
+const QUOTE_CLASS = "['\"\\u2018\\u2019\\u201c\\u201d]";
+
+// The clause (text between sentence ends, ';' or ',') that holds index i.
+function clauseAt(text, i) {
+  for (const m of text.matchAll(/[^.;,!?]+/g)) {
+    if (i >= m.index && i < m.index + m[0].length) return m[0];
+  }
+  return text;
+}
+
+// True when token t is quoted in the criterion text and the text gives it as an example.
+function quotedSample(text, t) {
+  if (!SAMPLE_CUE_RE.test(text)) return false;
+  const esc = t.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
+  return new RegExp(QUOTE_CLASS + '\\s*`?' + esc + '`?\\s*' + QUOTE_CLASS).test(text);
+}
+
+// A literal tag in a plan bullet is removed before the guard runs, so only the harness sets it.
+const INVENTED_TAG_RE = /\[invented identifier: [^\]]*\]\s*/g;
+function stripInventedTags(text) { return String(text).replace(INVENTED_TAG_RE, '').trim(); }
 
 // criteria: string[] (plan bullets). opts: { requestText, isInRepo, repoRoot }.
 // Returns { criteria, invented }: as many criteria as came in, and in invented the ORIGINAL
@@ -113,6 +146,8 @@ function tagInventedIdentifiers(criteria, opts) {
       for (const m of String(c).matchAll(/`([^`]+)`/g)) {
         const t = m[1].trim();
         if (!CHECKABLE_TOKEN_RE.test(t) || t.startsWith('-') || t.startsWith('/') || BARE_LITERAL_RE.test(t)) continue;
+        const text = String(c);
+        if (NOT_CLAUSE_RE.test(clauseAt(text, m.index)) || quotedSample(text, t)) continue;
         if (!unknown.includes(t) && !isKnownToken(t, requestText, cached)) unknown.push(t);
       }
       if (!unknown.length) { out.push(c); continue; }
@@ -147,6 +182,12 @@ function parseCriteriaBullets(planText) {
     out.push(b[1].trim());
   }
   return normalizeList(out);
+}
+
+// Lines starting with AFTER MERGE: (optionally bulleted or numbered) -> the text after the prefix, trimmed, empty entries dropped. These are checks for after the branch merges, not criteria.
+function parseAfterMergeChecks(planText) {
+  const re = /^(?:[-*]|\d+[.)])?\s*AFTER MERGE:/;
+  return String(planText || '').split('\n').map((l) => l.trim()).filter((l) => re.test(l)).map((l) => l.replace(re, '').trim()).filter(Boolean);
 }
 
 // Plan CRITERIA: bullets -> strings. Without opts this is the plain parse; with opts the
@@ -245,34 +286,140 @@ function rewritePythonTestCriteria(criteria, repoRoot) {
   } catch { return list; }
 }
 
-// task -> { criteria: string[], source: 'promptContext' | 'plan-derived' | null, invented?: string[], inventedSkipped?: string }.
+// Plan-criteria scope drops (task text ruling out files). Only plan-derived criteria pass through here.
+// Rule 1: the task says "Change nothing else" or "no new file" and names a closed file list.
+// Rule 2: the task gives `git show <ref> | git apply`; a criterion's file must be in that ref's diff.
+const CHANGE_NOTHING_ELSE_RE = /\bchange nothing else\b|\bno new files?\b/i;
+const GIT_SHOW_APPLY_RE = /git show\s+([^\s|`]+)\s*\|\s*git apply/;
+const TEST_CMD_RE = /`((?:node --test|npm test|python3? -m unittest|pytest)[^`\n]*)`/;
+
+function taskRawText(task) {
+  return String((task && task.promptContext && task.promptContext.rawText) || (task && task.title) || '');
+}
+
+function namedFiles(text) {
+  return [...String(text).matchAll(FILE_TOKEN_RE)].map((m) => m[0].replace(/^\.\//, ''));
+}
+
+function fileAllowed(name, allowed) {
+  return allowed.some((f) => f === name || f.endsWith('/' + name));
+}
+
+function defaultRefFiles(repoRoot) {
+  const execOpts = { encoding: 'utf8', timeout: INVENTED_LOOKUP_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] };
+  return (ref) => execFileSync('git', ['-C', repoRoot, 'diff-tree', '--no-commit-id', '--name-only', '-r', '--root', ref], execOpts)
+    .split('\n').map((s) => s.trim()).filter(Boolean);
+}
+
+function taskTestCommand(task) {
+  const m = TEST_CMD_RE.exec(taskRawText(task));
+  return m ? m[1].trim() : null;
+}
+
+// Returns { criteria, dropped: [{ criterion, rule }], skipped? }. A criterion naming a file that a rule rules out is dropped and recorded.
+function dropPlanScopeContradictions(task, criteria, opts) {
+  const list = Array.isArray(criteria) ? criteria : [];
+  const rawText = taskRawText(task);
+  const rules = [];
+  let skipped;
+  if (CHANGE_NOTHING_ELSE_RE.test(rawText)) {
+    const closed = declaredEditFiles(rawText);
+    if (closed.length) rules.push({ name: 'closed file list (task text)', allowed: closed });
+  }
+  const m = GIT_SHOW_APPLY_RE.exec(rawText);
+  if (m && !m[1].startsWith('-')) {
+    const lookup = opts && typeof opts.refFiles === 'function' ? opts.refFiles : (opts && opts.repoRoot ? defaultRefFiles(opts.repoRoot) : null);
+    if (lookup) {
+      try {
+        const diffFiles = lookup(m[1]);
+        // A file named in the task text itself is allowed even when absent from the ref diff:
+        // the user's own instruction is the source of truth for what the change should touch.
+        // (2026-12-26, task 1798244486930: a plan line running a test file mentioned only in
+        // the task text was being dropped by Rule 2 because the file was not in the ref's diff.)
+        const taskFiles = declaredEditFiles(rawText);
+        rules.push({ name: 'diff of ' + m[1], allowed: [...new Set([...diffFiles, ...taskFiles])] });
+      } catch (e) { skipped = 'ref diff lookup failed: ' + String((e && e.message) || e); }
+    } else {
+      skipped = 'no repo root to read the ref diff from';
+    }
+  }
+  if (!rules.length) return { criteria: list, dropped: [], skipped };
+  const kept = [];
+  const dropped = [];
+  for (const c of list) {
+    const files = namedFiles(c);
+    const rule = rules.find((r) => files.some((f) => !fileAllowed(f, r.allowed)));
+    if (rule) dropped.push({ criterion: c, rule: rule.name }); else kept.push(c);
+  }
+  return { criteria: kept, dropped, skipped };
+}
+
+// Whole-suite filter for the criteria path: a whole-suite criterion is swapped for the covering-tests criterion unless the task's own text asks for the whole suite.
+// promptContext: the task's promptContext object. Returns { criteria, replaced } (replaced lists { old, new } for each swap).
+function applyWholeSuiteFilter(criteria, promptContext) {
+  const asksWholeSuite = taskAsksWholeSuite({ promptContext: promptContext || {} });
+  return replaceWholeSuiteCriteria(criteria, asksWholeSuite);
+}
+
+// task -> { criteria: string[], source: 'promptContext' | 'exact-patch' | 'plan-derived' | null, invented?: string[], inventedSkipped?: string }.
 // opts.repoRoot (optional) enables the Python test-command rewrite and the invented-identifier
 // check (read-only git); opts.isInRepo (optional) replaces that git lookup. invented lists the
 // original text of each plan criterion that was tagged. The older filters (fix) run on the
 // original text, before the tag: a name moved into the tag must not make them drop a criterion.
 function resolveAcceptanceCriteria(task, opts = {}) {
+  const r = resolveAcceptanceCriteriaCore(task, opts);
+  const planText = String((task && (task.planResponse || task.lastGoodPlan)) || '');
+  return { ...r, afterMergeChecks: parseAfterMergeChecks(planText) };
+}
+
+function resolveAcceptanceCriteriaCore(task, opts = {}) {
   const repoRoot = opts && opts.repoRoot;
-  const fix = (criteria) => rewritePythonTestCriteria(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), repoRoot);
+  let replaced = [];
+  const fix = (criteria) => {
+    const { criteria: filtered, replaced: r } = applyWholeSuiteFilter(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), (task && task.promptContext) || {});
+    replaced = r;
+    return rewritePythonTestCriteria(filtered, repoRoot);
+  };
   const pc = (task && task.promptContext) || {};
   if (pc.acceptanceCriteria != null) {
     const criteria = normalizeList(pc.acceptanceCriteria);
-    if (criteria.length) return { criteria: fix(criteria), source: 'promptContext' };
+    if (criteria.length) {
+      const out = { criteria: fix(criteria), source: 'promptContext' };
+      if (replaced.length) out.replaced = replaced;
+      return out;
+    }
   }
+  const patch = exactPatchOf(task, repoRoot);
+  if (patch) return { criteria: fix(exactPatchCriteria(patch)), source: 'exact-patch' };
   const planText = String((task && (task.planResponse || task.lastGoodPlan)) || '');
-  const fromPlan = parseCriteriaBullets(planText);
+  const fromPlan = parseCriteriaBullets(planText).map(stripInventedTags).filter(Boolean);
   if (!fromPlan.length) return { criteria: [], source: null };
   // opts.filterPlanCriteria (the draft step's sandbox filter) reads the criterion as the plan wrote it, before a tag changes the text.
   const fixed = fix(fromPlan);
-  const criteria = opts && opts.filterPlanCriteria ? opts.filterPlanCriteria(fixed) : fixed;
+  const scoped = dropPlanScopeContradictions(task, fixed, opts);
+  const scopeExtra = {};
+  if (scoped.dropped.length) scopeExtra.scopeDropped = scoped.dropped;
+  if (scoped.skipped) scopeExtra.scopeSkipped = scoped.skipped;
+  if (scoped.dropped.length && !scoped.criteria.length) {
+    const cmd = taskTestCommand(task);
+    if (!cmd) return { criteria: [], source: null, ...scopeExtra };
+    return { criteria: ['`' + cmd + '` passes'], source: 'plan-derived', ...scopeExtra };
+  }
+  const criteria = opts && opts.filterPlanCriteria ? opts.filterPlanCriteria(scoped.criteria) : scoped.criteria;
   const planOther = planTextOutsideCriteria(planText);
   // A plan without steps (the named-change plan skip writes its CRITERIA block alone, with the
   // principles) has nothing to check a name against: a name an earlier plan introduced would look invented.
-  if (!hasPlanSteps(planOther)) return { criteria, source: 'plan-derived' };
+  if (!hasPlanSteps(planOther)) {
+    const out = { criteria, source: 'plan-derived', ...scopeExtra };
+    if (replaced.length) out.replaced = replaced;
+    return out;
+  }
   const requestText = [(task && task.title) || '', pc.rawText || '', planOther].map(String).join('\n');
   const guard = tagInventedIdentifiers(criteria, { requestText, isInRepo: opts && opts.isInRepo, repoRoot });
-  const out = { criteria: guard.criteria, source: 'plan-derived' };
+  const out = { criteria: guard.criteria, source: 'plan-derived', ...scopeExtra };
   if (guard.invented.length) out.invented = guard.invented;
   if (guard.skipped) out.inventedSkipped = guard.skipped;
+  if (replaced.length) out.replaced = replaced;
   return out;
 }
 
@@ -382,4 +529,4 @@ function detectContradictoryLiteralAcceptance(task) {
   };
 }
 
-module.exports = { tagInventedIdentifiers, resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria };
+module.exports = { tagInventedIdentifiers, resolveAcceptanceCriteria, parseAfterMergeChecks, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria, ZERO_FAIL_RE, applyWholeSuiteFilter };

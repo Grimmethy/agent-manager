@@ -8,7 +8,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const source = fs.readFileSync(path.join(__dirname, 'pipeline-ops-workers-panel.js'), 'utf8');
+const source = ['pipeline-ops-workers-panel.js', 'pipeline-ops-owner-batch.js']
+  .map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\n');
 function section(workers) {
   const ctx = vm.createContext({});
   vm.runInContext(source, ctx);
@@ -64,4 +65,43 @@ test('an empty register has no oldest line and no lists', () => {
 test('register text is escaped, and other workers get no register block', () => {
   assert.doesNotMatch(card(ok({}, { byCause: [{ cause: '<img src=x>', count: 1 }] })), /<img/);
   assert.doesNotMatch(section({ scout: { configured: true, name: 'scout' } }), /po-worker-register/);
+});
+
+const deadend = (ownerBatch) => section({ deadend: { configured: true, name: 'deadend', mode: 'on', switch: { disabled: false }, trigger: null, today: {}, recent: [], register: ok(), ownerBatch } });
+const batchOk = {
+  state: 'ok', writtenAt: '2027-01-15T07:00:00Z', writtenAgeS: 300, total: 5, new: 2, older: 3, olderThanDays: 14, failedCalls: 12,
+  groups: [
+    { cause: 'gate', background: 'Gate refused the change <twice>', count: 4, new: 1, old: 3 },
+    { cause: 'infra', background: 'Tool timed out', count: 1, new: 1, old: 0 },
+  ],
+};
+
+test('an ok owner batch shows each cause with background, new and old counts and the failed-call figure', () => {
+  const html = deadend(batchOk);
+  assert.match(html, /Owner batch: 5 cases every tool has given up on/);
+  assert.match(html, /gate: 4 \(1 new, 3 old\)/);
+  assert.match(html, /infra: 1 \(1 new, 0 old\)/);
+  assert.match(html, /Gate refused the change &lt;twice&gt;/);
+  assert.match(html, /Failed tool calls: 12 open cases/);
+});
+
+test('a missing owner batch says so and shows the last good read', () => {
+  const html = deadend({ state: 'missing', lastGoodAt: '2027-01-15T07:50:00Z' });
+  assert.match(html, /There is no owner batch file\./);
+  assert.match(html, /Last good read: 2027-01-15T07:50:00Z/);
+  assert.doesNotMatch(html, /Owner batch:|undefined|NaN/);
+});
+
+test('an unreadable owner batch says it cannot be read, with no good read yet', () => {
+  const html = deadend({ state: 'unreadable', lastGoodAt: null });
+  assert.match(html, /The owner batch file cannot be read\./);
+  assert.match(html, /No good read since the dashboard started\./);
+  assert.doesNotMatch(html, /Owner batch:|undefined|NaN/);
+});
+
+test('the owner batch is escaped and the By responder rows still render before it', () => {
+  const html = deadend(batchOk);
+  assert.doesNotMatch(html, /<twice>/);
+  assert.match(html, /By responder:<\/div><div[^>]*>390 × no responder/);
+  assert.ok(html.indexOf('By responder:') < html.indexOf('Owner batch:'));
 });

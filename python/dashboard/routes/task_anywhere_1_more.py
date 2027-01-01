@@ -3,6 +3,7 @@ from flask import Blueprint, abort, jsonify, request, session
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+from repeat_hold import STATES as HOLD_STATES, repeat_hold_for
 
 # The app.py helpers these views call (QUEUE_STATES, _call_discuss, _files_touched_for, _find_live_task_file, _incoming_task_links, _outgoing_task_links, _resolve_discuss_session, _resolve_under_second_brain, _task_cost_summary, _task_input_summary, _work_log_for, queue_dir, read_brain_dump_entries, read_json_safe, second_brain_dir, write_brain_dump_entries) are
 # imported lazily inside each view: app.py imports THIS module to register the
@@ -85,7 +86,7 @@ def api_task_anywhere(task_id):
     for project, qdir in candidates:
         data, found_state = _find_task_in_queue(qdir, task_id)
         if data:
-            return jsonify({**data, "_foundState": found_state, "_project": project, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
+            return jsonify({**data, "_foundState": found_state, "_repeatHold": repeat_hold_for(task_id, data) if found_state in HOLD_STATES else None, "_project": project, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
     abort(404, description=f"task {task_id} not found in any queue state; searched: " + (", ".join(str(q) for _, q in candidates) or "no queue"))
 
 

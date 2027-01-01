@@ -33,8 +33,10 @@ const childProcess = require('child_process');
 const http = require('http');
 const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
-const { countHeldTasks, inFlightTaskIds, blockedTaskIds } = require('./node-pull-entry.js');
+const { countHeldTasks, inFlightTaskIds, blockedTaskIds, planBlockedDetails } = require('./node-pull-entry.js');
 const { readLoadedSha } = require('./node-loaded-sha.js');
+const { okMarkerFrom, stateFileFrom } = require('./node-pull.js');
+const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const GLOBAL_PAUSE_TTL_MIN = 3;
 
@@ -77,6 +79,24 @@ function readCodeSha(dir, deps = {}) {
   }
 }
 
+// The pull state the node-pull daemon wrote to pull.stateFile (src/node-pull.js writePullState): state, since and lastFailureReason, sent as pullState, pullSince and pullReason.
+// Synchronous and never throws: an unset key, a missing file or corrupt JSON gives 'unknown' for all three.
+function pullStateFields(env = process.env) {
+  const unknown = { pullState: 'unknown', pullSince: 'unknown', pullReason: 'unknown' };
+  try {
+    const file = stateFileFrom(env);
+    if (!file) return unknown;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return unknown;
+    const pick = (v) => (v === undefined ? 'unknown' : v);
+    return { pullState: pick(parsed.state), pullSince: pick(parsed.since), pullReason: pick(parsed.lastFailureReason) };
+  } catch (e) {
+    return unknown;
+  }
+}
+
+// Repos this node refreshed (the clean copy pulled, src/node-heartbeat.js wikiRefreshAfterHeartbeat) and that the next POST reports as wikiRefreshed. Cleared only after a 2xx answer.
+let wikiRefreshedSaved = [];
 function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   let codeSha = null;
   try { codeSha = readCodeSha(deps.codeDir, deps); } catch (e) { codeSha = null; }
@@ -125,7 +145,7 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     state: 'up',
     load: Math.round((deps.loadavg || os.loadavg)()[0] * 100) / 100,
     freeRamGb: freeRamGb(deps.readMeminfo, deps.freemem),
-    paused: readPause('node', env, now) !== null,
+    paused: pausesWholeNode(readPause('node', env, now)),
     at: new Date(now).toISOString(),
     codeSha,
     loadedSha,
@@ -134,14 +154,66 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     duplicates_ignored,
     escalation,
     skillsSha,
+    ...pullStateFields(env),
   };
   // the pause's source (src/worker-switch.js marker.source), only while paused, so wok keeps lending cloud work under a site-traffic pause (src/node-registry.js pauseHoldsNodeWork)
   const nodePause = readPause('node', env, now);
-  if (nodePause && typeof nodePause.source === 'string' && nodePause.source) payload.pauseSource = nodePause.source;
+  if (pausesWholeNode(nodePause) && typeof nodePause.source === 'string' && nodePause.source) payload.pauseSource = nodePause.source;
   if (inFlight !== null) payload.inFlight = inFlight;
   if (blocked !== null) payload.blocked = blocked;
+  if (blocked !== null && deps.blockedPlan) payload.blockedDetails = deps.blockedPlan.details;
   if (cfg.address) payload.address = cfg.address;
+  if (wikiRefreshedSaved.length) payload.wikiRefreshed = wikiRefreshedSaved.slice();
   return payload;
+}
+
+// blockedDetails (step 4): the details of the blocked ids, planned by planBlockedDetails (src/node-pull-entry.js) against the ack map, within the registry's body cap
+// (MAX_BODY_BYTES in src/node-registry-server.js) less a reserve for the rest of the payload. Null without a pipeline dir.
+const BLOCKED_DETAILS_RESERVE_BYTES = 16 * 1024;
+function planBlockedForHeartbeat(env, acked) {
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+  if (!pipelineDir) return null;
+  const ids = blockedTaskIds(pipelineDir);
+  const cap = require('./node-registry-server.js').MAX_BODY_BYTES;
+  return { ids, ...planBlockedDetails(pipelineDir, ids, acked, cap - BLOCKED_DETAILS_RESERVE_BYTES) };
+}
+// The ack map: instances/blocked-details-acked.json under AGENT_MANAGER_PIPELINE_DIR, task id to the mtime ms of the record last sent. Null without a pipeline dir.
+function blockedAckPath(env) {
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+  return pipelineDir ? path.join(pipelineDir, 'instances', 'blocked-details-acked.json') : null;
+}
+// Missing, unreadable or not a JSON object gives {}: the cost is sending the details again.
+function readBlockedAck(file) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+// The map after a 200 answer: a still-blocked id keeps the mtime sent, or its old acked mtime when it was skipped. Deferred ids have no new mtime, so they are sent again.
+function mergeBlockedAck(acked, plan) {
+  const next = {};
+  for (const id of plan.ids) {
+    if (plan.mtimes[id] !== undefined) next[id] = plan.mtimes[id];
+    else if (acked[id] !== undefined) next[id] = acked[id];
+  }
+  return next;
+}
+// Written atomically. A failure is logged once and never changes the run's result.
+function writeBlockedAck(file, map, log = (s) => process.stderr.write(`${s}\n`)) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeJsonAtomicSync(file, map);
+  } catch (e) {
+    log(`node-heartbeat: could not write the blocked details ack map: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
+
+// A node pause whose lanes list is non-empty holds only those lanes, not the whole node, so it is not reported as a node pause.
+function pausesWholeNode(marker) {
+  if (!marker) return false;
+  return !(Array.isArray(marker.lanes) && marker.lanes.length);
 }
 
 function defaultPost(url, token, body, timeoutMs) {
@@ -177,6 +249,18 @@ function applyReply(reply, env = process.env, now = Date.now()) {
   return 'none';
 }
 
+// After a successful POST (a 2xx answer with a JSON reply) writes the heartbeat.okMarker file named in the nodes config (src/node-pull.js okMarkerFrom), atomically, holding
+// the run's timestamp. Nothing is written when the key is unset. A write error is logged and never changes the run's result.
+function writeOkMarker(env, at, log = (s) => process.stderr.write(`${s}\n`)) {
+  try {
+    const markerPath = okMarkerFrom(env);
+    if (!markerPath) return;
+    writeJsonAtomicSync(markerPath, { at: new Date(at).toISOString() });
+  } catch (e) {
+    log(`node-heartbeat: could not write the ok marker: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
+
 async function runOnce({ env = process.env, now = () => Date.now(), post = defaultPost, deps = {} } = {}) {
   const cfg = config(env);
   const missing = [['AGENT_MANAGER_NODE_ID', cfg.id], ['AGENT_MANAGER_NODE_URL', cfg.url], ['AGENT_MANAGER_NODE_TOKEN_FILE', cfg.tokenFile]].filter(([, v]) => !v).map(([k]) => k);
@@ -188,17 +272,26 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
     return { usage: true, error: `cannot read the token file: ${e.code || e.message}` };
   }
   const at = now();
+  const ackFile = blockedAckPath(env);
+  const ackedBefore = ackFile ? readBlockedAck(ackFile) : {};
+  let blockedPlan = null;
+  try { blockedPlan = planBlockedForHeartbeat(env, ackedBefore); } catch (e) { blockedPlan = null; }
+  const wikiSent = wikiRefreshedSaved.slice();
   let answer;
   try {
     let planLimit = null;
     if (env.AGENT_MANAGER_LANE_FEED === 'on') {
       try { planLimit = await (deps.gatewaysPlanLimit || require('./node-lane-feed.js').gatewaysPlanLimit)({ env }); } catch (e) { planLimit = null; }
     }
-    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, { ...deps, planLimit })), cfg.timeoutMs);
+    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, { ...deps, planLimit, blockedPlan })), cfg.timeoutMs);
   } catch (e) {
     return { sent: false, applied: 'none', reason: `could not reach wok: ${String((e && e.message) || e).slice(0, 120)}` };
   }
   if (answer.status < 200 || answer.status >= 300) return { sent: false, applied: 'none', status: answer.status, reason: `wok answered HTTP ${answer.status}` };
+  // the ack map is written only after a 200 answer (the non-200 returns above)
+  if (answer.status === 200 && blockedPlan && ackFile) writeBlockedAck(ackFile, mergeBlockedAck(ackedBefore, blockedPlan), deps.log);
+  // the reported repos are cleared only once wok answered 2xx: a lost POST sends them again on the next heartbeat
+  wikiRefreshedSaved = wikiRefreshedSaved.filter((r) => !wikiSent.includes(r));
   let reply;
   try {
     reply = JSON.parse(answer.text);
@@ -207,7 +300,10 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   }
   const cap = reply && Number.isInteger(reply.concurrencyCap) && reply.concurrencyCap > 0 ? reply.concurrencyCap : null;
   const skillsSha = reply && typeof reply.skillsSha === 'string' && /^[0-9a-f]{40}$/.test(reply.skillsSha) ? reply.skillsSha : null;
-  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
+  const applied = applyReply(reply, env, at);
+  writeOkMarker(env, at, deps.log);
+  const wikiRefresh = reply && Array.isArray(reply.wikiRefresh) ? reply.wikiRefresh.filter((r) => typeof r === 'string') : [];
+  return { sent: true, applied, status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha, ...(wikiRefresh.length ? { wikiRefresh } : {}) };
 }
 
 // Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either
@@ -277,6 +373,23 @@ async function skillsAfterHeartbeat(result, env, err, deps = {}) {
     err(`skills pull: ${String((e && (e.stderr || e.message)) || e).trim().slice(0, 200)}`);
   }
 }
+// Wiki refresh (step 2): for each repo the registry reply names in wikiRefresh, one git pull --ff-only in its clean copy under AGENT_MANAGER_WIKI_CLONES_DIR (60 s bound). A repo
+// that pulled is saved for the next POST as wikiRefreshed. A failure is one stderr line and that repo is not saved, so the registry keeps it pending. git is injectable for tests.
+async function wikiRefreshAfterHeartbeat(result, env, err, deps = {}) {
+  if (!result || result.sent !== true || !Array.isArray(result.wikiRefresh) || !result.wikiRefresh.length) return;
+  const base = String(env.AGENT_MANAGER_WIKI_CLONES_DIR || '').trim();
+  if (!base) { err('wiki refresh: AGENT_MANAGER_WIKI_CLONES_DIR is not set, nothing pulled'); return; }
+  const execGit = deps.execGit || ((args) => childProcess.execFileSync('git', args, { timeout: 60000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  for (const repo of result.wikiRefresh) {
+    try {
+      if (!/^[A-Za-z0-9._-]+$/.test(repo)) throw new Error(`not a repo name: ${repo.slice(0, 80)}`);
+      execGit(['-C', path.join(base, repo), 'pull', '--ff-only', '-q']);
+      if (!wikiRefreshedSaved.includes(repo)) wikiRefreshedSaved.push(repo);
+    } catch (e) {
+      err(`wiki refresh ${repo}: ${String((e && (e.stderr || e.message)) || e).trim().slice(0, 200)}`);
+    }
+  }
+}
 async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
   const argv = deps.argv || process.argv.slice(2);
   const requireReply = argv.includes('--require-reply');
@@ -290,6 +403,7 @@ async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n
   await feedAfterHeartbeat(env, err, deps.feedLanes, result);
   await handBackAfterHeartbeat(result, env, err, deps.handBack);
   await skillsAfterHeartbeat(result, env, err, deps.skills || {});
+  await wikiRefreshAfterHeartbeat(result, env, err, deps.wiki || {});
   if (requireReply && result.sent === false) {
     err(result.reason);
     return 1;
@@ -301,4 +415,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, skillsAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };
+module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, skillsAfterHeartbeat, wikiRefreshAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };

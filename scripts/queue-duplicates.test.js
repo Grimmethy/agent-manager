@@ -133,6 +133,36 @@ test('an id containing a path separator throws', () => {
   }
 });
 
+test('newer copy is kept even when it sits in a later QUEUE_STATES folder', () => {
+  const dir = mkPipeline();
+  try {
+    const id = 'task-order';
+    put(dir, 'pending', id, { id }, 1000);
+    put(dir, 'done', id, { id }, 2000);
+    const r = reconcileDuplicates(id, { pipelineDir: dir, appendHistoryEvent: recorder().fn });
+    assert.strictEqual(r.action, 'marked');
+    assert.strictEqual(r.kept.state, 'done');
+    assert.deepStrictEqual(r.stale.map((s) => s.state), ['pending']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('equal mtimes keep the copy from the earlier QUEUE_STATES folder', () => {
+  const dir = mkPipeline();
+  try {
+    const id = 'task-tie';
+    put(dir, 'done', id, { id }, 5000);
+    put(dir, 'pending', id, { id }, 5000);
+    const r = reconcileDuplicates(id, { pipelineDir: dir, appendHistoryEvent: recorder().fn });
+    assert.strictEqual(r.action, 'marked');
+    assert.strictEqual(r.kept.state, 'pending');
+    assert.deepStrictEqual(r.stale.map((s) => s.state), ['done']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('missing pipelineDir throws', () => {
   assert.throws(() => reconcileDuplicates('task-abc', {}), /pipelineDir is required/);
   assert.throws(() => reconcileDuplicates('task-abc'), /pipelineDir is required/);

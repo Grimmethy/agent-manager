@@ -190,6 +190,7 @@ const { fileGhostDebt } = require('./ghost-debt.js');
 const { surfaceDecomposeDesignQuestion } = require('./decompose-question-surface.js');
 const { detectTruncatedImplementResponse, TRUNCATION_GATE_VERSION } = require('./validate-implement-truncation.js');
 const { isDesignDecisionReason } = require('./nc-reasons');
+const { escalateParkedPremium } = require('./needs-clarification-escalation.js');
 
 // Read env inside the sweep, not at module load -- keeps tests able to toggle it and
 // matches auto-confirm-review.js's discipline.
@@ -283,7 +284,8 @@ function hasFreshEscalationSince(task) {
 // The actual skip check every "already reviewed" gate below uses: still-current only when
 // the flag is set AND nothing has re-escalated the task since it was set.
 function isStillLeaveForHuman(task) {
-  return task.ncTriageDecision === 'leave-for-human' && !hasFreshEscalationSince(task);
+  const label = task.ncTriageDecision;
+  return (label === 'leave-for-human' || label === 'owner question') && !hasFreshEscalationSince(task);
 }
 
 // The drafter said, in effect, "I was handed nothing to work on". When the task's own
@@ -353,6 +355,35 @@ const BLOCKER_TYPE_INFRA_ERROR_RE = /BLOCKER-TYPE:\s*infra-error\b/i;
 // blockedReason wording ("resolved no-changes-needed but...", "no \"Already covered:\"
 // block", "summary claims N tests").
 const FALSE_CLAIM_RE = /\bclaims? (?:to have )?"?(?:implement|creat|verif)\w*\b|\bresolved no-changes-needed but\b|\bno "Already covered:" block\b|\bdeterministic fact-check (?:confirms|flags)\b|\bsummary claims\b/i;
+
+// Owner-category regexes for classifyParkedQuestion (step 1 of 2): a parked question
+// matching any of these is an owner question (sent to a human), otherwise it is a
+// technical question (sent to a chat). The seven categories cover the owner's most
+// common concerns: money, public visibility, deletion, permissions, private data,
+// product choice, and loosening a security check.
+const MONEY_RE = /\b(?:cost|costs|price|budget|charge|charges|billing|pay|paid|payment)\b/i;
+const PUBLIC_POST_RE = /\b(?:public|publicly|post|publish|share|visible)\b/i;
+const DELETE_RE = /\b(?:delete|deleting|remove|unpublish|archive)\b/i;
+const PERMISSION_RE = /\b(?:permission|access|allow|block|role)\b/i;
+const PRIVATE_DATA_RE = /\b(?:private|secret|confidential|personal data)\b/i;
+const PRODUCT_CHOICE_RE = /\b(?:which|choose|select|recommend|buy)\b/i;
+const LOOSEN_CHECK_RE = /\b(?:skip|bypass|ignore|relax|weaken)\b/i;
+
+// Classify a parked question as either an owner question (for a human) or a technical
+// question (for a chat). Returns 'owner question' if any owner-category regex matches,
+// otherwise 'technical question, for a chat'. Deterministic by keyword/pattern with no
+// model call.
+function classifyParkedQuestion(questionText) {
+  const text = String(questionText ?? '');
+  if (MONEY_RE.test(text)) return 'owner question';
+  if (PUBLIC_POST_RE.test(text)) return 'owner question';
+  if (DELETE_RE.test(text)) return 'owner question';
+  if (PERMISSION_RE.test(text)) return 'owner question';
+  if (PRIVATE_DATA_RE.test(text)) return 'owner question';
+  if (PRODUCT_CHOICE_RE.test(text)) return 'owner question';
+  if (LOOSEN_CHECK_RE.test(text)) return 'owner question';
+  return 'technical question, for a chat';
+}
 
 const REQUEUE_STRIP_FIELDS = [
   'needsClarification', 'localRejectCount', 'retryableDraftBlock', 'turnBudgetExhausted',
@@ -499,6 +530,9 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
 
   const now = new Date().toISOString();
   let votesUsed = 0;
+  // Captured once per pass: escalateParkedPremium only escalates records whose triage
+  // decision was stamped BEFORE this pass started (a same-pass stamp is never re-asked).
+  const passStartedAt = new Date();
 
   for (const name of names) {
     const file = path.join(ncDir, name);
@@ -508,6 +542,19 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
     } catch {
       summary.errors += 1;
       continue;
+    }
+
+    // --- Parked-premium owner escalation (step 2 of 3) ------------------------------
+    // escalateParkedPremium (needs-clarification-escalation.js) sets ncOwnerAskedAt before
+    // askOwner runs and tests it there too, so a record already escalated is never asked
+    // again. The guard below is the same test at this call site. Runs before every skip
+    // below, so a parked premium is never missed by a later bucket's continue.
+    if (!task.ncOwnerAskedAt) {
+      escalateParkedPremium([task], {
+        passStartedAt,
+        writeRecord: (rec) => writeInPlace(file, rec, summary),
+        flagValue: process.env.NEEDS_CLARIFICATION_ESCALATION,
+      });
     }
 
     // --- Bucket K: decompose-review-blind signature -> repair in place, send to review --
@@ -1499,6 +1546,14 @@ module.exports = {
   COMPLETABLE_NOT_DESIGN_RE,
   BLOCKER_TYPE_BUDGET_EXHAUSTED_RE,
   BLOCKER_TYPE_INFRA_ERROR_RE,
+  MONEY_RE,
+  PUBLIC_POST_RE,
+  DELETE_RE,
+  PERMISSION_RE,
+  PRIVATE_DATA_RE,
+  PRODUCT_CHOICE_RE,
+  LOOSEN_CHECK_RE,
+  classifyParkedQuestion,
   hasFreshEscalationSince,
   isStillLeaveForHuman,
 };

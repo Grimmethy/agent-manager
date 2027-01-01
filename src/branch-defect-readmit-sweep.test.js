@@ -8,7 +8,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const { sweepBranchDefects, defectVerdict, countReadmits, SETTLE_MS, STATE_FILE, READMIT_STAGE } = require('./branch-defect-readmit-sweep.js');
+const { sweepBranchDefects, slimCandidate, defectVerdict, countReadmits, SETTLE_MS, STATE_FILE, READMIT_STAGE } = require('./branch-defect-readmit-sweep.js');
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const queueEvents = require('./queue-events.js');
 
@@ -718,4 +718,190 @@ test('a refused verdict_recorded event is ignored: the task is not examined and 
   assert.equal(s.journal.fullScan, false);
   assert.equal(s.journal.eventRun, false);
   assert.equal(s.checked, 0);
+});
+
+// Same as git() but returns the sweep's { code, out } shape, so a test can hook the sweep's own git calls.
+const realGit = (cwd, args) => { try { return { code: 0, out: git(cwd, ...args) }; } catch (e) { return { code: typeof e.status === 'number' ? e.status : 2, out: String(e.stdout || '') }; } };
+
+test('the pre-pass keeps only small fields per candidate: no candidate holds the record or its history', () => {
+  const task = { id: 't9', terminalDisposition: 'pending-merge', promptContext: { rawText: 'fix it', priorVerdict: verdict('abc') },
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/t9' }, { stage: READMIT_STAGE, at: 'y', detail: 'earlier' }] };
+  const c = slimCandidate('t9.json', '/made/up/t9.json', task, defectVerdict(task), 'agent/t9');
+  assert.deepEqual(Object.keys(c).sort(), ['branch', 'id', 'name', 'filePath', 'pv', 'readmits'].sort());
+  assert.equal('task' in c, false);
+  assert.equal(JSON.stringify(c).includes('fix it'), false, 'the raw task text is not carried');
+  assert.equal(c.readmits, 1);
+  assert.equal(c.pv.sha, 'abc');
+});
+
+test('a stamp lost from the task is recovered from the verdict store at the current head', async () => {
+  const w = makeWorld();
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO\nthree\n');
+  putTask(w.pipelineDir, 't1', 'agent/t1', null);
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'branch-verdicts.json'), JSON.stringify({ 'agent/t1': { [w.head('agent/t1')]: { verdict: 'needs-work', source: 'worker', reasons: ['The change does not do what it says.'], verifiedAt: '2026-10-24T00:00:00Z' } } }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, env: OFF });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, env: OFF });
+  assert.equal(s.requeued.length, 1); assert.equal(calls.length, 1);
+  assert.equal(s.fromStore.length, 1);
+});
+
+test('a record removed between the pre-pass and the requeue is skipped as gone', async () => {
+  const w = defectWorld();
+  const file = path.join(w.pipelineDir, 'queue', 'done', 't1.json');
+  let armed = false;
+  const gitHook = (cwd, args) => { if (armed && args[0] === 'rev-parse') { armed = false; fs.unlinkSync(file); } return realGit(cwd, args); };
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, git: gitHook, env: OFF });
+  armed = true;
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, git: gitHook, env: OFF });
+  assert.equal(s.skipped.gone, 1); assert.equal(s.requeued.length, 0); assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('a record changed between the pre-pass and the requeue is skipped as changed and not overwritten', async () => {
+  const w = defectWorld();
+  const file = path.join(w.pipelineDir, 'queue', 'done', 't1.json');
+  const edited = { ...readTask(w.pipelineDir, 't1'), promptContext: { rawText: 'changed by someone else', priorVerdict: verdict('0000000000000000000000000000000000000000') } };
+  const after = JSON.stringify(edited, null, 2);
+  let armed = false;
+  const gitHook = (cwd, args) => { if (armed && args[0] === 'rev-parse') { armed = false; fs.writeFileSync(file, after); } return realGit(cwd, args); };
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, git: gitHook, env: OFF });
+  armed = true;
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, git: gitHook, env: OFF });
+  assert.equal(s.skipped.changed, 1); assert.equal(s.requeued.length, 0); assert.equal(calls.length, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), after, 'the changed record is left as it was');
+});
+
+test('a needs-work original linked to an open repair is held: no requeue, branch kept, one row naming the repair', async () => {
+  for (const status of ['pending', 'coordinating']) {
+    const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+    fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'pending'), { recursive: true });
+    fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'pending', 'R1.json'), JSON.stringify({ id: 'R1', status }));
+    const { calls, requeue } = recorder();
+    const t0 = Date.now();
+    await run(w, t0, { requeue });
+    const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+    await run(w, t0 + 2 * SETTLE_MS + 2000, { requeue });
+    assert.equal(calls.length, 0, status);
+    assert.equal(s.held.length, 1, status);
+    assert.ok(w.head('agent/t1'), 'branch still on origin');
+    const rows = readTask(w.pipelineDir, 't1').history.filter((e) => e.stage === 'defect-readmit-held');
+    assert.equal(rows.length, 1, status);
+    assert.match(rows[0].detail, /R1/);
+  }
+});
+
+test('a repair that a lane is building (its record in the lane folder, a work log of the same name) holds the original', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+  const put = (dir, rec) => { fs.mkdirSync(path.join(w.pipelineDir, 'queue', ...dir), { recursive: true }); fs.writeFileSync(path.join(w.pipelineDir, 'queue', ...dir, 'R1.json'), JSON.stringify(rec)); };
+  put(['worklogs'], { taskId: 'R1', tiers: [] });
+  put(['drafting', 'worker-1'], { id: 'R1', status: 'drafting' });
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(calls.length, 0);
+  assert.equal(s.held.length, 1);
+  assert.match(readTask(w.pipelineDir, 't1').history.find((e) => e.stage === 'defect-readmit-held').detail, /R1 is drafting/);
+});
+
+test('a repair that is already done, in a drafting lane folder, releases the original: the lane folder is read', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+  fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'drafting', 'worker-1'), { recursive: true });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'drafting', 'worker-1', 'R1.json'), JSON.stringify({ id: 'R1', status: 'done' }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(s.held.length, 0);
+  assert.equal(calls.length, 1);
+});
+
+test('an open repair outside the drafting lane (status pending in queue/pending) still holds the original', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+  fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'pending', 'R1.json'), JSON.stringify({ id: 'R1', status: 'pending' }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(s.held.length, 1);
+  assert.equal(calls.length, 0);
+});
+
+test('a work log with no status and no record anywhere does not release the original: the original is held', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+  fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'worklogs'), { recursive: true });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'worklogs', 'R1.json'), JSON.stringify({ taskId: 'R1', tiers: [] }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(calls.length, 0);
+  assert.equal(s.held.length, 1);
+});
+
+test('a repair already merged in done/ does not hold: the original is requeued', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'done', 'R1.json'), JSON.stringify({ id: 'R1', status: 'done', terminalDisposition: 'merged' }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(calls.length, 1);
+  assert.equal(s.held.length, 0);
+});
+
+test('a second repair that is open holds the original although the first repair is done', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }, { kind: 'repaired-by', taskId: 'R2' }] });
+  const put = (dir, rec) => { fs.mkdirSync(path.join(w.pipelineDir, 'queue', dir), { recursive: true }); fs.writeFileSync(path.join(w.pipelineDir, 'queue', dir, `${rec.id}.json`), JSON.stringify(rec)); };
+  put('done', { id: 'R1', status: 'done' });
+  put('pending', { id: 'R2', status: 'pending' });
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(calls.length, 0);
+  assert.equal(s.held.length, 1);
+  assert.equal(s.held[0].repair, 'R2');
+});
+
+test('a second repair whose record cannot be read holds the original', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }, { kind: 'repaired-by', taskId: 'R3' }] });
+  fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'done'), { recursive: true });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'done', 'R1.json'), JSON.stringify({ id: 'R1', status: 'done' }));
+  // R3 has no record in any queue folder
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(calls.length, 0);
+  assert.equal(s.held.length, 1);
+  assert.equal(s.held[0].repair, 'R3');
+});
+
+test('a repair that is archived does not hold: the original is requeued as before', async () => {
+  const w = defectWorld({ links: [{ kind: 'repaired-by', taskId: 'R1' }] });
+  fs.mkdirSync(path.join(w.pipelineDir, 'queue', 'done', '_archived', '2026-01'), { recursive: true });
+  fs.writeFileSync(path.join(w.pipelineDir, 'queue', 'done', '_archived', '2026-01', 'R1.json'), JSON.stringify({ id: 'R1', status: 'archived' }));
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  const s = await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(s.held.length, 0);
+  assert.equal(calls.length, 1);
+});
+
+test('no repaired-by link: the original is requeued as before', async () => {
+  const w = defectWorld();
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue });
+  await run(w, t0 + SETTLE_MS + 1000, { requeue });
+  assert.equal(calls.length, 1);
 });

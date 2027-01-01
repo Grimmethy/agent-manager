@@ -43,6 +43,14 @@ test('re-registering with no startTimeout keeps the stored startTimeout', () => 
   assert.strictEqual(record.startTimeout, 90);
 });
 
+test('re-registering with only an id keeps both stored hourlyPrice and startTimeout', () => {
+  const env = tempEnv();
+  registerNode({ id: 'node-h', hourlyPrice: 0.42, startTimeout: 90 }, env);
+  const { record } = registerNode({ id: 'node-h' }, env);
+  assert.strictEqual(record.hourlyPrice, 0.42);
+  assert.strictEqual(record.startTimeout, 90);
+});
+
 test('re-registering with allowedProviders undefined keeps the stored list', () => {
   const env = tempEnv();
   registerNode({ id: 'node-d', allowedProviders: ['cloud', 'local'] }, env);

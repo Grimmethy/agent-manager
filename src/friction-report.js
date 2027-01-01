@@ -8,8 +8,14 @@
 const fs = require('fs');
 const path = require('path');
 const { readChain, holderFor } = require('./chain.js');
+const { defaultPipelineDir } = require('./question.js');
 
-const STORE_FILE = path.join(__dirname, '..', '.agent-manager', 'friction-reports.json');
+// The store sits in the queue/ folder of the pipeline dir. queue/ is git-ignored for every project; the checkout root is not.
+function defaultStoreFile(env = process.env) {
+  return path.join(defaultPipelineDir(env), 'queue', 'friction-reports', 'friction-reports.json');
+}
+
+const STORE_FILE = defaultStoreFile();
 
 function readStore(file) {
   if (!fs.existsSync(file)) return { reports: [], missingLines: [] };
@@ -28,7 +34,7 @@ function hasLine(chain, role) {
   return Object.prototype.hasOwnProperty.call(chain.managers, role) || role === chain.top;
 }
 
-function fileFriction({ role, entry, text } = {}, { storeFile = STORE_FILE, chainFile } = {}) {
+function fileFriction({ role, entry, text } = {}, { storeFile = defaultStoreFile(), chainFile } = {}) {
   const id = typeof role === 'string' ? role.trim() : '';
   if (!id) throw new Error('friction: a role is required');
   const chain = readChain(chainFile);
@@ -56,4 +62,4 @@ function fileFriction({ role, entry, text } = {}, { storeFile = STORE_FILE, chai
   return { filed: true, holder, missingLine };
 }
 
-module.exports = { STORE_FILE, fileFriction, readStore };
+module.exports = { STORE_FILE, defaultStoreFile, fileFriction, readStore };

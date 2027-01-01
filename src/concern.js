@@ -23,7 +23,7 @@ const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const SOURCE = 'ceo_concern';
 const PREFIX = 'concern-';
-const ACTIONS = ['hand', 'break', 'refile', 'drop', 'ask', 'note'];
+const ACTIONS = ['hand', 'break', 'refile', 'drop', 'ask', 'note', 'daily'];
 const CLOSED = new Set(['broken', 'dropped']);
 const PERSON_MOVABLE = ['pending', 'concerns', 'blocked'];
 const ALL_DIRS = ['pending', 'concerns', 'blocked', 'done'];
@@ -91,7 +91,8 @@ function isConcern(record) {
 
 function dirFor(concern) {
   if (CLOSED.has(concern.state)) return 'done';
-  return concern.state === 'waiting' && concern.role === 'ceo' ? 'pending' : 'concerns';
+  // The CEO's own queue, and the Dev Manager's: a stalled task handed to the dev manager is work its worker takes next.
+  return concern.state === 'waiting' && (concern.role === 'ceo' || concern.role === 'dev-manager') ? 'pending' : 'concerns';
 }
 
 function newRecord({ id, title, body, premium, parent, now }) {
@@ -145,6 +146,12 @@ function decide(record, decision, { by, now = new Date().toISOString(), env = pr
     entry.needs = need(decision.needs, 'what would need to change (needs)');
     if (concern.refiles.length > 0 && !changedSinceLastRefile(concern)) state = 'flagged';
     concern.refiles.push({ at: now, by: entry.by, reason: entry.reason, needs: entry.needs });
+  } else if (action === 'daily') {
+    // A flag: the role and the state stay as they are, so the record does not move. Only a literal true or false is accepted.
+    if (typeof decision.on !== 'boolean') throw new Error('concern: daily must be true or false');
+    entry.on = decision.on;
+    state = concern.state;
+    concern.checkDaily = decision.on;
   } else if (action === 'note') {
     entry.note = need(decision.note, 'note');
   } else if (action === 'ask') {
@@ -252,6 +259,11 @@ function act(pipelineDir, id, decision, by, opts = {}) {
   const found = findForAction(pipelineDir, checkId(id));
   if (!found) throw new Error('concern: not open to change right now (a worker may have it, or it is closed)');
   decide(found.record, decision, { by, env: opts.env });
+  if (text(decision.action) === 'daily') {
+    // A flag, not a move: rewrite the record where it sits, keeping its place in the queue and any blocked reason.
+    writeJsonAtomicSync(found.file, found.record);
+    return found.record;
+  }
   delete found.record.blockedReason;
   delete found.record.blockedStage;
   place(pipelineDir, found.record, found.file, opts);
@@ -265,6 +277,12 @@ function settle(recordFile, opts = {}) {
   const pipelineDir = path.resolve(path.dirname(recordFile), '..', '..');
   delete record.terminalDisposition;
   return place(pipelineDir, record, recordFile, opts);
+}
+
+// The time of the newest note in a concern's log, or null when there is none.
+function lastNoteAt(log) {
+  for (let i = log.length - 1; i >= 0; i -= 1) if (log[i].action === 'note') return log[i].at;
+  return null;
 }
 
 function view(record, where) {
@@ -284,6 +302,8 @@ function view(record, where) {
     parent: c.parent || '',
     pieces: c.pieces || [],
     premium: record.premiumPriority === true,
+    checkDaily: c.checkDaily === true,
+    lastNoteAt: lastNoteAt(c.log),
   };
 }
 

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Finished features</title>
+<style>
+  /* One column, no table: a 375 px phone never scrolls sideways. */
+  :root { color-scheme: dark; }
+  body { background: #15171c; color: #e6e8ec; font: 15px/1.4 system-ui, sans-serif; margin: 0; padding: 10px; overflow-wrap: anywhere; }
+  h1 { font-size: 1.2em; margin: 0 0 8px; }
+  * { box-sizing: border-box; }
+  a { color: #5b9dff; display: inline-flex; align-items: center; min-height: 44px; }
+  .post-op-panel { width: 100%; max-width: 375px; box-sizing: border-box; }
+  .card { border: 1px solid #3a4150; border-radius: 10px; padding: 10px; margin: 8px 0; max-width: 100%; }
+  .meta { color: #9aa3b2; font-size: 0.88em; margin: 4px 0; }
+  .error { color: #ff8080; }
+  ul { padding-left: 18px; margin: 4px 0; }
+</style>
+</head>
+<body>
+<div class='post-op-panel'>
+<h1>Finished features</h1>
+<p><a href='/concerns'>Back to Profession Concerns</a></p>
+<div class='card'>
+{% if summary.error %}
+  <p class='error'>The goal-check results cannot be read. The features below are still listed; their checks show as cannot be read.</p>
+{% else %}
+  <div class='meta'>Goal check: {{ summary.checked }} of {{ summary.total }} finished features checked</div>
+  <ul>{% for label, n in summary.counts %}<li>{{ label }}: {{ n }}</li>{% endfor %}</ul>
+{% endif %}
+</div>
+{% if not cards %}
+<p class='meta'>No finished feature has been looked at yet.</p>
+{% endif %}
+{% for c in cards %}
+<div class='card'>
+  <strong>{{ c.feature }}</strong>
+  <div class='meta'>{{ c.date }}</div>
+  <div>Pieces: {{ c.pieces }} · tries: {{ c.tries }} · passed the first time: {{ c.firstTryPasses }}</div>
+  <div class='meta'>Goal check</div>
+  <div>{{ c.check.label }}</div>
+  {% if c.check.unmet %}<div class='meta'>Request not met: {{ c.check.unmet }}</div>{% endif %}
+  {% if c.check.proof %}<div class='meta'>Proof: {{ c.check.proof }}</div>{% endif %}
+  <div class='meta'>Repairs</div>
+  {% if c.check.repairs %}
+  <ul>{% for rp in c.check.repairs %}<li>{{ rp.label }}{% if rp.unmet %}: {{ rp.unmet }}{% endif %}{% if rp.proof %} (proof: {{ rp.proof }}){% endif %}</li>{% endfor %}</ul>
+  {% else %}
+  <div class='meta'>none</div>
+  {% endif %}
+  <div class='meta'>Stalls</div>
+  {% if c.stalls %}
+  <ul>{% for s in c.stalls %}<li>{{ s.minutes }} min, stepped in: {{ s.actor }}</li>{% endfor %}</ul>
+  {% else %}
+  <div class='meta'>none</div>
+  {% endif %}
+  <div class='meta'>Tokens per model</div>
+  {% if c.tokens %}
+  <ul>{% for model, n in c.tokens %}<li>{{ model }}: {{ n }}</li>{% endfor %}</ul>
+  {% else %}
+  <div class='meta'>none</div>
+  {% endif %}
+  <div class='meta'>Answers</div>
+  {% if c.answers %}
+  <ul>{% for a in c.answers %}<li {% if a.failed %}class='error'{% endif %}>{{ a.role }}: {{ a.text }}</li>{% endfor %}</ul>
+  {% else %}
+  <div class='meta'>none</div>
+  {% endif %}
+</div>
+{% endfor %}
+</div>
+</body>
+</html>

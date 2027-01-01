@@ -82,6 +82,38 @@ class StaleOk(CacheCase):
             self.assertEqual(app.list_unmerged_branches(force=False, stale_ok=True), NEW)       # filled: served from the cache from here on
         self.assertEqual(len(calls), 1)
 
+    def test_the_polled_count_never_waits_not_even_before_the_first_list(self):
+        self.fill([], age=0)
+        with app._branch_cache_lock:
+            app._branch_cache.update(at=0.0, branches=[])
+            app._branch_cache.pop("filled", None)
+        gate, calls = threading.Event(), []
+
+        def slow(force_fetch=True):
+            calls.append(threading.current_thread().name)
+            gate.wait(5)
+            return NEW
+
+        with mock.patch.object(app, "_list_unmerged_branches_uncached", side_effect=slow):
+            t0 = time.time()
+            self.assertEqual([app.list_unmerged_branches(wait=False), app.list_unmerged_branches(wait=False)], [None, None])
+            self.assertLess(time.time() - t0, 2)
+            gate.set()
+            self.join_refresh()
+        self.assertEqual(calls, ["branch-list-refresh"])
+        self.assertEqual(app.list_unmerged_branches(wait=False), NEW)
+        self.invalidated_with(OLD)
+        with mock.patch.object(app, "_list_unmerged_branches_uncached", return_value=NEW):
+            self.assertEqual(app.list_unmerged_branches(wait=False), OLD)
+            self.join_refresh()
+
+    def test_the_summary_counts_leave_the_branch_count_out_until_a_list_exists(self):
+        from routes.shared_misc import _compute_summary_counts
+        for listed, want in ((None, None), ([], 0), (NEW, len(NEW))):
+            with mock.patch.object(app, "list_unmerged_branches", return_value=listed) as m:
+                self.assertEqual(_compute_summary_counts(None).get("branches"), want)
+                m.assert_called_once_with(wait=False)
+
     def test_without_stale_ok_an_invalidated_cache_still_recomputes_synchronously_so_mutating_routes_see_their_change(self):
         self.invalidated_with(OLD)
         calls = []

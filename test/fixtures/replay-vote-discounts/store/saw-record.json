@@ -1,0 +1,12 @@
+{
+  "id": "saw-record",
+  "rawDiff": "--- a/test/parser.test.js\n+++ b/test/parser.test.js\n@@ -1 +1,2 @@\n test('parses input', () => {});\n+test('parses empty input', () => {});\n",
+  "repoRoot": null,
+  "testTexts": { "test/parser.test.js": "test('parses input', () => {});" },
+  "executedVerification": { "ran": true, "result": "passed", "tests": { "passed": true, "ran": ["test/parser.test.js"], "failures": [], "passedFiles": ["test/parser.test.js"] } },
+  "votes": [
+    { "verdict": "REJECT", "response": "{\"verdict\":\"REJECT\",\"category\":\"claim-contradicts-output\",\"reasoning\":\"'parses input' fails\"}" },
+    { "verdict": "APPROVE", "response": "APPROVE: the change matches the task and its tests pass" },
+    { "verdict": "REJECT", "response": "REJECT: the diff leaves out the parser change, so the task is not done" }
+  ]
+}

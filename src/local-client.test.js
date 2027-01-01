@@ -274,6 +274,127 @@ function withEnv(envOverrides, fn) {
   }
 }
 
+// --- LOCAL_MODEL_NUM_THREAD / LOCAL_MODEL_NUM_GPU / LOCAL_MODEL_CPU_LOG (CPU measurement) ---
+// The knob parse runs at module load, so each case re-requires local-client.js with its own env,
+// restoring env and the require cache afterwards. The async variant is needed because callOnce is async.
+async function withLoadedClient(envOverrides, fn) {
+  const prev = {};
+  for (const [k, v] of Object.entries(envOverrides)) {
+    prev[k] = process.env[k];
+    if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+  delete require.cache[require.resolve('./local-client.js')];
+  try {
+    return await fn(require('./local-client.js'));
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    delete require.cache[require.resolve('./local-client.js')];
+  }
+}
+
+// The post seam: captures the request body and returns a fake Ollama response. Nothing
+// reaches a real server.
+function capturingPost(response) {
+  const seen = [];
+  const post = async (target, body) => { seen.push({ target, body }); return response; };
+  return { post, seen };
+}
+
+const FAKE_RESPONSE = { response: 'ok', done_reason: 'stop', eval_count: 11, prompt_eval_count: 22 };
+
+test('CPU knobs unset: request options have no num_thread or num_gpu keys and the other options are unchanged', async () => {
+  await withLoadedClient({ LOCAL_MODEL_NUM_THREAD: undefined, LOCAL_MODEL_NUM_GPU: undefined, LOCAL_MODEL_CPU_LOG: undefined }, async (mod) => {
+    const { post, seen } = capturingPost(FAKE_RESPONSE);
+    await mod.callOnce({ prompt: 'hi', model: 'test-model', numPredict: 50, temperature: 0.3, timeoutMs: 1000, post, think: false });
+    assert.equal(seen.length, 1);
+    const { body } = seen[0];
+    assert.equal('num_thread' in body.options, false);
+    assert.equal('num_gpu' in body.options, false);
+    assert.equal(body.options.num_predict, 50);
+    assert.equal(body.options.temperature, 0.3);
+    assert.equal(typeof body.options.num_ctx, 'number');
+    assert.equal(body.model, 'test-model');
+    assert.ok('keep_alive' in body);
+  });
+});
+
+test('CPU knobs set to positive integers: options carry num_thread and num_gpu with the same num_ctx as the unset case', async () => {
+  let unsetCtx;
+  await withLoadedClient({ LOCAL_MODEL_NUM_THREAD: undefined, LOCAL_MODEL_NUM_GPU: undefined, LOCAL_MODEL_CPU_LOG: undefined }, async (mod) => {
+    const { post, seen } = capturingPost(FAKE_RESPONSE);
+    await mod.callOnce({ prompt: 'hi', model: 'test-model', numPredict: 50, timeoutMs: 1000, post, think: false });
+    unsetCtx = seen[0].body.options.num_ctx;
+  });
+  await withLoadedClient({ LOCAL_MODEL_NUM_THREAD: '4', LOCAL_MODEL_NUM_GPU: '99', LOCAL_MODEL_CPU_LOG: undefined }, async (mod) => {
+    const { post, seen } = capturingPost(FAKE_RESPONSE);
+    await mod.callOnce({ prompt: 'hi', model: 'test-model', numPredict: 50, timeoutMs: 1000, post, think: false });
+    const { options } = seen[0].body;
+    assert.equal(options.num_thread, 4);
+    assert.equal(options.num_gpu, 99);
+    assert.equal(options.num_ctx, unsetCtx);
+    assert.equal(options.num_predict, 50);
+  });
+});
+
+test('CPU knobs are independent: num_gpu alone sends no num_thread, and num_thread alone sends no num_gpu', async () => {
+  await withLoadedClient({ LOCAL_MODEL_NUM_THREAD: undefined, LOCAL_MODEL_NUM_GPU: '99', LOCAL_MODEL_CPU_LOG: undefined }, async (mod) => {
+    const { post, seen } = capturingPost(FAKE_RESPONSE);
+    await mod.callOnce({ prompt: 'hi', model: 'test-model', numPredict: 50, timeoutMs: 1000, post, think: false });
+    const { options } = seen[0].body;
+    assert.equal(options.num_gpu, 99);
+    assert.equal('num_thread' in options, false, 'num_thread must stay absent when only num_gpu is set');
+  });
+  await withLoadedClient({ LOCAL_MODEL_NUM_THREAD: '6', LOCAL_MODEL_NUM_GPU: undefined, LOCAL_MODEL_CPU_LOG: undefined }, async (mod) => {
+    const { post, seen } = capturingPost(FAKE_RESPONSE);
+    await mod.callOnce({ prompt: 'hi', model: 'test-model', numPredict: 50, timeoutMs: 1000, post, think: false });
+    const { options } = seen[0].body;
+    assert.equal(options.num_thread, 6);
+    assert.equal('num_gpu' in options, false, 'num_gpu must stay absent when only num_thread is set');
+  });
+});
+
+test('CPU knob set to 0, a negative number, a non-integer or junk throws at module load, naming the variable', async () => {
+  for (const name of ['LOCAL_MODEL_NUM_THREAD', 'LOCAL_MODEL_NUM_GPU']) {
+    for (const bad of ['0', '-2', '1.5', 'abc']) {
+      await assert.rejects(withLoadedClient({ [name]: bad }, async () => {}), new RegExp(name));
+    }
+  }
+});
+
+test('LOCAL_MODEL_CPU_LOG unset: a stubbed call appends nothing to any log', async () => {
+  const appended = [];
+  const realAppend = fs.appendFileSync;
+  fs.appendFileSync = (...args) => { appended.push(args); };
+  try {
+    await withLoadedClient({ LOCAL_MODEL_CPU_LOG: undefined }, async (mod) => {
+      const { post } = capturingPost(FAKE_RESPONSE);
+      await mod.callOnce({ prompt: 'hi', model: 'test-model', timeoutMs: 1000, post, think: false });
+    });
+  } finally {
+    fs.appendFileSync = realAppend;
+  }
+  assert.equal(appended.length, 0);
+});
+
+test('LOCAL_MODEL_CPU_LOG set to a temp path: one stubbed call appends one jsonl row with model, CPU seconds, wall seconds and token counts', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-client-cpu-log-'));
+  const logPath = path.join(dir, 'cpu.jsonl');
+  await withLoadedClient({ LOCAL_MODEL_CPU_LOG: logPath }, async (mod) => {
+    const { post } = capturingPost(FAKE_RESPONSE);
+    await mod.callOnce({ prompt: 'hi', model: 'test-model', timeoutMs: 1000, post, think: false });
+  });
+  const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1);
+  const row = JSON.parse(lines[0]);
+  assert.equal(row.model, 'test-model');
+  assert.equal(row.eval_count, 11);
+  assert.equal(row.prompt_eval_count, 22);
+  assert.equal(typeof row.wall_seconds, 'number');
+  assert.ok('cpu_seconds' in row);
+});
+
 test('IS_P40_ENDPOINT is true only when OLLAMA_URL matches AGENT_MANAGER_P40_OLLAMA_URL exactly', () => {
   withEnv({ OLLAMA_URL: 'http://192.168.122.29:11434', AGENT_MANAGER_P40_OLLAMA_URL: 'http://192.168.122.29:11434' }, (mod) => {
     assert.equal(mod.IS_P40_ENDPOINT, true);
@@ -360,4 +481,55 @@ test('postGenerate: other errors and think:false requests are untouched, and a d
   const timeout = Object.assign(new Error('Ollama HTTP 500: does not support thinking'), { statusCode: 500 });
   await assert.rejects(postGenerate({ url: 'http://g:11434', body: { model: 'z', think: true }, post: async () => { throw timeout; }, unsupported }), /500/);
   assert.equal(unsupported.has('http://g:11434|z'), false, 'only a 400 teaches the cache');
+});
+
+test('postGenerate: the throughput-derived timeoutMs is also the whole-call deadline, so a silent or closed connection cannot hold the call', async () => {
+  const { postGenerate } = require('./local-client.js');
+  const seen = [];
+  const post = async (url, body, timeoutMs, headers, opts) => { seen.push({ timeoutMs, opts }); return {}; };
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 123456, headers: {}, post, gpuClass: 'review' });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 7000, headers: {}, post });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, headers: {}, post });
+  assert.deepEqual(seen, [
+    { timeoutMs: 123456, opts: { cls: 'review', deadlineMs: 123456 } },
+    { timeoutMs: 7000, opts: { deadlineMs: 7000 } },
+    { timeoutMs: undefined, opts: undefined },
+  ]);
+});
+
+test('postGenerate: a positive timeoutMs is sent as the whole-call deadlineMs, and a non-positive one is not', async () => {
+  const { postGenerate } = require('./local-client.js');
+  const seen = [];
+  const post = async (url, body, timeoutMs, headers, opts) => { seen.push(opts); return {}; };
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 45000, headers: {}, post });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: 0, headers: {}, post });
+  await postGenerate({ url: 'http://g:11434', body: { model: 'm' }, timeoutMs: -1, headers: {}, post });
+  assert.deepEqual(seen, [
+    { deadlineMs: 45000 },
+    undefined,
+    undefined,
+  ]);
+});
+
+test('postGenerate over real postJson: a server that accepts and stays silent is ended by the deadline, with a tagged error', async () => {
+  const http = require('node:http');
+  const { postGenerate } = require('./local-client.js');
+  const { postJson, OLLAMA_ERROR_CODES } = require('./ollama-http.js');
+  const sockets = new Set();
+  const server = http.createServer(() => { /* never answers */ });
+  server.on('connection', (s) => { sockets.add(s); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const saved = process.env.AGENT_MANAGER_PIPELINE_DIR;
+  delete process.env.AGENT_MANAGER_PIPELINE_DIR;
+  try {
+    const started = Date.now();
+    // The socket idle timer is not what ends it: the deadline is the same 300 ms, and a trickle would keep an idle timer alive.
+    await assert.rejects(postGenerate({ url: `http://127.0.0.1:${server.address().port}`, body: { model: 'm' }, timeoutMs: 300, headers: {}, post: postJson }),
+      (e) => e.code === OLLAMA_ERROR_CODES.TIMEOUT);
+    assert.ok(Date.now() - started < 5000);
+  } finally {
+    if (saved !== undefined) process.env.AGENT_MANAGER_PIPELINE_DIR = saved;
+    for (const s of sockets) s.destroy();
+    server.close();
+  }
 });

@@ -518,6 +518,7 @@ test('callOnce passes --tools \'\' when no allowedTools given, so the model can 
     const idx = capturedArgs.indexOf('--tools');
     assert.ok(idx !== -1, '--tools should be passed when allowedTools is omitted');
     assert.equal(capturedArgs[idx + 1], '');
+    assert.equal(capturedArgs[idx + 2], '--restricted', 'a path in the prompt must not be attached');
   });
 });
 
@@ -556,6 +557,7 @@ test('callOnce passes --allowedTools instead of --tools when a caller explicitly
     );
     assert.ok(capturedArgs.includes('--allowedTools'));
     assert.ok(!capturedArgs.includes('--tools'));
+    assert.ok(!capturedArgs.includes('--restricted'), 'a call with tools keeps its own access');
   });
 });
 
@@ -580,7 +582,7 @@ function expectedArgs({ prompt, model, maxTurns = 1, permissionMode = 'dontAsk',
   if (allowedTools) {
     args.push('--allowedTools', allowedTools);
   } else {
-    args.push('--tools', '');
+    args.push('--tools', '', '--restricted');
   }
   if (process.env.CLAUDE_MAX_BUDGET_USD) args.push('--max-budget-usd', process.env.CLAUDE_MAX_BUDGET_USD);
   if (resume) args.push('--resume', resume);
@@ -666,11 +668,7 @@ function withFakeBwrapOnPath(bwrapCapture, fn) {
   // stdin write never meets a closed pipe (EPIPE) when this fake exits early.
   fs.writeFileSync(fakeBwrap, `#!/bin/sh\ncat >/dev/null\necho "$@" > "${path.join(dir, 'captured-args.txt')}"\necho '{"result":"ok"}'\n`);
   fs.chmodSync(fakeBwrap, 0o755);
-  // sandbox.js looks bwrap up with `which bwrap`, and this host may not ship `which` at all.
-  // The fake `which` resolves only the fake bwrap, so the lookup never depends on the host.
-  const fakeWhich = path.join(dir, 'which');
-  fs.writeFileSync(fakeWhich, `#!/bin/sh\n[ "$1" = bwrap ] && echo "${fakeBwrap}" && exit 0\nexit 1\n`);
-  fs.chmodSync(fakeWhich, 0o755);
+  // sandbox.js finds bwrap by scanning PATH folders, so the fake bwrap above on PATH is enough.
   const priorPath = process.env.PATH;
   process.env.PATH = `${dir}:${priorPath}`;
   try {
@@ -710,7 +708,8 @@ test('callOnce without a sandbox param never touches bwrap -- every existing cal
 });
 
 test('callOnce({ sandbox }) falls open (still runs, unsandboxed) and flags sandboxUnavailable when bwrap is not on PATH', async () => {
-  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+  const noBwrapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-client-no-bwrap-'));
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token', PATH: noBwrapDir }, async () => {
     let capturedBin = null;
     // execFileSync is fully replaced here (same as every other withMockedClient test), so
     // a real PATH change alone can't simulate "bwrap missing" -- the mock never actually
@@ -1231,6 +1230,58 @@ test('callOnce still maps a stdout turn-limit message to DRAFT_TURN_LIMIT_EXCEED
       async ({ callOnce }) => {
         await assert.rejects(() => callOnce({ prompt: 'hi' }), (err) => err.code === 'DRAFT_TURN_LIMIT_EXCEEDED');
       },
+    );
+  });
+});
+
+// A failure that names only the output token limit (no turn wording) still reaches the token branch.
+test('callOnce still reports a failure that names only the output token limit as the output token limit', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    await withMockedClient(
+      () => {
+        const e = new Error('Command failed: claude -p x');
+        e.status = 1;
+        e.stdout = '{"modelUsage":{"m":{"maxOutputTokens":128000}},"is_error":true,"stop_reason":"max_tokens"}';
+        throw e;
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), (err) => err.kind === 'max_tokens' && err.code === undefined);
+      },
+    );
+  });
+});
+
+// Seen live 2026-12-28 in a chat: the envelope of a call that ran out of turns also names maxOutputTokens, and was reported as an output token limit.
+test('callOnce reads the JSON envelope of a call that ran out of turns as the turn limit, not the output token limit', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    for (const said of ['"terminal_reason":"max_turns"', '"errors":["Reached maximum number of turns (20)"]']) {
+      await withMockedClient(
+        () => {
+          const e = new Error('Command failed: claude -p x');
+          e.status = 1;
+          e.stdout = `{"modelUsage":{"m":{"maxOutputTokens":128000}},"is_error":true,${said}}`;
+          throw e;
+        },
+        async ({ callOnce }) => {
+          await assert.rejects(() => callOnce({ prompt: 'hi' }), (err) => err.code === 'DRAFT_TURN_LIMIT_EXCEEDED' && err.kind === 'turn_limit');
+        },
+      );
+    }
+  });
+});
+
+// A run can end with exit code 0 and still say it failed; its error text was returned as the answer.
+test('callOnce throws the error text of a run that says is_error, also with exit code 0', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    await withMockedClient(
+      () => '{"is_error":true,"result":"You have hit your limit, resets 3pm"}',
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), /reported an error: You have hit your limit/);
+      },
+    );
+    await withMockedClient(
+      () => '{"is_error":false,"result":"fine"}',
+      async ({ callOnce }) => assert.equal((await callOnce({ prompt: 'hi' })).response, 'fine'),
     );
   });
 });

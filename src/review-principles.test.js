@@ -257,18 +257,15 @@ const ctxDiff = (name, lines) => `diff --git a/${name} b/${name}\n--- a/${name}\
 const p4 = (diff, principles = []) => runPrincipleReview({ task: { plan: { principles } }, repoRoot: dir, rawDiff: diff }).findings.find((f) => f.principle === 'P-4');
 const FIX = path.join(__dirname, '..', 'tests', 'fixtures', 'principle-review', 'ff5-drafting-model.diff');
 
-test('P-4: a catch that returns a reason, rethrows, assigns a field, calls a handler or appends history is a response and passes', () => {
+test('P-4: a catch with a response inside an app route passes', () => {
   const bodies = [
     'return { ok: false, reason: e.message };',
     'throw e;',
-    'task.blockedReason = String(e.message);',
-    'respond(e);',
-    'appendHistoryEvent(task, "failed", e.message);',
     'console.error(e); return { error: e.message };',
-    'result = { exitCode: 1, stdout: JSON.stringify({ error: e.message }) };',
+    'res.status(500).send(e.message);',
   ];
   for (const b of bodies) {
-    const d = fileDiff('src/foo.js', `${T} {\n  work();\n} ${C} (e) {\n  ${b}\n}`);
+    const d = fileDiff('src/foo.js', `app.get('/x', (req, res) => {\n${T} {\n  work();\n} ${C} (e) {\n  ${b}\n}`);
     assert.equal(p4(d), undefined, `should not touch P-4: ${b}`);
   }
 });
@@ -286,12 +283,16 @@ test('P-4: a catch that only logs, only has a comment, is empty, or returns noth
   assert.ok(p4(fileDiff('src/foo.js', `${T} { work(); } ${C} { /* x */ }`)));
   assert.ok(p4(fileDiff('src/foo.js', 'p.' + C + '(() => {});')));
   assert.ok(p4(fileDiff('src/foo.js', 'p.' + C + '(console.error);')));
-  assert.equal(p4(fileDiff('src/foo.js', 'p.' + C + '((e) => record(e));')), undefined);
+  const handler = p4(fileDiff('src/foo.js', 'p.' + C + '((e) => record(e));'));
+  assert.equal(handler.passed, false);
+  assert.match(handler.reason, /no response/);
 });
 
 test('P-4: a catch body that spans unchanged context lines is judged on the whole body', () => {
-  const d = ctxDiff('src/foo.js', [' function f() {', ` ${T} {`, '   work();', `+  } ${C} (e) {`, '     task.error = e.message;', '   }', ' }']);
-  assert.equal(p4(d), undefined);
+  const d = ctxDiff('src/foo.js', [' function f() {', ` ${T} {`, '   work();', `+  } ${C} (e) {`, '+     return task.error;', '   }', ' }']);
+  const f = p4(d);
+  assert.equal(f.passed, false);
+  assert.match(f.reason, /no route/);
 });
 
 test('P-4: an existing catch (context or removed line) and a catch in a test file do not touch P-4', () => {
@@ -324,6 +325,67 @@ test('an answered P-4 does not excuse another principle on the same diff', () =>
   const both = fileDiff('src/foo.js', `${T} { a(); } ${C} {}\nset` + 'Interval(tick, 5);');
   const r = runPrincipleReview({ task: { plan: { principles: [{ id: 'P-4', answer: 'shown on the page' }] } }, repoRoot: dir, rawDiff: both });
   assert.deepEqual(r.findings.map((f) => [f.principle, f.passed]), [['P-4', true], ['P-1', false]]);
+});
+
+test('P-4: a malformed hunk header is quoted in the reason and never passes', () => {
+  const d = 'diff --git a/src/foo.js b/src/foo.js\n--- a/src/foo.js\n+++ b/src/foo.js\n@@ bogus @@\n+x = 1;';
+  const f = p4(d);
+  assert.equal(f.passed, false);
+  assert.match(f.reason, /unparseable hunk header/);
+});
+
+test('runPrincipleCheck: P-4 names only the missing route when the response is present', () => {
+  const d = 'diff --git a/src/handler.js b/src/handler.js\n--- a/src/handler.js\n+++ b/src/handler.js\n@@ -0,0 +1,1 @@\n+try { run(); } catch (e) { return null; }';
+  const r = runPrincipleCheck({ id: 'P-4', reviewCheck: 'handle errors' }, d, []);
+  assert.equal(r.passed, false);
+  assert.equal(r.reason, 'P-4 handle errors: no route at src/handler.js:1');
+});
+
+test('runPrincipleCheck: P-4 names only the missing response when the route is present', () => {
+  const d = 'diff --git a/src/handler.js b/src/handler.js\n--- a/src/handler.js\n+++ b/src/handler.js\n@@ -0,0 +1,2 @@\n+app.get("/x", handler);\n+try { run(); } catch (e) { console.log(e); }';
+  const r = runPrincipleCheck({ id: 'P-4', reviewCheck: 'handle errors' }, d, []);
+  assert.equal(r.passed, false);
+  assert.equal(r.reason, 'P-4 handle errors: no response at src/handler.js:2');
+});
+
+test('runPrincipleCheck: P-4 names both when neither a response nor a route is present', () => {
+  const d = 'diff --git a/src/handler.js b/src/handler.js\n--- a/src/handler.js\n+++ b/src/handler.js\n@@ -0,0 +1,1 @@\n+try { run(); } catch (e) { console.log(e); }';
+  const r = runPrincipleCheck({ id: 'P-4', reviewCheck: 'handle errors' }, d, []);
+  assert.equal(r.passed, false);
+  assert.equal(r.reason, 'P-4 handle errors: no response and no route at src/handler.js:1');
+});
+
+test('runPrincipleCheck: P-9 fails on a new numeric limit constant', () => {
+  const check = runPrincipleCheck({ id: 'P-9', reviewCheck: 'no new limits' }, 'const MAX_RETRIES = 3;', []);
+  assert.equal(check.passed, false);
+  assert.match(check.reason, /P-9/);
+});
+
+test('runPrincipleCheck: P-9 fails on a limit constant whose value is a bare word', () => {
+  const check = runPrincipleCheck({ id: 'P-9', reviewCheck: 'no new limits' }, 'const MAX_RETRIES = three;', []);
+  assert.equal(check.passed, false);
+  assert.match(check.reason, /P-9/);
+});
+
+test('runPrincipleCheck: P-9 fails on a setTimeout with a millisecond literal', () => {
+  const check = runPrincipleCheck({ id: 'P-9', reviewCheck: 'no new limits' }, 'setTimeout(tick, 500ms);', []);
+  assert.equal(check.passed, false);
+  assert.match(check.reason, /P-9/);
+});
+
+test('runPrincipleCheck: P-9 passes on clean code and on a non-limit constant', () => {
+  const p9 = { id: 'P-9', reviewCheck: 'no new limits' };
+  assert.equal(runPrincipleCheck(p9, 'console.log("hello");', []).passed, true);
+  assert.equal(runPrincipleCheck(p9, "const NAME = 'foo';", []).passed, true);
+  assert.equal(runPrincipleCheck(p9, 'const count = 3;', []).passed, true);
+});
+
+test('P-9: a limit name assigned a quoted string with no digit passes; a number, call, digit string or next-line value is flagged', () => {
+  const p9 = (body) => runPrincipleReview({ task: cite('P-9'), repoRoot: dir, rawDiff: fileDiff('src/foo.js', body) }).findings.find((x) => x.principle === 'P-9');
+  assert.equal(p9("const TIMEOUT_FAILURE_KIND = 'timeout';").passed, true);
+  for (const body of ['const MAX_X = 5;', 'const TIMEOUT_MS = Number(env.X);', "const LIMIT_X = '30s';", "const TIMEOUT_NEXT =\n  'kind';"]) {
+    assert.equal(p9(body).passed, false, body);
+  }
 });
 
 test('P-1: a new poll loop still fails; a removed or context poll line does not', () => {
@@ -382,4 +444,12 @@ test('a cited principle with an answer whose check passes anyway records no resp
   const r = runPrincipleReview({ task: { plan: { principles: [{ id: 'P-4', answer: 'nothing can fail here' }] } }, repoRoot: dir, rawDiff: CLEAN });
   assert.equal(r.findings[0].passed, true);
   assert.equal(r.findings[0].response, undefined);
+});
+
+test('P-4: a malformed hunk header is a skipped record: its reason is quoted and it never passes', () => {
+  const d = 'diff --git a/src/foo.js b/src/foo.js\n--- a/src/foo.js\n+++ b/src/foo.js\n@@ garbage @@\n+const x = 1;';
+  const check = runPrincipleCheck({ id: 'P-4', reviewCheck: 'handle errors' }, d, []);
+  assert.equal(check.passed, false);
+  assert.match(check.reason, /unparseable hunk header/);
+  assert.match(check.reason, /@@ garbage @@/);
 });

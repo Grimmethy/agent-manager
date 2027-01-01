@@ -12,7 +12,6 @@ const path = require('path');
 const dgram = require('dgram');
 const { execFile } = require('child_process');
 
-const WOK_MAC = 'a8:a1:59:91:3e:fa';
 const WOK_HOST = 'wok';
 const SSH_PORT = 22;
 const WAKE_PORT = 9;
@@ -24,6 +23,13 @@ const NOTIFY_TITLE = 'wok unreachable, wake sent 5 times';
 
 function defaultStateFile() {
   return path.join(os.homedir(), '.local', 'state', 'agent-manager', 'wok-wake.json');
+}
+
+// Wake MAC from the AGENT_MANAGER_WAKE_MAC setting, read at call time. Trimmed; undefined when unset, empty, or whitespace-only.
+function readWakeMac() {
+  const raw = process.env.AGENT_MANAGER_WAKE_MAC;
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return trimmed === '' ? undefined : trimmed;
 }
 
 // Six bytes of 0xFF, then the 6-byte MAC repeated 16 times: 102 bytes in all.
@@ -40,9 +46,9 @@ function readState(file) {
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     const count = Number(parsed && parsed.count);
-    return { count: Number.isInteger(count) && count > 0 ? count : 0, notified: Boolean(parsed && parsed.notified) };
+    return { count: Number.isInteger(count) && count > 0 ? count : 0, notified: Boolean(parsed && parsed.notified), wakeMacUnsetNotified: Boolean(parsed && parsed.wakeMacUnsetNotified) };
   } catch (e) {
-    return { count: 0, notified: false };
+    return { count: 0, notified: false, wakeMacUnsetNotified: false };
   }
 }
 
@@ -90,6 +96,44 @@ function defaultNotify(message) {
   return require('./notify.js').notify(message);
 }
 
+// AGENT_MANAGER_WAKE_MAC is not set: no packet. One urgent message and one log line per episode (wakeMacUnsetNotified in the state file). The flag is set only after notify succeeds, so a failed notify is retried on the next call; a failure is returned as an action, never swallowed.
+async function wakeMacUnset(stateFile, notify, log) {
+  const state = readState(stateFile);
+  if (state.wakeMacUnsetNotified) return { action: 'wake-mac-unset' };
+  log('wok-recover: AGENT_MANAGER_WAKE_MAC is not set; no wake packet sent');
+  try {
+    await notify({
+      level: 'urgent',
+      key: 'wok-wake-mac-unset',
+      title: NOTIFY_TITLE,
+      text: 'AGENT_MANAGER_WAKE_MAC is not set on this node, so no wake packet is sent to wok. Set it in node.env or the systemd EnvironmentFile.',
+    });
+  } catch (e) {
+    log(`wok-recover: notify failed: ${e && e.message ? e.message : e}`);
+    return { action: 'wake-mac-unset-notify-failed' };
+  }
+  state.wakeMacUnsetNotified = true;
+  writeState(stateFile, state);
+  return { action: 'wake-mac-unset' };
+}
+
+// AGENT_MANAGER_WAKE_MAC is malformed: no packet, and an urgent message that names the value. Not once-flagged, so it repeats per attempt until fixed. A failed notify is returned as an action.
+async function wakeMacMalformed(wakeMac, notify, log) {
+  log(`wok-recover: AGENT_MANAGER_WAKE_MAC is malformed (${wakeMac}); no wake packet sent`);
+  try {
+    await notify({
+      level: 'urgent',
+      key: 'wok-wake-mac-malformed',
+      title: NOTIFY_TITLE,
+      text: `AGENT_MANAGER_WAKE_MAC is malformed ("${wakeMac}"); it must hold 12 hex digits. No wake packet was sent.`,
+    });
+  } catch (e) {
+    log(`wok-recover: notify failed: ${e && e.message ? e.message : e}`);
+    return { action: 'wake-mac-malformed-notify-failed' };
+  }
+  return { action: 'wake-mac-malformed' };
+}
+
 function makeWokRecover(deps = {}) {
   const ssh = deps.ssh || defaultSsh;
   const probe = deps.probe || defaultProbe;
@@ -122,11 +166,24 @@ function makeWokRecover(deps = {}) {
           return { action: 'port-open' };
         }
 
+        const wakeMac = readWakeMac();
+        if (wakeMac === undefined) return await wakeMacUnset(stateFile, notify, log);
+        let packet;
+        try {
+          packet = buildMagicPacket(wakeMac);
+        } catch (e) {
+          return await wakeMacMalformed(wakeMac, notify, log);
+        }
+
         const state = readState(stateFile);
+        if (state.wakeMacUnsetNotified) {
+          state.wakeMacUnsetNotified = false;
+          writeState(stateFile, state);
+        }
         if (state.count >= MAX_PACKETS) return { action: 'stopped', count: state.count };
 
         try {
-          await wake(buildMagicPacket(WOK_MAC));
+          await wake(packet);
         } catch (e) {
           log(`wok-recover: wake packet failed: ${e && e.message ? e.message : e}`);
           return { action: 'wake-failed', count: state.count };
@@ -159,7 +216,10 @@ function makeWokRecover(deps = {}) {
     // Clears the packet count after a successful fetch. Best effort; never throws.
     reset() {
       try {
-        if (fs.existsSync(stateFile)) writeState(stateFile, { count: 0, notified: false });
+        if (fs.existsSync(stateFile)) {
+          const kept = readState(stateFile);
+          writeState(stateFile, { count: 0, notified: false, wakeMacUnsetNotified: kept.wakeMacUnsetNotified });
+        }
       } catch (e) {
         /* best effort */
       }
@@ -167,4 +227,4 @@ function makeWokRecover(deps = {}) {
   };
 }
 
-module.exports = { makeWokRecover, buildMagicPacket, readState, defaultStateFile, WOK_MAC, MAX_PACKETS, NOTIFY_TITLE };
+module.exports = { makeWokRecover, buildMagicPacket, readState, defaultStateFile, readWakeMac, MAX_PACKETS, NOTIFY_TITLE };

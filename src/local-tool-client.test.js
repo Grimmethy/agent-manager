@@ -2936,3 +2936,19 @@ test('the check_branch chat tool: its handler delegates to checkBranchTool, and 
   assert.deepEqual(Object.keys(check.parameters.properties).sort(), ['branch', 'project']);
 });
 
+// --- covering-tests note interpreter (buildWriteToolHandlers.coveringTestsNote) ---
+test('buildWriteToolHandlers: the covering-tests note runs a changed Python test with the worktree .venv python, not a bare python3', () => {
+  withFixtureRepo((mod, dir) => {
+    execSyncGitInit(dir);
+    fs.mkdirSync(path.join(dir, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.venv', 'bin', 'python'), '#!/bin/sh\n', { mode: 0o755 });
+    fs.mkdirSync(path.join(dir, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'test', 'test_thing.py'), 'import unittest\n');
+    const handlers = mod.buildWriteToolHandlers([dir], dir);
+    const r = handlers.write_file({ path: 'test/test_thing.py', content: 'import unittest\n# edited\n' });
+    assert.ok(r.coveringTests, 'a changed Python test gets a covering-tests note');
+    assert.match(r.coveringTests, /^\.venv\/bin\/python -m unittest discover -s test -p test_thing\.py$/m);
+    assert.doesNotMatch(r.coveringTests, /^python3 /m);
+  });
+});
+

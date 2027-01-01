@@ -449,6 +449,9 @@ function getConfig() {
     approvalModeOverrides, defaultApprovalMode,
     taskTierOverrides,
     reviewMockSeamCheck: process.env.AGENT_MANAGER_REVIEW_MOCK_SEAM_CHECK || 'advisory',
+    // Where done-record-index.js keeps its per-folder index of finished records. tmpfs, because every sweep is a short process.
+    // AGENT_MANAGER_DONE_INDEX_DIR='' turns the index off (every record is read directly).
+    doneRecordIndexDir: process.env.AGENT_MANAGER_DONE_INDEX_DIR !== undefined ? process.env.AGENT_MANAGER_DONE_INDEX_DIR : '/dev/shm/agent-manager',
   };
 }
 

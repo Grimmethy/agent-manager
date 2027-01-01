@@ -12,6 +12,7 @@
 
 const { execFileSync } = require('child_process');
 const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
+const { withTestEnv } = require('./lib/test-env.js');
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -34,7 +35,7 @@ function runAcceptanceCommand({ repoRoot, command, exec = realExec, timeoutMs = 
   if (unboxable) return { ok: false, checks: [{ name: 'acceptance', status: 'fail', detail: `the acceptance command was not run -- ${unboxable}` }] };
   try {
     const at = boxed('bash', ['-lc', cmd]);
-    const out = exec(at.cmd, at.args, { cwd: repoRoot, timeout: timeoutMs, ...BOXED_SPAWN });
+    const out = withTestEnv((env) => exec(at.cmd, at.args, { cwd: repoRoot, env, timeout: timeoutMs, ...BOXED_SPAWN }));
     return { ok: true, checks: [{ name: 'acceptance', status: 'pass', detail: String(out || '').trim().slice(-1500) }] };
   } catch (e) {
     const detail = String(e.stdout || e.stderr || e.message || e).slice(-1500);

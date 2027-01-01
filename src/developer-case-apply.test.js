@@ -47,6 +47,30 @@ function assertEightFields(line) {
 
 const caseBase = { taskId: 'T-17', featureId: 'F-3', level: 'feature-developer', causeClass: 'context-cut-off' };
 
+test('archive with a dependsOn id in no queue folder defers: no move, waits-on-open-dependsOn logged', async () => {
+  const dir = makeDir();
+  put(dir, 'adhoc', 'T-17', { dependsOn: ['T-404'] });
+  const res = await applyHandoff({ kind: 'archive', reason: 'duplicate of missing work' }, caseBase, { pipelineDir: dir });
+  assert.equal(res.deferred, true);
+  assert.ok(exists(dir, 'adhoc/T-17.json'), 'task stays in adhoc');
+  assert.ok(!exists(dir, 'done/_archived_no_action/T-17.json'));
+  const line = lineFor(dir, 'dedup-link', 'waits-on-open-dependsOn');
+  assertEightFields(line);
+  assert.equal(line.taskId, 'T-17');
+});
+
+test('archive with a dependsOn id already archived (settled) archives via withdrawTask', async () => {
+  const dir = makeDir();
+  put(dir, 'adhoc', 'T-17', { dependsOn: ['T-09'] });
+  put(dir, 'done/_archived_no_action', 'T-09');
+  const res = await applyHandoff({ kind: 'archive', reason: 'duplicate of archived work' }, caseBase, { pipelineDir: dir });
+  assert.equal(res.ok, true);
+  assert.ok(!exists(dir, 'adhoc/T-17.json'));
+  assert.ok(exists(dir, 'done/_archived_no_action/T-17.json'));
+  const line = lineFor(dir, 'archive', 'archived');
+  assertEightFields(line);
+});
+
 test('archive with an open dependsOn defers: no move, dedup-link waits-on-open-dependsOn line logged', async () => {
   const dir = makeDir();
   put(dir, 'adhoc', 'T-17', { dependsOn: ['T-09'] });

@@ -106,6 +106,34 @@ def _failed(row):
     return str(row.get("result") or "").startswith(FAILED)
 
 
+def batch_path(env=None):
+    """The merge-batch ledger: one row per batch. MERGE_BATCH_LEDGER_PATH overrides the default under the state dir."""
+    env = _env(env)
+    return str(env.get("MERGE_BATCH_LEDGER_PATH") or "").strip() or os.path.join(_state_dir(env), "merge-batch-ledger.jsonl")
+
+
+def read_batch(env=None):
+    """The merger card's last batch, read from the end of the batch ledger: {state: none|error|ok, ...}. Never raises."""
+    env = _env(env)
+    try:
+        rows = read_ledger_tail(batch_path(env))
+        if not rows:
+            return {"state": "none"}
+        last = rows[-1]
+        ins = last.get("in") or []
+        takes = last.get("takenOut") or []
+        clean = 0
+        for r in reversed(rows):
+            if r.get("mode") != "paper" or r.get("fallback") is not None:
+                break
+            clean += 1
+        return {"state": "ok", "mode": last.get("mode"), "time": last.get("at"), "inCount": len(ins), "titles": [i.get("branch") for i in ins],
+                "outs": [{"branch": o.get("branch"), "reason": o.get("reason")} for o in takes], "cleanRuns": clean}
+    except Exception:   # noqa: BLE001 -- the merger card must never fail because of this panel
+        logger.warning("merger batch: ledger unreadable")
+        return {"state": "error"}
+
+
 def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=None, read_sw=read_switch):
     """The card payload for worker `name`. See the module docstring. Never raises."""
     env = _env(env)
@@ -165,6 +193,7 @@ def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=N
         **({"investigation": investigation} if investigation is not None else {}),
         **({"register": register} if register is not None else {}),
         **({"ownerBatch": owner_batch} if owner_batch is not None else {}),
+        **({"batch": read_batch(env)} if name == "merger" else {}),
         "configured": True,
         "name": name,
         "mode": last_mode,

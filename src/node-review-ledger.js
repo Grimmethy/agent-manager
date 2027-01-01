@@ -8,6 +8,7 @@
 // Writes are best-effort: a failure is logged to stderr and returns false, never thrown.
 
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 
 const NODE_REVIEWS_DIR = 'node-reviews';
@@ -92,6 +93,15 @@ function onPrimaryVerdict(pipelineDir, taskId, diffSha, verdict, reasons) {
   }
 }
 
+// The primary's own verdict on a reviewed task (src/review-task.js main). Shadow only: it appends a comparison line when a node review of the
+// same diff is stored, and changes nothing else. 'needs-work' and 'blocked' both count as rejected.
+function recordPrimaryVerdict(pipelineDir, task, result) {
+  if (!task || !result || !result.succeeded || typeof task.rawDiff !== 'string') return false;
+  const diffSha = crypto.createHash('sha256').update(task.rawDiff).digest('hex');
+  const verdict = result.verdict === 'approved' ? 'approved' : 'rejected';
+  return onPrimaryVerdict(pipelineDir, task.id, diffSha, verdict, result.reasons || result.blockedReason || null);
+}
+
 // Tallies the ledger. Corrupt lines (unparseable, or missing either verdict) are skipped and counted.
 // Shares and agreement are null when there are no valid lines.
 function reportAgreement(ledgerPath) {
@@ -133,7 +143,7 @@ function formatPct(fraction) {
   return fraction === null ? 'n/a' : `${(fraction * 100).toFixed(1)}%`;
 }
 
-module.exports = { storeNodeReview, findNodeReview, onPrimaryVerdict, reportAgreement };
+module.exports = { storeNodeReview, findNodeReview, onPrimaryVerdict, recordPrimaryVerdict, reportAgreement };
 
 if (require.main === module) {
   const ledgerPath = process.argv[2];

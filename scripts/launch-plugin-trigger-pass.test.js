@@ -84,7 +84,7 @@ test('the real block: AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off skips the pass a
 test('where the block sits: after the stopped marker is removed and after the watchdog is started, before the apply loop, and the helper it names exists', () => {
   const at = SRC.indexOf(BEGIN);
   assert.ok(SRC.indexOf('rm -f "${STATE_DIR}/pipeline-stopped"') > -1 && SRC.indexOf('rm -f "${STATE_DIR}/pipeline-stopped"') < at);
-  assert.ok(SRC.indexOf('bash "${SCRIPT_DIR}/queue-watcher.sh" watchdog') > -1 && SRC.indexOf('bash "${SCRIPT_DIR}/queue-watcher.sh" watchdog') < at);
+  assert.ok(SRC.indexOf('watchdog-service.sh" start') > -1 && SRC.indexOf('watchdog-service.sh" start') < at);
   assert.ok(SRC.indexOf('AGENT_MANAGER_INCLUDE_APPLY') > at);
   assert.equal(SRC.split(BEGIN).length, 2, 'the block appears once');
   assert.ok(fs.existsSync(path.join(__dirname, 'run-plugin-watchdog-scripts.sh')));

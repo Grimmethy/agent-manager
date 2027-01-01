@@ -182,5 +182,27 @@ class PriorityMarkerTest(unittest.TestCase):
             pass  # just must not raise
 
 
+class TimeoutSecsTest(unittest.TestCase):
+    # Kills a mutant that changes the default timeout, or that drops the non-numeric fallback.
+    def setUp(self):
+        self._prev = os.environ.pop("SINGLE_FLIGHT_LOCK_TIMEOUT_SECS", None)
+
+    def tearDown(self):
+        os.environ.pop("SINGLE_FLIGHT_LOCK_TIMEOUT_SECS", None)
+        if self._prev is not None:
+            os.environ["SINGLE_FLIGHT_LOCK_TIMEOUT_SECS"] = self._prev
+
+    def test_default_timeout_is_600_when_env_unset(self):
+        self.assertEqual(single_flight_lock._timeout_secs(), 600.0)
+
+    def test_non_numeric_env_falls_back_to_600(self):
+        os.environ["SINGLE_FLIGHT_LOCK_TIMEOUT_SECS"] = "abc"
+        self.assertEqual(single_flight_lock._timeout_secs(), 600.0)
+
+    def test_numeric_env_is_honoured(self):
+        os.environ["SINGLE_FLIGHT_LOCK_TIMEOUT_SECS"] = "7"
+        self.assertEqual(single_flight_lock._timeout_secs(), 7.0)
+
+
 if __name__ == "__main__":
     unittest.main()

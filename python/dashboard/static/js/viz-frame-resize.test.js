@@ -44,3 +44,28 @@ test('same-origin frame: setSize gets px strings, redraw called once, returns tr
   assert.deepEqual(sizes, [['375px', '500px']]);
   assert.equal(redraws, 1);
 });
+
+test('frame whose window has no network object yet: returns false, does not resize', () => {
+  let rectReads = 0;
+  const iframe = {
+    contentWindow: {},
+    getBoundingClientRect: () => { rectReads += 1; return { width: 375, height: 500 }; },
+  };
+  let result;
+  assert.doesNotThrow(() => { result = resizeVizFrame(iframe); });
+  assert.equal(result, false);
+  // The guard returns before the box is read, so nothing is resized or redrawn.
+  assert.equal(rectReads, 0);
+});
+
+test('frame with null contentWindow: returns false, does not throw, does not resize', () => {
+  let rectReads = 0;
+  const iframe = {
+    contentWindow: null,
+    getBoundingClientRect: () => { rectReads += 1; return { width: 375, height: 500 }; },
+  };
+  let result;
+  assert.doesNotThrow(() => { result = resizeVizFrame(iframe); });
+  assert.equal(result, false);
+  assert.equal(rectReads, 0);
+});

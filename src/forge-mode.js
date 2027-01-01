@@ -8,7 +8,10 @@
 //   GPU session POST <PromptForge>/api/gpu/acquire {owner:'forge-mode'}: PromptForge evicts the local models and starts ComfyUI, and while the lease is held the workers and reviewers idle
 //               by themselves (scripts/agent-manager-common.sh comfyui_lease_held) and resume when it is released. No second mechanism is invented here.
 //   P40 VM      --vm off shuts the libvirt domain down gracefully and waits for 'shut off'; `off` starts it again only if forge mode shut it down. Default: keep.
-// `on` refuses first, with the numbers and what holds the memory, when MemAvailable after the planned steps would be under 10 GB or the I/O pressure (some, 10 s) is 50 percent or more.
+// `on` order (2026-12-29): (1) MemAvailable check, refused with the numbers and what holds the memory when it would be under 10 GB after the planned steps; no marker and no pressure read yet.
+// (2) pipeline-paused marker written (settling true, ownerPid, startedAt). (3) wait for the drains and sweeps to exit (src/forge-drain-wait.js, at most DRAIN_WAIT_MS); a program still alive then refuses the run and is named.
+// (4) ONE I/O pressure read (some, 10 s), taken after the drains exit: 50 percent or more refuses, names the holders and removes the marker. (5) GPU session, then the VM, then the marker is rewritten with settling false.
+// Open question (HUB0775-05, not resolved here): whether avg10 or the one-minute average is the right 'still busy' measure for step (4).
 // A failing step rolls the earlier ones back. Forge mode ends by itself after 6 hours or when the GPU session is gone (`expire`, called by the watchdog). One log line per step.
 // Standard library only; every side effect goes through an injectable `io` so the tests never touch the machine.
 
@@ -17,11 +20,22 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { spawnSync } = require('node:child_process');
+const { waitForDrains } = require('./forge-drain-wait.js');
+const { setPause, clearPause, readPause } = require('./worker-switch.js');
 
 const MIN_AVAIL_MB = 10240;
 const MAX_IO_SOME10 = 50;
 const MAX_AGE_MIN = 360;
 const VM_WAIT_S = 180;
+// Longest wait for the drains and sweeps to exit after the pipeline-paused marker is written. on() takes drainWaitMs to inject a shorter one in tests.
+const DRAIN_WAIT_MS = 300000;
+
+// Per-request limits for the PromptForge calls (realIo). SHORT_LIMIT_MS: ordinary calls (status, release, off).
+// ACQUIRE_LIMIT_MS: POST /api/gpu/acquire, which waits while ComfyUI starts. The acquire limit must stay above 900 s.
+// Sources: PromptForge start limit 300 s (promptforge repo); window run ENTER_WAIT 900 s (promptforge scripts/jobs/window_run.py);
+// GPU_ON_LIMIT_S 1080 s in python/dashboard/forge_mode.py. Required ordering: 900 s < ACQUIRE_LIMIT_MS/1000 < GPU_ON_LIMIT_S.
+const SHORT_LIMIT_MS = 60000;
+const ACQUIRE_LIMIT_MS = 1020000;
 
 const stateDir = (env) => path.join((env && env.HOME) || os.homedir(), '.local', 'state', 'agent-manager');
 const markerPath = (env) => path.join(stateDir(env), 'pipeline-paused');
@@ -43,6 +57,20 @@ function readings(env = process.env) {
   try { const m = /MemAvailable:\s+(\d+) kB/.exec(fs.readFileSync(path.join(proc, 'meminfo'), 'utf8')); if (m) availMB = Number(m[1]) / 1024; } catch { /* unreadable */ }
   try { const m = /^some avg10=([\d.]+)/m.exec(fs.readFileSync(path.join(proc, 'pressure', 'io'), 'utf8')); if (m) io = Number(m[1]); } catch { /* unreadable */ }
   return { availMB, io };
+}
+
+// Memory alone (no pressure read), for the pre-check that runs before the marker is written.
+function readMem(env = process.env) {
+  const proc = env.FORGE_MODE_PROC || '/proc';
+  try { const m = /MemAvailable:\s+(\d+) kB/.exec(fs.readFileSync(path.join(proc, 'meminfo'), 'utf8')); if (m) return Number(m[1]) / 1024; } catch { /* unreadable */ }
+  return null;
+}
+
+// I/O pressure alone, read once after the drain wait. null when unreadable.
+function readIo(env = process.env) {
+  const proc = env.FORGE_MODE_PROC || '/proc';
+  try { const m = /^some avg10=([\d.]+)/m.exec(fs.readFileSync(path.join(proc, 'pressure', 'io'), 'utf8')); if (m) return Number(m[1]); } catch { /* unreadable */ }
+  return null;
 }
 
 // 2026-12-15: who is producing the I/O pressure right now, so a refusal names its cause instead of only the number. Two samples of every readable
@@ -97,12 +125,12 @@ function preflight({ availMB, io, plannedFreeMB = 0, minAvailMB = MIN_AVAIL_MB, 
 }
 
 // ---- real io (replaced in tests) ----
-function realIo(env = process.env) {
+function realIo(env = process.env, limits = { short: SHORT_LIMIT_MS, acquire: ACQUIRE_LIMIT_MS }) {
   const pf = (env.FORGE_MODE_PF_URL || 'http://localhost:7430').replace(/\/$/, '');
-  const request = (method, p, body) => new Promise((resolve) => {
+  const request = (method, p, body, limit = limits.short) => new Promise((resolve) => {
     const u = new URL(pf + p);
     const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
-    const req = http.request({ method, hostname: u.hostname, port: u.port, path: u.pathname, headers: data ? { 'Content-Type': 'application/json', 'Content-Length': data.length } : {}, timeout: 60000 }, (res) => {
+    const req = http.request({ method, hostname: u.hostname, port: u.port, path: u.pathname, headers: data ? { 'Content-Type': 'application/json', 'Content-Length': data.length } : {}, timeout: limit }, (res) => {
       const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => { let j = null; try { j = JSON.parse(Buffer.concat(chunks).toString() || '{}'); } catch { /* not json */ } resolve({ status: res.statusCode, json: j }); });
     });
     req.on('error', (e) => resolve({ status: 0, error: e.message })); req.on('timeout', () => { req.destroy(); resolve({ status: 0, error: 'timeout' }); });
@@ -110,10 +138,14 @@ function realIo(env = process.env) {
   });
   return {
     env,
+    limits,
     now: () => Date.now(),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    // Liveness of a drain pid (EPERM means it exists under another user) and a directory watch returning its closer.
+    processAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } },
+    watchDir: (dir, cb) => { const w = fs.watch(dir, () => cb()); return () => w.close(); },
     log: (line) => process.stdout.write(`[forge-mode] ${line}\n`),
-    exec: (cmd, args) => { const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 60000 }); return { status: r.status === null ? 1 : r.status, stdout: r.stdout || '', stderr: r.stderr || '' }; },
+    exec: (cmd, args) => { const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: SHORT_LIMIT_MS }); return { status: r.status === null ? 1 : r.status, stdout: r.stdout || '', stderr: r.stderr || '' }; },
     pf: request,
     // Resident Ollama models (/api/ps size, MiB). REJECTS with a readable message when Ollama cannot be asked, so a failed reading is never mistaken for 'no model resident'.
     modelsMB: () => new Promise((resolve, reject) => {
@@ -153,7 +185,7 @@ async function modelsReading(io) {
 }
 
 // ---- on ----
-async function on({ vm = 'keep' } = {}, io = realIo()) {
+async function on({ vm = 'keep', drainWaitMs = DRAIN_WAIT_MS } = {}, io = realIo()) {
   const env = io.env;
   const prior = readMarker(env);
   if (prior && prior.settling && !ownerAlive(prior)) {
@@ -161,28 +193,51 @@ async function on({ vm = 'keep' } = {}, io = realIo()) {
     await off(io, 'the on() run that wrote the marker died');
   } else if (prior) { io.log('already in forge mode (see status)'); return 0; }
   const vmRunning = vm === 'off' && vmState(io) === 'running';
-  const rd = readings(env);
+  const availMB = readMem(env);
   const vmMB = vmRunning ? Number(env.FORGE_MODE_VM_MB || 4300) : 0;
   const mm = await modelsReading(io);
   const planned = vmMB + mm.modelsMB;
-  const ioTop = rd.io !== null && rd.io !== undefined && rd.io >= MAX_IO_SOME10 ? await ioHolders(io) : [];
-  const pre = preflight({ ...rd, plannedFreeMB: planned, top: topRss(io.exec), ioTop, counted: { vmMB, modelsMB: mm.modelsMB, modelsError: mm.modelsError } });
+  // Memory only here: the I/O pressure is read after the drain wait, so no pressure reading is taken before the marker exists.
+  const pre = preflight({ availMB, io: null, plannedFreeMB: planned, top: topRss(io.exec), counted: { vmMB, modelsMB: mm.modelsMB, modelsError: mm.modelsError } });
   if (!pre.ok) {
     io.log(`refused: ${pre.reasons.join('; ')}`);
     if (pre.top.length) io.log(`holding memory: ${pre.top.join(', ')}`);
     if (vm !== 'off') io.log('hint: --vm off shuts the P40 VM down and frees about 4 GB');
     return 1;
   }
-  io.log(`preflight ok (MemAvailable ${Math.round(rd.availMB)} MB, I/O ${rd.io}%)`);
+  io.log(`preflight ok (MemAvailable ${Math.round(availMB)} MB)`);
   const undo = [];
   const fail = async (why) => { io.log(`failed: ${why}; rolling back`); for (const u of undo.reverse()) await u(); return 1; };
-  const state = { since: new Date(io.now()).toISOString(), vm, vmShutDown: false, gpu: false, settling: true, ownerPid: process.pid };
+  const startedAt = new Date(io.now()).toISOString();
+  const state = { since: startedAt, startedAt, vm, vmShutDown: false, gpu: false, settling: true, ownerPid: process.pid };
   fs.mkdirSync(stateDir(env), { recursive: true });
   fs.writeFileSync(markerPath(env), JSON.stringify(state));
   undo.push(async () => { try { fs.unlinkSync(markerPath(env)); io.log('rolled back: marker removed'); } catch { /* gone */ } });
   io.log('step 1: pipeline-paused marker created (drains finish their tick and exit; no trigger starts one)');
   try {
-  const acq = await io.pf('POST', '/api/gpu/acquire', { owner: 'forge-mode' });
+  // Step 2: wait for the drains and sweeps to exit. A program still alive at the limit refuses the run and the marker is rolled back.
+  const pidDir = path.join(stateDir(env), 'pids');
+  fs.mkdirSync(pidDir, { recursive: true });
+  const drained = await waitForDrains(io, { pidDir, timeoutMs: drainWaitMs, onProgress: (l) => io.log(`drain wait: ${l}`) });
+  if (!drained.done || drained.stillRunning.length) return fail(`still running at the wait limit: ${drained.stillRunning.join(', ')}`);
+  // Step 3: the one I/O pressure reading, taken after the drains have exited.
+  const after = readIo(env);
+  if (after !== null && after >= MAX_IO_SOME10) {
+    const holders = await ioHolders(io);
+    io.log(`refused: I/O pressure (some, 10 s) is ${after}%, the limit is under ${MAX_IO_SOME10}%${holders.length ? `; producing it now: ${holders.join(', ')}` : ''}`);
+    return fail('I/O pressure still over the limit after the drain wait');
+  }
+  io.log(`I/O pressure after the drain wait: ${after === null ? 'unreadable' : `${after}%`}`);
+  // Sweeps marker: forge mode holds the background sweeps too. A sweeps pause the owner already set is kept as it is (and left alone on off).
+  let sweepsSet = false;
+  if (!readPause('sweeps', env)) {
+    setPause('sweeps', { reason: 'forge mode', source: 'forge' }, env);
+    sweepsSet = true;
+    undo.push(async () => { const m = readPause('sweeps', env); if (m && m.source === 'forge') clearPause('sweeps', env); io.log('rolled back: sweeps pause removed'); });
+    io.log('step 2b: sweeps pause set (source forge)');
+  } else io.log('step 2b: sweeps already paused by its owner; left as it is');
+  const acquireLimit = (io.limits && io.limits.acquire) || ACQUIRE_LIMIT_MS;
+  const acq = await io.pf('POST', '/api/gpu/acquire', { owner: 'forge-mode' }, acquireLimit);
   if (acq.status !== 200) return fail(`GPU session refused (${acq.status || acq.error})`);
   state.gpu = true;
   undo.push(async () => { await io.pf('POST', '/api/gpu/release', {}); io.log('rolled back: GPU session released'); });
@@ -218,6 +273,9 @@ async function off(io = realIo(), reason = '') {
   if (rel.status !== 200) code = 1;
   try { fs.unlinkSync(markerPath(env)); } catch { /* gone */ }
   io.log('step 3: pipeline-paused marker removed (the triggers restart the drains on their next wake)');
+  const sweeps = readPause('sweeps', env);
+  if (sweeps && sweeps.source === 'forge') { clearPause('sweeps', env); io.log('step 4: sweeps pause (set by forge mode) removed'); }
+  else io.log('step 4: sweeps pause left as it is (set by its owner, or absent)');
   return code;
 }
 
@@ -256,4 +314,4 @@ async function main(argv, io = realIo()) {
 
 if (require.main === module) main(process.argv.slice(2)).then((c) => process.exit(c)).catch((e) => { process.stderr.write(`[forge-mode] failed: ${e && e.message ? e.message : e}\n`); process.exit(1); });
 
-module.exports = { MIN_AVAIL_MB, MAX_IO_SOME10, MAX_AGE_MIN, VM_WAIT_S, markerPath, readMarker, readings, preflight, on, off, status, expire, main, realIo };
+module.exports = { SHORT_LIMIT_MS, ACQUIRE_LIMIT_MS, MIN_AVAIL_MB, MAX_IO_SOME10, MAX_AGE_MIN, VM_WAIT_S, markerPath, readMarker, readings, preflight, on, off, status, expire, main, realIo };
