@@ -719,6 +719,39 @@ test('queueSubTasks: a code piece with a tests piece and a fixture piece is stil
   assert.match(tasks[0].promptContext.rawText, /Fixture for the pin endpoints\./);
 });
 
+test('queueSubTasks: a piece that names a file a sibling creates (prose mention) gets that sibling in dependsOn', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const subTasks = [
+    { title: 'Create src/dependency-hygiene-review.js', rawText: 'Create src/dependency-hygiene-review.js exporting the review helper.' },
+    { title: 'Wire sources into register.js', rawText: 'Requires src/dependency-hygiene-review.js to be present before register.js runs.' },
+  ];
+  const queued = queueSubTasks(subTasks, pipelineDir, 'parent-prose-dep', {});
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const wirer = tasks.find((t) => plain(t.title).startsWith('Wire sources'));
+  assert.ok(wirer.dependsOn, 'the wiring piece must have a dependsOn');
+  assert.equal(wirer.dependsOn.length, 1);
+  const creator = tasks.find((t) => plain(t.title).startsWith('Create src/dependency'));
+  assert.deepEqual(wirer.dependsOn, [creator.id], 'the wiring piece depends on the creator of the file it names');
+});
+
+test('queueSubTasks: a piece with existing after still gets dependsOn added for a prose-mentioned created file', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const subTasks = [
+    { title: 'Create src/core-types.js', rawText: 'Create src/core-types.js with the shape.' },
+    { title: 'Create src/loader.js', rawText: 'Create src/loader.js.' },
+    { title: 'Hook up loader', rawText: 'Requires src/core-types.js and builds on src/loader.js.', after: 1 },
+  ];
+  const queued = queueSubTasks(subTasks, pipelineDir, 'parent-existing-after', {});
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const hooker = tasks.find((t) => plain(t.title) === 'Hook up loader');
+  assert.ok(hooker.dependsOn, 'the hooker piece must have a dependsOn');
+  assert.equal(hooker.dependsOn.length, 2, 'must include both the explicit after AND the prose-mentioned creator');
+  const coreCreator = tasks.find((t) => plain(t.title).startsWith('Create src/core-types'));
+  const loaderCreator = tasks.find((t) => plain(t.title).startsWith('Create src/loader'));
+  assert.ok(hooker.dependsOn.includes(coreCreator.id), 'must include the core-types creator (prose mention)');
+  assert.ok(hooker.dependsOn.includes(loaderCreator.id), 'must include the loader creator (explicit after)');
+});
+
 test('queueSubTasks: two real code pieces plus a tests piece still make a two-piece hub', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const queued = queueSubTasks([
