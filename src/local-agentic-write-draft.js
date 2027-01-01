@@ -3,6 +3,7 @@
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 const { pythonTestCommandNote } = require('./review-verify.js');
 const { repoHasPython } = require('./lib/draft-sandbox.js');
+const { requestText } = require('./lib/request-text.js');
 const { isRentedModel } = require('./rented-model-name.js');
 
 // Adhoc draft tier 3, LOCAL (2026-09-01, Grimmethy: "Those reasoning workers are supposed
@@ -630,7 +631,7 @@ function groundingTextFor(task, ctx) {
   if (task && (task.kind === 'adhoc' || task.domain === 'adhoc')) {
     return require('./grounding-resolver.js').resolveGrounding(task).content;
   }
-  return ctx.rawText || JSON.stringify(ctx).slice(0, 4000);
+  return requestText(ctx);
 }
 
 // The project's real test conventions (lib/test-framework.js) ride along on every write prompt for a task that concerns tests. Never throws.
