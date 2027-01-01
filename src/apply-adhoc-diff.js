@@ -242,10 +242,12 @@ function inferMissingAfterLinks(subTasks) {
   return subTasks.map((sub, i) => {
     // Keep whatever `after` the model set; add each EARLIER sibling that creates a file this piece names.
     // Only earlier creators link, so every edge points backward and no dependency cycle can form.
+    // Matches: code-style references (require/import/from) OR explicit dependency wording (requires/needs/depends on/consumes/imports).
+    // A passing mention like "See X for the pattern" does NOT count -- must be a real dependency signal.
     const existing = afterIndices(sub);
     const added = [];
     for (const [basename, j] of createdBy) {
-      if (j < i && !existing.includes(j) && !added.includes(j) && typeof sub.rawText === 'string' && mentionsFile(sub.rawText, basename)) added.push(j);
+      if (j < i && !existing.includes(j) && !added.includes(j) && typeof sub.rawText === 'string' && (referencesFileAsCode(sub.rawText, basename) || namesFileAsDependency(sub.rawText, basename))) added.push(j);
     }
     if (!added.length) return sub;
     const all = [...existing, ...added];
@@ -254,14 +256,14 @@ function inferMissingAfterLinks(subTasks) {
 }
 
 // Dependency-wording detector: a piece that says "requires X", "needs X", "depends on X",
-// "consumes X", or "imports X" (case-insensitive) followed by a file basename. The wording
+// "consumes X", "imports X", "uses X", or "use X" (case-insensitive) followed by a file basename. The wording
 // must be a whole-word mention of the basename (not a substring of a longer identifier).
 // Used to catch the case where a piece's text explicitly states a dependency on a sibling's
 // output without using code syntax -- e.g. "Requires src/dependency-hygiene-review.js to be
 // present" -- which `referencesFileAsCode` rejects because it isn't inside require()/import().
 function namesFileAsDependency(text, basename) {
   const esc = basename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const depPhrase = '(?:requires|needs|depends\\s+on|consumes|imports)';
+  const depPhrase = '(?:requires|needs|depends\\s+on|consumes|imports|uses?|need)';
   // Up to 80 characters of the same sentence. A period inside a file name does not end it; a period before white space, or a blank line, does.
   const sameSentence = '(?:(?!\\.(?:\\s|$)|\\n[ \\t]*\\n)[\\s\\S]){0,80}?';
   const re = new RegExp(`\\b${depPhrase}\\b${sameSentence}(?<![\\w-])${esc}(?![\\w-]|\\.\\w)`, 'i');
