@@ -24,6 +24,15 @@ class AcquireLockMissingDirTest(unittest.TestCase):
             self.assertTrue(acquired)
             self.assertTrue(os.path.isfile(lock_file))
 
+    def test_acquire_lock_succeeds_when_state_dir_already_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = os.path.join(tmp, "existing-dir")
+            os.makedirs(state_dir)
+            lock_file = os.path.join(state_dir, "failures-cache.lock")
+            acquired = failures_mod._acquire_lock(lock_file)
+            self.assertTrue(acquired)
+            self.assertTrue(os.path.isfile(lock_file))
+
 
 class FailuresRouteMissingDirTest(unittest.TestCase):
     def setUp(self):
