@@ -30,6 +30,23 @@ is_premium_file() {
   node -e 'try{process.exit(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).premiumPriority===true?0:1)}catch(e){process.exit(1)}' "$1" 2>/dev/null
 }
 
+# Move a task file into a queue folder without ever dropping it silently. If the destination already holds a file of that
+# name, the incoming file is moved aside (same folder, name suffixed .collision-<UTC>-<pid>) and ONE worker-log line names both
+# paths: the source is never left behind, and the existing destination file is never overwritten.
+move_task_no_clobber() {
+  local src="$1" dst="$2" aside
+  if [[ -e "$dst" ]]; then
+    aside="${dst}.collision-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    if mv -- "$src" "$aside" 2>/dev/null; then
+      printf '%s [worker-%s] collision: %s already exists; moved the incoming file aside to %s\n' "$(date -u +%FT%TZ)" "${INSTANCE_ID:-?}" "$src" "$aside" >> "${LOG_FILE:-/dev/stderr}"
+      return 0
+    fi
+    printf '%s [worker-%s] collision: %s already exists and moving the incoming file aside failed; left in place\n' "$(date -u +%FT%TZ)" "${INSTANCE_ID:-?}" "$src" >> "${LOG_FILE:-/dev/stderr}"
+    return 1
+  fi
+  mv -- "$src" "$dst"
+}
+
 # Worker lanes are one per GPU, named for the GPU (src/lanes.js: worker-3090, worker-p40). Every
 # lane claims ANY pending task by priority -- there is no reasoning/worker split (2026-09-19).
 # restartTargetFor() (dead-process-check.js) restarts a lane using the same lane definition.
@@ -252,7 +269,7 @@ rm -f "$draft_out"
 
   if [[ "$draft_succeeded" == "true" && "$draft_blocked" == "true" ]]; then
     mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
-    mv -n "$wpath" "${QUEUE_DIR}/blocked/${name}"
+    move_task_no_clobber "$wpath" "${QUEUE_DIR}/blocked/${name}"
     printf '[worker-%s] blocked %s: %s\n' "$INSTANCE_ID" "$task_id" "$draft_result" >&2
     node "$(dirname "${BASH_SOURCE[0]}")/dispatch-cleanup.js" "$task_id" >&2 || printf '[worker-%s] dispatch-queue cleanup failed for %s (entry may remain)\n' "$INSTANCE_ID" "$task_id" >&2
   elif [[ "$draft_succeeded" == "true" && "$draft_needs_clarification" == "true" ]]; then
@@ -260,11 +277,11 @@ rm -f "$draft_out"
     # queue/needs-clarification/ and ends the lease. A wok worker files it here, as before. The is-node check runs once, in this branch.
     if node "${PACKAGE_SRC_DIR}/node-outbox.js" is-node; then
       mkdir -p "${QUEUE_DIR}/node-outbox" >/dev/null 2>&1
-      mv -n "$wpath" "${QUEUE_DIR}/node-outbox/${name}"
+      move_task_no_clobber "$wpath" "${QUEUE_DIR}/node-outbox/${name}"
       printf '[worker-%s] %s stopped on a node with a question, ready to send to wok: %s\n' "$INSTANCE_ID" "$task_id" "$task_id" >&2
     else
       mkdir -p "${QUEUE_DIR}/needs-clarification" >/dev/null 2>&1
-      mv -n "$wpath" "${QUEUE_DIR}/needs-clarification/${name}"
+      move_task_no_clobber "$wpath" "${QUEUE_DIR}/needs-clarification/${name}"
       printf '[worker-%s] %s needs a human decision -- moved to needs-clarification/\n' "$INSTANCE_ID" "$task_id" >&2
     fi
   elif [[ "$draft_succeeded" == "true" && "$draft_recorded" == "true" ]]; then
@@ -281,7 +298,7 @@ rm -f "$draft_out"
       fi
     fi
     mkdir -p "${QUEUE_DIR}/${recorded_dest}" >/dev/null 2>&1
-    mv -n "$wpath" "${QUEUE_DIR}/${recorded_dest}/${name}"
+    move_task_no_clobber "$wpath" "${QUEUE_DIR}/${recorded_dest}/${name}"
     printf '[worker-%s] recorded %s -- script handler finished, no review needed: moved to %s/\n' "$INSTANCE_ID" "$task_id" "$recorded_dest" >&2
     node "$(dirname "${BASH_SOURCE[0]}")/dispatch-cleanup.js" "$task_id" >&2 || printf '[worker-%s] dispatch-queue cleanup failed for %s (entry may remain)\n' "$INSTANCE_ID" "$task_id" >&2
     # CEO Concerns: a concern's new state decides where it really belongs (back in pending/, waiting in concerns/, or closed in done/).
@@ -302,7 +319,7 @@ rm -f "$draft_out"
       printf '[worker-%s] draft succeeded for %s but it is not ready to send to wok (%s) -- blocked on the node\n' "$INSTANCE_ID" "$task_id" "$draft_content_gap" >&2
       node "${PACKAGE_SRC_DIR}/node-send-gate.js" block "$wpath" "$draft_content_gap" 2>/dev/null || true
       mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
-      mv -n "$wpath" "${QUEUE_DIR}/blocked/${name}"
+      move_task_no_clobber "$wpath" "${QUEUE_DIR}/blocked/${name}"
     else
       # Draft destination (AGENT_MANAGER_NODE_REVIEWS): node-review when the switch is shadow or on, else node-outbox. A failed or unknown answer is logged and files to node-outbox.
       node_dest="$(node "${PACKAGE_SRC_DIR}/node-outbox.js" draft-dest 2>/dev/null)" || node_dest=""
@@ -311,7 +328,7 @@ rm -f "$draft_out"
         *) printf '[worker-%s] draft-dest gave no usable folder for %s (got "%s"); filing to node-outbox\n' "$INSTANCE_ID" "$task_id" "$node_dest" >&2; node_dest="node-outbox" ;;
       esac
       mkdir -p "${QUEUE_DIR}/${node_dest}" >/dev/null 2>&1
-      mv -n "$wpath" "${QUEUE_DIR}/${node_dest}/${name}"
+      move_task_no_clobber "$wpath" "${QUEUE_DIR}/${node_dest}/${name}"
       if [[ "$node_dest" == "node-review" ]]; then
         printf '[worker-%s] draft complete on a node, waiting for review on this node: %s\n' "$INSTANCE_ID" "$task_id" >&2
       else
@@ -320,7 +337,7 @@ rm -f "$draft_out"
     fi
   elif [[ "$draft_succeeded" == "true" ]]; then
     mkdir -p "${QUEUE_DIR}/review" >/dev/null 2>&1
-    mv -n "$wpath" "${QUEUE_DIR}/review/${name}"
+    move_task_no_clobber "$wpath" "${QUEUE_DIR}/review/${name}"
     # >&2 so a completed draft lands in the same operator log (local-worker-<lane>.log) as
     # every failure/block branch above -- matches review-runner.sh's "reviewing X" and
     # apply-task.sh's "applying X..." lines. The task JSON already carries a 'draft-done'
@@ -354,7 +371,7 @@ rm -f "$draft_out"
       } catch (e) { /* the move below still releases the task */ }
     ' "$wpath" "$draft_result"
     mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
-    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    move_task_no_clobber "$wpath" "${QUEUE_DIR}/pending/${name}"
     printf '[worker-%s] cloud lane switched off while drafting %s -- released back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$task_id" >&2
     TICK_HAD_INFRA_FAILURE=true
   elif grep -qE "lane host [a-z0-9][a-z0-9-]* is paused \(site in use\): model call stopped" <<< "$draft_result"; then
@@ -380,7 +397,7 @@ rm -f "$draft_out"
       } catch (e) { /* the move below still releases the task */ }
     ' "$wpath" "$draft_result"
     mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
-    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    move_task_no_clobber "$wpath" "${QUEUE_DIR}/pending/${name}"
     printf '[worker-%s] model host paused (site in use) while drafting %s -- released back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$task_id" >&2
     unload_lane_model "site in use"
     TICK_HAD_INFRA_FAILURE=true
@@ -496,7 +513,7 @@ rm -f "$draft_out"
 
     if [[ "$turn_exhaustion_action" == "block" ]]; then
       mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
-      mv -n "$wpath" "${QUEUE_DIR}/blocked/${name}"
+      move_task_no_clobber "$wpath" "${QUEUE_DIR}/blocked/${name}"
       printf '[worker-%s] %s looks structurally oversized (ran out of turns twice on attempt 1) -- blocked immediately instead of retrying %s more times\n' "$INSTANCE_ID" "$task_id" "$(( ${DRAFT_FAILURE_RETRY_LIMIT:-5} - 1 ))" >&2
     elif [[ "${failure_count:-1}" -ge "${DRAFT_FAILURE_RETRY_LIMIT:-5}" ]]; then
       # 2026-08-23, Grimmethy: "draft call failed 5 times in a row... giving up rather
@@ -639,11 +656,11 @@ rm -f "$draft_out"
 
       if [[ "$action" == "requeue" ]]; then
         mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
-        mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+        move_task_no_clobber "$wpath" "${QUEUE_DIR}/pending/${name}"
         printf '[worker-%s] requeuing %s after %s failed draft attempts (apparent infra outage) -- back to pending/\n' "$INSTANCE_ID" "$task_id" "$failure_count" >&2
       else
         mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
-        mv -n "$wpath" "${QUEUE_DIR}/blocked/${name}"
+        move_task_no_clobber "$wpath" "${QUEUE_DIR}/blocked/${name}"
         printf '[worker-%s] giving up on %s after %s failed draft attempts -- moved to blocked/\n' "$INSTANCE_ID" "$task_id" "$failure_count" >&2
       fi
     fi
@@ -669,7 +686,7 @@ rm -f "$draft_out"
       } catch (e) { /* the move below still releases the task */ }
     ' "$wpath" "$INSTANCE_ID" "$draft_result"
     mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
-    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    move_task_no_clobber "$wpath" "${QUEUE_DIR}/pending/${name}"
     printf '[worker-%s] one-off tick ended with %s not finished -- released back to pending/\n' "$INSTANCE_ID" "$task_id" >&2
   fi
   write_heartbeat_file "$INSTANCE_ID" "idle" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT"
@@ -717,7 +734,7 @@ CONSECUTIVE_INFRA_FAILURES=0
 # pending/ (2026-12-02, carried by hand). Before this, "a task already in drafting/ waits there until the worker is switched back on": a cloud lane is
 # normally off and comes on only for a pin, so a leftover whose draft had failed (worker-cloud2, 'Ollama endpoint http://127.0.0.1:7480 is not reachable',
 # 2026-12-02 17:53Z) sat in drafting/worker-cloud2/ for 2h50m with no route to release it. Same shape as the switched-off-mid-draft release: one history
-# line, mv -n (an existing pending/ copy is never overwritten), no draft attempt, no failure count. Runs only at the top of an off tick, so nothing in this
+# line, a no-clobber move (an existing pending/ copy is never overwritten), no draft attempt, no failure count. Runs only at the top of an off tick, so nothing in this
 # process is drafting the item.
 HOST_PAUSED_TICKS=0
 # unload_lane_model <why>: unload this lane's model from its own host through the GPU arbiter (src/gpu-arbiter.js unloadLane, rx580 FF-2); it logs one line
@@ -732,7 +749,7 @@ release_drafting_leftovers_while_off() {
   # 1) Release pinned tasks that are stuck in their OWN project's drafting/<lane>/ folder
   #    (a pin to another project's lane does not put files here, but a pin to THIS lane that
   #     got mid-draft when the switch flipped does). Same release shape as the cross-project
-  #     case below: one history line, mv -n, no draft attempt, no failure count.
+  #     case below: one history line, a no-clobber move, no draft attempt, no failure count.
   [[ -d "$dir" ]] || return 0
   for wpath in "$dir"/*.json; do
     [[ -f "$wpath" ]] || continue
@@ -757,11 +774,11 @@ release_drafting_leftovers_while_off() {
       if [[ "$is_node_task" == "false" ]]; then
         printf '[worker-%s] %s -- finished draft (%s) left in drafting/ -- shipping to %s/ instead of releasing\n' "$INSTANCE_ID" "$why" "$name" "$target_folder" >&2
         mkdir -p "${QUEUE_DIR}/${target_folder}" >/dev/null 2>&1
-        mv -n "$wpath" "${QUEUE_DIR}/${target_folder}/${name}"
+        move_task_no_clobber "$wpath" "${QUEUE_DIR}/${target_folder}/${name}"
       else
         printf '[worker-%s] %s -- finished draft (%s) left in drafting/ -- shipping to %s/ instead of releasing\n' "$INSTANCE_ID" "$why" "$name" "$target_folder" >&2
         mkdir -p "${QUEUE_DIR}/${target_folder}" >/dev/null 2>&1
-        mv -n "$wpath" "${QUEUE_DIR}/${target_folder}/${name}"
+        move_task_no_clobber "$wpath" "${QUEUE_DIR}/${target_folder}/${name}"
       fi
       continue
     fi
@@ -776,7 +793,7 @@ release_drafting_leftovers_while_off() {
       } catch (e) { /* the move below still releases the task */ }
     ' "$wpath" "$why"
     mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
-    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    move_task_no_clobber "$wpath" "${QUEUE_DIR}/pending/${name}"
     printf '[worker-%s] %s -- released leftover %s back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$why" "$name" >&2
   done
   # 2) Release pinned tasks stuck in ANOTHER project's drafting/<lane>/ folder. A pin writes
@@ -810,7 +827,7 @@ release_drafting_leftovers_while_off() {
             } catch (e) { /* the move below still releases the task */ }
           ' "$pin_draft_path"
           mkdir -p "$pin_pending_dir" >/dev/null 2>&1
-          mv -n "$pin_draft_path" "$pin_pending_path"
+          move_task_no_clobber "$pin_draft_path" "$pin_pending_path"
           printf '[worker-%s] %s -- released pinned task %s from %s/drafting/%s/ back to %s/pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$why" "$pin_task_id" "$pin_queue_dir" "$INSTANCE_ID" "$pin_queue_dir" >&2
         fi
       fi
@@ -1643,7 +1660,7 @@ while :; do                                                                     
         # 2026-09-12 (screaminggoatclubmt, real live race: worker-p40 and worker-1 both
         # logged "claiming pipeline-debrief-...json" for the SAME pending file within the
         # same tick, then worker-1's own draft call failed with ENOENT for its drafting/
-        # copy): `mv -n`'s no-clobber flag only guards the DESTINATION path -- useless as
+        # copy): the no-clobber flag of mv only guards the DESTINATION path -- useless as
         # cross-lane protection here, since every instance claims into its own distinct
         # drafting/<INSTANCE_ID>/ subdir, so two lanes racing for the same pending item
         # never collide on the same target and -n has nothing to refuse. What DOES make
@@ -1657,7 +1674,8 @@ while :; do                                                                     
         # announcing anything or touching heartbeat state, and skip this item cleanly (not
         # an infra-shaped failure, not a real error -- just a race this lane legitimately
         # lost) if it didn't land.
-        if ! mv -n "$wpath" "$new_wpath" 2>/dev/null || [[ ! -f "$new_wpath" ]]; then
+        # Hard-link claim: ln fails if new_wpath already exists (another lane won), so nothing is ever overwritten or moved aside.
+        if ! ln -- "$wpath" "$new_wpath" 2>/dev/null || ! rm -f -- "$wpath" || [[ ! -f "$new_wpath" ]]; then
           printf '[worker-%s] lost claim race for %s (another lane claimed it first this tick) -- skipping\n' "$INSTANCE_ID" "$name" >&2
           continue
         fi
