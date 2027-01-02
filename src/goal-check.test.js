@@ -54,6 +54,19 @@ test('a miss stores sentence and proof and files one repair on the feature', () 
   assert.equal(s.results[0].proof.text, 'no caller');
 });
 
+test('a second check of the same item appends a row and keeps the first row unchanged', () => {
+  const d = dir();
+  const { item } = gc.onFeatureCompletedGoalCheck('f1', { pipelineDir: d, sources: src(['a']) });
+  gc.recordResult({ pipelineDir: d, result: { itemId: item.id, verdict: 'not connected', unmetSentence: 'Do Y.', proof: { kind: 'run', text: 'no caller' } } });
+  const first = gc.readStore(d).results[0];
+  gc.recordResult({ pipelineDir: d, result: { itemId: item.id, verdict: 'works', proof: { kind: 'run', text: 'caller ok' } } });
+  const s = gc.readStore(d);
+  assert.equal(s.results.length, 2);
+  assert.deepEqual(s.results[0], first);
+  assert.equal(s.results[1].verdict, 'works');
+  assert.equal(s.repairs.length, 1);
+});
+
 test('goal check reads only matching done records that have a merge time', () => {
   const d = dir();
   const done = path.join(d, 'queue', 'done');
