@@ -1,0 +1,8 @@
+{
+  "writers": {
+    "local": { "client": "local", "model": null },
+    "haiku": { "client": "claude", "model": "claude-haiku-5-5" },
+    "sonnet": { "client": "claude", "model": null },
+    "opus": { "client": "claude", "model": null }
+  }
+}
