@@ -1058,7 +1058,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
               || { source: 'needs-clarification-triage', bucket: 'E-decompose-loop', openQuestions: nc.openQuestions || '', blockedReason: task.blockedReason || '' },
             originalTaskId: id0,
             decomposeBlockedAt: (task.stalenessFlag && task.stalenessFlag.at) || now,
-          }, { pipelineDir }); // Required: the helper throws TypeError without this sweep's pipelineDir (no live-queue fallback).
+          }, { pipelineDir }); // Required: surfaceDecomposeDesignQuestion requires options.pipelineDir (non-empty string) and throws a TypeError before any queue write without it; it no longer reads AGENT_MANAGER_PIPELINE_DIR or has a package-root default. Incident 2026-09-21: every bucket-E test run wrote 'xxxx...' fixtures into the live agent-manager queue/awaiting-confirm/ (see needs-clarification-triage.test.js).
           if (surfaced) log(`${id0}: bucket E decompose question surfaced -> ${surfaced.filePath}`);
         } catch (e) {
           log(`${id0}: surfacing decompose question failed (non-fatal): ${e.message}`);
