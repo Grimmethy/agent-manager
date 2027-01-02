@@ -327,6 +327,47 @@ test('readPublished on a missing or unparsable file is null', (t) => {
   assert.equal(readPublished(dir, 'agent-manager'), null);
 });
 
+test('readPublished list form returns {repo, sha} for one and for several entries', (t) => {
+  const dir = tempDir(t, 'ncp-test-list-');
+  fs.writeFileSync(path.join(dir, 'latest.json'), JSON.stringify([{ repo: 'a', sha: SHA, bundle: 'a.bundle', branch: 'master' }]));
+  assert.deepEqual(readPublished(dir), [{ repo: 'a', sha: SHA }]);
+  fs.writeFileSync(path.join(dir, 'latest.json'), JSON.stringify([
+    { repo: 'a', sha: SHA, bundle: 'a.bundle' }, { repo: 'b', sha: OTHER, bundle: 'b.bundle' }, { repo: 'c' },
+  ]));
+  assert.deepEqual(readPublished(dir), [{ repo: 'a', sha: SHA }, { repo: 'b', sha: OTHER }]);
+});
+
+test('readPublished list form gives [] for empty, missing and corrupt', (t) => {
+  const dir = tempDir(t, 'ncp-test-list-');
+  assert.deepEqual(readPublished(dir), []);
+  assert.deepEqual(readPublished(path.join(dir, 'nope')), []);
+  fs.writeFileSync(path.join(dir, 'latest.json'), '{not json');
+  assert.deepEqual(readPublished(dir), []);
+});
+
+test('readPublished list form uses AGENT_MANAGER_CODE_PUBLISH_DIR without a dir argument', (t) => {
+  const dir = tempDir(t, 'ncp-test-list-');
+  fs.writeFileSync(path.join(dir, 'latest.json'), JSON.stringify([{ repo: 'a', sha: SHA, bundle: 'a.bundle' }]));
+  const prev = process.env.AGENT_MANAGER_CODE_PUBLISH_DIR;
+  process.env.AGENT_MANAGER_CODE_PUBLISH_DIR = dir;
+  try {
+    assert.deepEqual(readPublished(), [{ repo: 'a', sha: SHA }]);
+    delete process.env.AGENT_MANAGER_CODE_PUBLISH_DIR;
+    assert.deepEqual(readPublished(), []);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_CODE_PUBLISH_DIR;
+    else process.env.AGENT_MANAGER_CODE_PUBLISH_DIR = prev;
+  }
+});
+
+test('readPublished with a repo still returns the single entry or null', (t) => {
+  const dir = tempDir(t, 'ncp-test-list-');
+  const entry = { repo: 'a', sha: SHA, bundle: 'a.bundle', branch: 'master' };
+  fs.writeFileSync(path.join(dir, 'latest.json'), JSON.stringify([entry]));
+  assert.deepEqual(readPublished(dir, 'a'), entry);
+  assert.equal(readPublished(dir, 'zzz'), null);
+});
+
 test('source avoids history-changing git verbs, the force flag and timers', () => {
   const src = fs.readFileSync(path.join(__dirname, 'node-code-publish.js'), 'utf8');
   const banned = [/\breset\b/, /\bcheckout\b/, /\bstash\b/, /\bmerge\b/, /\bpush\b/, /--force/, /\s-f\b/, new RegExp('set' + 'Interval'), new RegExp('set' + 'Timeout')];

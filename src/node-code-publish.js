@@ -191,8 +191,22 @@ function publishCode(options) {
   return { reason: 'published', sha: result.sha, bundle: entry.bundle, branch: result.branch };
 }
 
-// Returns this repo's entry from latest.json, or null. Never throws.
+// With a repo: returns this repo's entry from latest.json, or null. Never throws.
+// Without a repo (list form, new): returns every published entry as [{repo, sha}] from outDir, or from
+// AGENT_MANAGER_CODE_PUBLISH_DIR when outDir is not given. [] when nothing is published or the folder is unreadable.
+// Later steps move callers onto the list form.
 function readPublished(outDir, repo) {
+  if (repo === undefined) {
+    try {
+      const dir = outDir || process.env.AGENT_MANAGER_CODE_PUBLISH_DIR;
+      if (!dir || typeof dir !== 'string') return [];
+      return readList(dir, nodeFs)
+        .filter((e) => typeof e.sha === 'string' && e.sha)
+        .map((e) => ({ repo: e.repo, sha: e.sha }));
+    } catch (_) {
+      return [];
+    }
+  }
   try {
     return readList(outDir, nodeFs).find((e) => e.repo === repo) || null;
   } catch (_) {
