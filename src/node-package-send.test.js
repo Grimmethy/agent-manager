@@ -206,6 +206,42 @@ test('a plan-stage question with no draft is sent as a stop carrying the questio
   assert.deepEqual(fs.readdirSync(s.sent), ['q.json']);
 });
 
+test('a stop record with a blank openQuestions is not sent as a question and is not posted to the package route', async () => {
+  const s = setup();
+  put(s, 'w.json', { id: 'HUB8-04-x', title: 'T', needsClarification: { reason: 'design-decision', openQuestions: '   ' } });
+  const urls = [];
+  const post = async (url) => { urls.push(url); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(urls.filter((u) => u.endsWith('/package')), []);
+  assert.deepEqual(fs.readdirSync(s.outbox), ['w.json']);
+});
+
+test('a stop record whose openQuestions is not a string is not sent as a question and does not throw', async () => {
+  const s = setup();
+  put(s, 'n.json', { id: 'HUB8-05-x', title: 'T', needsClarification: { reason: 'design-decision', openQuestions: 42 } });
+  const urls = [];
+  const post = async (url) => { urls.push(url); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(urls.filter((u) => u.endsWith('/package')), []);
+  assert.deepEqual(fs.readdirSync(s.outbox), ['n.json']);
+});
+
+test('a needsClarification with a question but no reason is not a stop record, so it is not sent as a question', async () => {
+  const s = setup();
+  put(s, 'r.json', { id: 'HUB8-06-x', title: 'T', needsClarification: { openQuestions: 'Which branch?' } });
+  const urls = [];
+  const post = async (url) => { urls.push(url); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(urls.filter((u) => u.endsWith('/package')), []);
+  assert.deepEqual(fs.readdirSync(s.outbox), ['r.json']);
+});
+
 test('a draft with a question is sent with its draft as before', async () => {
   const s = setup();
   put(s, 'd.json', { ...REC('d'), needsClarification: { reason: 'design-decision', openQuestions: 'Q?' } });
