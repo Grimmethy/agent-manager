@@ -1786,8 +1786,21 @@ function buildPlanPrompt(task) {
   const base = source && typeof source.buildPlanPrompt === 'function'
     ? source.buildPlanPrompt(task)
     : genericFallbackPlanPrompt(task);
-  return rustGuideBlock() + (prior ? prior + base : base);
+  return rustGuideBlock() + (prior ? prior + base : base) + BEHAVIOURAL_CRITERIA_RULES;
 }
+
+// Behavioural-criteria rules, appended to every plan prompt by buildPlanPrompt below (shared,
+// not per-source), so each criterion is a check on behaviour the test run or a command can prove.
+const BEHAVIOURAL_CRITERIA_RULES = [
+  '',
+  'CRITERIA RULES (apply to every criterion you write):',
+  '- Each criterion states what the code does once the change is made, and must be checked by running tests in this repo, or by a command whose output proves that behaviour. Take every criterion from a sentence of the request, not from a guess about how the code is named.',
+  '- A criterion must not require a grep for an identifier name the request did not give you. Name a symbol in a check only when the request names it.',
+  '- For a change that adds behaviour, a check reads the lines the change ADDS and runs them.',
+  '- When the request asks to remove, rename or replace something, a "no match" grep for it over the whole files is the right check.',
+  '- A grep or a file check is enough when the request changes only comments, docs or config; a behaviour change needs a test that runs.',
+  '- Put any check that can only run after the branch merges on its own line starting AFTER MERGE:. Those lines are for the human reviewer and are not criteria.',
+].join('\n');
 
 // Rust guide for local models: loaded into the prompt only when the repo the pipeline
 // builds for has a Cargo.toml at its root (isRustRepo). Static text, read per prompt build.
