@@ -1300,6 +1300,10 @@ test('isDraftFailureBlock / isStructurallyOversizedDraftFailure recognize blocke
   assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'STRUCTURALLY OVERSIZED: ran out of turns twice' }), true);
   assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'draft call failed 5 times in a row' }), false);
   assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'review', blockedReason: 'STRUCTURALLY OVERSIZED' }), false);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'structurally oversized, lowercase' }), true);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft' }), false);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'OVERSIZED without the required phrase' }), false);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'implement', blockedReason: 'STRUCTURALLY OVERSIZED' }), false);
 });
 
 test('rejectRetryCheck escalates a structurally-oversized draft failure straight to needs-clarification, never blind-retrying it', () => {
