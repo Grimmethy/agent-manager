@@ -51,7 +51,7 @@ function laneIdleLaneHtml(g) {
   }).join('');
   return `<section class="lane-idle-lane" data-lane="${laneIdleEsc(g.lane)}" style="margin-bottom:12px">
     <table class="lane-idle-table" style="width:100%"><thead><tr>${ths}</tr></thead><tbody><tr>${tds.join('')}</tr></tbody></table>
-    <div class="lane-idle-strip" style="height:60px; display:flex; align-items:flex-end; margin-top:6px">${bars}</div>
+    <div class="lane-idle-strip" style="height:60px; display:flex; align-items:flex-end; margin-top:8px">${bars}</div>
   </section>`;
 }
 
