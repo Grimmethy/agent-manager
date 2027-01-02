@@ -43,7 +43,7 @@ test('originProjectFor matches registry by real path, tolerates symlinks, return
 test('applyBrainDumpSort skips an entry suppressed after its sort task was queued', () => {
   const dir = tmp();
   const bd = path.join(dir, 'brain-dump.json');
-  fs.writeFileSync(bd, JSON.stringify({ entries: [{ id: 'e1', status: 'captured', rawText: 'x', suppressed: true, raisedBy: { taskId: 't' } }] }));
+  fs.writeFileSync(bd, JSON.stringify({ entries: [{ id: 'e1', capturedAt: '2026-09-19T00:00:00.000Z', status: 'captured', rawText: 'x', suppressed: true, raisedBy: { taskId: 't' } }] }));
   const res = applyBrainDumpSort({
     implementResponse: '{}', task: { promptContext: { brainDumpEntryId: 'e1', rawText: 'x' } },
     brainDumpPath: bd, secondBrainDir: dir, pipelineDir: dir,
@@ -70,7 +70,7 @@ test('applyBrainDumpSort routes a machine finding to the project that raised it,
   try {
     const rawText = 'Health watchdog swallows docker failure\n\nThe catch block is unreachable.';
     const bd = path.join(dir, 'brain-dump.json');
-    fs.writeFileSync(bd, JSON.stringify({ entries: [{ id: 'e1', status: 'captured', rawText, raisedBy: { taskId: 'change-review-d07cd56', repoRoot: pf.repoRoot } }] }));
+    fs.writeFileSync(bd, JSON.stringify({ entries: [{ id: 'e1', capturedAt: '2026-09-19T00:00:00.000Z', status: 'captured', rawText, raisedBy: { taskId: 'change-review-d07cd56', repoRoot: pf.repoRoot } }] }));
     // The classifier guesses agent-manager (its own-project bias) -- the origin must win.
     const implementResponse = JSON.stringify({ category: 'task', secondBrainPath: 'Ideas/x.md', actionable: true, belongsToProject: 'agent-manager' });
     const res = applyBrainDumpSort({
@@ -114,7 +114,7 @@ test('applyBrainDumpSort files an investigation-shaped machine finding as a note
   try {
     const rawText = 'Volume shared by two services\n\nWorth confirming the two processes use disjoint subdirectories.';
     const bd = path.join(dir, 'brain-dump.json');
-    fs.writeFileSync(bd, JSON.stringify({ entries: [{ id: 'e1', status: 'captured', rawText, raisedBy: { taskId: 't', repoRoot } }] }));
+    fs.writeFileSync(bd, JSON.stringify({ entries: [{ id: 'e1', capturedAt: '2026-09-19T00:00:00.000Z', status: 'captured', rawText, raisedBy: { taskId: 't', repoRoot } }] }));
     const implementResponse = JSON.stringify({ category: 'note', secondBrainPath: 'Ideas/shared-volume.md', actionable: true, belongsToProject: 'pf-client-portal' });
     const res = applyBrainDumpSort({
       implementResponse, task: { promptContext: { brainDumpEntryId: 'e1', rawText, projectLabels: ['pf-client-portal'] } },

@@ -30,6 +30,7 @@ const {
   isInvestigationFinding,
 } = require('./brain-dump-sort-classify.js');
 const { processAmbiguousBrainDump } = require('./scoped-clarification.js');
+const { BrainDumpQueueCorruptError, validateBrainDumpItem } = require('./brain-dump-queue-validate.js');
 
 function readProjectRegistry() {
   const registryPath = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || path.join(__dirname, '..', 'projects.json');
@@ -170,16 +171,24 @@ function appendMarkdownLineAtomic(fullPath, line) {
   writeAtomicSync(fullPath, contents);
 }
 
+// Throws BrainDumpQueueCorruptError on invalid JSON or a wrong top-level shape -- never an empty
+// queue for those. A missing file is still the legitimate empty state. Malformed items are
+// skipped and counted in `skipped`.
 function loadBrainDump(filePath) {
+  const raw = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '{"entries":[]}';
   let data;
   try {
-    data = JSON.parse(fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '{"entries":[]}');
+    data = JSON.parse(raw);
   } catch (err) {
-    console.error(`[loadBrainDump] ${filePath}: ${err.message}${err.stack ? `\n${err.stack}` : ''} — returning empty store`);
-    data = { entries: [] };
+    throw new BrainDumpQueueCorruptError(`brain-dump queue at ${filePath} is not valid JSON: ${err.message}`);
   }
-  if (!Array.isArray(data.entries)) data.entries = [];
-  return data;
+  if (data === null || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.entries)) {
+    throw new BrainDumpQueueCorruptError(`brain-dump queue at ${filePath} must be an object with an "entries" array`);
+  }
+  const items = data.entries.filter(validateBrainDumpItem);
+  const skipped = data.entries.length - items.length;
+  if (skipped > 0) console.error(`[loadBrainDump] ${filePath}: skipped ${skipped} malformed item(s)`);
+  return { items, skipped };
 }
 
 // Postcondition read-back (HUB1207 1/2): after a success-path status write, re-read the
@@ -255,7 +264,7 @@ function recoverableSortSkip(data, entry, brainDumpPath, reason, task) {
 function loadAndValidateEntry({ implementResponse, task, brainDumpPath, secondBrainDir, pipelineDir }) {
   const { brainDumpEntryId, rawText, existingQueuedTitles } = task.promptContext;
 
-  const data = loadBrainDump(brainDumpPath);
+  const data = { entries: loadBrainDump(brainDumpPath).items };
 
   const entry = findEntry(data, brainDumpEntryId);
   if (!entry) {
