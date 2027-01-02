@@ -286,6 +286,14 @@ test('formatFileContents joins multiple files with a blank line between them, ea
   assert.equal(out, '--- a.js ---\n```\nconst a = 1;\n```\n\n--- b.js ---\n```\nconst b = 2;\n```');
 });
 
+test('implement prompt grounds a target file: its real CLAUDE_MODEL_CHOICES line appears before the trailing instructions', () => {
+  const repoRoot = path.join(__dirname, '..');
+  const task = { title: 't', domain: 'adhoc', source: 'adhoc', promptContext: {}, targetPaths: ['python/dashboard/app_settings_helpers.py'], repoRoot };
+  const prompt = buildImplementPrompt(task, 'PLAN');
+  assert.ok(prompt.includes('CLAUDE_MODEL_CHOICES = ["sonnet", "opus", "haiku", "fable"]'), 'grounded constant line must be present');
+  assert.ok(prompt.indexOf('Ground truth from target file') < prompt.indexOf('Do not cite file:line'), 'grounding must precede the generation instructions');
+});
+
 test('formatFileContents returns an empty string for no files, not a throw', () => {
   assert.equal(formatFileContents([]), '');
   assert.equal(formatFileContents(undefined), '');
