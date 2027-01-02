@@ -88,6 +88,18 @@ test('attempt tokens are summed per model for the feature only; rows without eva
     assert.deepEqual(src.tokensByModel('alpha'), { m1: 150, m2: 0 });
   }));
 
+test('attempt rows named by taskId (the history log shape) are summed per model for the feature only', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't1.json', { id: 'T1', featureSlug: 'alpha', draftAttempts: [{}] });
+    writeDone(dir, 't9.json', { id: 'T9', featureSlug: 'beta', draftAttempts: [{}] });
+    writeLog(dir, [
+      { at: at(1), type: 'attempt', taskId: 'T1', model: 'm1', evalTokens: 100 },
+      { at: at(2), type: 'attempt', taskId: 'T9', model: 'm1', evalTokens: 999 },
+    ]);
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.tokensByModel('alpha'), { m1: 100 });
+  }));
+
 test('a feature with no stalls gives an empty list; a stall with no end is left out', () =>
   withPipeline(async (dir) => {
     writeDone(dir, 't4.json', {
