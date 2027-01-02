@@ -79,5 +79,32 @@ class ApplyTaskLockDirTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(spaced, LOCK_NAME)))
 
 
+    def test_unheld_existing_override_lock_does_not_block(self):
+        # A lock file that exists but is not flock-held must not count as contention.
+        open(os.path.join(self.override, LOCK_NAME), "w").close()
+        result = self._run(self.override)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("another apply-task run is already in progress", result.stdout)
+        self.assertTrue(os.path.exists(os.path.join(self.override, LOCK_NAME)))
+
+    def test_default_lock_held_does_not_block_override(self):
+        # Contention is checked only in the directory the override names, not in the HOME default.
+        default_dir = os.path.join(self.home, ".local", "state", "agent-manager", "locks")
+        os.makedirs(default_dir)
+        fd = os.open(os.path.join(default_dir, LOCK_NAME), os.O_CREAT | os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = self._run(self.override)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("another apply-task run is already in progress", result.stdout)
+        self.assertTrue(os.path.exists(os.path.join(self.override, LOCK_NAME)))
+
+    def test_missing_override_dir_is_created(self):
+        nested = os.path.join(self.override, "not", "yet", "there")
+        result = self._run(nested)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(os.path.exists(os.path.join(nested, LOCK_NAME)))
+
+
 if __name__ == "__main__":
     unittest.main()
