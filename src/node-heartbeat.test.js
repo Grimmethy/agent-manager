@@ -340,6 +340,41 @@ test('a missing state file or corrupt state JSON gives unknown for all three pul
   assert.deepEqual([pu.pullState, pu.pullSince, pu.pullReason], ['unknown', 'unknown', 'unknown']);
 });
 
+test('a state file holding a non-object JSON value (string, array, number, null) gives unknown for all three pull fields', () => {
+  const t = setup();
+  for (const [label, value] of [['string', '"just a string"'], ['array', '[1, 2, 3]'], ['number', '42'], ['null', 'null']]) {
+    const file = path.join(t.dir, `state-${label}.json`);
+    fs.writeFileSync(file, value);
+    const env = okMarkerEnv(t, { pull: { stateFile: file } });
+    const p = buildPayload(config(env), env, T0, t.deps);
+    assert.deepEqual([p.pullState, p.pullSince, p.pullReason], ['unknown', 'unknown', 'unknown'], label);
+  }
+});
+
+test('applyReply returns "none" when globalPause is not a boolean (string, number, null, undefined)', () => {
+  const t = setup();
+  assert.equal(applyReply({ globalPause: 'true' }, t.env, T0), 'none', 'string');
+  assert.equal(applyReply({ globalPause: 1 }, t.env, T0), 'none', 'number');
+  assert.equal(applyReply({ globalPause: null }, t.env, T0), 'none', 'null');
+  assert.equal(applyReply({ globalPause: undefined }, t.env, T0), 'none', 'undefined');
+});
+
+test('applyReply with globalPause true when no current pause sets one with source "wok" and a 3-minute expiry', () => {
+  const t = setup();
+  assert.equal(applyReply({ globalPause: true }, t.env, T0), 'set');
+  const marker = readPause('global', t.env, T0);
+  assert.equal(marker.source, 'wok');
+  assert.equal(marker.reason, 'global pause from wok');
+  const expires = Date.parse(marker.expiresAt);
+  const expected = T0 + 3 * 60 * 1000;
+  assert.ok(Math.abs(expires - expected) < 1000, `expiresAt ${new Date(expires)} should be ~${new Date(expected)}`);
+});
+
+test('applyReply with globalPause false when no current pause returns "none" and does not throw', () => {
+  const t = setup();
+  assert.equal(applyReply({ globalPause: false }, t.env, T0), 'none');
+});
+
 test('readToken trims the file and refuses an empty one', () => {
   const t = setup();
   assert.equal(readToken(t.env.AGENT_MANAGER_NODE_TOKEN_FILE), TOKEN);
