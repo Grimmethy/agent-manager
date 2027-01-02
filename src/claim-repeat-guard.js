@@ -10,6 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const { find, move, update } = require('./queue-owner');
+const { countTrueRepeats } = require('./revision-decision');
 
 const DEFAULT_LIMIT = 3;
 const DEFAULT_WINDOW_MIN = 15;
@@ -228,7 +229,7 @@ function noteClaim(taskId, opts = {}) {
   return { trip, count, limit };
 }
 
-module.exports = { noteClaim, endedInReviewedDraft, limitOf, DEFAULT_LIMIT, DEFAULT_WINDOW_MIN };
+module.exports = { noteClaim, endedInReviewedDraft, limitOf, countTrueRepeats, DEFAULT_LIMIT, DEFAULT_WINDOW_MIN };
 
 // CLI: node src/claim-repeat-guard.js <id>   exit 3 = tripped (skip the claim), 0 = proceed, 2 = usage or read error.
 if (require.main === module) {
