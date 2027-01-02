@@ -181,7 +181,7 @@ function buildEffectivePrompt({ prompt, allowSideFindings, allowAmplification, c
 // assertable in tests with no live CLI process). Pure except for the single
 // process.env.CLAUDE_EFFORT read the inline code already had; MODEL and
 // MAX_BUDGET_USD are the same module-level constants the inline code read.
-function buildCliArgs({ prompt, model, effort, maxTurns, allowedTools, permissionMode, resume, addDirs }) {
+function buildCliArgs({ prompt, model, effort, maxTurns, allowedTools, permissionMode, resume, newSessionId, addDirs }) {
   // Hard ceiling (see DRAFT_MAX_TURNS above, brain-dump bd-1788707820332) -- a
   // caller asking for 61 turns gets 20, a caller asking for 1 keeps 1.
   const effectiveMaxTurns = Math.min(maxTurns, DRAFT_MAX_TURNS);
@@ -230,6 +230,9 @@ function buildCliArgs({ prompt, model, effort, maxTurns, allowedTools, permissio
   // prior callOnce() (parsed.session_id, already returned below) is what a caller passes
   // back in here for its next message.
   if (resume) args.push('--resume', resume);
+  // newSessionId: the caller chooses the id of the session this call starts (a UUID), so it can watch and read that session's file
+  // while the first answer is still being written.
+  else if (newSessionId) args.push('--session-id', newSessionId);
   // addDirs (2026-08-31, system-wide Chat panel): extra directories the `claude` CLI is
   // allowed to Read/Grep/Glob/Edit/Write in, on top of `cwd`. The dashboard's Chat panel
   // roots `cwd` at the agent-manager repo and passes one entry per registered
@@ -447,7 +450,7 @@ function parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable }) {
   };
 }
 
-async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, permissionMode = 'dontAsk', cwd, timeoutMs, sandbox, resume, addDirs, allowSideFindings = true, allowAmplification = false, conceptId = null, consumer, taskId, taskClass, subscriptionLogin = false }) {
+async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, permissionMode = 'dontAsk', cwd, timeoutMs, sandbox, resume, newSessionId, addDirs, allowSideFindings = true, allowAmplification = false, conceptId = null, consumer, taskId, taskClass, subscriptionLogin = false }) {
   const workDir = resolveWorkDir(cwd, subscriptionLogin);
   const usageHeaders = buildUsageHeaders({ consumer: consumer || 'other:claude-client', taskId, taskClass });
   const datedPrompt = buildEffectivePrompt({ prompt, allowSideFindings, allowAmplification, conceptId });
@@ -464,6 +467,7 @@ async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, per
     allowedTools,
     permissionMode,
     resume,
+    newSessionId,
     addDirs,
   });
 
@@ -485,7 +489,9 @@ async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, per
 async function call(opts, maxRetries = 2) {
   let lastDegenerate = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    let result = await callOnce(opts);
+    // A retry goes on in the session the first try made: the CLI refuses a chosen id a second time ("already in use").
+    const attemptOpts = attempt > 0 && opts.newSessionId && !opts.resume ? { ...opts, resume: opts.newSessionId } : opts;
+    let result = await callOnce(attemptOpts);
     // Same extraction as local-client.js's call() -- see side-finding.js's own header.
     if (opts.allowSideFindings !== false && result.response && result.response.includes('SIDE-FINDING:')) {
       const { cleanText, findings } = extractSideFindings(result.response);
@@ -614,7 +620,7 @@ module.exports = { call, callOnce, majorityVote, detectDegenerate, assertSubscri
 
 // CLI: node claude-client.js <request.json>
 // request.json: { prompt, model, maxTurns, allowedTools, permissionMode, maxRetries,
-//                 cwd, resume, addDirs: [string, ...],
+//                 cwd, resume, newSessionId, addDirs: [string, ...],
 //                 mode: "single" | "majority-vote", classifyMarkers: [string, ...] }
 // Writes the JSON result to stdout. Mirrors local-client.js's own CLI shape.
 if (require.main === module) {

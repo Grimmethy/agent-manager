@@ -102,5 +102,37 @@ class CountsTest(unittest.TestCase):
         self.assertEqual((c["dialOff"], c["switchedOff"]), (4, 1))
 
 
+class DialSlotAndHoldTest(unittest.TestCase):
+    DEFS = [
+        {"id": "worker-cloud", "cloud": True, "env": {"OLLAMA_URL": "https://gw.example/a"}},
+        {"id": "worker-cloud2", "cloud": True, "env": {}},
+        {"id": "worker-x", "cloud": False, "env": {"OLLAMA_URL": "http://localhost:11434"}},
+    ]
+
+    def test_slot_count_skips_gateway_less_cloud_lanes(self):
+        dial = lanes(("worker-cloud", False), ("worker-cloud2", False))
+        self.assertEqual(cloud_dial.dial_slot_count(dial, self.DEFS), 1)
+
+    def test_slot_count_is_zero_without_lanes(self):
+        self.assertEqual(cloud_dial.dial_slot_count([], self.DEFS), 0)
+        self.assertEqual(cloud_dial.dial_slot_count(None, None), 0)
+
+    def test_hold_has_exact_keys_and_held_matches_lane_states(self):
+        status = {"count": 0, "setAt": "2026-11-16T11:00:00.000Z", "lanes": [{"id": "worker-cloud", "rank": 0, "off": True}, {"id": "worker-cloud2", "rank": 1, "off": False}]}
+        derived = cloud_dial.lane_states(status["lanes"], {}, set(), NOW)
+        for lid in ("worker-cloud", "worker-cloud2"):
+            hold = cloud_dial.dial_hold_for_lane(lid, status, NOW)
+            self.assertEqual(set(hold), {"held", "count", "setOn", "reason"})
+            expected = next(s["state"] for s in derived if s["id"] == lid) == "dialOff"
+            self.assertEqual(hold["held"], expected, lid)
+            self.assertEqual(hold["count"], 0)
+            self.assertEqual(hold["setOn"], "2026-11-16T11:00:00.000Z")
+        self.assertTrue(cloud_dial.dial_hold_for_lane("worker-cloud", status, NOW)["held"])
+        self.assertFalse(cloud_dial.dial_hold_for_lane("worker-cloud2", status, NOW)["held"])
+
+    def test_hold_with_unreadable_dial_is_null_and_says_so(self):
+        self.assertEqual(cloud_dial.dial_hold_for_lane("worker-cloud", None, NOW), {"held": None, "count": None, "setOn": None, "reason": "dial unreadable"})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -548,6 +548,48 @@ test('callOnce omits --resume entirely on a first message with no prior session'
   });
 });
 
+test('callOnce hands a chosen session id to a new session, and never together with --resume', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    const seen = [];
+    await withMockedClient(
+      (bin, args) => { if (args.includes('-p')) seen.push(args); return JSON.stringify({ result: 'ok' }); },
+      async ({ callOnce }) => {
+        await callOnce({ prompt: 'first message', newSessionId: 'id-new' });
+        await callOnce({ prompt: 'follow-up', resume: 'id-old', newSessionId: 'id-new' });
+        await callOnce({ prompt: 'no id' });
+      },
+    );
+    assert.equal(seen[0][seen[0].indexOf('--session-id') + 1], 'id-new');
+    assert.ok(!seen[1].includes('--session-id'));
+    assert.equal(seen[1][seen[1].indexOf('--resume') + 1], 'id-old');
+    assert.ok(!seen[2].includes('--session-id'));
+  });
+});
+
+test('call resumes the chosen session on a retry, because the CLI refuses the same new id twice', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    const seen = [];
+    await withMockedClient(
+      (bin, args) => { if (args.includes('-p')) seen.push(args); return JSON.stringify({ result: seen.length === 1 ? '' : 'a real answer to the question' }); },
+      async ({ call }) => {
+        const result = await call({ prompt: 'first message', newSessionId: 'id-new', allowSideFindings: false });
+        assert.equal(result.attempts, 2);
+      },
+    );
+    assert.equal(seen[0][seen[0].indexOf('--session-id') + 1], 'id-new');
+    assert.ok(!seen[0].includes('--resume'));
+    assert.ok(!seen[1].includes('--session-id'));
+    assert.equal(seen[1][seen[1].indexOf('--resume') + 1], 'id-new');
+    // A caller that resumes keeps resuming its own session on a retry.
+    seen.length = 0;
+    await withMockedClient(
+      (bin, args) => { if (args.includes('-p')) seen.push(args); return JSON.stringify({ result: seen.length === 1 ? '' : 'a real answer to the question' }); },
+      async ({ call }) => { await call({ prompt: 'follow-up', resume: 'id-old', newSessionId: 'id-new', allowSideFindings: false }); },
+    );
+    assert.equal(seen[1][seen[1].indexOf('--resume') + 1], 'id-old');
+  });
+});
+
 test('callOnce passes --allowedTools instead of --tools when a caller explicitly opts into tool access', async () => {
   await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
     let capturedArgs = null;

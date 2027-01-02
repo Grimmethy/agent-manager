@@ -679,6 +679,26 @@ function adhocDiffSubstanceProblem(task, rawDiff, summary = '') {
   const files = parseChangedFiles(rawDiff);
   if (files.length === 0) return null; // can't parse -- don't block on this check
 
+  // 0. Quality-floor scan: added skips or suppressions, deleted test files, removed assertions.
+  let floorFindings;
+  try {
+    floorFindings = require('./diff-floor.js').floorViolations(rawDiff, { task });
+  } catch (err) {
+    return {
+      code: 'quality-floor-unparseable',
+      reason: `quality-floor scan could not read the diff: ${err.message}`,
+      retryFeedback: 'Your diff could not be parsed as a unified diff. Re-emit a clean diff for the listed files.',
+    };
+  }
+  if (floorFindings.length) {
+    const list = floorFindings.slice(0, 5).map((v) => `${v.kind} ${v.file}:${v.line}`).join('; ');
+    return {
+      code: 'quality-floor',
+      reason: `diff lowers the quality bar: ${list}`,
+      retryFeedback: `Your diff lowers the quality bar: ${list}. Do not add skipped tests or lint/type suppressions, do not delete test files, and do not remove assertions. Restore what was removed. ${PLAN_TARGETS_HINT}.`,
+    };
+  }
+
   // 1. Explicit "do NOT touch X" violation -- most specific, checked first. A path the
   //    task itself declares as an edit target is never "forbidden": its own plan's
   //    scope-discipline language ("no other lines in index.html were modified") must not
@@ -708,7 +728,8 @@ function adhocDiffSubstanceProblem(task, rawDiff, summary = '') {
 
   // 2. Deletes a file the task never asked to delete.
   const deletes = files.filter((f) => f.kind === 'delete');
-  if (deletes.length && !DELETE_INTENT_RE.test(rawText)) {
+  // The chat-answer label names "deletes" as an owner matter (chat-task-requeue.js answerReachLine); that line asks for nothing.
+  if (deletes.length && !DELETE_INTENT_RE.test(rawText.replace(/^What this answer is good for: .*$/gm, ''))) {
     const list = deletes.map((d) => d.path).join(', ');
     return {
       code: 'unrequested-delete',

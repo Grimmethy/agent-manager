@@ -67,3 +67,45 @@ test('isVerificationOnlyPiece flags a verification lead-in with no code-change v
   assert.equal(isVerificationOnlyPiece({ title: 'Add verification comment to task-log-reconcile test' }), false);
   assert.equal(isVerificationOnlyPiece({}), false);
 });
+
+test('verification-only pieces are skipped (not folded): a split of only verification pieces stays unchanged', () => {
+  const subs = [
+    { title: 'Run the reconcile test module to confirm', rawText: 'Verify the fix works.' },
+    { title: 'Check the lint passes', rawText: 'Make sure no lint errors.' },
+  ];
+  const out = foldDraftSplit(subs, isVerificationOnlyPiece);
+  assert.equal(out.pieces.length, 2);
+  assert.equal(out.dropped, 0);
+  assert.deepEqual(out.pieces, subs);
+});
+
+test('verification-only pieces stay as-is when mixed with code: tests fold into code, verification is untouched', () => {
+  const subs = [
+    CODE('Create the grill round module'),
+    TESTS('Add tests for the grill round module'),
+    { title: 'Run the reconcile test module to confirm', rawText: 'Verify the fix works.' },
+  ];
+  const out = foldDraftSplit(subs, isVerificationOnlyPiece);
+  assert.equal(out.pieces.length, 2);
+  assert.equal(out.dropped, 1);
+  assert.equal(out.pieces[0].title, 'Create the grill round module');
+  assert.match(out.pieces[0].rawText, /TESTS FOR THIS PIECE/);
+  assert.equal(out.pieces[1].title, 'Run the reconcile test module to confirm');
+  assert.doesNotMatch(out.pieces[1].rawText, /TESTS FOR THIS PIECE/);
+});
+
+test('the skip predicate is actually used: inverting it changes the fold behavior', () => {
+  const subs = [
+    CODE('Create the grill round module'),
+    TESTS('Add tests for the grill round module'),
+  ];
+  // With the real skip predicate (verification-only skipped), tests fold into code
+  const real = foldDraftSplit(subs, isVerificationOnlyPiece);
+  assert.equal(real.pieces.length, 1);
+  assert.equal(real.dropped, 1);
+  
+  // With an inverted skip (always skip everything), nothing is code, so tests don't fold
+  const inverted = foldDraftSplit(subs, () => true);
+  assert.equal(inverted.pieces.length, 2);
+  assert.equal(inverted.dropped, 0);
+});

@@ -27,7 +27,9 @@ function planTargetNoLongerBlocks(task, repoRoot, { extraRoots = [], existsAtRef
     if (require('./exact-patch.js').exactPatchOf(task, repoRoot)) return true;
     const plan = task.planResponse || task.lastGoodPlan || '';
     if (!plan) return false;
-    return require('../plan-target-guard.js').planTargetGuard(task, plan, repoRoot, extraRoots, existsAtRef).blocked === false;
+    const verdict = require('../plan-target-guard.js').planTargetGuard(task, plan, repoRoot, extraRoots, existsAtRef);
+    // A first-time miss comes back as `revise` with blocked:false: the target is still missing, so this is not a pass.
+    return verdict.blocked === false && !verdict.revise;
   } catch { return false; }
 }
 

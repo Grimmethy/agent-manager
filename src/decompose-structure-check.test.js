@@ -22,14 +22,14 @@ afterEach(() => {
   else process.env[KEY] = saved;
 });
 
-const VALID = 'RESOLUTION: decompose\n[{"title":"p1","rawText":"first piece"},{"title":"p2","rawText":"second piece"}]\nsplit because big';
+const VALID = 'RESOLUTION: decompose\n[{"title":"p1","rawText":"Files:\\n- src/a.js\\nfirst piece"},{"title":"p2","rawText":"Files:\\n- src/b.js\\nsecond piece"}]\nsplit because big';
 
 test('a valid non-empty array of {title, rawText} passes (null)', () => {
   assert.equal(runDecomposeStructureCheck({}, VALID), null);
 });
 
 test('a valid array inside a fenced json block passes (null)', () => {
-  const text = 'RESOLUTION: decompose\n```json\n[{"title":"p1","rawText":"first"}]\n```';
+  const text = 'RESOLUTION: decompose\n```json\n[{"title":"p1","rawText":"Files:\\n- src/a.js\\nfirst"}]\n```';
   assert.equal(runDecomposeStructureCheck({}, text), null);
 });
 
@@ -71,6 +71,16 @@ test('an empty array blocks', () => {
   const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[]');
   assert.equal(v.verdict, 'blocked');
   assert.ok(v.reason.includes('empty'));
+});
+
+test('a piece whose rawText names no code file yields the "no piece changes code" gap', () => {
+  const v = runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"p1","rawText":"first piece with no file"}]');
+  assert.equal(v.verdict, 'blocked');
+  assert.ok(v.reason.includes('no piece changes code'), v.reason);
+});
+
+test('a single piece that names a code file passes (control for the no-code gap)', () => {
+  assert.equal(runDecomposeStructureCheck({}, 'RESOLUTION: decompose\n[{"title":"p1","rawText":"Files:\\n- src/a.js\\nfirst piece"}]'), null);
 });
 
 test('a non-decompose resolution returns null even with a prose array', () => {
@@ -127,8 +137,8 @@ const MODE_KEY = 'AGENT_MANAGER_PIECE_CONTRACT_CHECK';
 const savedMode = process.env[MODE_KEY];
 afterEach(() => { if (savedMode === undefined) delete process.env[MODE_KEY]; else process.env[MODE_KEY] = savedMode; });
 
-const BAD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nUse the timeoutMs option to bound the call.';
-const GOOD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nCall buildIndex once per run.';
+const BAD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nUse the timeoutMs option to bound the call.\nFiles:\n- src/index.js';
+const GOOD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nCall buildIndex once per run.\nFiles:\n- src/index.js';
 const withPieces = (pieces) => `RESOLUTION: decompose\n${JSON.stringify(pieces)}\nsplit because big`;
 
 test('piece contract check, default (report): a contradictory piece passes but returns an advisory with both quotes', () => {
@@ -164,7 +174,7 @@ test('piece contract check, off (and any other value but refuse/off means report
 
 test('piece contract check: a piece without rawText or a throwing check never blocks the draft', () => {
   delete process.env[MODE_KEY];
-  assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'x', rawText: 'plain text, no contract' }])), null);
+  assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'x', rawText: 'plain text, no contract\nFiles:\n- src/x.js' }])), null);
 });
 
 // --- decomposition coverage (chain step 1): numbered items must be named by a piece's covers ---
@@ -199,6 +209,26 @@ test('coverage rule 3: a live-check line no piece holds blocks and is named', ()
   const r = checkDecompositionCoverage('Build it.\nLive check: run the importer against a sample feed', [{ title: 'a', rawText: 'Build the importer.' }]);
   assert.equal(r.verdict, 'blocked');
   assert.ok(r.reason.includes('"run the importer against a sample feed"'));
+});
+
+test('coverage rule 3: a live-check line a piece names passes (null)', () => {
+  const taskText = 'Build it.\nLive check: run the importer against a sample feed';
+  const pieces = [{ title: 'a', rawText: 'Build the importer and run the importer against a sample feed.' }];
+  assert.equal(checkDecompositionCoverage(taskText, pieces), null);
+});
+
+test('coverage rule 3: runDecomposeStructureCheck blocks a decomposition that omits a named failure state', () => {
+  const task = { id: 'x', rawText: 'Build it.\nFailure states:\n- disk full\n- network down' };
+  const text = 'RESOLUTION: decompose\n```json\n[{"title":"a","rawText":"Handle disk full by stopping."}]\n```';
+  const r = runDecomposeStructureCheck(task, text);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('"network down"'));
+});
+
+test('coverage rule 3: every failure state and the live check named by one piece passes (null)', () => {
+  const taskText = 'Build it.\nFailure states:\n- disk full\n- network down\nLive check: run the importer against a sample feed';
+  const pieces = [{ title: 'a', rawText: 'Handle disk full and network down, then run the importer against a sample feed.' }];
+  assert.equal(checkDecompositionCoverage(taskText, pieces), null);
 });
 
 test('coverage rule 3: a request with neither line is unchanged', () => {
@@ -278,7 +308,7 @@ test('language check: valid Python decomposition passes', () => {
 });
 
 test('language check: piece with no Files: block is not flagged', () => {
-  const pieces = [{ title: 'x', rawText: 'Just do the thing, no file list' }];
+  const pieces = [{ title: 'x', rawText: 'Just do the thing, no file list\nFiles:\n- tools/grillbot/x.py' }];
   const r = runDecomposeStructureCheck({}, withPieces(pieces), {
     repoProfile: PYTHON_REPO_PROFILE,
     targetRepoName: 'grillbot',

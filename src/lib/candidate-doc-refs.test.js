@@ -6,7 +6,7 @@ require('../test-tmp-cleanup');   // removes the temp folders this file makes (s
 // and generation read the doc from whichever branch was checked out, so two unmerged branches both used
 // AC-2/AC-3 and a task was built from a candidate that only existed on an unmerged branch.
 
-const test = require('node:test');
+const { test, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
@@ -14,9 +14,12 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const { highestIdAcrossRefs, readCandidatesText } = require('./candidate-doc-refs.js');
+const { clearModelProfileRegistry } = require('../model-profile-registry.js');
 
 const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const DOC = 'Docs/CANDS.md';
+
+afterEach(() => clearModelProfileRegistry());
 
 const block = (n, extra = '') => [
   `### AC-${n} · Candidate ${n}`, 'Strength: Strong', `Files: src/a${n}.js`, extra, '', 'Problem:', `p${n}`, '', 'Solution:', `s${n}`, '', 'Benefits:', `b${n}`, '',

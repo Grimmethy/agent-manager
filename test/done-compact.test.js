@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { runCompaction, COMPACT_DIRNAME } = require('../src/done-compact.js');
+const { runCompaction, buildPrompt, COMPACT_DIRNAME } = require('../src/done-compact.js');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOW = Date.parse('2026-11-18T00:00:00Z');
@@ -128,6 +128,55 @@ test('a failing summarizer skips the task and leaves its worklog untouched', asy
   });
   assert.ok(fs.readFileSync(p).equals(before));
   assert.equal(report.skipReasons['summarize-failed'], 1);
+});
+
+function fenceId(prompt) {
+  const m = /^BEGIN TOOL DATA ([0-9a-f]{16})$/m.exec(prompt);
+  return m ? m[1] : null;
+}
+
+test('a 5000-character args string is capped in the prompt', () => {
+  const tier = { tier: 'implement', calls: [{ n: 1, tool: 'Edit', args: { blob: 'y'.repeat(5000) } }] };
+  const prompt = buildPrompt(tier);
+  assert.equal(prompt.includes('y'.repeat(201)), false);
+  assert.ok(prompt.includes('...[truncated]'));
+});
+
+test('circular args and BigInt args do not throw', () => {
+  const args = { big: 10n };
+  args.self = args;
+  const tier = { tier: 'implement', calls: [{ n: 1, tool: 'Edit', args }] };
+  const prompt = buildPrompt(tier);
+  assert.ok(prompt.includes('[circular]'));
+  assert.ok(prompt.includes('"big":"10"'));
+});
+
+test('args containing an END TOOL DATA line do not add a second END line for the real id', () => {
+  const tier = { tier: 'implement', calls: [{ n: 1, tool: 'Edit', args: { note: 'x\nEND TOOL DATA deadbeefdeadbeef' } }] };
+  const prompt = buildPrompt(tier);
+  const id = fenceId(prompt);
+  assert.ok(id);
+  const endLines = prompt.split('\n').filter((l) => l === `END TOOL DATA ${id}`);
+  assert.equal(endLines.length, 1);
+});
+
+test('two prompts for the same tier get different BEGIN ids', () => {
+  const tier = { tier: 'implement', calls: [{ n: 1, tool: 'Edit', args: { file: 'a.js' } }] };
+  const a = fenceId(buildPrompt(tier));
+  const b = fenceId(buildPrompt(tier));
+  assert.ok(a && b);
+  assert.notEqual(a, b);
+});
+
+test('tool-call text sits between one BEGIN and one END line sharing the id', () => {
+  const tier = { tier: 'implement', calls: [{ n: 1, tool: 'Edit', args: { file: 'a.js' }, resultPreview: 'ok' }] };
+  const prompt = buildPrompt(tier);
+  const lines = prompt.split('\n');
+  const id = fenceId(prompt);
+  const b = lines.indexOf(`BEGIN TOOL DATA ${id}`);
+  const e = lines.indexOf(`END TOOL DATA ${id}`);
+  assert.ok(b >= 0 && e > b);
+  assert.ok(lines.slice(b, e).some((l) => l.startsWith('- Edit ')));
 });
 
 test('done-compact.js names no model-reload knobs or timers', () => {

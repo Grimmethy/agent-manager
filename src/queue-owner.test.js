@@ -76,6 +76,24 @@ test('withTaskMoveLock throws and never runs fn while another process holds move
   }
 });
 
+test('withTaskMoveLock releases the move lock so another process can take it', () => {
+  const { spawnSync } = require('child_process');
+  const p = mkPipeline();
+  const instances = path.join(p, 'instances');
+  withTaskMoveLock(p, 'T34', () => 1);
+  // A separate process must be able to take move.T34 once withTaskMoveLock has returned.
+  const r = spawnSync(process.execPath, ['-e', [
+    "const m = require(process.env.LOCK_MODULE);",
+    "const h = m.acquire(process.env.LOCK_DIR, m.taskMoveLockKey('T34'), { skipPriorityBackoff: true });",
+    'm.release(h);',
+  ].join('\n')], {
+    env: { ...process.env, LOCK_MODULE: path.join(__dirname, 'single-flight-lock.js'), LOCK_DIR: instances, SINGLE_FLIGHT_LOCK_TIMEOUT_SECS: '1' },
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  assert.equal(r.status, 0, `move.T34 still held after withTaskMoveLock returned: ${r.stderr}`);
+});
+
 const roots = [];
 after(() => {
   for (const d of roots) fs.rmSync(d, { recursive: true, force: true });
@@ -245,6 +263,23 @@ test('update sets lastOutcome and fingerprint ignores volatile fields', () => {
   assert.equal(after.lastOutcome.at, '2026-01-01T00:00:00.000Z');
   assert.equal(after.lastOutcome.fingerprint, expectedFp);
   assert.equal(fingerprint({ ...after, updatedAt: 't9', heartbeat: 99, claimedAt: 'c9' }), after.lastOutcome.fingerprint);
+});
+
+test('fingerprint ignores history, lease and claim timestamps but changes on a non-volatile key', () => {
+  const base = {
+    taskId: 'F1', title: 'a', claimant: 'w1', history: [], updatedAt: 't1', heartbeat: 1,
+    pinnedWorker: 'w1', lastOutcome: { outcome: 'x' }, leaseExpiresAt: 'l1',
+  };
+  const fp = fingerprint(base);
+  assert.equal(fingerprint({ ...base, history: [{ type: 'x' }] }), fp);
+  assert.equal(fingerprint({ ...base, leaseExpiresAt: 'l2' }), fp);
+  assert.equal(fingerprint({ ...base, claimedAt: 'c' }), fp);
+  assert.equal(fingerprint({ ...base, lastOutcome: { outcome: 'y' } }), fp);
+  assert.equal(fingerprint({ ...base, updatedAt: 't9' }), fp);
+  assert.equal(fingerprint({ ...base, heartbeat: 99 }), fp);
+  assert.equal(fingerprint({ ...base, pinnedWorker: 'w9' }), fp);
+  assert.notEqual(fingerprint({ ...base, claimant: 'w2' }), fp);
+  assert.notEqual(fingerprint({ ...base, title: 'b' }), fp);
 });
 
 test('racing moves end with exactly one record', () => {

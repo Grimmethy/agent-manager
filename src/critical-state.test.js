@@ -481,6 +481,69 @@ test('a feature with no readable checklist, or one with no item, stays listed', 
   });
 }));
 
+// The replaced-or-discarded rule (critical-state.js featureKeeper): one feature item, one tick. { left, keptBy }: left = the claim tick removed it; keptBy = the
+// task the status answer names for it (read before the tick).
+function featureCase(files, slug, lines, store) {
+  return withSlotDir((dir) => {
+    const f = finishFixture(files, { [slug]: lines });
+    if (store) fs.writeFileSync(path.join(f.pipe, 'queue', 'branch-verdicts.json'), JSON.stringify(store));
+    return withFeatures(f.features, () => {
+      cs.setCritical(owner('feature', slug), dir, NOW);
+      let out = '';
+      cs.cli(['status'], { out: (s) => { out += s; }, pipelineDir: f.pipe });
+      const keptBy = JSON.parse(out).items[0].keptBy;
+      return { left: tick(dir, f.pipe), keptBy };
+    });
+  });
+}
+const applied = (id) => [{ stage: 'applied', detail: `agent/${id} deadbeef` }];
+const verdictStore = (branch, heads) => ({ [branch]: heads });
+
+test('a ticked item whose newest verdict is discard leaves; a hold with free text only does not', () => {
+  const done = { 'done/adhoc-d-1': { history: applied('adhoc-d-1'), terminalDisposition: 'pending-merge' } };
+  const discard = featureCase(done, 'feature-d', [item(true, 1, 'adhoc-d-1')], verdictStore('agent/adhoc-d-1', {
+    a1: { verdict: 'hold', source: 'worker', reasons: ['discard this branch'], verifiedAt: '2026-12-19T00:00:00Z' },
+    b2: { verdict: 'discard', source: 'worker', reasons: ['zero unique lines'], verifiedAt: '2026-12-20T00:00:00Z' },
+  }));
+  assert.deepEqual([discard.left, discard.keptBy], [true, null], 'newest verdict is discard');
+  const hold = featureCase(done, 'feature-h', [item(true, 1, 'adhoc-d-1')], verdictStore('agent/adhoc-d-1', {
+    a1: { verdict: 'hold', source: 'manual', reasons: ['discard'], verifiedAt: '2026-12-20T00:00:00Z' },
+  }));
+  assert.deepEqual([hold.left, hold.keptBy], [false, 'adhoc-d-1'], 'hold free text does not release');
+});
+
+test('a ticked item whose done task is replaced: a merged replacement releases, an unmerged one keeps the feature', () => {
+  const merged = featureCase({
+    'done/adhoc-r-1': { links: [{ kind: 'replaced-by', taskId: 'adhoc-r-2' }], terminalDisposition: 'pending-merge' },
+    'done/adhoc-r-2': { mergedAt: '2026-12-19T00:00:00Z' },
+  }, 'feature-rm', [item(true, 1, 'adhoc-r-1')]);
+  assert.deepEqual([merged.left, merged.keptBy], [true, null], 'replacement merged');
+  const unmerged = featureCase({
+    'done/adhoc-u-1': { links: [{ kind: 'replaced-by', taskId: 'adhoc-u-2' }], terminalDisposition: 'pending-merge' },
+    'done/adhoc-u-2': { terminalDisposition: 'pending-merge' },
+  }, 'feature-ru', [item(true, 1, 'adhoc-u-1')]);
+  assert.deepEqual([unmerged.left, unmerged.keptBy], [false, 'adhoc-u-1'], 'replacement not merged: names the kept task');
+});
+
+test('a ticked item whose done task waits for its merge stays; an unticked item stays even when its task was replaced', () => {
+  const waiting = featureCase({ 'done/adhoc-w-1': { terminalDisposition: 'pending-merge' } }, 'feature-w', [item(true, 1, 'adhoc-w-1')]);
+  assert.deepEqual([waiting.left, waiting.keptBy], [false, 'adhoc-w-1'], 'waiting for merge');
+  const unticked = featureCase({
+    'done/adhoc-n-1': { links: [{ kind: 'replaced-by', taskId: 'adhoc-n-2' }], terminalDisposition: 'pending-merge' },
+    'done/adhoc-n-2': { mergedAt: '2026-12-19T00:00:00Z' },
+  }, 'feature-n', [item(true, 1, 'adhoc-n-1'), item(false, 2, 'adhoc-n-2')]);
+  assert.equal(unticked.left, false, 'an unticked item keeps it listed');
+});
+
+test('a replaced or discarded task that sits in an open folder still keeps the feature', () => {
+  const open = featureCase({
+    'blocked/adhoc-o-1': { history: applied('adhoc-o-1') },
+  }, 'feature-o', [item(true, 1, 'adhoc-o-1')], verdictStore('agent/adhoc-o-1', {
+    a1: { verdict: 'discard', source: 'worker', reasons: ['x'], verifiedAt: '2026-12-20T00:00:00Z' },
+  }));
+  assert.deepEqual([open.left, open.keptBy], [false, 'adhoc-o-1']);
+});
+
 test('the audit line is written once per task and lane, not once per tick', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-audit-'));
   const entry = { taskId: 't1', lane: 'worker-3090', critical: 'task t1', ahead: 2 };
@@ -562,7 +625,9 @@ test('cli status: every item in the order added, critical is the first one, and 
   assert.equal(out.ok, true);
   assert.deepEqual(ids(out.items), ['adhoc-first-1', 'feature-second', 'adhoc-third-3']);
   assert.deepEqual(out.critical, out.items[0]);
-  assert.deepEqual(out.items, JSON.parse(JSON.stringify(cs.positionCriticalList(cs.readCriticalList(dir)))));
+  // keptBy is added for a feature item only (the task that keeps it listed, or null); the rest is the stored item.
+  assert.deepEqual(out.items.map((i) => 'keptBy' in i), [false, true, false]);
+  assert.deepEqual(out.items.map(({ keptBy, ...rest }) => rest), JSON.parse(JSON.stringify(cs.positionCriticalList(cs.readCriticalList(dir)))));
   assert.deepEqual(out.suggestions, JSON.parse(JSON.stringify(cs.readSuggestions(dir))));
   assert.deepEqual(ids(out.suggestions), ['adhoc-asked-4']);
   assert.equal(out.suggestions[0].setBy, 'a session');

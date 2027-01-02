@@ -77,7 +77,7 @@ class AnswerRouteTest(unittest.TestCase):
 
     def test_an_answer_with_a_files_line_replaces_the_stale_line_and_logs_the_swap_before_the_resolved_entry(self):
         self.put("t1", "Part 2 of 3.\nFiles: python/build_graph.py\n\nTHIS PART: store specs.")
-        r = self.client.post("/api/task/needs-clarification/t1/answer", json={"answer": "It was split.\nFiles: python/graph_edge_resolution.py"})
+        r = self.client.post("/api/task/needs-clarification/t1/answer", json={"answer": "It was split.\nFiles: python/graph_edge_resolution.py", "from": "owner-screen"})
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         task = self.moved("t1")
         raw = task["promptContext"]["rawText"]
@@ -92,7 +92,7 @@ class AnswerRouteTest(unittest.TestCase):
 
     def test_an_answer_without_a_files_line_leaves_the_task_line_and_writes_no_swap_entry(self):
         self.put("t2", "ask\nFiles: old.py")
-        r = self.client.post("/api/task/needs-clarification/t2/answer", json={"answer": "go with B"})
+        r = self.client.post("/api/task/needs-clarification/t2/answer", json={"answer": "go with B", "from": "owner-screen"})
         self.assertEqual(r.status_code, 200)
         task = self.moved("t2")
         self.assertRegex(task["promptContext"]["rawText"].split("HUMAN DESIGN DECISION")[0], r"(?m)^Files: old\.py$")
@@ -100,7 +100,7 @@ class AnswerRouteTest(unittest.TestCase):
 
     def test_a_task_with_no_earlier_files_line_gets_none_in_its_own_text(self):
         self.put("t3", "ask without a files line")
-        r = self.client.post("/api/task/needs-clarification/t3/answer", json={"answer": "Files: new.py"})
+        r = self.client.post("/api/task/needs-clarification/t3/answer", json={"answer": "Files: new.py", "from": "owner-screen"})
         self.assertEqual(r.status_code, 200)
         task = self.moved("t3")
         self.assertNotIn("Files:", task["promptContext"]["rawText"].split("HUMAN DESIGN DECISION")[0])

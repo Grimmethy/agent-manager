@@ -103,3 +103,25 @@ test('fetchJsonUncached: both attempts time out -- rejects with the timed out af
     },
   );
 });
+
+// Case C: non-ok status -- throws, is not retried, and records the URL in fetchFailures.
+test('fetchJsonUncached: non-ok status -- throws and records the URL in fetchFailures', async function () {
+  let callCount = 0;
+  const ctx = loadSandbox({
+    fetch: function () {
+      callCount = callCount + 1;
+      return Promise.resolve({ ok: false, status: 500, json: function () { return Promise.resolve({}); } });
+    },
+  });
+  await assert.rejects(
+    function () { return ctx.fetchJsonUncached('/api/test-c', 100); },
+    function (e) {
+      assert.equal(e.message, '/api/test-c -> 500', 'message must include the URL and status');
+      return true;
+    },
+  );
+  assert.equal(callCount, 1, 'a non-ok response is not retried');
+  const failures = vm.runInContext('fetchFailures', ctx);
+  assert.ok(failures.has('/api/test-c'), 'failed URL must be recorded in fetchFailures');
+  assert.equal(failures.get('/api/test-c').message, '/api/test-c -> 500');
+});

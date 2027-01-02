@@ -44,6 +44,7 @@ const { strongerTierAvoid } = require('./lib/stronger-tier-retry.js');
 const { handleInconclusiveReview } = require('./lib/inconclusive-review-retry.js');
 const { escalateOversizedDraft } = require('./lib/escalate-oversized-draft.js');
 const { enqueueTask: defaultEnqueueTask } = require('./dispatch-enqueue.js');
+const { heldExactPatch, parkExactPatchFailed } = require('./lib/exact-patch.js');
 
 // Task-move lock (2026-09-27): every requeue/escalation below used to be a plain,
 // unguarded write-then-unlink -- no atomic rename, no check for whether a file for this
@@ -602,6 +603,15 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
       const task = JSON.parse(raw);
       summary.checked++;
 
+      // An exact patch that failed its own tests is parked for its writer before any retry rule can requeue it (lib/exact-patch.js).
+      if (needsClarificationDir && heldExactPatch(task)) {
+        parkExactPatchFailed(task);
+        fs.mkdirSync(needsClarificationDir, { recursive: true });
+        writeTaskAndUnlinkOld(instancesDir, task, path.join(needsClarificationDir, name), filePath);
+        summary.exhausted++;
+        continue;
+      }
+
       // A source can opt out of blind-redraft-and-retry entirely
       // (registerTaskSource(name, { noAutoRetry: true })) -- e.g. wikiforge's
       // wiki_transcript_extract/wiki_page_promote, where a full redraft costs a genuine
@@ -809,6 +819,13 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
 
       // Needs a human scope decision; checked before classifyBlockedTask so its generic escalation cannot pre-empt it.
       if (escalateOversizedDraft({ task, name, needsClarificationDir, ghostRoot, move: (destPath) => writeTaskAndUnlinkOld(instancesDir, task, destPath, filePath) })) {
+        summary.exhausted++;
+        continue;
+      }
+      // A structurally-oversized draft failure that the escalation declined (already escalated since its last
+      // readmission, or no needs-clarification dir) must never reach the blind-redraft path below: a redraft
+      // would reproduce the identical turn-exhaustion timeout. Leave it parked for a human scope decision.
+      if (isStructurallyOversizedDraftFailure(task)) {
         summary.exhausted++;
         continue;
       }

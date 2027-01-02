@@ -330,8 +330,15 @@ function dropPlanScopeContradictions(task, criteria, opts) {
   if (m && !m[1].startsWith('-')) {
     const lookup = opts && typeof opts.refFiles === 'function' ? opts.refFiles : (opts && opts.repoRoot ? defaultRefFiles(opts.repoRoot) : null);
     if (lookup) {
-      try { rules.push({ name: 'diff of ' + m[1], allowed: lookup(m[1]) }); }
-      catch (e) { skipped = 'ref diff lookup failed: ' + String((e && e.message) || e); }
+      try {
+        const diffFiles = lookup(m[1]);
+        // A file named in the task text itself is allowed even when absent from the ref diff:
+        // the user's own instruction is the source of truth for what the change should touch.
+        // (2026-12-26, task 1798244486930: a plan line running a test file mentioned only in
+        // the task text was being dropped by Rule 2 because the file was not in the ref's diff.)
+        const taskFiles = declaredEditFiles(rawText);
+        rules.push({ name: 'diff of ' + m[1], allowed: [...new Set([...diffFiles, ...taskFiles])] });
+      } catch (e) { skipped = 'ref diff lookup failed: ' + String((e && e.message) || e); }
     } else {
       skipped = 'no repo root to read the ref diff from';
     }

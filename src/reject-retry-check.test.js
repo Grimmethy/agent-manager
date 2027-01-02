@@ -1300,6 +1300,10 @@ test('isDraftFailureBlock / isStructurallyOversizedDraftFailure recognize blocke
   assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'STRUCTURALLY OVERSIZED: ran out of turns twice' }), true);
   assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'draft call failed 5 times in a row' }), false);
   assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'review', blockedReason: 'STRUCTURALLY OVERSIZED' }), false);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'structurally oversized, lowercase' }), true);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft' }), false);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'OVERSIZED without the required phrase' }), false);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'implement', blockedReason: 'STRUCTURALLY OVERSIZED' }), false);
 });
 
 test('rejectRetryCheck escalates a structurally-oversized draft failure straight to needs-clarification, never blind-retrying it', () => {
@@ -1322,6 +1326,34 @@ test('rejectRetryCheck escalates a structurally-oversized draft failure straight
   assert.equal(escalated.needsClarification.reason, 'design-decision');
   assert.match(escalated.needsClarification.openQuestions, /ran out of turns twice/);
   assert.ok(escalated.history.some((h) => h.stage === 'needs-clarification' && /structurally-oversized/.test(h.detail || '')));
+});
+
+test('rejectRetryCheck parks a structurally-oversized draft failure when escalation is declined (no needs-clarification dir), never redrafting it', () => {
+  const { blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'task-1', {
+    blockedStage: 'draft',
+    blockedReason: 'STRUCTURALLY OVERSIZED: ran out of turns twice in a row on the very first attempt',
+    localRejectCount: 0,
+  });
+
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
+
+  assert.equal(summary.requeued, 0);
+  assert.equal(summary.exhausted, 1);
+  assert.ok(fs.existsSync(path.join(blockedDir, 'task-1.json')), 'oversized task stays parked in blocked/');
+  assert.ok(!fs.existsSync(path.join(pendingDir, 'task-1.json')), 'oversized task must not be redrafted into pending/');
+});
+
+test('rejectRetryCheck treats an OVERSIZED string on a non-draft task exactly like a generic block (guard does not fire)', () => {
+  const run = (reason) => {
+    const { blockedDir, pendingDir } = setupDirs();
+    writeBlockedTask(blockedDir, 'task-1', { blockedStage: 'review', blockedReason: reason, localRejectCount: 0 });
+    const summary = rejectRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
+    return { summary, requeued: fs.existsSync(path.join(pendingDir, 'task-1.json')) };
+  };
+  const oversized = run('STRUCTURALLY OVERSIZED: ran out of turns twice in a row');
+  const generic = run('review rejected the draft: missing test coverage');
+  assert.deepEqual(oversized, generic);
 });
 
 test('rejectRetryCheck blind-retries a generic (non-oversized) draft-call failure under the retry cap', () => {

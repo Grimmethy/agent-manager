@@ -899,7 +899,7 @@ async function answerNeedsClarification(taskId, answer) {
     const res = await fetch(`/api/task/needs-clarification/${encodeURIComponent(taskId)}/answer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ answer }),
+      body: JSON.stringify({ answer, from: 'owner-screen' }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));

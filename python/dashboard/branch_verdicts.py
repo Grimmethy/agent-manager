@@ -112,6 +112,24 @@ def history_reasons(reasons, verdict, prior, supersede_reason):
 OWNER_MERGE_REASON = "owner clicked Merge in the dashboard"
 
 
+# Both write source 'worker', so only the first reason tells them apart: the merge-ready checker reads the change, the branch verifier only runs the touched
+# tests and checks for conflicts. The same texts are written by agent-manager-pipeline-ops (src/checker-execute.js PREFIX, src/branch-decide.js AUTOMATED).
+CHECKER_REASON_PREFIX = 'Merge-ready checker worker'
+TESTS_ONLY_REASON_PREFIX = 'Automated check (touched tests and conflict check only'
+
+
+def _first_reason_starts(reasons, prefix):
+    return bool(reasons) and str(reasons[0]).startswith(prefix)
+
+
+def _tests_only_over_checker(existing, verdict, source, reasons):
+    """True when the tests-and-conflict-only check would replace the merge-ready checker's needs-work on the same commit. Its needs-work and hold are
+    refused too, or one of them would clear the way for its next merge. A discard is let through: it never merges."""
+    return bool(existing) and (verdict != 'discard' and source == 'worker' and _first_reason_starts(reasons, TESTS_ONLY_REASON_PREFIX)
+                               and existing.get('verdict') == 'needs-work' and existing.get('source') == 'worker'
+                               and _first_reason_starts(existing.get('reasons'), CHECKER_REASON_PREFIX))
+
+
 def _now_iso():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -254,6 +272,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         per_branch = verdicts.setdefault(branch, {})
         existing = per_branch.get(sha)
         _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason)
+        if _tests_only_over_checker(existing, verdict, source, reasons):
+            out['record'], out['written'] = existing, False
+            return False
         # An owner's hold (owner_decision set) is never replaced by a merge from a non-human source: a drain or worker cannot merge over the owner's hold.
         if existing and existing.get('owner_decision') is True and verdict == 'merge' and source not in HUMAN_SOURCES:
             raise VerdictSupersedeRefused(existing)

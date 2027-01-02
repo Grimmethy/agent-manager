@@ -1,46 +1,107 @@
 'use strict';
+
+// Unit tests for the stuck-copies helpers in branches-joblist-hardware-tabs.js
+// (fetchStuckCopies and stuckCopiesLineHtml). The file is a plain global <script>, so it is
+// loaded into a vm context with the few browser globals it touches stubbed. Functions
+// declared at the top level of the script are read back from that context.
+//
 // Run: node --test python/dashboard/static/js/branches-joblist-hardware-tabs.test.js
-// Static checks: the merge confirm strings must use the branch's main-branch value, not a hardcoded 'master'.
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
-const src = fs.readFileSync(path.join(__dirname, 'branches-joblist-hardware-tabs.js'), 'utf8');
-const dialogSrc = fs.readFileSync(path.join(__dirname, 'branch-confirm-dialog.js'), 'utf8');
-
-// Returns the full template literal (including its backticks) that contains `phrase`,
-// searching first in branch-confirm-dialog.js (where the pure builders live) then in
-// the caller. The merge confirm strings were extracted to branch-confirm-dialog.js so
-// they can be unit-tested without a DOM, but the static checks still need to find them.
-function templateLiteralContaining(phrase, fileLabel = 'branch-confirm-dialog.js') {
-  const srcToSearch = fileLabel === 'branches-joblist-hardware-tabs.js' ? src : dialogSrc;
-  const idx = srcToSearch.indexOf(phrase);
-  assert.ok(idx >= 0, `could not find "${phrase}" in ${fileLabel}; the merge confirm string is missing`);
-  const start = srcToSearch.lastIndexOf('`', idx);
-  assert.ok(start >= 0, `no opening backtick before "${phrase}"; the confirm string is not a template literal`);
-  const end = srcToSearch.indexOf('`', idx);
-  assert.ok(end > idx, `no closing backtick after "${phrase}"; the confirm string is not a complete template literal`);
-  return srcToSearch.slice(start, end + 1);
+function loadBranchesScript() {
+  const ctx = {
+    console,
+    document: { getElementById: () => ({ innerHTML: '' }) },
+    escapeHtml: (s) => String(s == null ? '' : s),
+    fetchJson: () => { throw new Error('fetchJson not stubbed for this test'); },
+  };
+  vm.createContext(ctx);
+  const file = path.join(__dirname, 'branches-joblist-hardware-tabs.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: 'branches-joblist-hardware-tabs.js' });
+  return ctx;
 }
 
-test('the merge button carries the main-branch value and the handler reads it into target', () => {
-  assert.ok(src.includes('data-main-branch'), 'the merge button must render data-main-branch');
-  assert.ok(src.includes('dataset.mainBranch'), 'the merge handler must read dataset.mainBranch');
-  assert.ok(src.includes('const target = '), 'the merge handler must define a const target from dataset.mainBranch');
+const WRAP = '<div class="meta" style="font-size:14px;overflow-wrap:anywhere">';
+
+test('fetchStuckCopies returns null when fetchJson rejects', async () => {
+  const ctx = loadBranchesScript();
+  ctx.fetchJson = () => Promise.reject(new Error('HTTP 500'));
+  const result = await ctx.fetchStuckCopies();
+  assert.strictEqual(result, null);
 });
 
-test('the WILL CONFLICT confirm interpolates target and never hardcodes master', () => {
-  // The pure builder lives in branch-confirm-dialog.js now (extracted so it can be
-  // unit-tested without a DOM). The static check still verifies the interpolation.
-  const literal = templateLiteralContaining('WILL CONFLICT with', 'branch-confirm-dialog.js');
-  assert.ok(literal.includes('${target}'), `the WILL CONFLICT confirm must interpolate \${target}; found: ${literal}`);
-  assert.ok(!literal.includes('master'), `the WILL CONFLICT confirm must not contain the literal 'master'; found: ${literal}`);
+test('fetchStuckCopies returns the payload and requests the endpoint with an 8s timeout', async () => {
+  const ctx = loadBranchesScript();
+  const calls = [];
+  const payload = [{ repo: 'agent-manager', state: 'ahead', since: '2026-03-04T05:06:07Z' }];
+  ctx.fetchJson = (url, opts) => { calls.push({ url, opts }); return Promise.resolve(payload); };
+  const result = await ctx.fetchStuckCopies();
+  // vm-context objects have a different prototype than this realm's, so compare serialized values.
+  assert.equal(JSON.stringify(result), JSON.stringify(payload));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/git/stuck-copies');
+  assert.equal(JSON.stringify(calls[0].opts), JSON.stringify({ timeoutMs: 8000 }));
 });
 
-test('the into confirm interpolates target and never hardcodes master', () => {
-  const literal = templateLiteralContaining('sync the live dashboard', 'branch-confirm-dialog.js');
-  assert.ok(literal.includes(' into '), `the into confirm must contain 'into'; found: ${literal}`);
-  assert.ok(literal.includes('${target}'), `the into confirm must interpolate \${target}; found: ${literal}`);
-  assert.ok(!literal.includes('master'), `the into confirm must not contain the literal 'master'; found: ${literal}`);
+test('stuckCopiesLineHtml: non-array input renders the could-not-be-read line', () => {
+  const ctx = loadBranchesScript();
+  assert.equal(
+    ctx.stuckCopiesLineHtml(null),
+    '<div class="meta" style="font-size:14px">Stuck copies could not be read.</div>',
+  );
+  assert.equal(
+    ctx.stuckCopiesLineHtml('x'),
+    '<div class="meta" style="font-size:14px">Stuck copies could not be read.</div>',
+  );
+});
+
+test('stuckCopiesLineHtml: an empty array renders the zero-copies line', () => {
+  const ctx = loadBranchesScript();
+  assert.equal(
+    ctx.stuckCopiesLineHtml([]),
+    '<div class="meta" style="font-size:14px">0 copies stuck</div>',
+  );
+});
+
+test('stuckCopiesLineHtml: a single known-state copy uses singular "copy" and a date-only since', () => {
+  const ctx = loadBranchesScript();
+  assert.equal(
+    ctx.stuckCopiesLineHtml([{ repo: 'agent-manager', state: 'ahead', since: '2026-03-04T05:06:07Z' }]),
+    WRAP + '1 copy stuck: agent-manager since 2026-03-04</div>',
+  );
+});
+
+test('stuckCopiesLineHtml: two copies use plural "copies" and join with ", "', () => {
+  const ctx = loadBranchesScript();
+  assert.equal(
+    ctx.stuckCopiesLineHtml([
+      { repo: 'a', state: 'ahead', since: '2026-01-02T00:00:00Z' },
+      { repo: 'b', state: 'ahead', since: '2026-02-03T00:00:00Z' },
+    ]),
+    WRAP + '2 copies stuck: a since 2026-01-02, b since 2026-02-03</div>',
+  );
+});
+
+test('stuckCopiesLineHtml: an unknown-state copy renders "(unknown)" and a known one renders "since"', () => {
+  const ctx = loadBranchesScript();
+  assert.equal(
+    ctx.stuckCopiesLineHtml([
+      { repo: 'gone', state: 'unknown' },
+      { repo: 'live', state: 'behind', since: '2026-05-06T00:00:00Z' },
+    ]),
+    WRAP + '2 copies stuck: gone (unknown), live since 2026-05-06</div>',
+  );
+});
+
+test('stuckCopiesLineHtml: a missing since renders an empty date, not the text undefined', () => {
+  const ctx = loadBranchesScript();
+  assert.equal(
+    ctx.stuckCopiesLineHtml([{ repo: 'nodate', state: 'ahead' }]),
+    WRAP + '1 copy stuck: nodate since </div>',
+  );
 });

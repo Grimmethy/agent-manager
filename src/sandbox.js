@@ -16,7 +16,7 @@
 // running uid (home /tmp/sandbox-home), so user-database lookups such as os.userInfo() answer.
 // The host's own /etc/passwd and /etc/group are never bound in.
 //
-// Scope: filesystem containment ONLY. Network stays open -- Claude's own subscription API
+// Scope: filesystem containment, plus an optional process limit and memory limit on each run (see wrapWithSandbox). Network stays open -- Claude's own subscription API
 // calls need it to function at all, and domain-scoped egress filtering (allow
 // api.anthropic.com, block everything else a Bash-invoked curl could reach) needs a real
 // proxy, out of scope for this pass. Documented here, not silently dropped.
@@ -65,6 +65,30 @@ function bwrapPath() {
 }
 function clearBwrapPathCache() {
   cachedBwrapPath = undefined;
+}
+
+// The two run limits, each from its own setting. Unset means no limit for that setting. A set value that is not valid is refused.
+const TASKS_MAX_SETTING = 'AGENT_MANAGER_SANDBOX_TASKS_MAX';
+const MEMORY_MAX_SETTING = 'AGENT_MANAGER_SANDBOX_MEMORY_MAX';
+
+let cachedSystemdRunPath;
+
+// The scope that holds the limits is a transient unit made by the user's service manager through systemd-run.
+function systemdRunPath() {
+  if (cachedSystemdRunPath !== undefined) return cachedSystemdRunPath;
+  cachedSystemdRunPath = findExecutableOnPath('systemd-run');
+  return cachedSystemdRunPath;
+}
+function clearSystemdRunPathCache() {
+  cachedSystemdRunPath = undefined;
+}
+
+// Returns the value of one limit setting, or null when it is unset. Throws, naming the setting, when it is set to something not valid.
+function readLimitSetting(name, pattern, description) {
+  const value = process.env[name];
+  if (value === undefined) return null;
+  if (!pattern.test(value)) throw new Error(`sandbox: ${name} is set to ${JSON.stringify(value)}, which is not valid (use ${description})`);
+  return value;
 }
 
 // If workDir is a linked git worktree (its .git is a FILE containing a "gitdir:" line,
@@ -226,10 +250,22 @@ function isolationFailure(r) {
  * @returns {{available: true, command: string, args: string[]} | {available: false}}
  */
 function wrapWithSandbox(bin, binArgs, opts) {
+  const tasksMax = readLimitSetting(TASKS_MAX_SETTING, /^[1-9][0-9]*$/, 'a positive whole number');
+  const memoryMax = readLimitSetting(MEMORY_MAX_SETTING, /^[1-9][0-9]*[KMGTPE]?$/, 'a positive whole number, optionally with one suffix K, M, G, T, P or E');
   const bwrap = bwrapPath();
-  if (!bwrap) return { available: false };
-  const sandboxArgs = buildBwrapArgs(opts);
-  return { available: true, command: bwrap, args: [...sandboxArgs, '--', bin, ...binArgs] };
+  if (tasksMax === null && memoryMax === null) {
+    if (!bwrap) return { available: false };
+    return { available: true, command: bwrap, args: [...buildBwrapArgs(opts), '--', bin, ...binArgs] };
+  }
+  // A limit is set, so the run must carry it. A missing tool stops the run here; it never falls back to an unlimited run.
+  if (!bwrap) throw new Error('sandbox: a process or memory limit is set but bwrap is not on PATH, so the run was not started');
+  const systemdRun = systemdRunPath();
+  if (!systemdRun) throw new Error('sandbox: a process or memory limit is set but the systemd-run scope could not be made (systemd-run is not on PATH), so the run was not started');
+  // --quiet stops systemd-run printing "Running as unit" on stderr; --expand-environment=no stops it expanding $ in the command's own arguments.
+  const scope = ['--user', '--scope', '--quiet', '--expand-environment=no'];
+  if (tasksMax !== null) scope.push('-p', `TasksMax=${tasksMax}`);
+  if (memoryMax !== null) scope.push('-p', `MemoryMax=${memoryMax}`);
+  return { available: true, command: systemdRun, args: [...scope, '--', bwrap, ...buildBwrapArgs(opts), '--', bin, ...binArgs] };
 }
 
-module.exports = { bwrapPath, wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, registeredWorktreeGitDir, sandboxUserFiles };
+module.exports = { bwrapPath, wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, clearSystemdRunPathCache, linkedWorktreeBinds, registeredWorktreeGitDir, sandboxUserFiles };

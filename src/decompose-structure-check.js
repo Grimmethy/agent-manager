@@ -16,7 +16,7 @@
 // Kill switch for this rule alone: AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false.
 // Not in this file (left to the review and apply stages of the same feature): refusing the same thing at review and at apply.
 
-const { requiredNames, coverageGaps } = require('./decompose-coverage-check.js');
+const { requiredNames, coverageGaps, missingCriterionGaps } = require('./decompose-coverage-check.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
 const { withContractNames } = require('./decompose-contract-names.js');
@@ -192,6 +192,7 @@ module.exports = {
   isCrossRepoFile,
   validatePieceFiles,
   runLanguageCheck,
+  checkPieceCoverage,
 };
 
 function isEnabled() {
@@ -277,7 +278,19 @@ function invalidElementProblem(arr) {
   return null;
 }
 
-// DECOMPOSITION COVERAGE (chain step 1): a pure check, not yet called by runDecomposeStructureCheck.
+// DECOMPOSITION COVERAGE (chain step 2): a pure check that returns a string[] of gaps. Each gap is one line the gate will quote back to the draft.
+// Includes (a) missingCriterionGaps from the coverage module (one per numbered criterion no piece names) and (b) a code-only gap when no piece
+// lists any file the task would change in code. Returns an empty array on pass.
+function checkPieceCoverage(taskText, pieces) {
+  const gaps = missingCriterionGaps(taskText, pieces);
+  const list = Array.isArray(pieces) ? pieces.filter((p) => p && typeof p === 'object') : [];
+  if (list.length && !list.some((p) => extractPieceFiles(p.rawText).length)) {
+    gaps.push('no piece changes code');
+  }
+  return gaps;
+}
+
+// DECOMPOSITION COVERAGE (chain step 1): a pure check, called by runDecomposeStructureCheck before pieces are filed.
 // Numbered items are the task's lines matching /^\s*\d+[.)]\s+/, counted 1.. in order. A piece covers item n when its `covers`
 // array names n as a number or digit string (the same 1-based convention as split-covers.js). Checks run in this fixed order:
 // (1) every numbered item must be covered; (2) every failure state and the live check named by the request must be named in some piece's rawText; (3) not every piece may say /do not edit/i. Returns null on pass.
@@ -363,6 +376,20 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
     return {
       verdict: 'blocked',
       reason: langResult.reason,
+      excerpt,
+    };
+  }
+  const decompTaskText = (task && task.promptContext && task.promptContext.rawText) || (task && task.rawText) || '';
+  // P-2: the draft stage owns this check (it re-asks the model once before it blocks), so it passes coverageByCaller and this gate leaves it alone.
+  const decompMiss = options.coverageByCaller ? null : checkDecompositionCoverage(decompTaskText, arr);
+  if (decompMiss && decompMiss.verdict === 'blocked') {
+    return { verdict: 'blocked', reason: decompMiss.reason, excerpt };
+  }
+  const coverageGapsList = checkPieceCoverage(text, arr);
+  if (coverageGapsList.length) {
+    return {
+      verdict: 'blocked',
+      reason: 'Decomposition coverage gaps:\n' + coverageGapsList.join('\n'),
       excerpt,
     };
   }

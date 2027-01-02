@@ -358,3 +358,141 @@ test('AC-111 gate discrimination: neutering the gate to a pass-through makes A a
     candidateFulfillment.validateCitationBeforeFiling = original;
   }
 });
+
+// --- threshold, confidence ordering, boundaries and listing --------------------------
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SWEEP_PATH = require.resolve('./context-trim-sweep.js');
+const CAND_PATH = require.resolve('./sdk/candidate-fulfillment.js');
+const TRIM_ENV = ['AGENT_MANAGER_CONTEXT_TRIM_SWEEP_FLAG_TTL_DAYS', 'AGENT_MANAGER_CONTEXT_TRIM_SWEEP_KEEP_COOLDOWN_DAYS', 'AGENT_MANAGER_CONTEXT_TRIM_SWEEP_MAX_REQUEUES'];
+const TRIM_BODY = 'Problem: the `realTarget` function has a bug. Solution: fix it.';
+
+// Loads a FRESH copy of the sweep with the env defaults in force and the window function
+// swapped for windowFn, so each test controls the new window's length and tier exactly.
+// The sweep destructures windowFetchedFileContent at load time, so the swap happens before require.
+function loadSweepWithWindow(windowFn) {
+  const realCand = require(CAND_PATH);
+  const savedCand = require.cache[CAND_PATH];
+  const savedSweep = require.cache[SWEEP_PATH];
+  const savedEnv = TRIM_ENV.map((k) => [k, process.env[k]]);
+  for (const k of TRIM_ENV) delete process.env[k];
+  require.cache[CAND_PATH] = { id: CAND_PATH, filename: CAND_PATH, loaded: true, exports: { ...realCand, windowFetchedFileContent: windowFn } };
+  delete require.cache[SWEEP_PATH];
+  try {
+    return require(SWEEP_PATH);
+  } finally {
+    for (const [k, v] of savedEnv) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    if (savedCand) require.cache[CAND_PATH] = savedCand; else delete require.cache[CAND_PATH];
+    delete require.cache[SWEEP_PATH];
+    if (savedSweep) require.cache[SWEEP_PATH] = savedSweep;
+  }
+}
+
+const stubWindow = (text, confidence) => () => ({ text, confidence, usedSnippetFuzzyMatch: false, anchorCount: 1 });
+
+// One blocked task whose snapshot is oldLen chars at oldConfidence; the re-anchor returns newLen chars at newConfidence.
+async function sweepOnce({ oldLen = 1000, oldConfidence = 'none', newLen = 1000, newConfidence = 'none', extra = {}, now = Date.now(), mod = null }) {
+  const dir = tmpPipeline();
+  fs.writeFileSync(path.join(dir, 'repo', 'big.js'), 'source on disk');
+  writeTask(dir, 'blocked', baseTask('t-x', {
+    ...extra,
+    promptContext: { body: TRIM_BODY, fetchedFiles: [{ path: 'big.js', content: 'o'.repeat(oldLen), anchorConfidence: oldConfidence, usedSnippetFuzzyMatch: false }] },
+  }));
+  const sweepMod = mod || loadSweepWithWindow(stubWindow('n'.repeat(newLen), newConfidence));
+  const s = await sweepMod.sweep({ pipelineDir: dir, repoRoot: path.join(dir, 'repo'), now });
+  return { dir, s, sweepMod };
+}
+
+test('material delta: a same-tier change of 49 chars in 1000 is NOT material (flagged, not requeued)', async () => {
+  const { s, dir } = await sweepOnce({ newLen: 951 });
+  assert.equal(s.requeued, 0);
+  assert.equal(s.flagged, 1);
+  assert.equal(exists(dir, 'blocked', 't-x'), true);
+});
+
+test('material delta: a same-tier change of 50 chars in 1000 IS material (requeued at the 0.05 boundary)', async () => {
+  const { s, dir } = await sweepOnce({ newLen: 950 });
+  assert.equal(s.requeued, 1);
+  const fresh = readTask(dir, 'pending', 't-x');
+  assert.ok(fresh.history[0].detail.indexOf('changed materially (1000->950 chars)') !== -1);
+});
+
+test('material delta: a same-tier change of 51 chars in 1000 IS material (requeued)', async () => {
+  const { s } = await sweepOnce({ newLen: 949 });
+  assert.equal(s.requeued, 1);
+});
+
+const ORDERING = [
+  ['none', 'weak', true], ['weak', 'strong', true], ['none', 'strong', true],
+  ['none', 'none', false], ['weak', 'weak', false], ['strong', 'strong', false], ['strong', 'weak', false],
+];
+for (const [from, to, upgrade] of ORDERING) {
+  test('confidence ordering: ' + from + ' to ' + to + (upgrade ? ' is an upgrade (requeued)' : ' is not an upgrade (flagged)'), async () => {
+    const { s } = await sweepOnce({ oldConfidence: from, newConfidence: to });
+    assert.equal(s.requeued, upgrade ? 1 : 0);
+    assert.equal(s.flagged, upgrade ? 0 : 1);
+  });
+}
+
+test('defaults with no env overrides: flag TTL 3 days, keep cooldown 21 days, requeue cap 2', () => {
+  const mod = loadSweepWithWindow(stubWindow('n'.repeat(1000), 'none'));
+  assert.equal(mod.FLAG_TTL_MS, 3 * DAY_MS);
+  assert.equal(mod.KEEP_COOLDOWN_MS, 21 * DAY_MS);
+  assert.equal(mod.MAX_REQUEUES, 2);
+});
+
+test('requeue cap default: a task with 1 prior attempt is requeued as attempt 2 of 2', async () => {
+  const { s, dir } = await sweepOnce({ newConfidence: 'strong', extra: { contextTrimAttempts: 1 } });
+  assert.equal(s.requeued, 1);
+  assert.equal(readTask(dir, 'pending', 't-x').contextTrimAttempts, 2);
+});
+
+test('flag TTL boundary: a flag exactly 3 days old is stale and re-evaluated', async () => {
+  const mod = loadSweepWithWindow(stubWindow('n'.repeat(1000), 'none'));
+  const now = Date.now();
+  const { s } = await sweepOnce({ mod, now, extra: { contextTrimFlag: { reason: 'x', flaggedAt: new Date(now - mod.FLAG_TTL_MS).toISOString() } } });
+  assert.equal(s.skipped, 0);
+  assert.equal(s.flagged, 1);
+});
+
+test('flag TTL boundary: a flag 1ms younger than 3 days is still fresh and skipped', async () => {
+  const mod = loadSweepWithWindow(stubWindow('n'.repeat(1000), 'none'));
+  const now = Date.now();
+  const { s } = await sweepOnce({ mod, now, extra: { contextTrimFlag: { reason: 'x', flaggedAt: new Date(now - mod.FLAG_TTL_MS + 1).toISOString() } } });
+  assert.equal(s.skipped, 1);
+  assert.equal(s.flagged, 0);
+});
+
+test('keep cooldown boundary: a cooldown ending exactly now is no longer active', async () => {
+  const mod = loadSweepWithWindow(stubWindow('n'.repeat(1000), 'none'));
+  const now = Date.now();
+  const { s } = await sweepOnce({ mod, now, extra: { contextTrimKeep: { until: new Date(now).toISOString() } } });
+  assert.equal(s.skipped, 0);
+  assert.equal(s.flagged, 1);
+});
+
+test('keep cooldown boundary: a cooldown ending 1ms after now is still active', async () => {
+  const mod = loadSweepWithWindow(stubWindow('n'.repeat(1000), 'none'));
+  const now = Date.now();
+  const { s } = await sweepOnce({ mod, now, extra: { contextTrimKeep: { until: new Date(now + 1).toISOString() } } });
+  assert.equal(s.skipped, 1);
+  assert.equal(s.flagged, 0);
+});
+
+test('listBlockedTasks via sweep: only parseable *.json tasks with an id are scanned', async () => {
+  const dir = tmpPipeline();
+  const blocked = path.join(dir, 'queue', 'blocked');
+  fs.writeFileSync(path.join(blocked, 'lb-valid.json'), JSON.stringify(baseTask('lb-valid')));
+  fs.writeFileSync(path.join(blocked, 'lb-notes.txt'), JSON.stringify(baseTask('lb-notes')));
+  fs.writeFileSync(path.join(blocked, 'lb-bad.json'), '{not json');
+  fs.writeFileSync(path.join(blocked, 'lb-noid.json'), JSON.stringify({ source: 'context_trim_test_source' }));
+  const s = await sweep({ pipelineDir: dir, repoRoot: path.join(dir, 'repo'), now: Date.now() });
+  assert.equal(s.scanned, 1);
+});
+
+test('listBlockedTasks via sweep: a pipeline with no queue/blocked dir scans nothing and errors nothing', async () => {
+  const dir = tmpPipeline();
+  fs.rmSync(path.join(dir, 'queue'), { recursive: true, force: true });
+  const s = await sweep({ pipelineDir: dir, repoRoot: path.join(dir, 'repo'), now: Date.now() });
+  assert.equal(s.scanned, 0);
+  assert.equal(s.errors, 0);
+});

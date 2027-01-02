@@ -18,7 +18,8 @@
 // the model said. See adhoc-agentic-draft.js's own comment on this.
 
 const fs = require('fs');
-const { becomeLastStep, cutLoses, cutsIntoChain, keepWhole, linkPiece, noCallerYetLine, filesOfPiece, addBeforeFiles, markSeparate } = require('./split-chain.js');
+const { becomeLastStep, cutLoses, cutsIntoChain, keepWhole, linkPiece, noCallerYetLine, filesOfPiece, addBeforeFiles, markSeparate, findAlreadyOnBase, alreadyOnMainLine } = require('./split-chain.js');
+const { detectDefaultBranch } = require('./git-runner.js');
 const { parentCriteria } = require('./split-covers.js');
 const { createIntentFiles } = require('./decompose-premise-check.js');
 const { allocateHubSerial, formatHubLabel, memberId, memberTitle } = require('./hub-serial.js');
@@ -242,6 +243,67 @@ function inferMissingAfterLinks(subTasks) {
   });
 }
 
+// Dependency-wording detector: a piece that says "requires X", "needs X", "depends on X",
+// "consumes X", or "imports X" (case-insensitive) followed by a file basename. The wording
+// must be a whole-word mention of the basename (not a substring of a longer identifier).
+// Used to catch the case where a piece's text explicitly states a dependency on a sibling's
+// output without using code syntax -- e.g. "Requires src/dependency-hygiene-review.js to be
+// present" -- which `referencesFileAsCode` rejects because it isn't inside require()/import().
+function namesFileAsDependency(text, basename) {
+  const esc = basename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const depPhrase = '(?:requires|needs|depends\\s+on|consumes|imports)';
+  // Up to 80 characters of the same sentence. A period inside a file name does not end it; a period before white space, or a blank line, does.
+  const sameSentence = '(?:(?!\\.(?:\\s|$)|\\n[ \\t]*\\n)[\\s\\S]){0,80}?';
+  const re = new RegExp(`\\b${depPhrase}\\b${sameSentence}(?<![\\w-])${esc}(?![\\w-]|\\.\\w)`, 'i');
+  return re.test(String(text));
+}
+
+// The further files of a creating phrase that lists several: "create a.js and b.js", "add a.js, b.js, and c.js".
+const NEXT_LISTED_FILE_RE = /[`'"]?\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)[`'"]?([\w./-]+\.(?:js|ts|py|ps1|sh))\b/iy;
+
+function createdBasenames(text) {
+  const m = CREATED_FILE_RE.exec(text);
+  if (!m) return [];
+  const files = [m[1]];
+  NEXT_LISTED_FILE_RE.lastIndex = m.index + m[0].length;
+  for (let next = NEXT_LISTED_FILE_RE.exec(text); next; next = NEXT_LISTED_FILE_RE.exec(text)) files.push(next[1]);
+  return files.map((f) => f.split('/').pop());
+}
+
+// For each piece, scan its text for dependency phrases followed by a file basename. For each
+// matched basename, find the earliest sibling whose text creates it (via CREATED_FILE_RE). If
+// found and the sibling has a lower index, add the sibling's id to the piece's `dependsOn`
+// array (if absent). Never touches `after`. Never overrides an existing `dependsOn` entry.
+// Called from queueSubTasks after inferMissingAfterLinks so the `after`-based links are already
+// in place; this layer only ADDS edges, never removes or rewrites them.
+// `ids` is the parallel array of generated ids (same order as subTasks); needed because the
+// function writes actual ids into `dependsOn`, not indices.
+function addDependsOnFromDependencyWording(subTasks, ids) {
+  // Rebuild the createdBy map the same way inferMissingAfterLinks does, but keyed on id
+  // (not index) so the result can be written directly into dependsOn.
+  const createdBy = new Map(); // basename -> { index, id } of earliest creator
+  subTasks.forEach((sub, i) => {
+    for (const basename of createdBasenames(`${sub.title || ''} ${sub.rawText || ''}`)) {
+      if (!createdBy.has(basename)) createdBy.set(basename, { index: i, id: ids[i] });
+    }
+  });
+  return subTasks.map((sub, i) => {
+    if (typeof sub.rawText !== 'string') return sub;
+    const existingDeps = Array.isArray(sub.dependsOn) ? [...sub.dependsOn] : [];
+    let changed = false;
+    for (const [basename, creator] of createdBy) {
+      if (creator.index >= i) continue; // only earlier creators
+      if (existingDeps.includes(creator.id)) continue; // already linked
+      if (namesFileAsDependency(sub.rawText, basename)) {
+        existingDeps.push(creator.id);
+        changed = true;
+      }
+    }
+    if (!changed) return sub;
+    return { ...sub, dependsOn: existingDeps };
+  });
+}
+
 // 2026-08-24: applies a RESOLUTION: decompose draft (adhoc-agentic-draft.js) by writing
 // each proposed sub-task into queue/adhoc/, the exact schema/location queue-adhoc-task.js
 // already uses -- nextAdhocTask() (task-sources.js) force-overrides domain/source to
@@ -447,6 +509,11 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   const hubLabel = plain ? null : formatHubLabel(hubSerial);
   const stamp = Date.now();
   const ids = subTasks.map((sub, i) => (plain ? `adhoc-${slugify(sub.title).slice(0, 80)}-${stamp}-${i + 1}` : memberId(hubLabel, i + 1, slugify(sub.title))));
+  // Dependency-wording pass: a piece that says "requires X" / "needs X" / "depends on X" /
+  // "consumes X" / "imports X" followed by a file basename gets that file's creator added to
+  // its `dependsOn`. Runs after ids are computed (the function writes actual ids, not indices)
+  // and before depsOf (so the links flow into the dependsOn the record eventually gets).
+  const withDependencyLinks = addDependsOnFromDependencyWording(subTasks, ids);
   const chained = survivingIndices.length >= 2;
   const nested = parentTask && parentTask.stacked && parentTask.stacked.branch ? parentTask.stacked : null;
   const chainBranch = nested ? nested.branch : `agent/decompose-${slugify(parentTaskId)}`;
@@ -455,18 +522,26 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   const seqOf = new Map();
   const prevOf = new Map();
   // Independent pieces (parallel pieces): when the proposal gives any dependency information, each piece waits only for the pieces it names in
-  // `after` (all of them merged), plus any earlier piece that names the same file. A piece naming none starts its own branch from main. A proposal with
-  // no dependency information at all, and a nested split on a hub's shared branch, keep the chain above.
+  // `after` (all of them merged), plus any earlier piece that names the same file, plus any earlier piece whose file the piece names with dependency
+  // wording. A piece naming none starts its own branch from main. A proposal with no dependency information at all, and a nested split on a hub's
+  // shared branch, keep the chain above.
   const depsOf = new Map(); // surviving index -> surviving indices it waits for
-  const independent = !nested && survivingIndices.some((i) => afterIndices(subTasks[i]).length > 0);
+  const independent = !nested && survivingIndices.some((i) => afterIndices(withDependencyLinks[i]).length > 0);
   if (independent) {
-    const filesOf = (i) => validProposalFiles(filesWithFolded(subTasks[i], testsFoldedInto.get(i))) || [];
+    const filesOf = (i) => validProposalFiles(filesWithFolded(withDependencyLinks[i], testsFoldedInto.get(i))) || [];
     survivingIndices.forEach((i) => {
       const deps = new Set();
-      for (const a of afterIndices(subTasks[i])) {
+      for (const a of afterIndices(withDependencyLinks[i])) {
         let target = a;
         while (foldTargets.has(target)) target = foldTargets.get(target);
         if (target >= 0 && target < i) deps.add(target);
+      }
+      // Dependency-wording links: convert ids back to indices.
+      const depIds = Array.isArray(withDependencyLinks[i].dependsOn) ? withDependencyLinks[i].dependsOn : [];
+      for (const depId of depIds) {
+        let depIdx = ids.indexOf(depId);
+        while (foldTargets.has(depIdx)) depIdx = foldTargets.get(depIdx);
+        if (depIdx >= 0 && depIdx < i) deps.add(depIdx);
       }
       const mine = filesOf(i);
       for (const j of survivingIndices.filter((n) => n < i)) {
@@ -480,7 +555,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     if (independent) {
       // Sequential: the piece names an `after`, or it shares a file with the piece immediately before it. Only those get prevId (and so the step note).
       const prev = k > 0 ? survivingIndices[k - 1] : null;
-      const sequential = afterIndices(subTasks[i]).length > 0 || (prev !== null && depsOf.get(i).includes(prev));
+      const sequential = afterIndices(withDependencyLinks[i]).length > 0 || (prev !== null && depsOf.get(i).includes(prev));
       if (sequential && depsOf.get(i).length) prevOf.set(i, depsOf.get(i)[0]);
     }
     else if (k > 0) prevOf.set(i, survivingIndices[k - 1]);
@@ -684,17 +759,41 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
 
 const { runAcceptanceCommand } = require('./acceptance-command-gate.js');
 
-function buildDecomposedPlan(task, pipelineDir) {
+// Reads a file as the base branch has it: `git show <base>:<file>`, read-only. The branch name is looked up on each read, so no git runs until a read is needed.
+function baseFileReader(repoRoot) {
+  return (file) => execFileSync('git', ['show', `${detectDefaultBranch(repoRoot)}:${file}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function buildDecomposedPlan(task, pipelineDir, readBaseFile) {
   const subTasks = Array.isArray(task.subTaskProposals) ? task.subTaskProposals : [];
   if (!subTasks.length) {
     return { skipped: true, reason: 'RESOLUTION: decompose but no sub-task proposals survived to apply time -- nothing queued' };
+  }
+  // A piece that only builds a function the base branch already exports is dropped before anything is filed (split-chain.js findAlreadyOnBase).
+  const gate = findAlreadyOnBase(subTasks, readBaseFile);
+  const noteGate = (detail) => { task.history = [...(Array.isArray(task.history) ? task.history : []), { stage: 'already-on-main-check', at: new Date().toISOString(), detail }]; };
+  for (const d of gate.dropped) noteGate(`dropped ${d.name} in ${d.file}: already on main`);
+  for (const f of gate.readFailures) noteGate(`could not read ${f.file} on the base branch: piece for ${f.name} kept`);
+  let pieces = subTasks;
+  let alreadyLines = [];
+  if (gate.dropped.length && gate.kept.length) {
+    pieces = gate.kept;
+    alreadyLines = gate.dropped.map(alreadyOnMainLine);
+  } else if (gate.dropped.length) {
+    noteGate('every piece already on main: the split is kept as filed');
+  }
+  // A chain whose pieces lost one to the gate names its first step, so the step text reads `Step 1 of N` (the chain note names the rest).
+  if (gate.dropped.length && pieces.length > 1) {
+    const total = pieces.length;
+    pieces = pieces.map((p, i) => (i === 0 ? { ...p, rawText: `Step 1 of ${total}. ${p.rawText}` } : p));
   }
   // A hub of ONE sub-task is the same work again: it adds a lane draft, two reviews,
   // and a coordinating record, and nothing is built. When decompose yields exactly one
   // sub-task, skip the hub and proceed to implement with the sub-task's sharper text.
   // This applies to hub pieces and to ordinary pieces alike.
-  if (subTasks.length === 1) {
-    const single = subTasks[0];
+  if (pieces.length === 1) {
+    const only = pieces[0];
+    const single = alreadyLines.length ? { ...only, rawText: `${only.rawText}\n\n${alreadyLines.join('\n')}` } : only;
     return {
       kind: 'one-piece',
       subTask: single,
@@ -702,14 +801,14 @@ function buildDecomposedPlan(task, pipelineDir) {
       reason: `Decompose yielded one piece, building it directly: ${single.title}`,
     };
   }
-  if (cutsIntoChain(task)) return cutRequestIntoChain(task, subTasks, pipelineDir);
-  const queued = queueSubTasks(subTasks, pipelineDir, task.id, task);
+  if (cutsIntoChain(task)) return cutRequestIntoChain(task, pieces, pipelineDir);
+  const queued = queueSubTasks(pieces, pipelineDir, task.id, task);
   // The diff now lives on the first piece; the hub record must not keep a second, large copy.
   if (task.carriedPartialDiff) { task.carriedPartialDiffChars = task.carriedPartialDiff.length; delete task.carriedPartialDiff; }
   // Account for dropped proposals: how many came in, how many pieces went out, which were dropped and why.
   const children = queued.map((t) => ({ title: t.title }));
   const refusedForAccounting = (queued.blocked || []).map((r) => ({ title: r.title || r.excerpt || 'unknown', reason: r.reason || 'refused' }));
-  const accounting = accountProposals({ proposals: subTasks, children, refused: refusedForAccounting, folds: queued.folds || [] });
+  const accounting = accountProposals({ proposals: pieces, children, refused: refusedForAccounting, folds: queued.folds || [] });
   // The parent does NOT go to done/ -- it becomes a coordinator in queue/coordinating/,
   // tracking its children on a checklist and auto-completing (coordinator-sweep.js) once
   // every child reaches done/. See recordApplyOutcome + apply-task.sh for the routing.
@@ -833,9 +932,9 @@ function restoreFilesAfterFailedApply(files, repoRoot) {
   return { restored, removed, unrestored };
 }
 
-function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
+function applyAdhocDiff({ task, repoRoot, pipelineDir, exec, readBaseFile }) {
   if (task && task.adhocResolution === 'decompose') {
-    const plan = buildDecomposedPlan(task, pipelineDir);
+    const plan = buildDecomposedPlan(task, pipelineDir, readBaseFile || baseFileReader(repoRoot));
     // One-piece case: skip hub creation, proceed with the sub-task's sharper text.
     if (plan && plan.kind === 'one-piece') {
       const { subTask, task: originalTask } = plan;

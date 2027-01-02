@@ -225,8 +225,71 @@ class ReviewerRestartRouteTest(unittest.TestCase):
     def test_missing_pid_file_answers_not_running_without_a_signal(self):
         resp = self.client.post("/api/instances/reviewer/restart", json={})
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json()["error"], "not running")
+        body = resp.get_json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["error"], "not running")
         self.assertEqual(self.sent, [])
+
+    def test_unreadable_pid_file_answers_not_running_with_ok_false(self):
+        (self.pids / "review-runner.pid").mkdir()
+        resp = self.client.post("/api/instances/reviewer/restart", json={})
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["error"], "not running")
+        self.assertEqual(self.sent, [])
+
+    def test_non_integer_pid_file_is_refused_with_409(self):
+        (self.pids / "review-runner.pid").write_text("notanumber\n")
+        resp = self.client.post("/api/instances/reviewer/restart", json={})
+        self.assertEqual(resp.status_code, 409)
+        body = resp.get_json()
+        self.assertFalse(body["ok"])
+        self.assertIn("does not hold a pid", body["error"])
+        self.assertEqual(self.sent, [])
+
+    def test_zero_pid_file_is_refused_with_409_and_nothing_is_signalled(self):
+        (self.pids / "review-runner.pid").write_text("0\n")
+        resp = self.client.post("/api/instances/reviewer/restart", json={})
+        self.assertEqual(resp.status_code, 409)
+        body = resp.get_json()
+        self.assertFalse(body["ok"])
+        self.assertIn("does not hold a pid", body["error"])
+        self.assertEqual(self.sent, [])
+
+    def test_negative_pid_file_is_refused_with_409_and_nothing_is_signalled(self):
+        (self.pids / "review-runner.pid").write_text("-1\n")
+        resp = self.client.post("/api/instances/reviewer/restart", json={})
+        self.assertEqual(resp.status_code, 409)
+        body = resp.get_json()
+        self.assertFalse(body["ok"])
+        self.assertIn("does not hold a pid", body["error"])
+        self.assertEqual(self.sent, [])
+
+    def test_pid_file_in_the_configured_pid_dir_is_the_one_read(self):
+        (self.pids / "review-runner.pid").write_text("4242\n")
+        with mock.patch.object(self.instances, "_proc_cmdline", return_value="sleep 30"):
+            resp = self.client.post("/api/instances/reviewer/restart", json={})
+        self.assertEqual(resp.status_code, 409)
+        body = resp.get_json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["pid"], 4242)
+        self.assertIn("is not scripts/review-runner.sh", body["error"])
+        self.assertEqual(self.sent, [])
+
+    def test_pid_dir_falls_back_to_home_when_the_env_var_is_unset(self):
+        import signal
+        home = Path(self._tmp.name) / "home"
+        home_pids = home / ".local" / "state" / "agent-manager" / "pids"
+        home_pids.mkdir(parents=True)
+        (home_pids / "review-runner.pid").write_text("4242\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            os.environ.pop("AGENT_MANAGER_PID_DIR", None)
+            with mock.patch.object(self.instances, "_proc_cmdline", return_value="bash /repo/scripts/review-runner.sh reviewer"):
+                resp = self.client.post("/api/instances/reviewer/restart", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertTrue(resp.get_json()["ok"])
+        self.assertEqual(self.sent, [(4242, signal.SIGTERM)])
 
     def test_unknown_name_is_404_and_nothing_is_signalled(self):
         (self.pids / "review-runner.pid").write_text("4242\n")

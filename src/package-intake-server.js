@@ -141,6 +141,46 @@ function findOriginal(pipelineDir, taskId, extraDirs = []) {
   return null;
 }
 
+// The original of an undeliverable notice can sit in any queue folder, and its folder, not record.status, says where it stands (a parked record often still says
+// "pending"). Live folders are read first; drafting/ holds one folder per worker. queue/done/_archived/<month>/ counts as done; the other done/ subfolders
+// (denied or superseded work) keep their own name, so nothing is adopted from them.
+const ADOPTION_QUEUES = ['pending', 'adhoc', 'drafting', 'review', 'approved', 'awaiting-confirm', 'coordinating', 'research', 'needs-clarification', 'blocked', 'done'];
+
+function subDirs(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch (e) {
+    return [];
+  }
+}
+
+function adoptionFolders(queueDir) {
+  const folders = [];
+  for (const name of ADOPTION_QUEUES) {
+    const dir = path.join(queueDir, name);
+    folders.push([name, dir]);
+    if (name === 'drafting') for (const sub of subDirs(dir)) folders.push([name, path.join(dir, sub)]);
+    if (name !== 'done') continue;
+    for (const sub of subDirs(dir)) {
+      if (sub !== '_archived') folders.push([sub, path.join(dir, sub)]);
+      else for (const month of subDirs(path.join(dir, sub))) folders.push(['done', path.join(dir, sub, month)]);
+    }
+  }
+  return folders;
+}
+
+function findAdoptionOriginal(pipelineDir, taskId, extraDirs = []) {
+  for (const root of [pipelineDir, ...extraDirs]) {
+    for (const [status, dir] of adoptionFolders(path.join(root, 'queue'))) {
+      const file = path.join(dir, `${taskId}.json`);
+      try {
+        if (JSON.parse(fs.readFileSync(file, 'utf8')).id === taskId) return { file, status, pipelineDir: root };
+      } catch (e) { /* not in this folder, or unreadable: not the original */ }
+    }
+  }
+  return null;
+}
+
 // The pipeline an original record sits in: <pipeline>/queue/<sub>/<name>.json. The draft is filed in THAT pipeline, so a task of another project (grillbot, cloud-providers, pipeline-ops) is reviewed and
 // applied where it belongs, not in the intake server's own pipeline. Falls back to the given pipeline when the path does not have that shape.
 function pipelineOfOriginal(originalFile, fallback) {
@@ -379,15 +419,13 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
         if (registeredNode && registeredNode.address && normalizeIp(req.socket.remoteAddress) !== registeredNode.address) {
           return send(res, 403, { ok: false, error: 'request does not come from the registered address' });
         }
-        const originalFile = findOriginal(pipelineDir, notice.taskId, nodePipelineDirs(env));
-        const originalStatus = originalFile ? JSON.parse(fs.readFileSync(originalFile, 'utf8')).status : null;
-        const originalPipeline = originalFile ? pipelineOfOriginal(originalFile, pipelineDir) : pipelineDir;
+        const original = findAdoptionOriginal(pipelineDir, notice.taskId, nodePipelineDirs(env));
         const result = adoptUndeliverable(notice, {
           pipelineDir,
-          originalStatus: typeof originalStatus === 'string' ? originalStatus : (originalFile ? '' : null),
-          originalFile,
-          fileTask: undeliverableFileTask(originalPipeline, env),
-          now: now(),
+          originalStatus: original ? original.status : null,
+          originalFile: original ? original.file : null,
+          fileTask: undeliverableFileTask(original ? original.pipelineDir : pipelineDir, env),
+          now,
         });
         return send(res, 200, { ok: true, ...result });
       }

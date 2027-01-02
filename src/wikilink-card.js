@@ -27,6 +27,7 @@ const { spawnSync } = require('child_process');
 const { reachFile } = require('./wiki-index/reach.js');
 const { mapStatusFile } = require('./wiki-index/map-status.js');
 const { skippedRows } = require('./wiki-index/node-refresh-pending.js');
+const { machineCard } = require('./wiki-index/machine-card.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..');
 const MAP_REL = path.join('docs', 'agents', 'codebase-map.md');
@@ -98,7 +99,7 @@ function card(cfg = config()) {
     if (last !== pageStamp(cfg)) check(cfg);
   }
   const answer = readCard(cfg);
-  return answer.ok === true ? { ...answer, repos: repoCounts(cfg), maps: mapCounts(cfg), skipped: skippedCopies(cfg) } : answer;
+  return answer.ok === true ? { ...answer, repos: repoCounts(cfg), maps: mapCounts(cfg), skipped: skippedCopies(cfg), machines: machineCard(cfg.env) } : answer;
 }
 
 // The counts per repo that src/wiki-index/reach.js stored: numbers, names and link slugs only, no file text and no file list.

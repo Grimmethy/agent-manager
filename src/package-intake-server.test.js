@@ -729,7 +729,7 @@ if (!process.env.AGENT_MANAGER_REPO_ROOT) process.env.AGENT_MANAGER_REPO_ROOT = 
 const { tiersOfCurrentAttempt, extractRecordedToolOutput } = require('./get-grounding-source.js');
 
 function workLogWith(stdout, extra = {}) {
-  return { tiers: [{ tier: 'node-agentic', stage: 'implement', toolCallLog: [{ tool: 'run_bash', result: { exitCode: 0, stdout } }] }], ...extra };
+  return { tiers: [{ tier: 'node-agentic', stage: 'implement', calls: [{ tool: 'run_bash', resultPreview: JSON.stringify({ exitCode: 0, stdout }) }] }], ...extra };
 }
 
 function draftWithLog(s, workLog) {
@@ -749,7 +749,16 @@ test('a work log with a printed label is stored, and the label appears in the ev
     assert.ok(doc, 'the work log is stored');
     const draft = JSON.parse(fs.readFileSync(reviewFile(s), 'utf8'));
     const current = tiersOfCurrentAttempt(doc.tiers, draft.history);
-    const evidence = extractRecordedToolOutput([{ tiers: current }]).join('\n');
+    // Transform worklog tiers (tiers[].calls[].resultPreview) into draftAttempts shape
+    // (tiers[].toolCallLog[].result.stdout) so extractRecordedToolOutput can read them.
+    const forExtraction = current.map((tier) => ({
+      ...tier,
+      toolCallLog: (tier.calls || []).map((call) => ({
+        ...call,
+        result: call.resultPreview ? JSON.parse(call.resultPreview) : {},
+      })),
+    }));
+    const evidence = extractRecordedToolOutput([{ tiers: forExtraction }]).join('\n');
     assert.ok(evidence.includes(label), 'the label is in the evidence');
   } finally { await srv.close(); }
 });
@@ -783,7 +792,7 @@ test('a work log that mergeNodeWorkLog refuses leaves the draft stored with the 
 test('a secret-looking field inside the work log is not in the stored work log or the draft', async () => {
   const s = setup();
   const secret = `SECRET-${crypto.randomUUID()}`;
-  const pkg = draftWithLog(s, workLogWith('ok', { authToken: secret, tiers: [{ tier: 'node-agentic', stage: 'implement', authToken: secret, toolCallLog: [] }] }));
+  const pkg = draftWithLog(s, workLogWith('ok', { authToken: secret, tiers: [{ tier: 'node-agentic', stage: 'implement', authToken: secret, calls: [] }] }));
   const srv = await start(s);
   try {
     assert.equal((await call(srv.port, { token: s.token, body: pkg })).status, 200);
@@ -791,6 +800,22 @@ test('a secret-looking field inside the work log is not in the stored work log o
     assert.ok(doc, 'the work log is stored');
     assert.equal(JSON.stringify(doc).includes(secret), false);
     assert.equal(fs.readFileSync(reviewFile(s), 'utf8').includes(secret), false);
+  } finally { await srv.close(); }
+});
+
+test('a work log whose worklogs directory is a file makes the merge throw and the history line names the reason', async () => {
+  const s = setup();
+  const worklogsDir = path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'queue', 'worklogs');
+  fs.mkdirSync(worklogsDir, { recursive: true });
+  fs.rmdirSync(worklogsDir);
+  fs.writeFileSync(path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'queue', 'worklogs'), 'not a directory', 'utf8');
+  const pkg = draftWithLog(s, workLogWith('ok'));
+  const srv = await start(s);
+  try {
+    assert.equal((await call(srv.port, { token: s.token, body: pkg })).status, 200);
+    const draft = JSON.parse(fs.readFileSync(reviewFile(s), 'utf8'));
+    assert.equal(draft.status, 'needs-review');
+    assert.ok(draft.history[draft.history.length - 1].detail.includes('work log not stored:'), 'history line names the failure');
   } finally { await srv.close(); }
 });
 

@@ -137,7 +137,10 @@ def _check_view(result, repairs, error):
 def _minutes(stall):
     ms = stall.get('durationMs')
     if isinstance(ms, (int, float)) and not isinstance(ms, bool):
-        return round(ms / 60000, 1)
+        result = round(ms / 60000, 1)
+        if result == int(result):
+            return str(int(result))
+        return str(result)
     return '?'
 
 

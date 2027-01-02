@@ -376,3 +376,40 @@ test('list gives the time of the newest note, or null when there is none', () =>
   const v = concerns.list(box.dir)[0];
   assert.strictEqual(v.lastNoteAt, v.log[0].at);
 });
+
+test('daily on a blocked concern keeps its blocked reason and its place in blocked/', () => {
+  const box = sandbox();
+  const r = make(box);
+  r.blockedReason = 'script handler failed: no JSON';
+  const blocked = path.join(box.dir, 'queue', 'blocked', `${r.id}.json`);
+  fs.mkdirSync(path.dirname(blocked), { recursive: true });
+  fs.writeFileSync(blocked, JSON.stringify(r));
+  fs.rmSync(path.join(box.dir, 'queue', 'pending', `${r.id}.json`));
+  concerns.act(box.dir, r.id, { action: 'daily', on: true }, 'owner', box.opts);
+  assert.deepStrictEqual(box.where(r.id), ['blocked']);
+  const onDisk = JSON.parse(fs.readFileSync(blocked, 'utf8'));
+  assert.strictEqual(onDisk.blockedReason, 'script handler failed: no JSON');
+  assert.strictEqual(onDisk.concern.checkDaily, true);
+  assert.strictEqual(concerns.list(box.dir)[0].stuck, 'script handler failed: no JSON');
+});
+
+test('a hand-off between two refiles counts as a change, so the second refile does not flag it', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, refile, 'ceo', box.opts);
+  concerns.act(box.dir, r.id, { action: 'hand', role: 'developer', reason: 'code work' }, 'owner', box.opts);
+  concerns.act(box.dir, r.id, refile, 'ceo', box.opts);
+  const v = concerns.list(box.dir)[0];
+  assert.strictEqual(v.state, 'waiting');
+  assert.strictEqual(v.role, 'developer');
+  assert.deepStrictEqual(box.where(r.id), ['concerns']);
+});
+
+test('lastNoteAt is the newest of several notes, not the first', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.decide(r, { action: 'note', note: 'first' }, { by: 'owner', now: '2026-01-01T00:00:00.000Z', env: {} });
+  concerns.decide(r, { action: 'note', note: 'second' }, { by: 'owner', now: '2026-01-02T00:00:00.000Z', env: {} });
+  concerns.place(box.dir, r, null, box.opts);
+  assert.strictEqual(concerns.list(box.dir)[0].lastNoteAt, '2026-01-02T00:00:00.000Z');
+});

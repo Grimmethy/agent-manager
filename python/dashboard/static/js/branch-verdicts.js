@@ -48,6 +48,17 @@ function branchDuplicateText(b) {
   return d.length ? `duplicate of ${d.join(', ')}` : '';
 }
 
+// "waiting for the checker, N ahead" / "next for the checker" from checkerAhead
+// (the branch's position in the checker's queue, written by pipeline-ops).
+// Absent -> ''. 0 shows "next for the checker". One line, 12px, same style as
+// other meta notes on the card.
+function branchCheckerAheadText(b) {
+  const n = b && typeof b.checkerAhead === 'number' && Number.isInteger(b.checkerAhead) ? b.checkerAhead : null;
+  if (n === null) return '';
+  if (n === 0) return 'next for the checker';
+  return `waiting for the checker, ${n} ahead`;
+}
+
 // The lines under the badge: every reason on a re-verify card (the first reason otherwise), then the verdict age and the duplicate notice. Placed before _bvEscape on purpose:
 // scripts/size-ratchet-check.js mis-measures the span after it (the regex literal), so code after it may not grow.
 function _bvNotesHtml(b, key, first) {
@@ -73,13 +84,17 @@ const _BV_WORD = { merge: 'merge', reverify: 're-verify', 'needs-work': 'needs w
 function branchVerdictBadgeHtml(b) {
   const key = branchVerdictKey(b);
   const first = (b && Array.isArray(b.reasons) && b.reasons[0]) || '';
+  const checkerLine = branchCheckerAheadText(b);
   if (key === 'unverified') {
     const note = b && b.stale ? 'verdict is for an older commit' : '';
-    return `<span class="badge idle" data-verdict="unverified">unverified</span>` + (note ? `<div class="meta" style="font-size:12px">${_bvEscape(note)}</div>` : '');
+    return `<span class="badge idle" data-verdict="unverified">unverified</span>`
+      + (note ? `<div class="meta" style="font-size:12px">${_bvEscape(note)}</div>` : '')
+      + (checkerLine ? `<div class="meta" style="font-size:12px">${_bvEscape(checkerLine)}</div>` : '');
   }
   const src = b.source ? ` title="${_bvEscape('source: ' + b.source)}"` : '';
   return `<span class="badge ${_BV_BADGE_CLASS[key]}" data-verdict="${key}"${src}>${_BV_WORD[key]}</span>`
-    + _bvNotesHtml(b, key, first);
+    + _bvNotesHtml(b, key, first)
+    + (checkerLine ? `<div class="meta" style="font-size:12px">${_bvEscape(checkerLine)}</div>` : '');
 }
 
 // Full reasons list, for the detail view.
@@ -403,4 +418,4 @@ function refreshHeldHubsPanel(main) {
   else main.insertAdjacentHTML('beforeend', html);
 }
 
-if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, formatHeldHubs, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches, verdictRefusalHtml, buildReplaceBody, sendReplaceVerdict };
+if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchCheckerAheadText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, formatHeldHubs, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches, verdictRefusalHtml, buildReplaceBody, sendReplaceVerdict };

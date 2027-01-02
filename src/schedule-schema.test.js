@@ -29,6 +29,17 @@ test('ceo-daily-check shaped entry with a weekday and an empty run-command is re
   assert.ok(result.errors.length > 0);
 });
 
+test('every entry in the real schedule.json passes validateEntry', () => {
+  const livePath = path.join(__dirname, '..', 'schedule.json');
+  const data = JSON.parse(fs.readFileSync(livePath, 'utf8'));
+  assert.ok(Array.isArray(data.entries), 'schedule.json must have an entries array');
+  assert.ok(data.entries.length > 0, 'schedule.json must have at least one entry');
+  data.entries.forEach((e, i) => {
+    const result = validateEntry(e, i);
+    assert.equal(result.ok, true, `entry ${i} (${e && e.id}): ${JSON.stringify(result.errors)}`);
+  });
+});
+
 function readFixture(name) {
   return fs.readFileSync(
     path.join(__dirname, '..', 'test', 'fixtures', 'schedule', name),

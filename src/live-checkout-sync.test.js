@@ -336,6 +336,69 @@ test('mode off skips everything', async (t) => {
   assert.equal(notify.calls.length, 0);
 });
 
+test('default mode is on: a clean checkout on the base branch fast-forwards with no env setting', async (t) => {
+  const r = makeRepos(t);
+  commit(r.work, 'remote-1');
+  pushMaster(r.work);
+  git(r.checkout, ['fetch', '-q', 'origin']);
+  const pipelineDir = path.join(r.root, 'pipeline');
+  fs.mkdirSync(pipelineDir, { recursive: true });
+  const notify = makeFakeNotify();
+  const env = { ...process.env };
+  delete env.AGENT_MANAGER_LIVE_SYNC;
+  const result = await syncLiveCheckout(r.checkout, { env, pipelineDir, notify });
+  assert.equal(result.action, 'ff');
+  assert.equal(result.branch, 'master');
+  assert.deepEqual(git(r.checkout, ['rev-parse', 'HEAD']), git(r.checkout, ['rev-parse', 'origin/master']));
+});
+
+test('a checkout on another branch is left unchanged and the skip is logged', async (t) => {
+  const r = makeRepos(t);
+  git(r.work, ['checkout', '-q', '-b', 'feature']);
+  commit(r.work, 'feat-1');
+  git(r.work, ['push', '-q', 'origin', 'HEAD:refs/heads/feature']);
+  git(r.checkout, ['fetch', '-q', 'origin']);
+  git(r.checkout, ['checkout', '-q', '-b', 'feature', 'origin/feature']);
+  commit(r.work, 'feat-2');
+  git(r.work, ['push', '-q', 'origin', 'HEAD:refs/heads/feature']);
+  git(r.checkout, ['fetch', '-q', 'origin']);
+  const oldHead = git(r.checkout, ['rev-parse', 'HEAD']);
+  const pipelineDir = path.join(r.root, 'pipeline');
+  fs.mkdirSync(pipelineDir, { recursive: true });
+  const notify = makeFakeNotify();
+  const env = { ...process.env, AGENT_MANAGER_LIVE_SYNC: 'on' };
+  const result = await syncLiveCheckout(r.checkout, { env, pipelineDir, notify });
+  assert.equal(result.action, 'skipped');
+  assert.equal(result.reason, 'other-branch');
+  assert.equal(result.branch, 'feature');
+  assert.equal(git(r.checkout, ['rev-parse', 'HEAD']), oldHead);
+  const audit = readAudit(pipelineDir);
+  assert.equal(audit[audit.length - 1].action, 'skipped');
+  assert.equal(audit[audit.length - 1].reason, 'other-branch');
+});
+
+test('a dirty checkout on the base branch is left unchanged and the refusal is logged', async (t) => {
+  const r = makeRepos(t);
+  commit(r.work, 'remote-1');
+  pushMaster(r.work);
+  git(r.checkout, ['fetch', '-q', 'origin']);
+  fs.writeFileSync(path.join(r.checkout, 'base.txt'), 'base.txt modified\n');
+  const oldHead = git(r.checkout, ['rev-parse', 'HEAD']);
+  const pipelineDir = path.join(r.root, 'pipeline');
+  fs.mkdirSync(pipelineDir, { recursive: true });
+  const notify = makeFakeNotify();
+  const env = { ...process.env, AGENT_MANAGER_LIVE_SYNC: 'on' };
+  const result = await syncLiveCheckout(r.checkout, { env, pipelineDir, notify });
+  assert.equal(result.action, 'refused');
+  assert.equal(result.reason, 'dirty');
+  assert.equal(git(r.checkout, ['rev-parse', 'HEAD']), oldHead);
+  assert.equal(fs.readFileSync(path.join(r.checkout, 'base.txt'), 'utf8'), 'base.txt modified\n');
+  const audit = readAudit(pipelineDir);
+  assert.equal(audit[audit.length - 1].action, 'refused');
+  assert.equal(audit[audit.length - 1].reason, 'dirty');
+  assert.ok(audit[audit.length - 1].files.includes('base.txt'));
+});
+
 const PUB_SHA = 'b'.repeat(40);
 
 // Injected git, publishCode and notify only: no real git or network.
@@ -474,7 +537,8 @@ test('mode treats 1, true and on as on, and dry-run as dry-run', () => {
   assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: 'TRUE' }), 'on');
   assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: 'dry-run' }), 'dry-run');
   assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: 'nope' }), 'off');
-  assert.equal(mode({}), 'off');
+  assert.equal(mode({}), 'on');
+  assert.equal(mode({ AGENT_MANAGER_LIVE_SYNC: 'off' }), 'off');
 });
 
 test('defaultGit keeps the stderr of a failing command', (t) => {
