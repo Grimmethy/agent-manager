@@ -10,6 +10,7 @@ const { PLAN_LINES: POLL_PLAN_LINES, IMPLEMENT_LINES: POLL_IMPLEMENT_LINES } = r
 const { PLAN_LINES: IO_PLAN_LINES, IMPLEMENT_LINES: IO_IMPLEMENT_LINES } = require('./lib/io-avoidance-lines.js');
 
 const path = require('path');
+const { groundingBlockForTask } = require('./prompt-grounding.js');
 const { requestText, requestJson } = require('./lib/request-text.js');
 
 // Builds the actual prompt text handed to the local model for each task domain/source.
@@ -1882,7 +1883,15 @@ function buildRevisionPrompt(task) {
     '',
     critiqueText ? `=== CRITIQUE (flagged problems) ===\n${critiqueText}\n=== END CRITIQUE ===\n` : '',
     feedbackBlock,
-  ].join('\n');
+  ].join('\n') + targetGroundingSuffix(task);
+}
+
+// Optional: when a task names target paths, append their ground-truth constant lines so the
+// model quotes real names. Empty (no change to the prompt) when no targets are set.
+function targetGroundingSuffix(task) {
+  const targets = Array.isArray(task.targetPaths) ? task.targetPaths : [];
+  if (targets.length === 0) return '';
+  return '\n\n' + groundingBlockForTask(task.repoRoot || process.cwd(), targets);
 }
 
 module.exports = {
