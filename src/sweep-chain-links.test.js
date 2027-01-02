@@ -101,3 +101,41 @@ test('ambiguous siblings count as not found and leave the record unchanged', () 
   assert.deepEqual(changes, []);
   assert.ok(logged.includes('chain-link-not-found'));
 });
+
+test('a last step with empty string decomposedFrom falls back to its own id', () => {
+  const store = makeStore([
+    step('adhoc-a-1', 1, 3, 'adhoc-c-3'),
+    step('adhoc-b-2', 2, 3, 'adhoc-c-3'),
+    {
+      id: 'adhoc-c-3',
+      title: 'task adhoc-c-3',
+      history: [{ stage: 'queued', at: '2026-12-01T00:00:00.000Z' }],
+      promptContext: {
+        rawText: 'Do part 3.\n\nStep 3 of 3 of a chain. This step is merged into main on its own.',
+        decomposedFrom: '',
+      },
+    },
+  ]);
+  store.byId.get('adhoc-b-2').dependsOn = ['adhoc-a-1'];
+  sweepChainLinks(store, () => {});
+  assert.deepEqual(store.byId.get('adhoc-c-3').dependsOn, ['adhoc-b-2']);
+});
+
+test('a last step with number decomposedFrom falls back to its own id', () => {
+  const store = makeStore([
+    step('adhoc-a-1', 1, 3, 'adhoc-c-3'),
+    step('adhoc-b-2', 2, 3, 'adhoc-c-3'),
+    {
+      id: 'adhoc-c-3',
+      title: 'task adhoc-c-3',
+      history: [{ stage: 'queued', at: '2026-12-01T00:00:00.000Z' }],
+      promptContext: {
+        rawText: 'Do part 3.\n\nStep 3 of 3 of a chain. This step is merged into main on its own.',
+        decomposedFrom: 42,
+      },
+    },
+  ]);
+  store.byId.get('adhoc-b-2').dependsOn = ['adhoc-a-1'];
+  sweepChainLinks(store, () => {});
+  assert.deepEqual(store.byId.get('adhoc-c-3').dependsOn, ['adhoc-b-2']);
+});
