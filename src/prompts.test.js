@@ -55,6 +55,30 @@ test('buildCritiquePrompt still truncates a promptContext larger than the new ca
   assert.ok(prompt.includes('...[truncated]'), 'a genuinely oversized promptContext should still be capped, not passed through unbounded');
 });
 
+// JSON.stringify({ blob: 'x'.repeat(N) }).length === N + 11, so N = 39989 is exactly the 40000 cap.
+test('buildCritiquePrompt keeps a promptContext of exactly the 40000-char cap untruncated', () => {
+  const task = { title: 't', domain: 'adhoc', source: 'adhoc', promptContext: { blob: 'x'.repeat(39989) } };
+  assert.equal(JSON.stringify(task.promptContext).length, 40000);
+  const prompt = buildCritiquePrompt(task, 'plan', 'impl');
+  assert.ok(!prompt.includes('...[truncated]'), 'a promptContext exactly at the cap must not be truncated (> not >=)');
+});
+
+test('buildCritiquePrompt truncates a promptContext one character over the 40000-char cap', () => {
+  const task = { title: 't', domain: 'adhoc', source: 'adhoc', promptContext: { blob: 'x'.repeat(39990) } };
+  assert.equal(JSON.stringify(task.promptContext).length, 40001);
+  const prompt = buildCritiquePrompt(task, 'plan', 'impl');
+  assert.ok(prompt.includes('...[truncated]'), 'one character over the cap must be truncated');
+});
+
+test('RETRY_HYGIENE_PREFIX holds the three hygiene rules, in order', () => {
+  const { RETRY_HYGIENE_PREFIX } = require('./prompts.js');
+  assert.equal(RETRY_HYGIENE_PREFIX, [
+    'Output only the deliverable requested.',
+    'Do not include meta-commentary about the task, your process, or your reasoning.',
+    'Do not refer to, acknowledge, or explain any prior attempt, previous draft, earlier critique, or retry.',
+  ].join('\n'));
+});
+
 test('buildCritiquePrompt renders task.preFilterFlags as advisory LEADS, framed as verify-not-verdict', () => {
   const task = {
     title: 't', domain: 'adhoc', source: 'adhoc', promptContext: {},
