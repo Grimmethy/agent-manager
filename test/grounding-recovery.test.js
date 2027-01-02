@@ -110,6 +110,13 @@ test('groundingFingerprint: never includes task text', () => {
   assert.strictEqual(a, b);
 });
 
+test('groundingFingerprint: an object input hashes as its JSON form, so sort order uses the serialized value', () => {
+  const asObject = { toJSON() { return '\u0001'; } };
+  const a = groundingFingerprint({ ids: ['id-1'], groundingInputs: [asObject, '!'] });
+  const b = groundingFingerprint({ ids: ['id-1'], groundingInputs: ['\u0001', '!'] });
+  assert.strictEqual(a, b);
+});
+
 // ---------------------------------------------------------------------------
 // New: checkDraftPaths
 // ---------------------------------------------------------------------------
