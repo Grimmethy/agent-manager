@@ -40,6 +40,7 @@
 // (src/review-task.js, the REVIEW step); the APPLY step is a separate file, src/apply-task.js.
 
 const fs = require('fs');
+const crypto = require('crypto');
 const { pickVerdict, voteClassifier } = require('./lib/vote-marker.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
 const { REVIEW_LINES: REVIEW_POLL_LINES } = require('./lib/poll-avoidance-lines.js');
@@ -702,8 +703,14 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
   return runVoteAndDecide({ task, repoRootForCheck: repoRootForCheck || repoRoot, factCheck, groundingText, factCheckVerdict, instancesDir, resolvedMajorityVote, recordModelOutcome, waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome });
 }
 
+// Test override: allows tests to inject a mock review function
+let _runReviewOverride = null;
+function __testSetRunReview(fn) { _runReviewOverride = fn; }
+function __testGetRunReview() { return _runReviewOverride; }
+
 async function reviewTask(task, opts = {}) {
-  const result = await runReview(task, opts);
+  const reviewFn = _runReviewOverride || runReview;
+  const result = await reviewFn(task, opts);
   if (result && result.succeeded && (result.verdict === 'approved' || result.verdict === 'blocked')) {
     task.status = result.verdict;
     if (result.verdict === 'approved') {
@@ -717,6 +724,33 @@ async function reviewTask(task, opts = {}) {
       delete task.blockedLabelQuotes;
       delete task.blockedAt;
       if (hadBlock) appendHistoryEvent(task, 'unblocked-by-review', String(oldReason ?? '').slice(0, 120));
+    } else if (result.verdict === 'blocked') {
+      // REVIEW REJECTION DEDUPLICATION (subtask 2 of 3): if this rejection fingerprint has
+      // been seen before, stop retrying and move to needs-clarification with the specific
+      // reason. Otherwise, record the fingerprint and continue (up to 3 attempts total).
+      const rejectionText = String(result.blockedReason || '');
+      const diffHash = typeof task.rawDiff === 'string' ? crypto.createHash('sha256').update(task.rawDiff).digest('hex').slice(0, 16) : '';
+      const fingerprint = reviewRejectionFingerprint(rejectionText, diffHash);
+      task.reviewRejectionHistory = task.reviewRejectionHistory || [];
+      const previousCount = task.reviewRejectionHistory.filter((fp) => fp === fingerprint).length;
+      if (previousCount > 0) {
+        // Same rejection seen before: stop retrying, move to needs-clarification with the
+        // specific reason text (using the blockReason pattern from review-repro.js).
+        task.status = 'needs-clarification';
+        task.blockedReason = `Review rejected this task ${previousCount + 1} time(s) with the same reason: ${rejectionText}`;
+        task.blockedStage = 'review';
+        appendHistoryEvent(task, 'needs-clarification', `Review rejected this task ${previousCount + 1} time(s) with the same reason, stopping retry: ${rejectionText}`);
+        return { ...result, verdict: 'blocked', blockedReason: task.blockedReason };
+      }
+      task.reviewRejectionHistory.push(fingerprint);
+      if (task.reviewRejectionHistory.length >= 3) {
+        // Three distinct rejections: escalate to needs-clarification.
+        task.status = 'needs-clarification';
+        task.blockedReason = `Review rejected this task 3 time(s) with different reasons: ${task.reviewRejectionHistory.map((fp) => fp).join(', ')}`;
+        task.blockedStage = 'review';
+        appendHistoryEvent(task, 'needs-clarification', 'Review rejected this task 3 time(s) with different reasons, escalating to needs-clarification');
+        return { ...result, verdict: 'blocked', blockedReason: task.blockedReason };
+      }
     }
   }
   return result;
@@ -854,7 +888,16 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { planP4Gate, checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+// REVIEW REJECTION FINGERPRINT (subtask 2 of 3). Creates a stable fingerprint from a
+// rejection reason and diff hash. Used by the retry handler to detect when a task is being
+// retried with the same rejection - if the fingerprint matches a previous attempt, stop
+// retrying and move to needs-clarification instead of burning another review cycle.
+function reviewRejectionFingerprint(rejectionText, diffHash) {
+  const input = `${String(rejectionText || '').trim()}|||${String(diffHash || '').trim()}`;
+  return crypto.createHash('sha256').update(input).digest('hex').slice(0, 16);
+}
+
+module.exports = { planP4Gate, checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, reviewRejectionFingerprint, __testSetRunReview, __testGetRunReview, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();
