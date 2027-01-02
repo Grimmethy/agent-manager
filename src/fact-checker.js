@@ -22,6 +22,8 @@ const { isArchivedDirName } = require('./lib/archived-dirs.js');
 const { underNegatedHeading, isUnsafeSplitPath, normalizeSplitPath, splitPieceList } = require('./lib/fact-checker-paths.js');
 const { isNamedServiceUrl } = require('./lib/fact-checker-urls.js');
 const { resolveGrounding } = require('./grounding-resolver.js');
+const { appendHistoryEvent } = require('./task-history.js');
+const { allowedExitAliases } = require('./allowed-exit-aliases.js');
 
 // (?!\s*:\s*\d) rejects a match where a ":NNN" line-number suffix follows, so
 // "foo.js:310" is not silently truncated to the bare path "foo.js".
@@ -1275,6 +1277,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
     flags.push({ type: 'ungrounded-url', detail: url, citedValue: url, groundingSource: sourceText, groundingExcerpt: sourceText.slice(0, 200) });
   }
 
+  const allowedExitNames = options.allowedExitNames instanceof Set ? options.allowedExitNames : new Set();
   const fields = [...new Set(scannableText.match(GIS_FIELD_RE) || [])];
   for (const field of fields) {
     if (PLACEHOLDER_RE.test(field)) continue;
@@ -1290,6 +1293,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
     if (NODE_ERROR_CODES.has(field) && quotedInProductionCode.has(field)) continue;
     if (readsFsConstant(field)) continue;
     if (isEvidenceLabelOnly(field, draftText)) continue;
+    if (allowedExitNames.has(field)) continue;
     if (sourceText.toLowerCase().includes(field.toLowerCase())) continue;
     if (existsLiterallyInRepo(field, repoRoot, ref)) continue;
     flags.push({ type: 'ungrounded-field', detail: sourceLabel ? `${field} (checked against ${sourceLabel})` : field, citedValue: field, groundingSource: sourceText, groundingExcerpt: sourceText.slice(0, 200) });
@@ -1564,6 +1568,27 @@ function resolveGateGrounding(task, sourceText) {
   return typeof sourceText === 'string' && sourceText.trim() !== '' ? { content: sourceText, source: 'sourceText' } : missing;
 }
 
+// Counter of grounding-gate rejections, keyed by the ungrounded field name.
+const groundingGateRejectCounts = new Map();
+
+// Records each ungrounded-field rejection: bumps the per-field counter and appends a
+// grounding-gate-reject event (task id, field, allowed alias list) to the task history.
+function recordGroundingGateRejects(task, allowedAliases, flags) {
+  for (const flag of flags) {
+    if (!flag || flag.type !== 'ungrounded-field') continue;
+    const field = flag.citedValue == null ? '(grounding source)' : flag.citedValue;
+    groundingGateRejectCounts.set(field, (groundingGateRejectCounts.get(field) || 0) + 1);
+    if (task && typeof task === 'object') {
+      try {
+        appendHistoryEvent(task, 'grounding-gate-reject', JSON.stringify({ taskId: task.id, field, allowedAliases }));
+      } catch (err) {
+        console.error('[fact-checker] could not record the grounding-gate-reject history event:', err?.message ?? String(err));
+      }
+    }
+  }
+  return flags;
+}
+
 // Returns a flat list of flags Claude's review pass should look at first. An empty
 // list means "nothing suspicious found by this cheap pass" -- it does NOT mean the
 // draft is correct. `sourceText` (optional) is the material the local model was actually given for
@@ -1574,9 +1599,11 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task,
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
   const newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
   const gate = resolveGateGrounding(task, sourceText);
-  const groundedFlags = gate.blocked
+  const allowedAliasList = task && typeof task === 'object' && Array.isArray(task.draftAttempts) ? allowedExitAliases(task.draftAttempts) : [];
+  const allowedExitNames = new Set(allowedAliasList.map((a) => a.split('=')[0]));
+  const groundedFlags = recordGroundingGateRejects(task, allowedAliasList, gate.blocked
     ? [{ type: 'ungrounded-field', detail: `ungrounded-field: grounding source is missing or empty (checked against ${gate.source})${gate.reason ? ` [${gate.reason}]` : ''}`, citedValue: null, groundingSource: null, groundingExcerpt: '' }]
-    : checkGroundedValues(draftText, gate.content, repoRoot, ref, newlyDeclared, recordedPrintMarkersForGate(task), gate.source === 'sourceText' ? undefined : gate.source, { groundingFailed: options.groundingFailed === true });
+    : checkGroundedValues(draftText, gate.content, repoRoot, ref, newlyDeclared, recordedPrintMarkersForGate(task), gate.source === 'sourceText' ? undefined : gate.source, { groundingFailed: options.groundingFailed === true, allowedExitNames }));
   const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots, ref);
   let cleanedText = draftText;
   let strippedFileLineCitations = [];
@@ -1788,6 +1815,7 @@ function checkCompletionClaimsInNote(noteText, repoRoot) {
 }
 
 module.exports = {
+  groundingGateRejectCounts,
   extractCreateModeTargets,
   isCreateTarget,
   stripVendoredDiffSections,
