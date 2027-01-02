@@ -294,6 +294,8 @@ function recordImplement(attempt, info = {}) {
 function recordCritique(attempt, info = {}) {
   if (!attempt) return;
   attempt.critique = { outcome: info.outcome || null, revised: !!info.revised };
+  // Only present when true, so the normal record shape is unchanged.
+  if (info.unresolved) attempt.critique.unresolved = true;
 }
 
 function recordOrient(attempt, info = {}) {

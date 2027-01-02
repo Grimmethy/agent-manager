@@ -14,11 +14,50 @@ import subprocess
 
 claude_settings_bp = Blueprint("claude-settings-bp", __name__)
 
+def _newest_weekly_reading():
+    """Newest weekly usage reading as {"takenAt": <epoch seconds>}, or None. This repo
+    has no weekly usage reading source yet, so this returns None until one exists."""
+    return None
+
+
+def _weekly_usage_line():
+    """Age of the newest weekly usage reading, computed at request time (no timer, no
+    cache), or 'no current reading' when none exists."""
+    import time
+    reading = _newest_weekly_reading()
+    if reading is None:
+        return "no current reading"
+    age_min = max(0, int((time.time() - reading["takenAt"]) // 60))
+    return f"weekly usage reading {age_min} min old"
+
+
+def _weekly_pace_state(messages=None):
+    """Saved weekly pace values (read strictly; a missing file means none saved, an
+    unreadable or corrupt file is reported as a message rather than a 500), per-field
+    messages, and the usage line."""
+    from app_settings_helpers import read_dashboard_settings_strict, WEEKLY_PACE_HOURS_KEY, WEEKLY_PACE_PERCENT_KEY
+    messages = dict(messages or {})
+    try:
+        settings = read_dashboard_settings_strict()
+    except FileNotFoundError:
+        settings = {}
+    except (OSError, ValueError):
+        settings = {}
+        messages.setdefault("file", "dashboard-settings.json could not be read; no saved values shown")
+    return {
+        "chatRoundsAheadHours": settings.get(WEEKLY_PACE_HOURS_KEY),
+        "chatRoundsFreePercent": settings.get(WEEKLY_PACE_PERCENT_KEY),
+        "weeklyPaceMessages": messages,
+        "weeklyUsageLine": _weekly_usage_line(),
+    }
+
+
 @claude_settings_bp.route("/api/settings/claude", methods=["GET"])
 def api_get_claude_settings():
     from app import CLAUDE_EFFORT_CHOICES, CLAUDE_MODEL_CHOICES, claude_defaults, is_claude_token_configured
     return jsonify({
         **claude_defaults(),
+        **_weekly_pace_state(),
         "modelChoices": CLAUDE_MODEL_CHOICES,
         "effortChoices": CLAUDE_EFFORT_CHOICES,
         "tokenConfigured": is_claude_token_configured(),
@@ -103,6 +142,40 @@ def api_set_claude_settings():
     if patch:
         write_dashboard_settings(patch)
     return jsonify(claude_defaults())
+
+
+@claude_settings_bp.route("/api/settings/claude-weekly-pace", methods=["POST"])
+def api_set_weekly_pace():
+    from app_settings_helpers import _pace_field_blank, save_weekly_pace_settings, validate_weekly_pace
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        abort(400, description="body must be a JSON object with chatRoundsAheadHours and chatRoundsFreePercent")
+    hours_raw = body.get("chatRoundsAheadHours")
+    percent_raw = body.get("chatRoundsFreePercent")
+    messages = {}
+    hours_reason = validate_weekly_pace(hours_raw, "")
+    if hours_reason:
+        messages["chatRoundsAheadHours"] = hours_reason
+    percent_reason = validate_weekly_pace("", percent_raw)
+    if percent_reason:
+        messages["chatRoundsFreePercent"] = percent_reason
+    if messages:
+        return jsonify({"saved": False, **_weekly_pace_state(messages)}), 400
+    try:
+        save_weekly_pace_settings(hours_raw, percent_raw)
+    except OSError as e:
+        detail = f"not saved: could not write dashboard-settings.json ({e.strerror or e})"
+        messages = {"chatRoundsAheadHours": detail, "chatRoundsFreePercent": detail}
+        return jsonify({"saved": False, **_weekly_pace_state(messages)}), 500
+    except ValueError as e:
+        detail = f"not saved: dashboard-settings.json is corrupt ({e})"
+        messages = {"chatRoundsAheadHours": detail, "chatRoundsFreePercent": detail}
+        return jsonify({"saved": False, **_weekly_pace_state(messages)}), 500
+    messages = {
+        "chatRoundsAheadHours": "removed" if _pace_field_blank(hours_raw) else "saved",
+        "chatRoundsFreePercent": "removed" if _pace_field_blank(percent_raw) else "saved",
+    }
+    return jsonify({"saved": True, **_weekly_pace_state(messages)})
 
 
 @claude_settings_bp.route("/api/claude-usage", methods=["GET"])

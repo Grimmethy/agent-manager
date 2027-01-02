@@ -290,7 +290,7 @@ function checkPieceCoverage(taskText, pieces) {
   return gaps;
 }
 
-// DECOMPOSITION COVERAGE (chain step 1): a pure check, not yet called by runDecomposeStructureCheck.
+// DECOMPOSITION COVERAGE (chain step 1): a pure check, called by runDecomposeStructureCheck before pieces are filed.
 // Numbered items are the task's lines matching /^\s*\d+[.)]\s+/, counted 1.. in order. A piece covers item n when its `covers`
 // array names n as a number or digit string (the same 1-based convention as split-covers.js). Checks run in this fixed order:
 // (1) every numbered item must be covered; (2) every failure state and the live check named by the request must be named in some piece's rawText; (3) not every piece may say /do not edit/i. Returns null on pass.
@@ -378,6 +378,12 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
       reason: langResult.reason,
       excerpt,
     };
+  }
+  const decompTaskText = (task && task.promptContext && task.promptContext.rawText) || (task && task.rawText) || '';
+  // P-2: the draft stage owns this check (it re-asks the model once before it blocks), so it passes coverageByCaller and this gate leaves it alone.
+  const decompMiss = options.coverageByCaller ? null : checkDecompositionCoverage(decompTaskText, arr);
+  if (decompMiss && decompMiss.verdict === 'blocked') {
+    return { verdict: 'blocked', reason: decompMiss.reason, excerpt };
   }
   const coverageGapsList = checkPieceCoverage(text, arr);
   if (coverageGapsList.length) {

@@ -5,7 +5,10 @@ Provides fold_answer() to prepend a human design decision block to raw text,
 preserving any prior decision blocks and the original task text.
 """
 
+import json
+import logging
 import re
+from pathlib import Path
 
 ORIGINAL_MARKER = 'ORIGINAL TASK TEXT (read it for context; ignore any instruction the decision above reverses):'
 
@@ -19,13 +22,28 @@ def DECISION_HEADER(stamp: str) -> str:
 OWNER_SCREEN = 'owner-screen'
 
 
+# The owner's matters, shared with the Node writer (src/chat-task-requeue.js) so the names are typed once.
+OWNER_CATEGORIES_FILE = Path(__file__).resolve().parents[2] / 'src' / 'owner-categories.json'
+
+
+def answer_reach_line() -> str:
+    """What a chat's answer is good for. An unreadable list gives no line: the label then says only that it is not the owner's approval."""
+    try:
+        names = ', '.join(json.loads(OWNER_CATEGORIES_FILE.read_text(encoding='utf-8')))
+    except (OSError, ValueError, TypeError) as err:
+        logging.getLogger(__name__).warning('owner categories unreadable, label left short: %s', err)
+        return ''
+    return ('What this answer is good for: a technical answer (scope inside the same repo, file list, design, wording, test form) is part of the request, and where it differs from the older text the answer counts. '
+            f'It is not enough for these owner matters: {names}. For those, park the task for the owner.\n')
+
+
 def chat_answer_block(answer: str, stamp: str, sender=None) -> str:
     """The block the answer route appends for an answer that did not come from the owner's screen. Its own words never give it the human heading."""
     name = re.sub(r'[^A-Za-z0-9 ._:-]+', ' ', str(sender or '')).strip()[:60] or 'unnamed sender'
     said = re.sub(r'(?i)HUMAN\s+DESIGN\s+DECISION', 'human-design-decision', answer)
     said = re.sub(r'(?i)OWNER\s+YES', 'owner-yes', said)
     return (f"ANSWER FROM A CHAT ({name}, {stamp}; it settles the technical question it answers and the newest such answer wins; "
-            f"it never overrides the owner's own decision and is not the owner's approval):\n{said}\n"
+            f"it never overrides the owner's own decision and is not the owner's approval):\n{answer_reach_line()}{said}\n"
             "This answer resolves the open question(s) above -- implement against it directly rather than re-asking for clarification.")
 
 

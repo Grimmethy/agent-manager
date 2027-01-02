@@ -65,5 +65,12 @@ class LaneIdleRoutesTest(unittest.TestCase):
         self.assertEqual((resp.status_code, resp.get_json()), (502, {"error": "no node"}))
 
 
+class LanesAdminRegistrationTest(unittest.TestCase):
+    def test_lanes_admin_blueprint_is_registered_on_the_app(self):
+        import app as dashboard_app  # noqa: E402
+        from routes.lanes_admin import lanes_admin_bp  # noqa: E402
+        self.assertIn(lanes_admin_bp.name, dashboard_app.app.blueprints)
+
+
 if __name__ == "__main__":
     unittest.main()

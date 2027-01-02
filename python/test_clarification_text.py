@@ -7,9 +7,12 @@ the answer replaces the stale one in the old text.
 
 Run: python3 -B -m unittest test_clarification_text  (from python/)
 """
+import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -147,7 +150,30 @@ class AnswerSenderTest(unittest.TestCase):
         self.assertIn("body: JSON.stringify({ answer, from: 'owner-screen' }),", js)
 
     def test_the_owners_screen_gives_the_human_heading(self):
-        self.assertIn("\nHUMAN DESIGN DECISION (", self._answer({"from": "owner-screen"}))
+        text = self._answer({"from": "owner-screen"})
+        self.assertIn("\nHUMAN DESIGN DECISION (", text)
+        self.assertNotIn("What this answer is good for", text)
+
+    def test_a_chats_label_says_what_it_is_good_for(self):
+        names = json.loads((Path(__file__).parents[1] / "src" / "owner-categories.json").read_text(encoding="utf-8"))
+        text = self._answer({"by": "Unblocker"})
+        self.assertIn("is not the owner's approval):\nWhat this answer is good for: a technical answer (scope inside the same repo, file list, design, wording, test form) is part of the request, and where it differs from the older text the answer counts. ", text)
+        self.assertIn(f"It is not enough for these owner matters: {', '.join(names)}. For those, park the task for the owner.\n", text)
+
+    def test_the_two_writers_say_the_same_line(self):
+        self._answer({})  # puts dashboard/ on the path the route imports from
+        import clarification_text
+        script = "process.stdout.write(require('./src/chat-task-requeue.js').answerReachLine())"
+        node = subprocess.run(["node", "-e", script], cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=60, check=True)
+        self.assertEqual(node.stdout, clarification_text.answer_reach_line())
+
+    def test_an_unreadable_list_leaves_the_label_short(self):
+        self._answer({})
+        import clarification_text
+        with mock.patch.object(clarification_text, "OWNER_CATEGORIES_FILE", Path("/no-such/owner-categories.json")):
+            text = self._answer({"by": "Unblocker"})
+        self.assertIn("is not the owner's approval):\nUse the old field.", text)
+        self.assertNotIn("What this answer is good for", text)
 
     def test_a_chats_answer_names_the_chat_and_keeps_its_lines(self):
         text = self._answer({"by": "Unblocker"})

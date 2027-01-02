@@ -5,6 +5,8 @@ Moved verbatim out of app.py (2026-10-01 breakdown). app.py re-exports every nam
 import hashlib
 import json
 import logging
+import math
+import os
 import re
 import shutil
 import sqlite3
@@ -96,6 +98,75 @@ def write_dashboard_settings(patch: dict):
     current = read_dashboard_settings()
     current.update(patch)
     DASHBOARD_SETTINGS_PATH.write_text(json.dumps(current, indent=2), encoding="utf-8")
+
+
+def read_dashboard_settings_strict() -> dict:
+    """Like read_dashboard_settings, but raises on a missing, unreadable, or corrupt file
+    (or a top-level value that is not a JSON object) instead of returning {}, so a writer
+    can never overwrite a settings file it failed to read."""
+    data = json.loads(DASHBOARD_SETTINGS_PATH.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{DASHBOARD_SETTINGS_PATH} does not hold a JSON object")
+    return data
+
+
+WEEKLY_PACE_HOURS_KEY = "chatRoundsAheadHours"
+WEEKLY_PACE_PERCENT_KEY = "chatRoundsFreePercent"
+
+
+def _pace_field_blank(raw) -> bool:
+    return raw is None or (isinstance(raw, str) and raw.strip() == "")
+
+
+def _parse_finite(raw):
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def validate_weekly_pace(hours_raw, percent_raw) -> str | None:
+    """Returns a short reason when a value is unusable, or None when both are valid.
+    Empty means 'remove this setting' and is always valid. Reads and writes no file."""
+    if not _pace_field_blank(hours_raw):
+        hours = _parse_finite(hours_raw)
+        if hours is None or hours < 0:
+            return "hours must be a number of 0 or more"
+    if not _pace_field_blank(percent_raw):
+        percent = _parse_finite(percent_raw)
+        if percent is None or not (0 <= percent <= 100):
+            return "percent must be a number from 0 to 100"
+    return None
+
+
+def save_weekly_pace_settings(hours_raw, percent_raw):
+    """Sets or removes chatRoundsAheadHours and chatRoundsFreePercent (empty removes the
+    name), keeps every other key, and writes through a sibling temp file + os.replace.
+    Validates before any read or write. A corrupt or unreadable existing file raises and
+    is left untouched; only a missing file is treated as empty."""
+    reason = validate_weekly_pace(hours_raw, percent_raw)
+    if reason:
+        raise ValueError(reason)
+    try:
+        current = read_dashboard_settings_strict()
+    except FileNotFoundError:
+        current = {}
+    for key, raw in ((WEEKLY_PACE_HOURS_KEY, hours_raw), (WEEKLY_PACE_PERCENT_KEY, percent_raw)):
+        if _pace_field_blank(raw):
+            current.pop(key, None)
+        else:
+            current[key] = float(raw)
+    tmp = DASHBOARD_SETTINGS_PATH.with_name(DASHBOARD_SETTINGS_PATH.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(current, indent=2), encoding="utf-8")
+        os.replace(tmp, DASHBOARD_SETTINGS_PATH)
+    except Exception:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def claude_defaults() -> dict:

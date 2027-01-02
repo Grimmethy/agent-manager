@@ -52,6 +52,19 @@ const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const HEARTBEAT_STATES = ['up', 'off'];
 const MAX_HELD_ID_LENGTH = 300;
 
+// Optional heartbeat listener hook (step 1 of 2: onboard-node). A Set of listeners called after a heartbeat is recorded and saved.
+const _heartbeatListeners = new Set();
+
+function subscribeHeartbeat(listener) {
+  if (typeof listener !== 'function') throw new Error('listener must be a function');
+  _heartbeatListeners.add(listener);
+  return () => unsubscribeHeartbeat(listener);
+}
+
+function unsubscribeHeartbeat(listener) {
+  _heartbeatListeners.delete(listener);
+}
+
 function nodesDir(env = process.env) {
   const override = String(env.AGENT_MANAGER_NODES_DIR || '').trim();
   if (override) return override;
@@ -328,6 +341,10 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   }
   nodes[payload.id] = updated;
   saveNodes(nodes, env);
+  // Notify listeners that a heartbeat was recorded (step 1 of 2: onboard-node).
+  for (const listener of _heartbeatListeners) {
+    try { listener(payload.id, new Date(now).toISOString()); } catch (e) { /* listener errors are swallowed */ }
+  }
   return { ...updated, previousBehindSince: record.behindSince || null, previousSkillsBehindSince: record.skillsBehindSince || null };
 }
 
@@ -486,4 +503,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, reviewCapableMode, parseCapabilitiesFlag, main, mainAsync, probeNode, registerNodeProbed };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, reviewCapableMode, parseCapabilitiesFlag, main, mainAsync, probeNode, registerNodeProbed, subscribeHeartbeat, unsubscribeHeartbeat };

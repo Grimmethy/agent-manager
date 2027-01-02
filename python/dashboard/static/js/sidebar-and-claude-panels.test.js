@@ -49,3 +49,71 @@ test('an empty 400 body falls back to HTTP 400', async () => {
   const response = new Response('', { status: 400 });
   assert.equal(await newTaskErrorText(response), 'HTTP 400');
 });
+
+// Weekly pace block of renderClaudeSettingsPanel(). Gap being closed: no assertion in this file checked the two pace values,
+// their labels, the message lines, or that each value lands in its own input (the values are distinct, so a swap is visible).
+// fetchJson, escapeHtml and escapeAttr live in other scripts, so the sandbox supplies minimal stand-ins for them.
+
+const PACE_FIXTURE = {
+  model: 'sonnet', modelChoices: ['sonnet'], effort: 'high', effortChoices: ['high'],
+  tokenConfigured: true,
+  chatRoundsAheadHours: 12, chatRoundsFreePercent: 30,
+  weeklyPaceMessages: { chatRoundsAheadHours: 'AHEAD-MSG', chatRoundsFreePercent: 'FREE-MSG' },
+  weeklyUsageLine: 'USAGE-LINE',
+};
+
+async function renderPanel(settings) {
+  const sandbox = loadScript();
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  sandbox.fetchJson = async () => settings;
+  sandbox.escapeHtml = esc;
+  sandbox.escapeAttr = esc;
+  return sandbox.renderClaudeSettingsPanel();
+}
+
+function inputTag(html, id) {
+  const m = html.match(new RegExp('<input[^>]*id="' + id + '"[^>]*>'));
+  return m ? m[0] : '';
+}
+
+function attrValue(tag) {
+  const m = tag.match(/ value="([^"]*)"/);
+  return m ? m[1] : null;
+}
+
+function textOfId(html, id) {
+  const m = html.match(new RegExp('id="' + id + '"[^>]*>([^<]*)<'));
+  return m ? m[1] : null;
+}
+
+test('weekly pace: each value is rendered in its own input, not swapped', async () => {
+  const html = await renderPanel(PACE_FIXTURE);
+  assert.equal(attrValue(inputTag(html, 'claude-weekly-hours')), '12');
+  assert.equal(attrValue(inputTag(html, 'claude-weekly-percent')), '30');
+});
+
+test('weekly pace: each label sits before its own input', async () => {
+  const html = await renderPanel(PACE_FIXTURE);
+  const hoursLabel = html.indexOf('Hours ahead of an even spread');
+  const hoursInput = html.indexOf('id="claude-weekly-hours"');
+  const percentLabel = html.indexOf('Percent of week kept free');
+  const percentInput = html.indexOf('id="claude-weekly-percent"');
+  assert.ok(hoursLabel >= 0 && percentLabel >= 0, 'both labels are rendered');
+  assert.ok(hoursLabel < hoursInput && hoursInput < percentLabel && percentLabel < percentInput,
+    'hours label, hours input, percent label, percent input, in that order');
+});
+
+test('weekly pace: each message and the usage line show their own text', async () => {
+  const html = await renderPanel(PACE_FIXTURE);
+  assert.equal(textOfId(html, 'claude-weekly-hours-msg'), 'AHEAD-MSG');
+  assert.equal(textOfId(html, 'claude-weekly-percent-msg'), 'FREE-MSG');
+  assert.equal(textOfId(html, 'claude-weekly-usage-line'), 'USAGE-LINE');
+});
+
+test('weekly pace: an unset value renders an empty input and a missing usage line falls back', async () => {
+  const html = await renderPanel({ ...PACE_FIXTURE, chatRoundsAheadHours: null, chatRoundsFreePercent: null,
+    weeklyPaceMessages: undefined, weeklyUsageLine: undefined });
+  assert.equal(attrValue(inputTag(html, 'claude-weekly-hours')), '');
+  assert.equal(attrValue(inputTag(html, 'claude-weekly-percent')), '');
+  assert.equal(textOfId(html, 'claude-weekly-usage-line'), 'no current reading');
+});

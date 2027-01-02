@@ -20,6 +20,8 @@ exports.publishFromSweep = async function (repoDir, pipelineDir) {
   const mode = process.env.STUB_MODE;
   if (mode === 'throw') throw new Error('stub boom\\nsecond line');
   if (mode === 'nothing') return { action: 'skipped', reason: 'no-change' };
+  if (mode === 'blocked') return { action: 'blocked', reason: 'dirty-checkout' };
+  if (mode === 'publish-error') return { action: 'publish-error', error: 'disk full' };
   return { action: 'publish', reason: 'stub-sha' };
 };
 `;
@@ -104,6 +106,22 @@ test('a nothing-to-publish result writes no audit line', () => {
     assert.match(r.stdout, /^skipped no-change$/m);
     const audit = fs.readdirSync(t.pipelineDir).filter((n) => n.endsWith('.audit.jsonl'));
     assert.deepEqual(audit, []);
+  });
+});
+
+test('an action other than skipped or publish prints the action and exits non-zero', () => {
+  withTree((t) => {
+    const r = runScript(t, 'blocked');
+    assert.notEqual(r.status, 0);
+    assert.match(r.stdout, /^blocked dirty-checkout$/m);
+  });
+});
+
+test('a publish-error result with no reason prints publish-error and the error and exits non-zero', () => {
+  withTree((t) => {
+    const r = runScript(t, 'publish-error');
+    assert.notEqual(r.status, 0);
+    assert.match(r.stdout, /^publish-error disk full$/m);
   });
 });
 

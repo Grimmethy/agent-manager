@@ -148,5 +148,130 @@ class WriteJsonAtomicTests(unittest.TestCase):
                 tempfile.mkstemp = original
 
 
+class ReplaceCriticalEntryTests(unittest.TestCase):
+    """Cover replace_critical_entry (step 2 of 3).
+
+    Tests use mocked status/clear/set calls so they cannot reach the live queue.
+    """
+
+    def _make_entry(self, id: str, set_by: str = "operator-ui", set_at: str = "2027-01-01T00:00:00Z") -> dict:
+        return {"type": "task", "id": id, "setBy": set_by, "setAt": set_at}
+
+    def test_moved_entry_keeps_setby_and_writes_through_writer(self):
+        """A critical entry moved to the replacement keeps its setBy and the list is rewritten."""
+        from routes import critical_state as cs
+        import unittest.mock as mock
+
+        old_entries = [self._make_entry("old-1111111111111")]
+        status_call_count = [0]
+
+        def fake_status(run=None):
+            status_call_count[0] += 1
+            return {"ok": True, "critical": old_entries[0], "items": old_entries, "suggestions": []}, 200
+
+        written_calls = []
+
+        def fake_clear(ident=None, run=None, by=None):
+            written_calls.append(("clear", ident))
+            return {"ok": True, "cleared": None}, 200
+
+        def fake_answer(run, *args):
+            written_calls.append(("answer", args))
+            # Simulate successful add for each set-task/set-feature call.
+            return {"ok": True, "state": {"id": args[1]}}, 0
+
+        with mock.patch.object(cs, "status", fake_status), \
+             mock.patch.object(cs, "clear", fake_clear), \
+             mock.patch.object(cs, "_answer", fake_answer):
+            result = cs.replace_critical_entry("old-1111111111111", "new-3333333333333")
+
+        self.assertTrue(result)
+        self.assertEqual(status_call_count[0], 1)
+        self.assertEqual(written_calls[0], ("clear", None))
+        self.assertEqual(written_calls[1], ("answer", ("set-task", "new-3333333333333", "--by", "operator-ui")))
+
+    def test_replacement_already_on_list_is_not_added_twice(self):
+        """A replacement already on the list is not added twice."""
+        from routes import critical_state as cs
+        import unittest.mock as mock
+
+        old_entries = [
+            self._make_entry("old-1111111111111"),
+            self._make_entry("new-3333333333333"),
+        ]
+        written_calls = []
+
+        def fake_status(run=None):
+            return {"ok": True, "critical": old_entries[0], "items": old_entries, "suggestions": []}, 200
+
+        def fake_clear(ident=None, run=None, by=None):
+            written_calls.append(("clear", ident))
+            return {"ok": True, "cleared": None}, 200
+
+        def fake_answer(run, *args):
+            written_calls.append(("answer", args))
+            return {"ok": True, "state": {"id": args[1]}}, 0
+
+        with mock.patch.object(cs, "status", fake_status), \
+             mock.patch.object(cs, "clear", fake_clear), \
+             mock.patch.object(cs, "_answer", fake_answer):
+            result = cs.replace_critical_entry("old-1111111111111", "new-3333333333333")
+
+        self.assertTrue(result)
+        # The old entry is removed, the new one keeps its own setBy ("operator-ui" from the second entry).
+        # Only one add call: for new-3333333333333.
+        add_calls = [c for c in written_calls if c[0] == "answer"]
+        self.assertEqual(len(add_calls), 1)
+        self.assertEqual(add_calls[0][1], ("set-task", "new-3333333333333", "--by", "operator-ui"))
+
+    def test_second_call_with_same_arguments_changes_nothing(self):
+        """A second call with the same arguments changes nothing."""
+        from routes import critical_state as cs
+        import unittest.mock as mock
+
+        # After the first call, the list has new-3333333333333 (the replacement).
+        entries_after_first = [self._make_entry("new-3333333333333")]
+        written_calls = []
+
+        def fake_status(run=None):
+            return {"ok": True, "critical": entries_after_first[0], "items": entries_after_first, "suggestions": []}, 200
+
+        def fake_clear(ident=None, run=None, by=None):
+            written_calls.append(("clear", ident))
+            return {"ok": True, "cleared": None}, 200
+
+        def fake_answer(run, *args):
+            written_calls.append(("answer", args))
+            return {"ok": True, "state": {"id": args[1]}}, 0
+
+        with mock.patch.object(cs, "status", fake_status), \
+             mock.patch.object(cs, "clear", fake_clear), \
+             mock.patch.object(cs, "_answer", fake_answer):
+            result = cs.replace_critical_entry("old-1111111111111", "new-3333333333333")
+
+        self.assertTrue(result)
+        # old_id is not on the list, so move_critical_slot returns False and no write happens.
+        self.assertEqual(written_calls, [])
+
+    def test_write_failure_raises(self):
+        """A write failure raises so the caller can refuse the archive."""
+        from routes import critical_state as cs
+        import unittest.mock as mock
+
+        old_entries = [self._make_entry("old-1111111111111")]
+
+        def fake_status(run=None):
+            return {"ok": True, "critical": old_entries[0], "items": old_entries, "suggestions": []}, 200
+
+        def fake_clear(ident=None, run=None, by=None):
+            return {"ok": False, "error": "clear failed"}, 500
+
+        with mock.patch.object(cs, "status", fake_status), \
+             mock.patch.object(cs, "clear", fake_clear):
+            with self.assertRaises(RuntimeError) as ctx:
+                cs.replace_critical_entry("old-1111111111111", "new-3333333333333")
+            self.assertIn("clear failed", str(ctx.exception))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

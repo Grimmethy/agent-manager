@@ -88,6 +88,18 @@ test('attempt tokens are summed per model for the feature only; rows without eva
     assert.deepEqual(src.tokensByModel('alpha'), { m1: 150, m2: 0 });
   }));
 
+test('attempt rows named by taskId (the history log shape) are summed per model for the feature only', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't1.json', { id: 'T1', featureSlug: 'alpha', draftAttempts: [{}] });
+    writeDone(dir, 't9.json', { id: 'T9', featureSlug: 'beta', draftAttempts: [{}] });
+    writeLog(dir, [
+      { at: at(1), type: 'attempt', taskId: 'T1', model: 'm1', evalTokens: 100 },
+      { at: at(2), type: 'attempt', taskId: 'T9', model: 'm1', evalTokens: 999 },
+    ]);
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.tokensByModel('alpha'), { m1: 100 });
+  }));
+
 test('a feature with no stalls gives an empty list; a stall with no end is left out', () =>
   withPipeline(async (dir) => {
     writeDone(dir, 't4.json', {
@@ -154,4 +166,138 @@ test('an unreadable folder is named and the readable folders still count', () =>
     const src = await postOpSources({ pipelineDirs: [missing, dir], featureSlug: 'alpha' });
     assert.deepEqual(src.unreadFolders, [missing]);
     assert.deepEqual(src.triesPerPiece('alpha'), { T1: 1 });
+  }));
+
+test('a stall cleared by a ceo manager action gives actor ceo', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't6.json', {
+      id: 'T6',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'blocked', at: at(0) },
+        { stage: 'manager-action', at: at(1), detail: 'ceo: reroute' },
+        { stage: 'requeued', at: at(3), caller: 'operator-x' },
+      ],
+    });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.stalls('alpha'), [{ taskId: 'T6', durationMs: 180000, actor: 'ceo' }]);
+  }));
+
+test('a requeue with a caller and no manager action gives actor operator', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't7.json', {
+      id: 'T7',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'blocked', at: at(0) },
+        { stage: 'requeued', at: at(2), caller: 'operator-x' },
+      ],
+    });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.stalls('alpha'), [{ taskId: 'T7', durationMs: 120000, actor: 'operator' }]);
+  }));
+
+test('a requeue with no caller and a merge with no manager action both give actor pipeline', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't8.json', {
+      id: 'T8',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'blocked', at: at(0) },
+        { stage: 'requeued', at: at(1) },
+      ],
+    });
+    writeDone(dir, 't10.json', {
+      id: 'T10',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'blocked', at: at(0) },
+        { stage: 'merged', at: at(4) },
+      ],
+    });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    const byDuration = src.stalls('alpha').slice().sort((a, b) => a.durationMs - b.durationMs);
+    assert.deepEqual(byDuration, [
+      { taskId: 'T8', durationMs: 60000, actor: 'pipeline' },
+      { taskId: 'T10', durationMs: 240000, actor: 'pipeline' },
+    ]);
+  }));
+
+test('needs-clarification ending in amended and blocked ending in merged both count as stalls', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't11.json', {
+      id: 'T11',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'needs-clarification', at: at(0) },
+        { stage: 'amended', at: at(1) },
+        { stage: 'blocked', at: at(2) },
+        { stage: 'merged', at: at(3) },
+      ],
+    });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.stalls('alpha'), [
+      { taskId: 'T11', durationMs: 60000, actor: 'pipeline' },
+      { taskId: 'T11', durationMs: 60000, actor: 'pipeline' },
+    ]);
+  }));
+
+test('a stall ends at its first later end event, not the last one', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't12.json', {
+      id: 'T12',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'blocked', at: at(0) },
+        { stage: 'requeued', at: at(2) },
+        { stage: 'merged', at: at(10) },
+      ],
+    });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.stalls('alpha'), [{ taskId: 'T12', durationMs: 120000, actor: 'pipeline' }]);
+  }));
+
+test('a stall with an end event that has no time is left out, not reported as NaN', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't13.json', {
+      id: 'T13',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'blocked', at: at(0) },
+        { stage: 'merged' },
+      ],
+    });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.stalls('alpha'), []);
+  }));
+
+test('an attempt row with both taskId and id is attributed by taskId', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't1.json', { id: 'T1', featureSlug: 'alpha', draftAttempts: [{}] });
+    writeDone(dir, 't2.json', { id: 'T2', featureSlug: 'alpha', draftAttempts: [{}] });
+    writeDone(dir, 't9.json', { id: 'T9', featureSlug: 'beta', draftAttempts: [{}] });
+    writeLog(dir, [
+      { at: at(1), type: 'attempt', taskId: 'T1', id: 'T9', model: 'm1', evalTokens: 10 },
+      { at: at(2), type: 'attempt', id: 'T2', model: 'm1', evalTokens: 5 },
+    ]);
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.tokensByModel('alpha'), { m1: 15 });
+  }));
+
+test('an attempt row with a non-string model or a non-number evalTokens adds 0 and is not coerced', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't1.json', { id: 'T1', featureSlug: 'alpha', draftAttempts: [{}] });
+    writeLog(dir, [
+      { at: at(1), type: 'attempt', id: 'T1', model: 42, evalTokens: 9 },
+      { at: at(2), type: 'attempt', id: 'T1', model: 'm1', evalTokens: '5' },
+    ]);
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.tokensByModel('alpha'), { m1: 0 });
   }));

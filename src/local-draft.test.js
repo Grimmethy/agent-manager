@@ -5397,7 +5397,8 @@ test('pre-implement: pipeline_debrief with empty planResponse skips the gate', a
 
 // The one re-ask after a coverage miss: its answer is not put through the structure check again, so a list with no usable pieces must keep the block.
 const reaskCalls = (second) => {
-  const first = 'RESOLUTION: decompose\n```json\n' + JSON.stringify([{ title: 'a', rawText: 'do A', covers: [1] }, { title: 'b', rawText: 'more A', covers: [1] }]) + '\n```';
+  // Each piece names a file, so the structure gate's "no piece changes code" rule passes and the coverage re-ask is reached.
+  const first = 'RESOLUTION: decompose\n```json\n' + JSON.stringify([{ title: 'a', rawText: 'Files:\n- src/a.js\ndo A', covers: [1] }, { title: 'b', rawText: 'Files:\n- src/b.js\nmore A', covers: [1] }]) + '\n```';
   let n = 0;
   return async () => { n += 1; return { response: n === 1 ? 'plan' : n === 2 ? first : second, degenerate: null, attempts: 1 }; };
 };
@@ -5411,3 +5412,16 @@ for (const [label, second] of [['no rawText', 'RESOLUTION: decompose\n```json\n[
     });
   });
 }
+
+test('coverage re-ask that covers every numbered item is not blocked', async () => {
+  const second = 'RESOLUTION: decompose\n```json\n' + JSON.stringify([{ title: 'a', rawText: 'Files:\n- src/a.js\ndo A and B', covers: [1, 2] }]) + '\n```';
+  await withFixtureRepo(async (draftTask, dir) => {
+    // The draft is not blocked here, so the named file has to exist for the later missing-file check.
+    fs.mkdirSync(path.join(dir, 'src'));
+    fs.writeFileSync(path.join(dir, 'src', 'a.js'), '');
+    const task = forensicsTask('reask-covers', { rawText: 'Split this.\n1. want A\n2. want B' });
+    await draftTask(task, { localCall: reaskCalls(second), withLockFn: async (d, fn) => fn() });
+    assert.ok(task.history.some((h) => h.stage === 'implement-retry' && /coverage miss/.test(h.detail)));
+    assert.ok(!task.history.some((h) => h.stage === 'blocked'));
+  });
+});
