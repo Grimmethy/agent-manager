@@ -3,7 +3,7 @@
 Before: the button only moved the file to queue/done/_archived_no_action/, so a hand-archived blocked task had no
 terminalDisposition ("unclassified" in the Hygiene tab) and silently blocked every task that dependsOn it -- how
 arch-review-ac-7 stayed ineligible after arch-review-ac-6 was archived. Now a give-up archive stamps 'abandoned'
-(+ manualArchive, + a history event); a Done-tab archive and any record that already has a disposition are untouched.
+(+ manualArchive, + a history event); a done/ task is not archived (HUB1128), and any record that already has a disposition is untouched.
 
 Run: .venv/bin/python -m unittest python.dashboard.test_task_archive_disposition -v
 """
@@ -61,14 +61,14 @@ class TestArchiveDisposition(unittest.TestCase):
             self.assertIsNone(rec["manualArchive"]["reason"])
             self.assertEqual(rec["manualArchive"]["from"], state)
 
-    def test_done_tab_archive_is_housekeeping_and_keeps_the_record_untouched(self):
+    def test_a_done_task_is_not_archived_from_the_dashboard_and_keeps_the_record_untouched(self):
         self.put("done", "finished-1", terminalDisposition="merged", mergedAt="2026-09-01")
+        before = (self.q / "done" / "finished-1.json").read_text()
         r = self.client.post("/api/task/done/finished-1/archive")
-        self.assertEqual(r.status_code, 200)
-        self.assertIsNone(r.get_json()["disposition"])
-        rec = self.archived("finished-1")
-        self.assertEqual(rec["terminalDisposition"], "merged")
-        self.assertNotIn("manualArchive", rec)
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.get_json()["folder"], "queue/done")
+        self.assertEqual((self.q / "done" / "finished-1.json").read_text(), before)
+        self.assertFalse((self.q / "done" / "_archived_no_action" / "finished-1.json").exists())
 
     def test_an_existing_disposition_is_never_overwritten(self):
         self.put("blocked", "has-disp", terminalDisposition="superseded")
@@ -96,7 +96,22 @@ class TestArchiveDisposition(unittest.TestCase):
 
     def test_rejects_non_archivable_states(self):
         self.put("approved", "p-1")   # in flight (an apply loop may hold it); adhoc and pending became archivable on 2026-11-10, see test_task_archive_unstarted
-        self.assertEqual(self.client.post("/api/task/approved/p-1/archive").status_code, 400)
+        self.assertEqual(self.client.post("/api/task/approved/p-1/archive").status_code, 409)
+        self.assertTrue((self.q / "approved" / "p-1.json").exists())
+
+    def test_an_unreadable_record_in_approved_is_refused_like_a_readable_one(self):
+        (self.q / "approved").mkdir(parents=True, exist_ok=True)
+        (self.q / "approved" / "bad.json").write_text("{not json")
+        self.assertEqual(self.client.post("/api/task/approved/bad/archive").status_code, 409)
+        self.assertEqual((self.q / "approved" / "bad.json").read_text(), "{not json")
+
+    def test_an_unreadable_record_in_two_folders_is_not_guessed_at(self):
+        for state in ("blocked", "pending"):
+            (self.q / state).mkdir(parents=True, exist_ok=True)
+            (self.q / state / "twice.json").write_text("{not json")
+        self.assertEqual(self.client.post("/api/task/blocked/twice/archive").status_code, 409)
+        self.assertTrue((self.q / "blocked" / "twice.json").exists())
+        self.assertTrue((self.q / "pending" / "twice.json").exists())
 
     def test_an_archived_dependency_now_releases_its_dependent_through_the_real_gate(self):
         """The whole point: node's isDependencySatisfied agrees the archived task is resolved."""

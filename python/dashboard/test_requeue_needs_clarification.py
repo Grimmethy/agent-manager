@@ -78,9 +78,38 @@ class TestRequeueNeedsClarification(unittest.TestCase):
         self.put("blocked", "b1")
         self.assertEqual(self.client.post("/api/task/blocked/b1/requeue", json={"force": True}).status_code, 200)
         self.assertTrue((self.q / "pending" / "b1.json").exists())
-        self.put("pending", "p1")
-        self.assertEqual(self.client.post("/api/task/pending/p1/requeue").status_code, 400)
+        self.put("review", "r1")
+        self.assertEqual(self.client.post("/api/task/review/r1/requeue").status_code, 400)
+        self.assertTrue((self.q / "review" / "r1.json").exists())
         self.assertEqual(self.client.post("/api/task/needs-clarification/nope/requeue").status_code, 404)
+
+    def test_a_pending_requeue_records_the_correction_where_the_task_lies(self):
+        hold = {"id": "p1", "active": True, "reason": "wait"}
+        self.put("pending", "p1", hold=hold, priorRejectionFeedback="old", history=[{"stage": "applied", "detail": "agent/p1", "at": "x"}])
+        r = self.client.post("/api/task/pending/p1/requeue", json={"feedback": "the premise changed"})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        rec = json.loads((self.q / "pending" / "p1.json").read_text())
+        self.assertEqual(rec["priorRejectionFeedback"], ["old", "the premise changed"])
+        self.assertEqual([h["stage"] for h in rec["history"]], ["applied", "requeued"], "no branch is abandoned")
+        self.assertEqual(rec["history"][-1]["requeueFeedback"], "the premise changed")
+        self.assertEqual(rec["hold"], hold, "a hold is not released by a correction")
+        self.assertEqual(rec["planResponse"], "stale", "nothing is rebuilt")
+
+    def test_a_pinned_pending_task_is_refused_and_left_as_it_was(self):
+        self.put("pending", "p2", pinnedWorker="worker-1")
+        before = (self.q / "pending" / "p2.json").read_text()
+        r = self.client.post("/api/task/pending/p2/requeue", json={"feedback": "x"})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual((self.q / "pending" / "p2.json").read_text(), before)
+
+    def test_a_pending_task_claimed_while_the_request_ran_is_not_written_back(self):
+        self.put("pending", "p3")
+        src = self.q / "pending" / "p3.json"
+        from routes import task as task_routes
+        with mock.patch.object(task_routes, "_caller_name", side_effect=lambda _body: src.unlink() or "test"):   # a lane takes it mid-request
+            r = self.client.post("/api/task/pending/p3/requeue", json={"feedback": "x"})
+        self.assertEqual(r.status_code, 409)
+        self.assertFalse(src.exists(), "a second copy would be built twice")
 
 
 if __name__ == "__main__":

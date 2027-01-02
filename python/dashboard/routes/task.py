@@ -553,6 +553,16 @@ def api_task_archive(state, task_id):
     except TaskLookupConflict as exc:
         return jsonify({"error": str(exc), "holdingLane": None}), 409
     if not data:
+        # A record that cannot be read is still on disk: it is archived unchanged, under the same rules as a readable one.
+        from app import QUEUE_STATES
+        on_disk = [s for s in QUEUE_STATES if (qdir / s / f"{task_id}.json").is_file()]
+        if any((qdir / "drafting").glob(f"*/{task_id}.json")):
+            on_disk.append("drafting")
+        if len(on_disk) > 1:
+            return jsonify({"error": f"task '{task_id}' exists in more than one active location: {', '.join(on_disk)}", "holdingLane": None}), 409
+        if on_disk:
+            data, resolved_state = {"id": task_id}, on_disk[0]
+    if not data:
         if task_id.startswith("question-") and (qdir / "questions" / f"{task_id}.json").is_file():
             from routes.concerns import close_held_question   # queue/questions/ holds what waits on the owner: it is closed, not archived
             return close_held_question(task_id, body.get("reason"), qdir.parent)
@@ -588,8 +598,8 @@ def api_task_archive(state, task_id):
     elif resolved_state in ("blocked", "needs-clarification", "awaiting-confirm", "adhoc", "pending", "coordinating"):
         src = qdir / resolved_state / f"{task_id}.json"
     
-    if not src:
-        return jsonify({"error": f"'{task_id}' is in queue/{resolved_state} but has no archivable file there", "folder": f"queue/{resolved_state}", "holdingLane": None}), 404
+    if not src:   # approved/: the apply pass works from these records, so one is never archived from under it
+        return jsonify({"error": f"'{task_id}' is in queue/{resolved_state}, which is not archived from", "folder": f"queue/{resolved_state}", "holdingLane": None}), 409
     
     # For review/ and drafting/: check for live instance claims.
     if resolved_state in ("review", "drafting", "coordinating"):
@@ -1097,6 +1107,26 @@ def _enqueue_dispatch(task_id, qdir, record, event):
         logger.warning("dispatch enqueue (%s) skipped for %s: %s", event, task_id, exc)
 
 
+def _requeue_pending_in_place(task_id, src, data, qdir, scope, feedback, caller):
+    """A pending task is not started: a requeue only records the correction on the record where it lies. Nothing is rebuilt or moved,
+    so a hold, continuation fields and any branch named in its history stay as they are."""
+    from app import _record_manual_requeue
+    now_iso = datetime.now(timezone.utc).isoformat()
+    event = {"stage": "requeued", "at": now_iso, "note": "manually requeued from pending/", "caller": caller}
+    if feedback is not None:
+        prior = data.get("priorRejectionFeedback")
+        prior_list = list(prior) if isinstance(prior, list) else ([prior] if isinstance(prior, str) and prior else [])
+        data["priorRejectionFeedback"] = prior_list + [feedback]
+        event["requeueFeedback"] = feedback
+    data.setdefault("history", []).append(event)
+    if not src.is_file():
+        abort(409, description=f"'{task_id}' left pending/ while this request ran; nothing was changed")
+    _write_task_json_atomic(src, data)
+    _record_manual_requeue(data, reason_hint="manually requeued from pending/", requeue_writer="operator-manual",
+                           pipeline_dir=scope["pipelineDir"] if scope else None)
+    return jsonify({"id": task_id, "requeued": True, "partialKept": False, "resumes": "Stays in pending/."})
+
+
 @task_bp.route("/api/task/<state>/<task_id>/requeue", methods=["POST"])
 def api_task_requeue(state, task_id):
     """Manual requeue (Job Status > Blocked/Needs Clarification/Done tabs, per-row button; also the Brain Dump
@@ -1223,6 +1253,11 @@ def api_task_requeue(state, task_id):
     if data.get("circuitBreaker") is True:
         return jsonify({"error": "circuit_breaker"}), 409
 
+    if state == "pending":
+        if data.get("pinnedWorker"):
+            abort(409, description=f"'{task_id}' is pinned to {data.get('pinnedWorker')}; unpin it before requeueing")
+        return _requeue_pending_in_place(task_id, src, data, qdir, scope, requeue_feedback, _caller_name(_requeue_body))
+
     # 2026-11-30 (SAW three times in one day): a carried task whose apply failed kept its rawDiff
     # across requeue only when the failure was at apply AND the record carried a reviewed diff
     # (localVerdict 'approved' with two real votes). Otherwise the rawDiff was cleared and the task
@@ -1344,8 +1379,6 @@ def api_task_requeue(state, task_id):
             # scope: it marks the queue/ record, it does not retroactively rescue a
             # never-merged branch's task-log onto main.
 
-    if state == "pending" and data.get("pinnedWorker"):
-        abort(409, description=f"'{task_id}' is pinned to {data.get('pinnedWorker')}; unpin it before requeueing")
     if state == "adhoc":
         # An adhoc piece moves to pending/ only when every dependsOn is finished by the lanes' own rule (src/dependency-release.js). Otherwise the
         # feedback is stored in place and the task stays in adhoc/ with a requeue-held history event naming the unmet dependencies.

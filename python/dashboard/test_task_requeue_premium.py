@@ -80,7 +80,7 @@ class TestRequeuePreservesPremiumFields(unittest.TestCase):
 
     def test_requeue_from_archived_preserves_premium_fields(self):
         self.put(
-            "done",
+            "blocked",   # done/ is not archived from the dashboard (HUB1128), so the archive comes from blocked/
             "premium-3",
             premiumPriority=True,
             premiumSetBy="chat",
@@ -88,8 +88,9 @@ class TestRequeuePreservesPremiumFields(unittest.TestCase):
             humanQueued=True,
         )
         # First archive it
-        r = self.client.post("/api/task/done/premium-3/archive", json={"reason": "test"})
+        r = self.client.post("/api/task/blocked/premium-3/archive", json={"reason": "test"})
         self.assertEqual(r.status_code, 200)
+        self.assertFalse((self.q / "blocked" / "premium-3.json").exists())
         # Now requeue from archived
         r = self.client.post("/api/task/archived/premium-3/requeue")
         self.assertEqual(r.status_code, 200)

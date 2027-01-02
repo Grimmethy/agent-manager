@@ -3,7 +3,7 @@
 Before: only a blocked, done, needs-clarification or awaiting-confirm task could be archived, so the stale ORIGINAL of a hand-carried task (its work delivered on
 another branch) stayed in adhoc/ or pending/ with nothing to retire it, masked the delivered copy and risked a lane drafting the same work again. An unstarted
 archive is a give-up archive like a blocked one: it stamps terminalDisposition 'abandoned' (+ manualArchive, + a history event) before the move.
-A task that is IN FLIGHT (approved, review, drafting) is still refused.
+A task that is IN FLIGHT is still refused: one in approved/, or one a live lane claims in review/, drafting/ or coordinating/. A done/ task is refused too (HUB1128).
 
 Run: .venv/bin/python -m unittest test_task_archive_unstarted -v
 """
@@ -11,6 +11,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -67,18 +68,28 @@ class TestArchiveUnstarted(unittest.TestCase):
         self.assertTrue((self.q / "adhoc" / "dup.json").exists(), "a refused archive leaves the task where it was")
 
     def test_a_task_in_flight_is_still_refused_and_stays_put(self):
-        for state in ("approved", "review", "drafting", "coordinating"):
-            self.put(state, f"f-{state}")
-            r = self.client.post(f"/api/task/{state}/f-{state}/archive")
-            self.assertEqual(r.status_code, 400, state)
-            self.assertIn("adhoc or pending", r.get_json()["description"])
-            self.assertTrue((self.q / state / f"f-{state}.json").exists(), state)
+        inst = self.q.parent / "instances"
+        inst.mkdir(parents=True)
+        p = mock.patch.object(app, "instances_dir", return_value=inst)
+        p.start()
+        self.addCleanup(p.stop)
+        for state in ("approved", "review", "drafting/worker-1", "coordinating"):
+            task_id = "f-" + state.split("/")[0]
+            self.put(state, task_id)
+            (inst / f"{task_id}.json").write_text(json.dumps({"instanceId": "worker-1", "status": "working", "currentTaskId": task_id,
+                                                              "lastHeartbeat": datetime.now(timezone.utc).isoformat()}))
+            r = self.client.post(f"/api/task/{state.split('/')[0]}/{task_id}/archive")
+            self.assertEqual(r.status_code, 409, state)
+            self.assertEqual(r.get_json()["folder"], "queue/" + state.split("/")[0])
+            self.assertTrue((self.q / state / f"{task_id}.json").exists(), state)
 
     def test_the_states_that_were_already_archivable_still_are(self):
-        for state in ("blocked", "needs-clarification", "awaiting-confirm", "done"):
+        for state in ("blocked", "needs-clarification", "awaiting-confirm"):
             self.put(state, f"o-{state}")
             self.assertEqual(self.client.post(f"/api/task/{state}/o-{state}/archive").status_code, 200, state)
-        self.assertNotIn("terminalDisposition", self.archived("o-done"), "a done archive is housekeeping and keeps its own record")
+        self.put("done", "o-done")
+        self.assertEqual(self.client.post("/api/task/done/o-done/archive").status_code, 409)
+        self.assertTrue((self.q / "done" / "o-done.json").exists())
 
 
 if __name__ == "__main__":

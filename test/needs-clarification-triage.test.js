@@ -55,10 +55,10 @@ const args = (dir) => ({ pipelineDir: dir, repoRoot: dir, majorityVote: async ()
 
 // Bucket-B prose (matches INVALID_PREMISE_RE) with a completion claim naming a file.
 // The fact-checker extracts the first path in the claim window: a file that does NOT
-// exist under repoRoot yields found:false; one that DOES exist yields found:true
-// (file-existence-alone claims pass -- fact-checker.js checkCompletionClaimsInNote).
+// exist under repoRoot yields found:false. A claim yields found:true only when the file exists AND holds the name the claim states; a claim
+// naming a file alone is 'unchecked', which is not found (fact-checker.js checkCompletionClaimsInNote).
 const OQ_MISSING_FILE = 'The task\'s premise contradicts the codebase -- zero matches: function retryCount is already inserted in src/nc-triage-missing-module.js, so there is nothing left to do.';
-const OQ_EXISTING_FILE = 'The task\'s premise contradicts the codebase -- zero matches: the change is already in place in src/nc-triage-existing-module.js, so this request is satisfied.';
+const OQ_EXISTING_FILE = 'The task\'s premise contradicts the codebase -- zero matches: the change `existingThing` is already in place in src/nc-triage-existing-module.js, so this request is satisfied.';
 
 function claimTask(id, openQuestions) {
   return {
@@ -98,7 +98,7 @@ test('claim gate: every claim verifies (all found:true) -> marker never set and 
   const dir = makePipeline();
   try {
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'src/nc-triage-existing-module.js'), '// existing module the claim points at\n');
+    fs.writeFileSync(path.join(dir, 'src/nc-triage-existing-module.js'), 'function existingThing() {}\n');
     assert.equal(exists(path.join(dir, 'src/nc-triage-existing-module.js')), true,
       'precondition: the claimed file exists, so the fact-checker must say found:true');
     held(dir, claimTask('t-claim-hit', OQ_EXISTING_FILE));
@@ -114,6 +114,23 @@ test('claim gate: every claim verifies (all found:true) -> marker never set and 
     assert.ok(!after.ncClaimUnverified, 'ncClaimUnverified must be falsy (property absent) when all claims verify');
     assert.equal(after.ncTriageDecision, undefined, 'no stale leave-for-human decision on an archived task');
     assert.ok(after.history.some((h) => h && h.stage === 'archived'), 'archive path must append its history event');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('claim gate: a claim that names only a file is unchecked, so the task is left for a human', async () => {
+  const dir = makePipeline();
+  try {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src/nc-triage-existing-module.js'), 'function existingThing() {}\n');
+    held(dir, claimTask('t-claim-file-only', OQ_EXISTING_FILE.replace('the change `existingThing` is', 'the change is')));
+
+    const s = await needsClarificationTriage(args(dir));
+
+    assert.equal(s.archived, 0);
+    assert.ok(exists(ncPath(dir, 't-claim-file-only')), 'task must remain in needs-clarification/');
+    assert.equal(read(ncPath(dir, 't-claim-file-only')).ncTriageDecision, 'leave-for-human');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
