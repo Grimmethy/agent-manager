@@ -30,11 +30,14 @@ class LanesAdminTest(unittest.TestCase):
         self._host = mock.patch.object(la, 'host_lane_id', return_value=HOST)
         self._host.start()
         la.set_reconcile_provider(None)
+        self._reconcile = mock.patch.object(la, 'reconcile_now', return_value={'state': 'ok'})
+        self._reconcile.start()
         app = Flask(__name__)
         app.register_blueprint(la.lanes_admin_bp)
         self.client = app.test_client()
 
     def tearDown(self):
+        self._reconcile.stop()
         self._host.stop()
         self._env.stop()
         self._tmp.cleanup()
@@ -55,6 +58,7 @@ class LanesAdminTest(unittest.TestCase):
         with self.assertRaises(la.LaneRefused) as cm:
             la.write_lanes([LANE_A, {'id': 'broken'}])
         self.assertEqual(cm.exception.status, 422)
+        self.assertEqual(la.reconcile_now.call_count, 0)
         self.assertEqual(self.bytes_now(), before)
         self.assertEqual(glob.glob(str(self.dir / (la.TMP_PREFIX + '*'))), [])
 
@@ -71,6 +75,7 @@ class LanesAdminTest(unittest.TestCase):
         before = self.bytes_now()
         r = self.client.post('/api/lanes/worker-a/enabled', json={'enabled': True})
         self.assertEqual(r.status_code, 409)
+        self.assertEqual(la.reconcile_now.call_count, 0)
         self.assertEqual(self.bytes_now(), before)
 
     def test_enable_on_with_clean_record_succeeds(self):
@@ -90,11 +95,15 @@ class LanesAdminTest(unittest.TestCase):
         self.put([LANE_A])
         before = self.bytes_now()
         self.assertEqual(self.client.post('/api/lanes', json={'entry': dict(LANE_A, id=HOST)}).status_code, 403)
+        self.assertEqual(la.reconcile_now.call_count, 0)
         self.assertEqual(self.client.delete('/api/lanes/' + HOST).status_code, 403)
+        self.assertEqual(la.reconcile_now.call_count, 0)
         self.assertEqual(self.client.post('/api/lanes/' + HOST + '/enabled', json={'enabled': False}).status_code, 403)
+        self.assertEqual(la.reconcile_now.call_count, 0)
         with self.assertRaises(la.LaneRefused) as cm:
             la.write_lanes([LANE_A, dict(LANE_B, id=HOST)])
         self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(la.reconcile_now.call_count, 0)
         self.assertEqual(self.bytes_now(), before)
 
     def test_enable_on_refused_when_record_not_clean(self):
@@ -179,9 +188,13 @@ class LanesAdminTest(unittest.TestCase):
             la.set_reconcile_provider(None)
 
     def test_reconcile_reports_pending_without_provider(self):
-        self.assertEqual(la.reconcile_now()['state'], 'pending')
-        result = la.write_lanes([LANE_A])
-        self.assertEqual(result['reconcile']['state'], 'pending')
+        self._reconcile.stop()
+        try:
+            self.assertEqual(la.reconcile_now()['state'], 'pending')
+            result = la.write_lanes([LANE_A])
+            self.assertEqual(result['reconcile']['state'], 'pending')
+        finally:
+            self._reconcile.start()
 
 
 if __name__ == '__main__':
