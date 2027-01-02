@@ -196,8 +196,8 @@ LOCK_DIR="${AGENT_MANAGER_LOCK_DIR:-${HOME}/.local/state/agent-manager/locks}"
 mkdir -p "$LOCK_DIR"
 exec 9>"${LOCK_DIR}/apply-task.lock"
 if ! flock -n 9; then
-  printf '[apply-task] another apply-task run is already in progress -- skipping this tick.\n'
-  exit 0
+  printf '[apply-task] apply skipped: another apply-task run holds the lock -- nothing applied this tick (exit 75).\n'
+  exit 75
 fi
 
 PIPELINE_DIR="${AGENT_MANAGER_PIPELINE_DIR:-$AGENT_MANAGER_REPO_ROOT}"

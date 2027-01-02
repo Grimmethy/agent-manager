@@ -57,8 +57,9 @@ class ApplyTaskLockDirTest(unittest.TestCase):
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = self._run(self.override)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("another apply-task run is already in progress", result.stdout)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("apply skipped", result.stdout)
+        self.assertIn("nothing applied this tick", result.stdout)
 
     def test_unset_override_uses_home_default(self):
         self._run(None)
@@ -77,6 +78,12 @@ class ApplyTaskLockDirTest(unittest.TestCase):
         os.mkdir(spaced)
         self._run(spaced)
         self.assertTrue(os.path.exists(os.path.join(spaced, LOCK_NAME)))
+
+    def test_free_lock_with_nothing_approved_exits_zero(self):
+        # Free lock, no approved tasks: the pass runs and reports nothing to do, so exit 0.
+        result = self._run(self.override)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("apply skipped", result.stdout)
 
 
 if __name__ == "__main__":
