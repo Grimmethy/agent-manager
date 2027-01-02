@@ -69,7 +69,9 @@ test('a blocked event cleared by a manager action gives its length and dev-manag
       ],
     });
     const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
-    assert.deepEqual(src.stalls('alpha'), [{ taskId: 'T3', durationMs: 120000, actor: 'dev-manager' }]);
+    assert.deepEqual(src.stalls('alpha'), [
+      { taskId: 'T3', durationMs: 120000, actor: 'dev-manager', stage: 'blocked', reason: '' },
+    ]);
   }));
 
 test('attempt tokens are summed per model for the feature only; rows without evalTokens add 0', () =>
@@ -166,4 +168,55 @@ test('an unreadable folder is named and the readable folders still count', () =>
     const src = await postOpSources({ pipelineDirs: [missing, dir], featureSlug: 'alpha' });
     assert.deepEqual(src.unreadFolders, [missing]);
     assert.deepEqual(src.triesPerPiece('alpha'), { T1: 1 });
+  }));
+
+test('a stall carries the stage and reason of the event that opened it', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't6.json', {
+      id: 'T6',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'blocked', at: at(0), detail: 'waiting on the API key' },
+        { stage: 'requeued', at: at(3), caller: 'operator-x' },
+      ],
+    });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.stalls('alpha'), [
+      { taskId: 'T6', durationMs: 180000, actor: 'operator', stage: 'blocked', reason: 'waiting on the API key' },
+    ]);
+  }));
+
+test('a stall whose opening event has no detail keeps its stage and gives an empty reason', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't7.json', {
+      id: 'T7',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'needs-clarification', at: at(0) },
+        { stage: 'requeued', at: at(2), caller: 'operator-x' },
+      ],
+    });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    assert.deepEqual(src.stalls('alpha'), [
+      { taskId: 'T7', durationMs: 120000, actor: 'operator', stage: 'needs-clarification', reason: '' },
+    ]);
+  }));
+
+test('a long reason is cut to 200 characters and kept on one line', () =>
+  withPipeline(async (dir) => {
+    writeDone(dir, 't8.json', {
+      id: 'T8',
+      featureSlug: 'alpha',
+      draftAttempts: [{}],
+      history: [
+        { stage: 'blocked', at: at(0), detail: 'x'.repeat(250) + '\nsecond line' },
+        { stage: 'requeued', at: at(1), caller: 'operator-x' },
+      ],
+    });
+    const src = await postOpSources({ pipelineDir: dir, featureSlug: 'alpha' });
+    const [stall] = src.stalls('alpha');
+    assert.equal(stall.reason, 'x'.repeat(200));
+    assert.ok(!stall.reason.includes('\n'));
   }));

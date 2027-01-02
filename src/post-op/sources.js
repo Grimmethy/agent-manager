@@ -11,6 +11,14 @@ const { resolveFeatureSlug } = require('../feature-rank.js');
 
 const STALL_OPENERS = new Set(['blocked', 'needs-clarification']);
 const STALL_ENDS = new Set(['requeued', 'amended', 'merged']);
+const REASON_CAP = 200;
+
+// The plain-text reason of a stall's opening event: its detail's first line, trimmed and cut to REASON_CAP characters. No string detail gives ''.
+function reasonOf(event) {
+  if (typeof event.detail !== 'string') return '';
+  const firstLine = event.detail.split(/\r?\n/)[0].trim();
+  return firstLine.slice(0, REASON_CAP);
+}
 
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -58,7 +66,7 @@ function stallsOf(record) {
     let actor = 'pipeline';
     if (manager) actor = manager.detail.startsWith('ceo') ? 'ceo' : 'dev-manager';
     else if (end.stage === 'requeued' && end.caller) actor = 'operator';
-    stalls.push({ taskId: record.id, durationMs, actor });
+    stalls.push({ taskId: record.id, durationMs, actor, stage: event.stage, reason: reasonOf(event) });
   });
   return stalls;
 }
