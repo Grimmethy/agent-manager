@@ -32,6 +32,7 @@ const { writeTaskLogFile, taskComputeForLog } = require('./task-log-store.js');
 const { requeueBlockedTasksForSignature } = require('./blocked-drain.js');
 const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
 const { isNonFastForward, pushFailureResult } = require('./apply-push-rejected.js');
+const { checkDraftBeforeBuild } = require('./prebuild-criteria-check.js');
 
 // Registers this package's 6 built-in sources FIRST (side effect of the require) -- the
 // consumer's own registration file (ensureRegistered, below) calls updateTaskSource on
@@ -135,6 +136,21 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
   if (inFlight.has(key)) return { succeeded: false, reason: 'apply already in flight for this task' };
   inFlight.add(key);
   try {
+    // Pre-build criteria check: reject the build if the draft fails validation against
+    // the plan's acceptance criteria and principles. Returns an array of {category, reason}
+    // rejections; a non-empty array means the build should not proceed. Skips the check
+    // if there's no plan to check against (defensive: a task without a plan should not
+    // be blocked by this check).
+    const planText = task && (task.planResponse || task.lastGoodPlan);
+    if (planText) {
+      const rejections = checkDraftBeforeBuild(
+        { text: task && task.implementResponse || '' },
+        { text: planText },
+      );
+      if (rejections.length > 0) {
+        return { succeeded: false, reason: `Build rejected: ${rejections.map((r) => r.reason).join('; ')}` };
+      }
+    }
     // A branch committed by an earlier pass whose push failed ('applied locally, push pending'): push the kept branch again instead of redoing the apply.
     if (task && task.pushPending && task.pushPending.branch && gitRunner.branchExists(task.pushPending.branch)) {
       const kept = task.pushPending.branch;
