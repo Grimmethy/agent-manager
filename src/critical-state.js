@@ -482,8 +482,8 @@ function taskFinishState(pipelineDir, id) {
   return dependencyState(pipelineDir, id, { releaseSignals: merged }).released ? 'done' : 'open';
 }
 
-// Does an unfinished queue folder hold a task of this feature (stamped with its slug, or a piece of a hub that is)?
-function hasOpenTaskOf(pipelineDir, slug) {
+// The id of an unfinished queue task of this feature (stamped with its slug, or a piece of a hub that is), or null.
+function openTaskIdOf(pipelineDir, slug) {
   const cache = new Map();
   for (const folder of OPEN_FOLDERS) {
     const dir = path.join(pipelineDir, 'queue', folder);
@@ -492,26 +492,75 @@ function hasOpenTaskOf(pipelineDir, slug) {
     for (const name of names) {
       let task;
       try { task = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
-      if (resolveFeatureSlug(pipelineDir, task, cache) === slug) return true;
+      if (resolveFeatureSlug(pipelineDir, task, cache) === slug) return task.id || name.slice(0, -5);
     }
   }
-  return false;
+  return null;
 }
 
-// A feature is finished when its Feature Forge checklist has items and none is open, no task its items name is unfinished, and no unfinished queue
-// folder holds another task of it. Without a readable checklist the answer is no: its tasks cannot all be known, so the item stays listed.
-function featureFinished(slug, queuePipelineDir) {
+// The agent/* branch of a task's most recent 'applied' history event (the rule of branch-conflict-readmit-sweep.js appliedBranch), or null.
+function appliedBranchOf(record) {
+  const history = Array.isArray(record.history) ? record.history : [];
+  for (const ev of [...history].reverse()) {
+    if (ev && ev.stage === 'applied' && ev.detail) {
+      const first = String(ev.detail).split(/\s/)[0].replace(/^origin\//, '');
+      return first.startsWith('agent/') ? first : null;
+    }
+  }
+  return null;
+}
+
+// queue/branch-verdicts.json (python/dashboard/branch_verdicts.py): { [branch]: { [sha]: { verdict, source, verifiedAt } } }. True when the newest verdict
+// recorded for the record's applied branch, at any head, is 'discard'. A hold, needs-work or missing verdict is not this: free text is never read.
+function newestVerdictIsDiscard(pipelineDir, record) {
+  const branch = appliedBranchOf(record);
+  if (!branch) return false;
+  let store;
+  try { store = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'branch-verdicts.json'), 'utf8')); } catch { return false; }
+  const heads = store && typeof store === 'object' && store[branch] && typeof store[branch] === 'object' ? Object.values(store[branch]) : [];
+  let newest = null;
+  for (const v of heads) {
+    if (!v || typeof v !== 'object') continue;
+    if (!newest || String(v.verifiedAt || '') > String(newest.verifiedAt || '')) newest = v;
+  }
+  return !!newest && newest.verdict === 'discard';
+}
+
+// A done task that is not merged, whose own build was replaced or discarded: its replaced-by chain ends in finished work, or the newest verdict on its
+// branch is discard. A task still in an open folder, or done and waiting for its merge, is not (false).
+function buildReplacedOrDiscarded(pipelineDir, id) {
+  if (isOpen(pipelineDir, id)) return false;
+  const record = taskRecordAnywhere(pipelineDir, id);
+  if (!record) return false;
+  return replacementChainFinished(pipelineDir, id) || newestVerdictIsDiscard(pipelineDir, record);
+}
+
+// Why a feature stays listed: { finished, keptBy }. keptBy is the id of the task that keeps it, or null when nothing names one (no readable checklist,
+// or an unticked item). A feature is finished when its Feature Forge checklist has items and none is open, no task its items name is unfinished (a ticked
+// item's task whose build was replaced or discarded does not count, see buildReplacedOrDiscarded), and no unfinished queue folder holds another task of it.
+function featureKeeper(slug, queuePipelineDir) {
   let projects = [];
   try { projects = require('./pool-projects.js').registeredProjects(); } catch { /* only the claiming pipeline is looked at */ }
   const dir = require('./work-queue-data.js').featuresDir(process.env, projects);
-  if (!dir) return false;
+  const stays = { finished: false, keptBy: null };
+  if (!dir) return stays;
   let checklist;
-  try { checklist = fs.readFileSync(path.join(dir, slug, 'checklist.md'), 'utf8'); } catch { return false; }
-  if (/^- \[ \]/m.test(checklist) || !/^- \[x\]/m.test(checklist)) return false;
+  try { checklist = fs.readFileSync(path.join(dir, slug, 'checklist.md'), 'utf8'); } catch { return stays; }
+  if (/^- \[ \]/m.test(checklist) || !/^- \[x\]/m.test(checklist)) return stays;
   const pipelines = [...new Set([queuePipelineDir, ...projects.map((p) => p.pipelineDir)].map((p) => path.resolve(p)))];
   const ids = Array.from(checklist.matchAll(/<!-- task: ([A-Za-z0-9._-]+)/g), (m) => m[1]);
-  if (ids.some((id) => pipelines.some((p) => taskFinishState(p, id) === 'open'))) return false;
-  return !pipelines.some((p) => hasOpenTaskOf(p, slug));
+  for (const id of ids) {
+    if (pipelines.some((p) => taskFinishState(p, id) === 'open' && !buildReplacedOrDiscarded(p, id))) return { finished: false, keptBy: id };
+  }
+  for (const p of pipelines) {
+    const open = openTaskIdOf(p, slug);
+    if (open) return { finished: false, keptBy: open };
+  }
+  return { finished: true, keptBy: null };
+}
+
+function featureFinished(slug, queuePipelineDir) {
+  return featureKeeper(slug, queuePipelineDir).finished;
 }
 
 // A task record in any queue folder or archive month (not only the open ones), or null. Ids that are not plain names are never read.
@@ -606,7 +655,10 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   if (cmd === 'status') {
     // critical = the first item (kept for consumers that only know the single slot), items = the whole list, suggestions = the non-owner requests.
     // items come back in position order (oldest setAt first, each with position 1..N); critical = position 1, or null.
-    const items = positionCriticalList(readCriticalList(pipelineDir));
+    // keptBy (a feature item only): the id of the task that keeps a feature listed, or null when nothing names one.
+    const items = positionCriticalList(readCriticalList(pipelineDir)).map((item) => (item.type === 'feature' && pipelineDir
+      ? { ...item, keptBy: featureKeeper(item.id, pipelineDir).keptBy }
+      : item));
     print({ ok: true, critical: items[0] || null, items, suggestions: readSuggestions(pipelineDir) });
     return 0;
   }

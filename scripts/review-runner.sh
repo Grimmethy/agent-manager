@@ -384,6 +384,27 @@ while :; do
     file="${review_dir}/${name}"
     [[ -f "$file" && -s "$file" ]]                                             || continue        # skip non-file / empty (likely mid-write by another process) — same safety check local-worker.sh's claim loop uses.
 
+    # Deferred review (HUB0847 3/4): a task whose reviewDeferUntil is still in the future (set by the plan-limit branch) is skipped this tick, before
+    # any claim or review call. A past or absent reviewDeferUntil is cleared in the same queue-owner write that starts the attempt, so it resumes on this tick.
+    defer_gate="$(node -e '
+      const qo = require(process.argv[1]);
+      const {isDeferred} = require(process.argv[2]);
+      const file = process.argv[3];
+      const pipelineDir = process.argv[4];
+      let id = "";
+      try { id = JSON.parse(require("fs").readFileSync(file, "utf8")).id || ""; } catch (e) {}
+      const loc = id ? qo.find(id, {pipelineDir, from: "review"}) : null;
+      if (!loc) { console.log("go"); process.exit(0); }
+      const rec = loc.data;
+      if (isDeferred({deferUntil: rec.reviewDeferUntil}, Date.now())) { console.log("defer " + rec.reviewDeferUntil); process.exit(0); }
+      if (rec.reviewDeferUntil) qo.update(id, {reviewDeferUntil: null}, {pipelineDir, from: "review"});
+      console.log("go");
+    ' "${PACKAGE_SRC_DIR}/queue-owner.js" "${PACKAGE_SRC_DIR}/review-quota.js" "$file" "$QUEUE_DIR/.." 2>>"$LOG_FILE")" || defer_gate="go"
+    if [[ "$defer_gate" == defer* ]]; then
+      printf '[review-%s] %s deferred by a plan limit until %s -- skipped this tick, stays in review/\n' "$INSTANCE_ID" "$name" "${defer_gate#defer }" >&2
+      continue
+    fi
+
     claim_review_item "$name" || continue                                      # another review daemon has it
     [[ -f "$file" && -s "$file" ]]                                             || continue        # it moved between our listing and our claim
     task_id="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.id||"")}catch(e){}' "$file" 2>/dev/null)"
@@ -501,6 +522,27 @@ while :; do
       # leftover-review pass skips it until then (no new timer or poll, ADR-0024). Deliberately NO reviewFailureCount increment, NO
       # infra-requeue round and NO block, so a quota window can never send the task to needs-clarification. This tick stops claiming.
       printf '[review-%s] review deferred on a rate limit until %s -- not counted as a failure; %s stays in review/\n' "$INSTANCE_ID" "$quota_resume" "$task_id" >&2
+    elif plan_defer="$(printf '%s' "$review_result" | node -e '
+        const qo = require(process.argv[1]);
+        const {classifyPlanLimit} = require(process.argv[2]);
+        const taskId = process.argv[3];
+        const pipelineDir = process.argv[4];
+        let text = "";
+        try { text = require("fs").readFileSync(0, "utf8"); } catch (e) {}
+        const c = classifyPlanLimit(text, Date.now());
+        if (c.kind !== "QUOTA_WAIT") process.exit(0);
+        const loc = qo.find(taskId, {pipelineDir, from: "review"});
+        if (!loc) process.exit(0);
+        const rec = loc.data;
+        rec.history = rec.history || [];
+        rec.history.push({ stage: "review-deferred", at: new Date().toISOString(), detail: "plan limit: review deferred until " + c.deferUntil + " -- not counted as a failure" });
+        qo.update(taskId, { reviewDeferUntil: c.deferUntil, history: rec.history }, { pipelineDir, from: "review" });
+        console.log(c.deferUntil);
+      ' "${PACKAGE_SRC_DIR}/queue-owner.js" "${PACKAGE_SRC_DIR}/review-quota.js" "$task_id" "$QUEUE_DIR/.." 2>>"$LOG_FILE")"; [[ -n "$plan_defer" ]]; then
+      # Ollama plan limit on a review call (HTTP 429 with error 'plan-limit' and a resetsAt) -- a TEMPORARY capacity condition (src/review-quota.js).
+      # The deferral is persisted as reviewDeferUntil (ISO) plus one history entry; the item stays in review/. Deliberately NO reviewFailureCount
+      # increment, NO infra-requeue round and NO block. No timer or poll is added here; the per-tick selection honours reviewDeferUntil.
+      printf '[review-%s] review deferred on a plan limit until %s -- not counted as a failure; %s stays in review/\n' "$INSTANCE_ID" "$plan_defer" "$task_id" >&2
     else
       # Review call itself failed (unknown domain, Ollama unreachable, etc.) -- leave the
       # file in review/ rather than lose it; it's picked up again next tick. Matches

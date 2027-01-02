@@ -106,6 +106,40 @@ test('extractLiveRepoGrounding caps the number of files fetched', () => {
   assert.equal(found.length, 5);
 });
 
+test('extractLiveRepoGrounding returns all five files when exactly five real files are named (cap is inclusive)', () => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-test-repo-'));
+  fs.mkdirSync(path.join(repoRoot, 'src'));
+  const names = [];
+  for (let i = 0; i < 5; i++) {
+    const name = `src/five${i}.js`;
+    fs.writeFileSync(path.join(repoRoot, name), `// five ${i}\n`);
+    names.push(name);
+  }
+  const found = extractLiveRepoGrounding(names.join(' '), repoRoot);
+  assert.equal(found.length, 5);
+});
+
+test('extractLiveRepoGrounding returns a file of exactly the per-file char cap unchanged, with no truncation marker', () => {
+  const body = 'y'.repeat(4000);
+  const repoRoot = makeRepoWithFile('src/exact.js', body);
+  const found = extractLiveRepoGrounding('mentions src/exact.js', repoRoot);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].content, body);
+});
+
+test('extractLiveRepoGrounding truncates a file one char over the per-file cap, with the marker', () => {
+  const repoRoot = makeRepoWithFile('src/over.js', 'y'.repeat(4001));
+  const found = extractLiveRepoGrounding('mentions src/over.js', repoRoot);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].content, `${'y'.repeat(4000)}\n...[truncated]`);
+});
+
+test('extractLiveRepoGrounding keeps a real in-repo file even when a traversal-shaped path is cited beside it', () => {
+  const repoRoot = makeRepoWithFile('src/real2.js', 'real2\n');
+  const found = extractLiveRepoGrounding('src/../../../../etc/passwd.md and src/real2.js', repoRoot);
+  assert.deepEqual(found.map((f) => f.path), ['src/real2.js']);
+});
+
 test('extractLiveRepoGrounding returns nothing when repoRoot is not provided (fails open, does not throw)', () => {
   assert.deepEqual(extractLiveRepoGrounding('mentions src/foo.js', null), []);
 });

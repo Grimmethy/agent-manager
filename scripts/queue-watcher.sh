@@ -34,7 +34,11 @@ check_instance_liveness "$INSTANCE_ID" || exit 1
 # Graceful stop: same reasoning as the other daemons' traps -- deferred until the current
 # foreground tick (dead-process check / reject-retry check / stale scan) returns, so this
 # never gets killed mid-restart-decision and leaves a half-restarted worker behind.
-trap 'printf "[watchdog] SIGTERM/SIGINT received -- exiting after current tick.\n" >&2; exit 0' TERM INT
+# As the main process of its user service (scripts/watchdog-service.sh) a SIGTERM that no stop asked for must count as a
+# failure, or the service manager does not start it again. systemd puts the main process's own pid in SYSTEMD_EXEC_PID.
+WATCHDOG_TERM_STATUS=0
+if [[ "${SYSTEMD_EXEC_PID:-}" == "$$" ]]; then WATCHDOG_TERM_STATUS=143; fi
+trap 'printf "[watchdog] SIGTERM/SIGINT received -- exiting after current tick.\n" >&2; exit "$WATCHDOG_TERM_STATUS"' TERM INT
 
 # Matches launch.sh's own STATE_DIR/PID_DIR exactly -- restarts here must write to the SAME
 # pidfiles launch.sh uses, or stop.sh's/is_running()'s bookkeeping goes stale the moment

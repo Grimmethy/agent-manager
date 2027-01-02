@@ -332,3 +332,172 @@ test('decideRetry: rejects a non-integer or negative editCount', () => {
     );
   }
 });
+
+// ---- handOffRetry cases ----
+
+const { handOffRetry } = require('../src/lib/retry-handoff.js');
+
+test('handOffRetry: already-present ends with Outcome already-present and no needs-clarification state', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const calls = [];
+    const writer = {
+      outcomes: [],
+      escalations: [],
+      errors: [],
+      writeOutcome(task, outcome) {
+        this.outcomes.push(outcome);
+      },
+      writeEscalation(task, escalation) {
+        this.escalations.push(escalation);
+      },
+      writeError(task, err) {
+        this.errors.push(err);
+      },
+    };
+    const task = {
+      targets: { paths: ['src/a.js'], symbols: [{ name: 'alpha', path: 'src/a.js' }] },
+      goalPatterns: [],
+      planDirectory: undefined,
+      editCount: 0,
+      blockers: [],
+    };
+    const r = handOffRetry(task, { search: fakeSearch(root, calls), writer });
+    assert.equal(r.outcome, 'already-present');
+    assert.equal(writer.outcomes.length, 1);
+    assert.equal(writer.outcomes[0], 'already-present');
+    assert.equal(JSON.stringify(r).includes('needs-clarification'), false);
+  });
+});
+
+test('handOffRetry: edit-free, blocker-free pass ends with Outcome no-change', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const writer = {
+      outcomes: [],
+      escalations: [],
+      errors: [],
+      writeOutcome(task, outcome) {
+        this.outcomes.push(outcome);
+      },
+      writeEscalation(task, escalation) {
+        this.escalations.push(escalation);
+      },
+      writeError(task, err) {
+        this.errors.push(err);
+      },
+    };
+    const task = {
+      targets: { paths: ['src/none.js'], symbols: [] },
+      goalPatterns: [],
+      planDirectory: undefined,
+      editCount: 0,
+      blockers: [],
+    };
+    const r = handOffRetry(task, { search: fakeSearch(root, []), writer });
+    assert.equal(r.outcome, 'no-change');
+    assert.equal(writer.outcomes.length, 1);
+    assert.equal(writer.outcomes[0], 'no-change');
+  });
+});
+
+test('handOffRetry: writes escalation when outcome is needs-human-decision', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const writer = {
+      outcomes: [],
+      escalations: [],
+      errors: [],
+      writeOutcome(task, outcome) {
+        this.outcomes.push(outcome);
+      },
+      writeEscalation(task, escalation) {
+        this.escalations.push(escalation);
+      },
+      writeError(task, err) {
+        this.errors.push(err);
+      },
+    };
+    const task = {
+      targets: { paths: [], symbols: [{ name: 'beta', path: 'src/b.js' }] },
+      goalPatterns: [],
+      planDirectory: undefined,
+      editCount: 1,
+      blockers: [],
+    };
+    const r = handOffRetry(task, { search: fakeSearch(root, []), writer });
+    assert.equal(r.outcome, 'needs-human-decision');
+    assert.equal(writer.outcomes.length, 1);
+    assert.equal(writer.escalations.length, 1);
+    assert.ok(writer.escalations[0].decision);
+    assert.ok(writer.escalations[0].evidence.length > 0);
+  });
+});
+
+test('handOffRetry: presenceCheck returns unknown on read failure, no throw', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const writer = {
+      outcomes: [],
+      escalations: [],
+      errors: [],
+      writeOutcome(task, outcome) {
+        this.outcomes.push(outcome);
+      },
+      writeEscalation(task, escalation) {
+        this.escalations.push(escalation);
+      },
+      writeError(task, err) {
+        this.errors.push(err);
+      },
+    };
+    const task = {
+      targets: { paths: ['src/a.js'], symbols: [] },
+      goalPatterns: [],
+      planDirectory: undefined,
+      editCount: 0,
+      blockers: [],
+    };
+    const search = () => { throw new Error('EACCES'); };
+    const r = handOffRetry(task, { search, writer });
+    assert.equal(r.outcome, 'no-change');
+    assert.equal(writer.outcomes.length, 1);
+    assert.equal(writer.errors.length, 0);
+  });
+});
+
+test('handOffRetry: validates input before calling presenceCheck', () => {
+  isolated(() => {
+    const root = fixtureRepo();
+    const writer = {
+      outcomes: [],
+      escalations: [],
+      errors: [],
+      writeOutcome(task, outcome) {
+        this.outcomes.push(outcome);
+      },
+      writeEscalation(task, escalation) {
+        this.escalations.push(escalation);
+      },
+      writeError(task, err) {
+        this.errors.push(err);
+      },
+    };
+    const task = {
+      targets: { paths: ['src/a.js'], symbols: [] },
+      goalPatterns: [],
+      planDirectory: undefined,
+      editCount: 0,
+      blockers: [],
+    };
+    assert.throws(() => handOffRetry(task, { search: 'nope', writer }), /search must be a function/);
+    assert.throws(() => handOffRetry(task, { search: () => 0, writer: null }), /writeOutcome function/);
+  });
+});
+
+test('handOffRetry: validates task and deps', () => {
+  assert.throws(() => handOffRetry(null, {}), /task is required/);
+  assert.throws(() => handOffRetry({}, null), /deps is required/);
+  assert.throws(() => handOffRetry({}, { search: 'nope', writer: {} }), /search must be a function/);
+  assert.throws(() => handOffRetry({}, { search: () => 0, writer: {} }), /writeOutcome function/);
+});

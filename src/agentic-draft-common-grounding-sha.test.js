@@ -100,3 +100,55 @@ test('groundingSha is written to the draft record on the model-returns-changes p
     assert.equal(task.groundingSha, expected, 'groundingSha is recorded before the model runs, not only on the no-changes branch');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('a blank recorded groundingSha is not a grounding error: the draft falls back to the origin base', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-sha-blank-'));
+  try {
+    const clone = makeOriginAndClone(dir);
+    const expected = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: clone, encoding: 'utf8' }).trim();
+    const task = { id: 'grounding-sha-5', history: [], groundingSha: '   ' };
+    const out = await runAgenticDraftInWorktree(task, { repoRoot: clone, modelLabel: 'm', runInWorktree: NO_CHANGES });
+    assert.notEqual(out.succeeded, false, 'a whitespace-only sha must not refuse the draft');
+    assert.equal(task.groundingSha, expected, 'the origin base is used and its HEAD is recorded');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a non-string recorded groundingSha is ignored: the draft falls back to the origin base', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-sha-nonstr-'));
+  try {
+    const clone = makeOriginAndClone(dir);
+    const expected = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: clone, encoding: 'utf8' }).trim();
+    const task = { id: 'grounding-sha-6', history: [], groundingSha: 12345 };
+    const out = await runAgenticDraftInWorktree(task, { repoRoot: clone, modelLabel: 'm', runInWorktree: NO_CHANGES });
+    assert.notEqual(out.succeeded, false, 'a non-string sha must not refuse the draft');
+    assert.equal(task.groundingSha, expected, 'the origin base is used and its HEAD is recorded');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a recorded tree sha is refused as a grounding error, since ^{commit} rejects a tree', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-sha-tree-'));
+  try {
+    const clone = makeOriginAndClone(dir);
+    const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: clone, encoding: 'utf8' }).trim();
+    const task = { id: 'grounding-sha-7', history: [], groundingSha: tree };
+    const out = await runAgenticDraftInWorktree(task, { repoRoot: clone, modelLabel: 'm', runInWorktree: NO_CHANGES });
+    assert.equal(out.succeeded, false, 'a tree sha is not a commit to ground on');
+    assert.match(out.reason, /grounding error/);
+    assert.equal(task.groundingSha, undefined, 'the refused sha does not survive the run');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a recorded sha that is not in the repository is refused as a grounding error', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-sha-unknown-'));
+  try {
+    const clone = makeOriginAndClone(dir);
+    const task = { id: 'grounding-sha-8', history: [], groundingSha: 'deadbeef'.repeat(5) };
+    const out = await runAgenticDraftInWorktree(task, { repoRoot: clone, modelLabel: 'm', runInWorktree: NO_CHANGES });
+    assert.equal(out.succeeded, false, 'an unknown commit refuses the draft');
+    assert.match(out.reason, /grounding error/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

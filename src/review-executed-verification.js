@@ -337,6 +337,7 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
     }
     if (ev && ev.status) {
       task.executedVerification = summariseExecutedVerification(ev);
+      require('./lib/exact-patch.js').recordExactPatchFailure(task, ev);
       const reproLib = require('./review-repro.js');
       // Live call: runs after every executed verification that returned a status (the 'Not reproduced' check, src/review-repro.js).
       reproLib.recordRepro(task, ev, appendHistoryEvent);

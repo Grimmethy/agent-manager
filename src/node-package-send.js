@@ -26,7 +26,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { buildRecordPackage, sendPackage, httpPost, isStopRecord } = require('./review-package.js');
+const { buildRecordPackage, sendPackage, httpPost, isStopRecord, isRecordedResult } = require('./review-package.js');
 const { readWorkLog } = require('./work-log.js');
 
 const USAGE = 'usage: node src/node-package-send.js --url <package intake url> --token-file <file> --node-id <id> --outbox <queue/node-outbox dir>\n';
@@ -176,7 +176,7 @@ async function archiveNoDraft(outbox, apply, deps, out, err) {
   const candidates = [];
   for (const name of outboxFiles(outbox)) {
     const record = readJson(path.join(outbox, name));
-    if (record && typeof record === 'object' && !hasDraft(record)) candidates.push(name);
+    if (record && typeof record === 'object' && !hasDraft(record) && !isRecordedResult(record)) candidates.push(name);
   }
   if (!apply) { out(JSON.stringify({ archiveNoDraft: { apply: false, candidates } })); return 0; }
   const archiveDir = path.join(path.dirname(outbox), ARCHIVE_DIR);
@@ -224,6 +224,37 @@ async function reportNoQuestion(name, file, record, ctx) {
   try { fs.writeFileSync(file, JSON.stringify({ ...record, reportedNoQuestion: at })); } catch (e) { ctx.err(`marker for ${name} not written: ${e.message}; it is reported again on the next run\n`); }
   ctx.err(`no draft and no question ${name}: reported to the primary; it stays in the outbox\n`);
   return true;
+}
+
+// Sends every outbox record with kind 'filing' to the primary's package route (POST /package) before the draft gate.
+// The record goes as stored. A 2xx answer moves it to node-sent/; a transport failure keeps it in the outbox and counts kept; any other answer keeps it in the outbox and counts failed.
+// Returns {sent, failed, kept}. Nothing is deleted.
+const FILING_KIND = 'filing';
+const FILING_TIMEOUT_MS = 30000;
+async function sendFilingRecords({ outbox, sentDir, url, token, post, err }) {
+  const counts = { sent: 0, failed: 0, kept: 0 };
+  for (const name of outboxFiles(outbox)) {
+    const file = path.join(outbox, name);
+    const record = readJson(file);
+    if (!record || typeof record !== 'object' || record.kind !== FILING_KIND) continue;
+    let res;
+    try {
+      res = await post(url, { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, JSON.stringify(record), FILING_TIMEOUT_MS);
+    } catch (e) {
+      counts.kept += 1;
+      err(`filing kept ${name}: no answer from the primary (network error or timeout)\n`);
+      continue;
+    }
+    const status = Number(res && res.status) || 0;
+    if (status >= 200 && status < 300) {
+      if (moveToSent(file, sentDir)) counts.sent += 1;
+      else { counts.failed += 1; err(`filing ${name} accepted (HTTP ${status}) but could not be moved to node-sent\n`); }
+    } else {
+      counts.failed += 1;
+      err(`failed ${name}: ${reasonOf(res)}\n`);
+    }
+  }
+  return counts;
 }
 
 async function main(argv, env = process.env, deps = {}, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(s)) {
@@ -276,12 +307,19 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
   };
   // Notices left undelivered by earlier runs are posted again first; the records they describe are not moved again.
   await deliverPendingNotices(path.join(undeliverableDir, HISTORY_FILE), ctx);
+  // Filing records go to the primary before the draft gate; the loop below never sends them again.
+  const filing = await sendFilingRecords({ outbox, sentDir, url, token, post, err });
+  sent += filing.sent;
+  failed += filing.failed;
   for (const name of outboxFiles(outbox)) {
     const file = path.join(outbox, name);
     if (backoff[name] && Number(backoff[name].nextTryAt) > now()) { backedOff += 1; continue; }
     const record = readJson(file);
+    if (record && record.kind === FILING_KIND) continue;
     if (!record || typeof record.id !== 'string' || !record.id) { fail(name, 'not a JSON record with a string id'); continue; }
-    if (!hasDraft(record) && !isQuestionStop(record)) {
+    // A recorded result (terminalDisposition 'recorded', no diff) is the node's final answer: the primary's intake closes its original and gives the claim back, so it is
+    // sent like a draft. Kept here it would count as held for ever. An earlier run may already have marked it reportedNoQuestion; that does not stop the send.
+    if (!hasDraft(record) && !isQuestionStop(record) && !isRecordedResult(record)) {
       skippedUndrafted += 1;
       if (await reportNoQuestion(name, file, record, ctx)) reported += 1;
       continue;

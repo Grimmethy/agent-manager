@@ -3,7 +3,7 @@ require('./test-tmp-cleanup');   // removes the temp folders this file makes (sr
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { resolveDisposition, TERMINAL_STAGES, lastAppliedEvent, isNoopApplyDetail } = require('./task-disposition.js');
+const { resolveDisposition, remoteHasBranch, TERMINAL_STAGES, lastAppliedEvent, isNoopApplyDetail } = require('./task-disposition.js');
 
 // A fake buildShipContext() result.
 function ctx({ onMain = {}, branches = {} } = {}) {
@@ -267,10 +267,37 @@ function fakeOrigin({ lines = '', throws = false } = {}) {
   return { git, calls };
 }
 const GONE = 'agent/observability-fix-ac-36';
+
+// remoteHasBranch tri-state: a throwing runner is 'unknown', a listed branch is 'present', a missing one is 'absent'.
+test('remoteHasBranch returns unknown when the injected git runner throws', () => {
+  const runner = () => { throw new Error('network down'); };
+  assert.equal(remoteHasBranch('observability-fix-ac-36', runner), 'unknown');
+});
+
+test('remoteHasBranch returns absent when the branch is missing from the runner output', () => {
+  const runner = () => 'abc123\trefs/heads/some-other-branch\n';
+  assert.equal(remoteHasBranch('observability-fix-ac-36', runner), 'absent');
+});
+
+test('remoteHasBranch returns present when the branch is listed in the runner output', () => {
+  const runner = () => `abc123\trefs/heads/observability-fix-ac-36\n`;
+  assert.equal(remoteHasBranch(GONE.replace(/^agent\//, ''), runner), 'present');
+});
+
+// Step 6b on 'unknown': a defer verdict with no stage key, never abandoned.
+test('resolveDisposition: step 6b on unknown defers (verdict defer, no stage key), never abandoned', () => {
+  const git = (repoRoot, args) => {
+    if (args[0] === 'ls-remote') throw new Error('network down');
+    return '';
+  };
+  const out = resolveDisposition({ id: 'ac-36', ...applied(GONE) }, { ctx: ctx(), repoRoot: '/fake/repo', git });
+  assert.equal(out.verdict, 'defer');
+  assert.equal('stage' in out, false);
+});
 const goneRecord = () => ({ id: 'ac-36', ...applied(GONE) });
 
 test('ls-remote: branch missing locally but listed on origin -> pending-merge, not abandoned', () => {
-  const { git, calls } = fakeOrigin({ lines: `abc123\trefs/heads/${GONE}\n` });
+  const { git, calls } = fakeOrigin({ lines: `abc123\trefs/heads/agent/observability-fix-ac-36\n` });
   const out = resolveDisposition(goneRecord(), { ctx: ctx(), repoRoot: '/fake/repo', git });
   assert.equal(out.stage, 'pending-merge');
   assert.deepEqual(calls.find((a) => a[0] === 'ls-remote'), ['ls-remote', '--heads', 'origin', GONE]);
@@ -295,7 +322,8 @@ test('ls-remote: a failing call gives no terminal stage this pass, with one log 
   } finally {
     console.error = orig;
   }
-  assert.equal(out, null, 'no terminal stage when the remote check fails');
+  assert.equal(out.verdict, 'defer', 'a failed remote check defers the record');
+  assert.equal('stage' in out, false, 'no stage is written for a defer');
   assert.equal(logs.length, 1);
   assert.match(logs[0], /ls-remote origin agent\/observability-fix-ac-36 failed/);
 });

@@ -30,7 +30,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { pickClaimableTasks } = require('./next-claimable-task.js');
+const { pickClaimableTasks, isOnHold } = require('./next-claimable-task.js');
 const { isDependencySatisfied } = require('./task-sources.js');
 const { findRecordFile, reclaimExpired } = require('./lend-task.js');
 const { lendLease, cancelLease, expireLeases, listLeases } = require('./lease-ledger.js');
@@ -229,6 +229,11 @@ function stampFreshRecord(file, claimant) {
     if (!putBack()) return { ok: false, reason: 'recreated-during-stamp', aside };
     return { ok: false, reason: 'record-unreadable' };
   }
+  // A task on hold never leaves this machine: the copy would keep the hold after it is released here. Judged on the fresh read, so a hold placed during the claim counts.
+  if (isOnHold(fresh)) {
+    if (!putBack()) return { ok: false, reason: 'recreated-during-stamp', aside };
+    return { ok: false, reason: 'on-hold' };
+  }
   const stamped = { ...fresh, leasedTo: claimant };
   try {
     writeJsonAtomicSync(aside, stamped);
@@ -327,6 +332,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     if (!found) { giveBack('record-missing'); continue; }
     const { pipelineDir, file, record } = found;
     if (isLeftoverAdhocCopy(file)) { giveBack('copy-elsewhere'); continue; }
+    if (isOnHold(record)) { giveBack('on-hold'); continue; }
     if (record.leasedTo && record.leasedTo !== claimant) { giveBack('leased-to-another-node'); continue; }
     if (record.pinnedWorker && record.pinnedWorker !== claimant) { giveBack('pinned-to-another-worker'); continue; }
     if (lentIds.has(entry.taskId)) { giveBack('already-leased'); continue; }
@@ -555,13 +561,14 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
 }
 
 // Pure node-gating predicate shared by the named claim and the scans. Returns { ok: true } or { ok: false, reason }. It writes nothing.
-// Checks run in this order: question, premium, cloud pass cap (only when ctx.pastCloudCap is a function), node eligibility in filtered dirs, blocked twice,
+// Checks run in this order: question, own active hold, premium, cloud pass cap (only when ctx.pastCloudCap is a function), node eligibility in filtered dirs, blocked twice,
 // pinned to another worker, stamped-only, classes, dependsOn (skipped when ctx.checkDeps is false).
 // ctx: { claimant, pipelineDir, filtered (Set of resolved dirs), domains, sources, allowStacked, skipPremium, classes, stampedOnly, checkDeps = true, pastCloudCap (fn or null) }.
 function isLendable(task, ctx = {}) {
   if (!task || typeof task !== 'object') return { ok: false, reason: 'record-missing' };
   const { claimant, pipelineDir, filtered, domains, sources, allowStacked, skipPremium, classes, stampedOnly, checkDeps = true, pastCloudCap } = ctx;
   if (task.source === QUESTION_SOURCE) return { ok: false, reason: 'question-stays-on-primary' };
+  if (isOnHold(task)) return { ok: false, reason: 'on-hold' };
   if (skipPremium && task.premiumPriority === true) return { ok: false, reason: 'premium-skipped' };
   if (typeof pastCloudCap === 'function' && task.pinnedWorker !== claimant && pastCloudCap(task)) return { ok: false, reason: 'past-cloud-pass-cap' };
   if (filtered && filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(task, { pipelineDir, domains, sources, allowStacked, skipPremium })) return { ok: false, reason: 'not-eligible-for-node' };

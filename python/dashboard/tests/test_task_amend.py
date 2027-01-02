@@ -13,6 +13,8 @@ from unittest import mock
 from flask import Flask, jsonify
 
 ROUTE_FILE = Path(__file__).resolve().parents[1] / "routes" / "task_amend.py"
+# The route imports sibling modules (prerequisite_repoint, app) from python/dashboard; put that folder on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # Stub the existing requeue view so the amend route can be tested without the full dashboard.
 _stub = types.ModuleType("routes.task")
@@ -77,6 +79,16 @@ class AmendRouteTests(unittest.TestCase):
         other = json.loads(self.other.read_text(encoding="utf-8"))
         self.assertEqual(other["blockedReason"], "same blocker")
         self.assertNotIn("history", other)
+
+    def test_rawtext_amend_records_replaced_text_in_history(self):
+        rec = json.loads(self.target.read_text(encoding="utf-8"))
+        rec["promptContext"]["rawText"] = "Do the thing.\nBUILD IT WHOLE, do not split\nFiles: a.py"
+        self.target.write_text(json.dumps(rec), encoding="utf-8")
+        r = self.client.post("/api/task/blocked/T1/amend", json={"reason": "fixed", "rawText": "New text."})
+        self.assertEqual(r.status_code, 200)
+        out = json.loads(self.target.read_text(encoding="utf-8"))
+        amended = [h for h in out["history"] if h["stage"] == "amended"][-1]
+        self.assertIn("BUILD IT WHOLE, do not split", amended["previousRawText"])
 
     def test_rejects_done_and_archived_without_writing(self):
         for state in ("done", "archived"):

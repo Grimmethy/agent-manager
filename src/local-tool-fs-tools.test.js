@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
-const { writeRootIsWorktree, applyLockPath, withApplyLock, APPLY_LOCK_PATH, resetForTests } = require('./local-tool-fs-tools.js');
+const { writeRootIsWorktree, applyLockPath, withApplyLock, APPLY_LOCK_PATH, resetForTests, draftCommandStallMs, resolveInsideRepo, resolveInsideRoots, RISKY_GIT_COMMAND_RE } = require('./local-tool-fs-tools.js');
 
 const MODULE = path.join(__dirname, 'local-tool-fs-tools.js');
 const tmpDirs = [];
@@ -257,4 +257,88 @@ test('writeRootIsWorktree: a worktree I/O error propagates instead of returning 
   } finally {
     fs.readFileSync = origRead;
   }
+});
+
+// cargoRegistryBind: the helper that wraps findCargoRegistryPath with a read-only bind object. Only the registry folder is exposed; the parent
+// .cargo folder (and any credentials.toml beside it) is never mounted.
+const { cargoRegistryBind } = require('./local-tool-fs-tools.js');
+
+test('cargoRegistryBind returns null when no .cargo/registry exists', () => {
+  const emptyHome = tmp('fs-tools-crb-empty-');
+  const result = cargoRegistryBind(emptyHome);
+  assert.equal(result, null);
+});
+
+test('cargoRegistryBind returns null when .cargo/registry is a regular file', () => {
+  const home = tmp('fs-tools-crb-file-');
+  fs.mkdirSync(path.join(home, '.cargo'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.cargo', 'registry'), 'not a dir');
+  const result = cargoRegistryBind(home);
+  assert.equal(result, null);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('cargoRegistryBind returns null when .cargo/registry is unreadable', () => {
+  const home = tmp('fs-tools-crb-unreadable-');
+  const reg = path.join(home, '.cargo', 'registry');
+  fs.mkdirSync(reg, { recursive: true });
+  fs.chmodSync(reg, 0);
+  const result = cargoRegistryBind(home);
+  fs.chmodSync(reg, 0o755);
+  assert.equal(result, null);
+});
+
+test('cargoRegistryBind returns { src, dest: /cargo/registry, readOnly: true } when registry exists', () => {
+  const home = tmp('fs-tools-crb-good-');
+  fs.mkdirSync(path.join(home, '.cargo', 'registry'), { recursive: true });
+  const prevHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const result = cargoRegistryBind();
+    assert.ok(result, 'expected a bind object, got null');
+    assert.equal(result.dest, '/cargo/registry');
+    assert.equal(result.readOnly, true);
+    assert.equal(result.src, path.join(home, '.cargo', 'registry'));
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('draftCommandStallMs: a positive integer is the window, anything else falls back to 30000', () => {
+  assert.equal(draftCommandStallMs({ AGENT_MANAGER_DRAFT_COMMAND_STALL_MS: '45000' }), 45000);
+  assert.equal(draftCommandStallMs({ AGENT_MANAGER_DRAFT_COMMAND_STALL_MS: '0' }), 30000);
+  assert.equal(draftCommandStallMs({ AGENT_MANAGER_DRAFT_COMMAND_STALL_MS: '-5' }), 30000);
+  assert.equal(draftCommandStallMs({ AGENT_MANAGER_DRAFT_COMMAND_STALL_MS: 'abc' }), 30000);
+  assert.equal(draftCommandStallMs({}), 30000);
+});
+
+test('resolveInsideRepo: the root and paths under it are accepted; escapes and sibling names sharing the prefix are rejected', () => {
+  const root = tmp('fs-tools-contain-');
+  assert.equal(resolveInsideRepo(root, ''), root);
+  assert.equal(resolveInsideRepo(root, 'a/b.txt'), path.join(root, 'a', 'b.txt'));
+  assert.equal(resolveInsideRepo(root, '../x'), null, 'a .. escape');
+  const sibling = `${root}-evil`;
+  assert.equal(resolveInsideRepo(root, `../${path.basename(sibling)}/x`), null, 'a sibling directory sharing the name prefix');
+});
+
+test('resolveInsideRoots: a dangling link and a link leading outside the root are rejected; a real file inside is accepted', () => {
+  const root = tmp('fs-tools-link-');
+  fs.writeFileSync(path.join(root, 'real.txt'), 'x');
+  assert.ok(resolveInsideRoots([root], 'real.txt'), 'a real file inside is accepted');
+  fs.symlinkSync(path.join(root, 'nowhere'), path.join(root, 'dangling'));
+  assert.equal(resolveInsideRoots([root], 'dangling'), null, 'a dangling link');
+  const outside = tmp('fs-tools-outside-');
+  fs.symlinkSync(outside, path.join(root, 'out'));
+  assert.equal(resolveInsideRoots([root], 'out/x.txt'), null, 'a link resolving outside every root');
+});
+
+test('RISKY_GIT_COMMAND_RE: matches git merge and git push, not other git subcommands', () => {
+  for (const c of ['git merge main', 'git push origin HEAD', 'cd x && git push']) assert.ok(RISKY_GIT_COMMAND_RE.test(c), c);
+  for (const c of ['git status', 'git mergetool', 'git log --oneline', 'digit merge']) assert.equal(RISKY_GIT_COMMAND_RE.test(c), false, c);
+});
+
+test('cargoRegistryBind is exported as a function', () => {
+  assert.equal(typeof cargoRegistryBind, 'function');
 });

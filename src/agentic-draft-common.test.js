@@ -17,7 +17,7 @@ const {
   parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
   runAgenticDraftInWorktree, SELF_DECLARED_PARTIAL_SCOPE_RE,
-  askBackAllowed, buildChoiceNote, BUILD_CHOICE_RE,
+  askBackAllowed, buildChoiceNote, BUILD_CHOICE_RE, detectMissingTargetReport,
 } = require('./agentic-draft-common.js');
 
 test('groundedOnlyBlock returns empty string for an empty list', () => {
@@ -84,6 +84,74 @@ test('buildChoiceNote: quotes the question, gives the choose instruction and lis
     + 'Do not ask about: weakening a check\nDo not ask about: changing an existing test\n'
     + 'Do not ask about: missing prerequisite',
   );
+});
+
+test('detectMissingTargetReport flags a path not inside any accessible repo (existing behaviour kept)', () => {
+  assert.ok(detectMissingTargetReport('the path is not inside any accessible repo') !== null);
+});
+
+test('detectMissingTargetReport flags a repo that was refused', () => {
+  assert.ok(detectMissingTargetReport('repo "books" was refused by the tool') !== null);
+});
+
+test('detectMissingTargetReport flags a repository root that is not accessible', () => {
+  assert.ok(detectMissingTargetReport('the repository root is not accessible here') !== null);
+});
+
+test('detectMissingTargetReport flags a tool that is not installed', () => {
+  assert.ok(detectMissingTargetReport('the ffmpeg tool is not installed') !== null);
+});
+
+test('detectMissingTargetReport flags input files that are not reachable', () => {
+  assert.ok(detectMissingTargetReport('input files are not reachable') !== null);
+});
+
+test('detectMissingTargetReport returns null for ordinary text with none of the new phrasings', () => {
+  assert.equal(detectMissingTargetReport('the test passed and the diff is clean'), null);
+  assert.equal(detectMissingTargetReport('network timeout reading the remote'), null);
+});
+
+// Each signal pattern in MISSING_TARGET_SIGNALS gets a sample that matches it. Short samples
+// make the excerpt window cover the whole text, so the return value is the trimmed sample.
+const MISSING_TARGET_SAMPLES = [
+  ['does not exist in any repo I can access', 'the file does not exist in any repo I can access'],
+  ['is misdirected to the wrong repository', 'the task is misdirected to the wrong repository'],
+  ['requested branch does not exist in this repository', 'the requested branch does not exist in this repository'],
+  ['target code not found', 'the target code was not found'],
+  ['file absent from checkout', 'the file is absent from checkout'],
+  ['branch does not exist ... repository', 'branch foo does not exist in the repository'],
+  ['code not present in repo', 'the code is not present in this repo'],
+  ['repository does not contain', 'the repository does not contain it'],
+  ['no matching file in this repo', 'no matching file found in this repo'],
+  ['requested path not found in', 'the requested path was not found in the tree'],
+  ['target X does not exist', 'target widget does not exist'],
+  ['the X branch does not exist', 'the foo branch does not exist'],
+  ['not registered as an accessible root', 'books is not registered as an accessible root'],
+  ['is not accessible from this session', 'the repo is not accessible from this session'],
+  ['list_roots returned only the primary root', 'list_roots returned only the primary root'],
+  ['is not an accessible repo', 'books is not an accessible repo'],
+  ['refusing to read:', 'refusing to read: secrets.txt'],
+  ['call list_roots', 'call list_roots to find the repo'],
+];
+
+for (const [label, sample] of MISSING_TARGET_SAMPLES) {
+  test(`detectMissingTargetReport flags a signal phrase (${label})`, () => {
+    assert.equal(detectMissingTargetReport(sample), sample);
+  });
+}
+
+test('detectMissingTargetReport returns a ~50-char lead-in and ~150-char tail around the match', () => {
+  const summary = 'x'.repeat(60) + 'call list_roots' + ' ' + 'y'.repeat(200);
+  const start = 60 - 50;
+  const end = 60 + 'call list_roots'.length + 150;
+  assert.equal(detectMissingTargetReport(summary), summary.slice(start, end).trim());
+  assert.equal(detectMissingTargetReport(summary).length, 50 + 'call list_roots'.length + 150);
+});
+
+test('detectMissingTargetReport returns null for non-string and empty input', () => {
+  assert.equal(detectMissingTargetReport(''), null);
+  assert.equal(detectMissingTargetReport(undefined), null);
+  assert.equal(detectMissingTargetReport(42), null);
 });
 
 test('groundedOnlyBlock renders a GROUNDED-ONLY block for a relative path', () => {
@@ -1182,6 +1250,28 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: missing-prerequis
     assert.equal(task.infraErrorRetry, undefined);
     assert.equal(task.infraErrorDetail, undefined);
     assert.notEqual(task.retryableDraftBlock, true);
+  });
+});
+
+test('resolveAgenticDraft(needs-human-decision): a second early budget stop escalates to a human instead of requeueing', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'premature-limit-1', prematureStopCount: 1 };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nI ran out of turns on this pass.',
+        forcedSummary: false,
+        turnsUsed: 9,
+        toolCallLog: [{ tool: 'read_file' }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.match(out.blockedReason, /stopped early a second time \(premature-budget-stop: 9 of \d+ turns\)/);
+    assert.equal(task.prematureStopCount, 2);
+    assert.equal(task.blockedReason, out.blockedReason);
+    assert.ok((task.history || []).some((h) => /premature-budget-stop/.test(JSON.stringify(h))));
   });
 });
 
@@ -2729,3 +2819,42 @@ test('diff capture: an over-1 MB diff with multi-byte text and no trailing newli
     assert.ok(task.rawDiff.includes('\\ No newline at end of file'));
   });
 });
+
+// infra-error sandbox spawn failure: requeue below the continuation limit, hand-off to a person at it (fixtures only).
+{
+  const { resolveNeedsHuman } = require('./agentic-draft-common.js');
+  const sandboxResult = { toolCallLog: [{ tool: 'run_bash', args: { command: 'node --test x.js' }, result: { exitCode: null, stderr: 'spawnSync /bin/bash ETIMEDOUT' } }], forcedSummary: false, turnsUsed: 3 };
+  const summary = 'BLOCKER-TYPE: infra-error\nthe sandbox could not start the shell';
+  const ctxFor = (count, result = sandboxResult) => ({
+    task: { id: 'fixture-sandbox', title: 'fixture', history: [], agenticContinuationCount: count },
+    result,
+    summary,
+    meta: {},
+    bestEffortDiff: () => '',
+  });
+
+  test('infra-error sandbox spawn failure with no partial work is requeued below the limit', () => {
+    const ctx = ctxFor(0);
+    const out = resolveNeedsHuman(ctx);
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /sandbox spawn failure/);
+    assert.doesNotMatch(out.blockedReason, /no tool call failed/);
+    assert.equal(out.needsClarification, undefined);
+    assert.equal(ctx.task.agenticContinuationCount, 1);
+    assert.equal(ctx.task.retryableDraftBlock, true);
+  });
+
+  test('infra-error sandbox spawn failure at the continuation limit hands off to a person with stderr attached', () => {
+    const out = resolveNeedsHuman(ctxFor(2));
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.match(out.blockedReason, /spawnSync \/bin\/bash ETIMEDOUT/);
+  });
+
+  test('infra-error whose last logged call succeeded keeps the no-tool-call-failed hand-off', () => {
+    const okResult = { toolCallLog: [{ tool: 'read_file', args: { path: 'a.js' }, result: { content: 'x' } }], forcedSummary: false, turnsUsed: 2 };
+    const out = resolveNeedsHuman(ctxFor(0, okResult));
+    assert.equal(out.needsClarification, true);
+    assert.match(out.blockedReason, /no tool call failed/);
+  });
+}

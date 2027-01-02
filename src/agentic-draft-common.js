@@ -14,7 +14,7 @@ const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
-const { exactPatchOf } = require('./lib/exact-patch.js');
+const { exactPatchOf, applyExactPatch } = require('./lib/exact-patch.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { copyNodeModules, copyPythonVenv } = require('./lib/draft-sandbox.js');
@@ -399,6 +399,9 @@ const MISSING_TARGET_SIGNALS = [
   /not inside any accessible (repo|root)\b/i,
   /refusing to read:/i,
   /call list_roots\b/i,
+  /\b(repo|repository|path|root)\b[^.\n]{0,60}\b(refused|not accessible)\b/i,
+  /\b(tool|command|binary)\b[^.\n]{0,60}\bnot installed\b/i,
+  /\b(input|inputs|file|files)\b[^.\n]{0,60}\bnot reachable\b/i,
 ];
 
 function detectMissingTargetReport(summary) {
@@ -818,8 +821,16 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
     }
-    const result = await runInWorktree(worktreeDir, { partialDiff, venv: prep.venv });
-    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
+    // A finished patch needs no model. Its change goes through the same checks as a model's.
+    const exact = applyExactPatch(task, worktreeDir);
+    if (exact) appendHistoryEvent(task, 'implement-started', `applied the exact patch ${exact.sha} (no model call)`);
+    const result = exact
+      ? { response: 'Applied the exact patch in the request.\nRESOLUTION: implemented', toolCallLog: [], turnsUsed: 0 }
+      : await runInWorktree(worktreeDir, { partialDiff, venv: prep.venv });
+    const verdict = resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
+    // No tools ran by design: without this an empty tool log reads as a broken worker (infra-fault-detector.js).
+    if (exact) verdict.toolSessionTelemetry = { toolsEnabled: false, toolClientInitialized: false, toolCallCount: 0, toolResultCount: 0, toolFailureReason: null };
+    return verdict;
   } finally {
     cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName);
   }
@@ -1357,6 +1368,37 @@ function resolveNeedsHuman(ctx) {
         needsClarification: true,
       };
     }
+    // A sandbox spawn failure on the last tool call (the process never ran), with no partial work: requeue it through the same
+    // continuation counter, and once that is spent hand it to a person with the stderr attached. No timer or poll is added.
+    const infraLog = (result && result.toolCallLog) || [];
+    const lastInfraCall = Array.isArray(infraLog) ? infraLog[infraLog.length - 1] : null;
+    const lastInfraResult = lastInfraCall && lastInfraCall.result;
+    const sandboxSpawnFailed = !capturedDiff && toolCallFailed(lastInfraCall)
+      && !!lastInfraResult && typeof lastInfraResult === 'object' && !Array.isArray(lastInfraResult)
+      && (lastInfraResult.exitCode === null || /spawnSync .* ETIMEDOUT|\bbwrap\b|\bEAGAIN\b/.test(String(lastInfraResult.stderr || '')));
+    if (sandboxSpawnFailed) {
+      const sandboxText = (lastToolFailureText(infraLog).trim() || 'the sandbox spawn failed with no stderr text').slice(0, 400);
+      if (continuations < MAX_AGENTIC_CONTINUATIONS) {
+        task.agenticContinuationCount = continuations + 1;
+        task.retryableDraftBlock = true;
+        const sandboxRequeue = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call (${sandboxText.slice(0, 300)}) with no partial work -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`;
+        appendHistoryEvent(task, 'blocked', sandboxRequeue);
+        return { succeeded: true, blocked: true, blockedReason: sandboxRequeue, ...meta, capturedDiff: undefined };
+      }
+      const sandboxHandoff = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call, still failing after ${continuations} continuation(s); stderr: ${sandboxText}`;
+      task.blockedStage = 'needs-clarification';
+      task.blockedReason = sandboxHandoff;
+      appendHistoryEvent(task, 'blocked', sandboxHandoff);
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedStage: 'needs-clarification',
+        blockedReason: sandboxHandoff,
+        ...meta,
+        capturedDiff: undefined,
+        needsClarification: true,
+      };
+    }
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       task.agenticContinuationCount = continuations + 1;
       task.agenticContinuationNote = summary;
@@ -1803,6 +1845,7 @@ function summariseInvestigation(responseText, toolCallLog) {
 }
 
 module.exports = {
+  resolveNeedsHuman,
   GIT_ENV, GIT_TIMEOUT_MS, runGit, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
   agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff, applyPartialDiffWithReconcile,

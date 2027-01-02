@@ -148,10 +148,25 @@ function taskCommitOnMain(git, repoRoot, mainBranch, taskId) {
 // Does origin have this branch right now? Asks the remote itself (ls-remote --heads), not the
 // local refs/remotes/origin copy, which only knows what the last fetch saw. Each output line is
 // '<sha>' tab 'refs/heads/<name>', so an exact match on the second column is the test. A git
-// call that throws propagates to the caller.
-function remoteHasBranch(git, repoRoot, branch) {
-  const out = git(repoRoot, ['ls-remote', '--heads', 'origin', branch]);
-  return String(out || '').split('\n').some((line) => line.trim().split(/\s+/)[1] === `refs/heads/${branch}`);
+// Returns 'present', 'absent' or 'unknown'. 'unknown' means the runner threw or returned nothing, so origin could not be asked.
+// The runner takes an args array and returns stdout. It must throw on failure for 'unknown' to be reported (realGit returns '' instead).
+function remoteHasBranch(branch, runner) {
+  let out;
+  try {
+    out = runner(['ls-remote', '--heads', 'origin', branch]);
+  } catch (e) {
+    return 'unknown';
+  }
+  if (out === null || out === undefined) return 'unknown';
+  const listed = String(out).split('\n').some((line) => line.trim().split(/\s+/)[1] === `refs/heads/${branch}`);
+  return listed ? 'present' : 'absent';
+}
+
+// Strict sibling of realGit: the same git call, but a failure throws instead of returning ''.
+function realGitStrict(repoRoot, args) {
+  return execFileSync('git', ['-C', repoRoot, ...args], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000, maxBuffer: 64 * 1024 * 1024,
+  }).trim();
 }
 
 function branchAheadCount(git, repoRoot, mainBranch, branch) {
@@ -402,14 +417,14 @@ function lostBranchStage(state) {
     : 'no removal recorded -- deleted outside the pipeline';
   if (repoRoot) {
     const branchName = detail.split(/\s/)[0];
-    let onOrigin;
-    try {
-      onOrigin = remoteHasBranch(git, repoRoot, branchName);
-    } catch (e) {
-      console.error(`[task-disposition] ls-remote origin ${branchName} failed for ${taskId} -- no terminal stage this pass, will retry on the next sweep: ${e && e.message ? e.message : e}`);
-      return { result: null };
+    // The default realGit hides failures as '', so production uses the throwing sibling; an injected git is used as given.
+    const probe = git === realGit ? realGitStrict : git;
+    const onOrigin = remoteHasBranch(branchName, (args) => probe(repoRoot, args));
+    if (onOrigin === 'unknown') {
+      console.error(`[task-disposition] ls-remote origin ${branchName} failed for ${taskId} -- deferred, no stage written; will retry on the next sweep`);
+      return { result: { verdict: 'defer', detail: `applied to ${detail} -- could not ask origin whether the branch exists; deferred`.slice(0, 240) } };
     }
-    if (onOrigin) {
+    if (onOrigin === 'present') {
       return { result: { stage: 'pending-merge', detail: `applied to ${detail} -- not in the local view, but ls-remote shows it on origin (pushed after the last fetch)`.slice(0, 240) } };
     }
   }
@@ -444,4 +459,4 @@ function resolveDisposition(record, { repoRoot, git = realGit, mainBranch: mainO
   return runStages(STAGES, buildResolveState({ record, repoRoot, git, mainOverride, ctx, allowReopenFrom, pipelineDir }));
 }
 
-module.exports = { diffPresence, stackedSiblingLost, diffAlreadyOnMain, resolveDisposition, buildShipContext, TERMINAL_STAGES, STABLE_TERMINAL_STAGES, lastAppliedEvent, taskCommitOnMain, isNoopApplyDetail, realGit };
+module.exports = { remoteHasBranch, diffPresence, stackedSiblingLost, diffAlreadyOnMain, resolveDisposition, buildShipContext, TERMINAL_STAGES, STABLE_TERMINAL_STAGES, lastAppliedEvent, taskCommitOnMain, isNoopApplyDetail, realGit };

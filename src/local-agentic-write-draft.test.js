@@ -133,6 +133,33 @@ test('stale premise (a): a cited line past the end goes on; the record holds sta
   });
 });
 
+// Branch: overshootOnly with SEVERAL findings joins one report line per finding (the .map(...).join('\n')
+// in the overshoot branch). Removing that join or keeping only the first finding fails the two-line check below.
+// Removing the overshootOnly branch itself sends this case to needsClarification, which stale premise (a) already kills.
+test('stale premise (b2): two cited overshoots in two files both land in stalePremiseReport, one line each', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'law-draft-b2-'));
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_SCOPE_GATE'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_SCOPE_GATE: 'false' });
+  delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
+  try {
+    writeLines(dir, 'src/x.js', 10);
+    writeLines(dir, 'src/y.js', 4);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/x.js at line 5000, reduce the handler. Also in src/y.js at line 900, fix the loop.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => ({ response: 'RESOLUTION: implemented' }) });
+    assert.equal(res.needsClarification, undefined);
+    const lines = task.stalePremiseReport.text.split('\n');
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /^src\/x\.js: line 5000 is past the end \(10 lines\)/);
+    assert.match(lines[1], /^src\/y\.js: line 900 is past the end \(4 lines\)/);
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('stale premise (b): a missing file still blocks and the open question holds the report', async () => {
   await withRepo(async (dir) => {
     writeLines(dir, 'src/other.js', 3);

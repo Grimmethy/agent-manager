@@ -5,12 +5,16 @@ require('../test-tmp-cleanup');   // removes the temp folders this file makes (s
 // loads ONLY task-selection.js, so the generators are fakes and the registration contract is what is under test.
 
 const test = require('node:test');
+const { afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { getNextTask, setPreemptLoaders } = require('./task-selection.js');
 const { clearRegistry } = require('../task-source-registry.js');
+const { clearModelProfileRegistry } = require('../model-profile-registry.js');
+
+afterEach(() => clearModelProfileRegistry());
 
 class Fx {
   static pipeline(dir, name, body) {

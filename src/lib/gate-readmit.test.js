@@ -24,6 +24,7 @@ test('planTargetNoLongerBlocks: a genuinely fabricated target, another reason, n
   const r = repo();
   const fabricated = planBlocked({ title: 'Edit src/invented.js to add a guard', planResponse: 'Edit `src/invented.js` to add a guard.', blockedReason: 'plan cites missing-file target(s): src/invented.js' });
   assert.equal(planTargetNoLongerBlocks(fabricated, r), false, 'still blocks');
+  assert.equal(planTargetNoLongerBlocks({ ...fabricated, revisionCount: 1 }, r), false, 'still blocks after its one revise');
   assert.equal(planTargetNoLongerBlocks(planBlocked({ blockedReason: 'Implement pass degenerate', needsClarification: { reason: 'x' } }), r), false, 'a different block');
   assert.equal(planTargetNoLongerBlocks(planBlocked({ planResponse: '', lastGoodPlan: '' }), r), false, 'no plan to re-run');
   assert.equal(planTargetNoLongerBlocks(planBlocked(), null), false, 'no repo');

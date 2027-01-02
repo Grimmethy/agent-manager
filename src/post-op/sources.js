@@ -81,7 +81,10 @@ async function attemptTokens(pipelineDir, ids) {
     } catch {
       continue;
     }
-    if (!isObject(row) || row.type !== 'attempt' || !ids.has(row.id) || typeof row.model !== 'string') continue;
+    if (!isObject(row) || row.type !== 'attempt') continue;
+    // The history log names the task in taskId; id is read only for rows that have no taskId.
+    const taskId = row.taskId !== undefined ? row.taskId : row.id;
+    if (!ids.has(taskId) || typeof row.model !== 'string') continue;
     const tokens = Number.isFinite(row.evalTokens) ? row.evalTokens : 0;
     totals[row.model] = (totals[row.model] || 0) + tokens;
   }

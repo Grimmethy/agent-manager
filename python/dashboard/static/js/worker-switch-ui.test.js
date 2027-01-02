@@ -400,3 +400,10 @@ test('restartWorkerLane on the reviewer: ok true without a pid shows the reviewe
   assert.match(sent.calls.toasts[0], /reviewer: the reviewer restarts after its current review/);
   assert.equal(sent.calls.renders, 1);
 });
+
+test('restartWorkerLane on the reviewer: missing body.note falls back to the default wording (kills the || -> && mutant at line 235)', async () => {
+  const noNote = load({ fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, reviewer: 'reviewer' }) }) });
+  assert.equal(await vm.runInContext('restartWorkerLane("reviewer")', noNote.ctx), true);
+  assert.match(noNote.calls.toasts[0], /reviewer: the reviewer restarts after its current review/);
+  assert.equal(noNote.calls.renders, 1);
+});

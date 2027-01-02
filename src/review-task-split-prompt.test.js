@@ -53,3 +53,28 @@ test('a non-split (implemented) prompt keeps the finished-diff block, the safe-t
   assert.ok(text.includes('  criterion-not-checked: '));
   assert.ok(text.includes('  code-defect: '));
 });
+
+const WORDS_OF_AN_IMPLEMENTATION = ['standing in for the real content the task asked for', 'does it touch every file/requirement', 'merely for containing no implementation'];
+
+test('a split prompt says there is no code by design and asks for nothing an implementation would have', () => {
+  for (const record of [splitRecord(), base({ source: 'manual', adhocResolution: 'decompose' })]) {
+    const text = buildVerdictPrompt(record, { flags: [] }, '');
+    assert.ok(text.includes('THIS IS A SPLIT PLAN, not an implementation'));
+    assert.ok(text.includes('Missing code, a missing diff or missing test output is never a reason to REJECT this split'));
+    assert.ok(text.indexOf('is never a reason to REJECT this split') < text.indexOf('Respond with EXACTLY one'));
+    for (const s of WORDS_OF_AN_IMPLEMENTATION) assert.ok(!text.includes(s), `split prompt must not contain: ${s}`);
+  }
+});
+
+test('a split prompt still refuses hedging pieces and still asks who gets every requirement', () => {
+  const text = buildVerdictPrompt(splitRecord(), { flags: [] }, '');
+  assert.ok(text.includes('Also REJECT if the sub-tasks consist mainly of meta-commentary, hedging, or a refusal'));
+  assert.ok(text.includes('does it give every file/requirement the task named to a sub-task?'));
+  assert.ok(text.includes('Reject if it is fabricated, over-broad, or the fact-check flags a real problem.'));
+});
+
+test('an implemented draft keeps the words it had', () => {
+  const text = buildVerdictPrompt(base({ adhocResolution: 'implemented' }), { flags: [] }, '');
+  for (const s of WORDS_OF_AN_IMPLEMENTATION) assert.ok(text.includes(s), s);
+  assert.ok(!text.includes('THIS IS A SPLIT PLAN'));
+});

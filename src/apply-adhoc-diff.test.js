@@ -1572,3 +1572,74 @@ test('queueSubTasks: a dependent piece with no declared file gets the no-file li
     'the dependent piece text should contain the no-file line'
   );
 });
+
+// --- a piece that says it requires a file an earlier sibling creates waits for that sibling ---
+// Each case gives some other `after`, so the link under test is not one the chain or `after` already gives.
+
+// title -> the titles it waits for. Every id waited on must be a piece that was filed.
+function filedWaits(subTasks) {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  queueSubTasks(subTasks, pipelineDir, 'parent-dep-wording', {});
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const titleOf = new Map(tasks.map((t) => [t.id, plain(t.title)]));
+  return Object.fromEntries(tasks.map((t) => [plain(t.title), (t.dependsOn || []).map((id) => titleOf.get(id) || `NEVER FILED ${id}`).sort()]));
+}
+const piece = (title, rawText, extra = {}) => ({ title, rawText, ...extra });
+
+test('queueSubTasks: "requires <file>" adds the earlier sibling that creates it', () => {
+  const waits = filedWaits([
+    piece('Reviewer', 'Create src/thing-review.js.'),
+    piece('Helper', 'Create src/helper.js.'),
+    piece('Wire', 'Edit register.js. Requires src/thing-review.js.', { after: 1 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Helper', 'Reviewer']);
+});
+
+test('queueSubTasks: a period inside a file name does not end the sentence', () => {
+  const waits = filedWaits([
+    piece('Scanner', 'Create src/scan.js.'),
+    piece('Reviewer', 'Create src/review.js.'),
+    piece('Wire', 'Edit register.js. Requires src/scan.js and src/review.js.', { after: 0 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Reviewer', 'Scanner']);
+});
+
+test('queueSubTasks: every file listed after one creating verb is a file that piece creates', () => {
+  const waits = filedWaits([
+    piece('Both', 'Create src/a.js, src/b.js, and `src/c.js`.'),
+    piece('Other', 'Edit src/other.js.'),
+    piece('Wire', 'Edit register.js. Needs src/c.js.', { after: 1 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Both', 'Other']);
+});
+
+test('queueSubTasks: a link to a piece that is folded away goes to the piece it was folded into', () => {
+  const waits = filedWaits([
+    piece('Build the scanner', 'Create src/scan.js with the scanner.'),
+    piece('Add scanner unit tests', 'Add src/scan.test.js with unit tests for the scanner.'),
+    piece('Other', 'Edit src/other.js.'),
+    piece('Wire', 'Edit register.js. Requires src/scan.test.js to pass first.', { after: 2 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Build the scanner', 'Other']);
+});
+
+test('queueSubTasks: a tests piece that says it imports a sibling file is filed, and the split with it', () => {
+  const waits = filedWaits([
+    piece('Create src/scan.js', 'Create src/scan.js exporting scan().'),
+    piece('Add tests for the scanner', 'Create src/scan.test.js. It imports src/scan.js and asserts scan() returns findings.'),
+    piece('Create src/review.js', 'Create src/review.js.'),
+    piece('Wire', 'Edit register.js. Requires src/review.js.', { after: 0 }),
+  ]);
+  assert.deepEqual(waits.Wire, ['Create src/review.js', 'Create src/scan.js']);
+});
+
+test('queueSubTasks: no link from another sentence, from a file only mirrored, from a longer file name or from a later creator', () => {
+  const waits = filedWaits([
+    piece('Early', 'Edit register.js. Requires src/late.js.'),
+    piece('Scanner', 'Create src/scan.js mirroring src/old.js.'),
+    piece('Wire', 'Requires nothing new. See src/scan.js for the pattern. It needs src/dependency-scan.js and src/old.js.', { after: 0 }),
+    piece('Late', 'Create src/late.js.'),
+  ]);
+  assert.deepEqual(waits.Early, []);
+  assert.deepEqual(waits.Wire, ['Early']);
+});

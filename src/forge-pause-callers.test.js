@@ -107,12 +107,15 @@ test('the pause message and the bash patterns in BOTH scripts cannot drift apart
   assert.ok(FORGE_PAUSE_MESSAGE.includes(PATTERN), 'the message must contain the literal the scripts grep for');
   for (const [file, indent, logLine, counterCode] of [
     ['scripts/local-worker.sh', '  ', 'draft paused for a Forge GPU session', 'o.draftFailureCount = (o.draftFailureCount || 0) + 1'],
-    ['scripts/review-runner.sh', '    ', 'review paused for a Forge GPU session', 'o.reviewFailureCount = (o.reviewFailureCount || 0) + 1'],
+    ['scripts/review-runner.sh', '    ', 'review paused for a Forge GPU session', 'rec.reviewFailureCount = (rec.reviewFailureCount || 0) + 1'],
   ]) {
     const text = read(file);
     const start = text.indexOf(`${indent}elif grep -qE "${PATTERN}"`);
     assert.ok(start !== -1, `${file}: pause branch missing, or its pattern drifted from "${PATTERN}"`);
-    const end = text.indexOf(`\n${indent}else\n`, start);
+    // The branch ends at the next sibling elif or at the generic else, whichever comes first: local-worker.sh has further elif
+    // branches (lane-off release, host pause) between this one and its else, and those legitimately move tasks.
+    const ends = [text.indexOf(`\n${indent}elif `, start + 1), text.indexOf(`\n${indent}else\n`, start)].filter((i) => i !== -1);
+    const end = ends.length ? Math.min(...ends) : -1;
     assert.ok(end !== -1, `${file}: could not find the end of the pause branch`);
     const code = text.slice(start, end).split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');   // drop comment lines
     assert.ok(code.includes(logLine), `${file}: pause branch log line missing`);

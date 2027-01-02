@@ -11,6 +11,9 @@
 # git work tree. Exit 3 (nothing changed) for an existing clone that is dirty, is on another branch, or has history the bundle's branch does not contain.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PACKAGE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 refuse() { printf 'import-repo-bundle: %s\n' "$1" >&2; exit 2; }
 hold() { printf 'import-repo-bundle: %s\n' "$1" >&2; exit 3; }
 
@@ -34,6 +37,10 @@ if [[ ! -e "$DEST" ]] || { [[ -d "$DEST" ]] && [[ -z "$(ls -A "$DEST")" ]]; }; t
   git -C "$DEST" remote remove origin
   git -C "$DEST" config user.name 'agent-manager-node'
   git -C "$DEST" config user.email 'agent-manager-node@localhost'
+  REGISTRY="${AGENT_MANAGER_PROJECTS_REGISTRY_PATH:-$PACKAGE_ROOT/projects.json}"
+  if [[ -x "$SCRIPT_DIR/provision-node.sh" ]]; then
+    "$SCRIPT_DIR/provision-node.sh" --registry-only 2>/dev/null || printf 'import-repo-bundle: registry refresh failed for %s; check %s\n' "$DEST" "$REGISTRY" >&2
+  fi
 elif is_clone; then
   [[ -z "$(git -C "$DEST" status --porcelain)" ]] || hold "the clone has uncommitted changes: $DEST"
   [[ "$(git -C "$DEST" symbolic-ref --short -q HEAD || true)" == "$BRANCH" ]] || hold "the clone is not on branch $BRANCH: $DEST"

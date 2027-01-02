@@ -1,11 +1,12 @@
 'use strict';
 
 // Discard-to-dependents (step 1 of 3). When a branch verdict discards a step, every queued
-// adhoc or pending task whose dependsOn names that step must stop waiting on it:
+// adhoc, pending, needs-clarification or blocked task whose dependsOn names that step must stop waiting on it:
 //   - repoint: dependsOn swaps the discarded step for its replacement (a merged redo record
 //     if one exists, otherwise the not-yet-merged replacement the verdict names);
 //   - clarify: no replacement exists, so the dependent goes to needs-clarification with the
 //     step name and the discard reason.
+// coordinating is excluded on purpose: hub records need their own rule, to be written later.
 // discardActionsFor only reads; applyDiscardActions is the one writer. Nothing here deletes a
 // task file or a history line: the old id stays in history.
 
@@ -14,7 +15,7 @@ const path = require('path');
 const { findMergedReplacement } = require('./dependency-release.js');
 const { appendHistoryEvent } = require('./task-history.js');
 
-const DEPENDENT_STATES = ['adhoc', 'pending'];
+const DEPENDENT_STATES = ['adhoc', 'pending', 'needs-clarification', 'blocked'];
 
 function readJson(file) {
   try {
@@ -24,7 +25,7 @@ function readJson(file) {
   }
 }
 
-// Every adhoc or pending task record: { file, state, id, data }.
+// Every adhoc, pending, needs-clarification or blocked task record: { file, state, id, data }.
 function dependentRecords(pipelineDir) {
   const out = [];
   for (const state of DEPENDENT_STATES) {
@@ -46,7 +47,7 @@ function dependentRecords(pipelineDir) {
   return out;
 }
 
-// Actions for every adhoc or pending task that depends on stepId. Returns [] (and writes
+// Actions for every adhoc, pending, needs-clarification or blocked task that depends on stepId. Returns [] (and writes
 // nothing) when there are no dependents.
 function discardActionsFor(pipelineDir, stepId, verdict) {
   const step = String(stepId || '').trim();

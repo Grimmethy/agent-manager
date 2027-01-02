@@ -67,6 +67,19 @@ test('runGroundedRedraft returns true when localCall throws', async () => {
   assert.strictEqual(task.history.length, 1);
 });
 
+// Kills the mutant at line 178: `||` -> `&&` in `String(err && err.message || err)`.
+// Without the mutant, an Error records just its message; with the mutant,
+// the Error object itself is stringified (e.g. "[Error: down]").
+test('runGroundedRedraft records exact error message when localCall throws', async () => {
+  const root = makeRepo(['src/real.js']);
+  const task = { implementResponse: 'Edit `src/fake.js`.', history: [] };
+  const attempts = [];
+  const result = await mod.runGroundedRedraft(task, { localCall: () => { throw new Error('down'); }, repoRoot: root, attempts });
+  assert.strictEqual(result, true);
+  assert.strictEqual(attempts[0].outcome, 'call-failed');
+  assert.strictEqual(attempts[0].error, 'down');
+});
+
 test('isDegenerateRevision flags empty, unchanged and prose-only revisions', () => {
   assert.strictEqual(mod.isDegenerateRevision('', 'orig'), true);
   assert.strictEqual(mod.isDegenerateRevision('   \n ', 'orig'), true);
@@ -129,6 +142,35 @@ test('runUnverifiedPathRevision returns a failure and records it when localCall 
   assert.strictEqual(attempts.length, 1);
   assert.strictEqual(attempts[0].outcome, 'call-failed');
   assert.strictEqual(task.history.length, 1);
+});
+
+// Kills the mutant at line 185: `&&` -> `||` in `String(err && err.message || err)`.
+// Without the mutant, a thrown Error records just its message; with the mutant,
+// the Error object itself is stringified (e.g. "[Error: down]").
+test('runUnverifiedPathRevision records exact error value for Error and string throws', async () => {
+  const attempts1 = [];
+  const task1 = { history: [] };
+  await mod.runUnverifiedPathRevision(task1, 'draft', ['src/ghost.js'], { localCall: () => { throw new Error('down'); }, attempts: attempts1 });
+  assert.strictEqual(attempts1[0].outcome, 'call-failed');
+  assert.strictEqual(attempts1[0].error, 'down');
+
+  const attempts2 = [];
+  const task2 = { history: [] };
+  await mod.runUnverifiedPathRevision(task2, 'draft', ['src/ghost.js'], { localCall: () => { throw 'plain'; }, attempts: attempts2 });
+  assert.strictEqual(attempts2[0].outcome, 'call-failed');
+  assert.strictEqual(attempts2[0].error, 'plain');
+});
+
+// Kills the mutant at line 178: `||` -> `&&` in `String(draft || '')`.
+// Without the mutant, a truthy draft appears in the prompt; with the mutant,
+// `String(draft && '')` always returns '' for truthy drafts.
+test('runUnverifiedPathRevision includes the draft in the prompt', async () => {
+  const seen = [];
+  const attempts = [];
+  const task = { history: [] };
+  await mod.runUnverifiedPathRevision(task, 'my custom draft text', ['src/ghost.js'], { localCall: (p) => { seen.push(p); return 'revised'; }, attempts });
+  assert.strictEqual(seen.length, 1);
+  assert.ok(seen[0].includes('my custom draft text'), `prompt missing draft: ${seen[0]}`);
 });
 
 test('recoverFabricatedPaths makes exactly one redraft call and names the path still cited', async () => {

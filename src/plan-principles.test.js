@@ -542,3 +542,10 @@ test('task-named: a task with no Files line behaves exactly as before', () => {
   assert.deepEqual(after2, before);
   assert.equal(after2.added, false);
 });
+
+test("a P-line in a chat's answer is read, the newest first, and never wins over a person's decision", () => {
+  const { requestLines } = require('./plan-principles.js');
+  const chat = (n) => `ANSWER FROM A CHAT (c, t):\nP-4: chat ${n}`;
+  assert.deepStrictEqual(requestLines(['P-4: old', chat(1), chat(2)].join('\n')), ['P-4: chat 2', 'P-4: chat 1', 'P-4: old']);
+  assert.deepStrictEqual(requestLines(['P-4: old', 'HUMAN DESIGN DECISION (x):\nP-4: person', chat(1)].join('\n')), ['P-4: person', 'P-4: chat 1', 'P-4: old']);
+});
