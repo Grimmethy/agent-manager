@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
+const { withTestEnv } = require('./lib/test-env.js');
 
 // --- executed verification (2026-09-30) ---------------------------------------------------------
 // The reviewer votes on the draft's own NARRATED "Acceptance:" results and never reproduces any of them. review-verify.js applies the diff in a
@@ -67,7 +68,7 @@ function summariseExecutedVerification(ev) {
     status: ev.status,
     at,
     reasons: (ev.reasons || []).slice(0, 6).map((r) => String(r).slice(0, 300)),
-    tests: ev.tests ? { ran: ev.tests.ran || [], passed: ev.tests.passed, failures: (ev.tests.failures || []).slice(0, 10), ...(ev.tests.preexisting && ev.tests.preexisting.length ? { preexisting: ev.tests.preexisting.slice(0, 10) } : {}), ...(ev.tests.dependentsUnverified && ev.tests.dependentsUnverified.length ? { dependentsUnverified: ev.tests.dependentsUnverified.slice(0, 10) } : {}), ...(ev.tests.passedFiles && ev.tests.passedFiles.length ? { passedFiles: ev.tests.passedFiles.slice(0, 10) } : {}), ...(ev.tests.timedOutFiles && ev.tests.timedOutFiles.length ? { timedOutFiles: ev.tests.timedOutFiles.slice(0, 10) } : {}), ...(ev.tests.preexistingOnlyFiles && ev.tests.preexistingOnlyFiles.length ? { preexistingOnlyFiles: ev.tests.preexistingOnlyFiles.slice(0, 10) } : {}), ...(ev.tests.partial && ev.tests.partial.length ? { partial: ev.tests.partial.slice(0, 6).map((x) => ({ file: x.file, count: x.count, passed: x.passed, tests: (x.tests || []).slice(0, 6).map((t) => String(t).slice(0, 100)) })) } : {}) } : null,
+    tests: ev.tests ? { ran: ev.tests.ran || [], ...(ev.tests.couldNotRun && ev.tests.couldNotRun.length ? { couldNotRun: ev.tests.couldNotRun.slice(0, 10) } : {}), passed: ev.tests.passed, failures: (ev.tests.failures || []).slice(0, 10), ...(ev.tests.preexisting && ev.tests.preexisting.length ? { preexisting: ev.tests.preexisting.slice(0, 10) } : {}), ...(ev.tests.dependentsUnverified && ev.tests.dependentsUnverified.length ? { dependentsUnverified: ev.tests.dependentsUnverified.slice(0, 10) } : {}), ...(ev.tests.passedFiles && ev.tests.passedFiles.length ? { passedFiles: ev.tests.passedFiles.slice(0, 10) } : {}), ...(ev.tests.timedOutFiles && ev.tests.timedOutFiles.length ? { timedOutFiles: ev.tests.timedOutFiles.slice(0, 10) } : {}), ...(ev.tests.preexistingOnlyFiles && ev.tests.preexistingOnlyFiles.length ? { preexistingOnlyFiles: ev.tests.preexistingOnlyFiles.slice(0, 10) } : {}), ...(ev.tests.partial && ev.tests.partial.length ? { partial: ev.tests.partial.slice(0, 6).map((x) => ({ file: x.file, count: x.count, passed: x.passed, tests: (x.tests || []).slice(0, 6).map((t) => String(t).slice(0, 100)) })) } : {}) } : null,
     commands: (ev.commands || []).map((c) => ({
       criterion: String(c.criterion || '').slice(0, 160), command: c.command, claimedPass: !!c.claimedPass, outcome: c.outcome, exitCode: c.exitCode,
     })),
@@ -86,6 +87,14 @@ function summariseUnpinned(u) {
     hunks: (Array.isArray(u.hunks) ? u.hunks : []).slice(0, EV_MAX_ITEMS)
       .map((h) => ({ file: String((h && h.file) || '').slice(0, 160), start: n(h && h.start), end: n(h && h.end) })),
   };
+}
+
+// The output tail of a failed run: from the first failure line ('not ok' or 'FAIL:') of the raw test output, so the reason names what failed; with no such line, the last 1200 characters.
+function rawOutputTail(raw) {
+  const m = /^not ok|FAIL:/m.exec(raw);
+  if (!m) return raw.slice(-1200);
+  const lineStart = raw.lastIndexOf('\n', m.index) + 1;
+  return raw.slice(lineStart, lineStart + 1200);
 }
 
 // The block reason doubles as the redraft feedback (reject-retry-check hands blockedReason back to the drafter), so it names what failed.
@@ -114,8 +123,8 @@ function executedVerificationBlockReason(ev, options = {}) {
   if (ev.blockedTests && Array.isArray(ev.blockedTests) && ev.blockedTests.length) {
     bits.push(`test pinning failed: the covering tests pass on the base without the diff (${ev.blockedTests.length} test(s) unverified)`);
   }
-  // Only the last 1200 characters of the test output reach the block reason (it is copied into the next draft's prompt).
-  const tail = (ev.tests && ev.tests.passed === false && ev.tests.raw ? String(ev.tests.raw).slice(-1200) : null)
+  // Only a 1200-character tail of the test output reaches the block reason (it is copied into the next draft's prompt).
+  const tail = (ev.tests && ev.tests.passed === false && ev.tests.raw ? rawOutputTail(String(ev.tests.raw)) : null)
     || ((ev.commands || []).find((c) => c.outcome === 'contradicted') || {}).detail
     || (ev.blockedTests && ev.blockedTests[0] ? String(ev.blockedTests[0]).slice(-700) : '');
   return `Deterministic gate: executed verification failed -- the diff was applied in a scratch worktree and ${bits.join('; ') || (ev.reasons || []).join('; ')}.${tail ? ` Output tail: ${tail}` : ''} No local-model review call spent on a draft whose own tests or claimed checks demonstrably fail.`;
@@ -217,7 +226,7 @@ function runTestsOnBase(scratchDir, branchFailures, pipelineDir) {
     if (!fs.existsSync(testFile)) continue;
     try {
       const at = boxed('node', ['--test', testFile]);
-      const out = execFileSync(at.cmd, at.args, { cwd: scratchDir, encoding: 'utf8', timeout: BASE_TEST_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, ...BOXED_SPAWN });
+      const out = withTestEnv((env) => execFileSync(at.cmd, at.args, { cwd: scratchDir, env, encoding: 'utf8', timeout: BASE_TEST_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, ...BOXED_SPAWN }));
       // Parse node --test output for failing tests. node:test reports failures with "FAIL" lines.
       const lines = out.split('\n');
       let currentTest = null;
@@ -328,7 +337,9 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
     }
     if (ev && ev.status) {
       task.executedVerification = summariseExecutedVerification(ev);
+      require('./lib/exact-patch.js').recordExactPatchFailure(task, ev);
       const reproLib = require('./review-repro.js');
+      // Live call: runs after every executed verification that returned a status (the 'Not reproduced' check, src/review-repro.js).
       reproLib.recordRepro(task, ev, appendHistoryEvent);
       const ranTests = ev.tests && ev.tests.ran ? ev.tests.ran.length : 0;
       const confirmed = (ev.commands || []).filter((c) => c.outcome === 'confirmed').length;

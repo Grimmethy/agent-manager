@@ -13,6 +13,12 @@
   { "id": "student", "label": "Student" },
   { "id": "teacher", "label": "Teacher" },
   { "id": "escalation-handler", "label": "Escalation Handler", "colour": "#5B93F0" },
+  {
+    "id": "dev-manager",
+    "label": "Dev Manager",
+    "colour": "#C0392B",
+    "duties": ["Unblocker", "First Failure", "Goal Checker"]
+  },
   { "id": "cletus-handler", "label": "Cletus Handler", "colour": "#B8962E" },
   { "id": "conversational", "label": "Conversational", "colour": "#FFFFFF", "chatsOnly": true }
 ]

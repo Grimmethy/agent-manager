@@ -6,6 +6,8 @@ unittest.TestCase classes (the package's convention); pytest collects them too:
 import json
 import os
 import sys
+import threading
+import socket
 import tempfile
 import types
 import unittest
@@ -247,6 +249,27 @@ class UntrackedPluginRestartTests(unittest.TestCase):
                         "args": args or ["-m", "http.server", str(self.port), "--bind", "127.0.0.1"],
                         "cwd": str(self.tmpdir), "healthPath": "/"},
         }
+
+    def test_a_restart_waits_until_the_old_server_has_let_go_of_its_port(self):
+        """2026-12-30: the old process counted as gone while its port still answered, start() refused, the plugin stayed down."""
+        held = []
+
+        def stop_with_the_port_still_held(name, wait_s=3.0):
+            held.append(socket.create_server(("127.0.0.1", self.port)))
+            threading.Timer(0.5, held[0].close).start()
+            return True
+
+        entry = self._entry()
+        with mock.patch.object(ppm, "stop", stop_with_the_port_still_held), mock.patch.object(ppm, "is_running", lambda key: not held), \
+                mock.patch.object(ppm, "_read_pid", lambda key: 1), mock.patch.object(ppm, "find_serving_pid", lambda e: None):
+            self.assertTrue(ppm.stop_entry(entry)["stopped"])
+        self.assertFalse(ppm._port_in_use(self.port), "stop_entry came back while the port still answered")
+
+    def test_a_port_that_stays_taken_ends_the_wait(self):
+        with socket.create_server(("127.0.0.1", self.port)):
+            self.assertFalse(ppm._wait_port_free(self._entry(), 0.2))
+        self.assertTrue(ppm._wait_port_free(self._entry(), 0.2))
+        self.assertTrue(ppm._wait_port_free({"name": "no address"}, 0.2))
 
     def test_find_serving_pid_finds_an_untracked_process_by_its_port_and_command(self):
         proc = _spawn_http_server(self.port, self.tmpdir)

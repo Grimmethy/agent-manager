@@ -16,6 +16,20 @@ fi
 
 source "${SCRIPT_DIR}/agent-manager-common.sh"   # sweep_gate_skips
 
+# The home instances folder every borrowed sweep shares (locks, tickets, heartbeats). An absolute AGENT_MANAGER_INSTANCES_DIR wins. A relative one is refused
+# (prints nothing), so its pool projects are skipped rather than given a stray folder. Otherwise it is <pipeline>/instances, made absolute.
+home_instances() {
+  local override="${AGENT_MANAGER_INSTANCES_DIR:-}" base
+  if [[ -n "$override" ]]; then
+    [[ "$override" == /* ]] && printf '%s\n' "$override"
+    return 0
+  fi
+  base="$(realpath -m -- "$PIPELINE_DIR" 2>/dev/null)" || return 0
+  [[ -n "$base" ]] && printf '%s/instances\n' "$base"
+  return 0
+}
+HOME_INSTANCES="$(home_instances)"
+
 # run_pair <project-pipeline-dir> [ENV=VALUE ...] -- conflict sweep, then defect sweep, each with its own exit code; a failed one does not stop the next.
 run_pair() {
   local pipe="$1" sweep start end rc out
@@ -41,7 +55,11 @@ if [[ "${AGENT_MANAGER_SWEEP_POOL:-true}" == "true" ]]; then
   for _pipe in "${_pool_pipes[@]}"; do
     [[ -n "$_pipe" ]] || continue
     if sweep_gate_skips project "$_pipe"; then continue; fi
-    mapfile -t _env < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$_pipe" apply 2>/dev/null)
+    if [[ -z "$HOME_INSTANCES" ]]; then
+      printf '[readmit-sweeps] %s skipped: no home instances folder\n' "$_pipe"
+      continue
+    fi
+    mapfile -t _env < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$_pipe" "$HOME_INSTANCES" 2>/dev/null)
     if (( ${#_env[@]} == 0 )); then
       printf '[readmit-sweeps] %s skipped: no env args\n' "$_pipe"
       continue

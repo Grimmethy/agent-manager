@@ -44,7 +44,7 @@ test('/claim hands out the claimed task, lease and repo, and passes the node id 
   try {
     const r = await s.post('/claim', { id: 'grimm', classes: ['adhoc'] }, s.auth);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, ...TASK });
+    assert.deepEqual(r.body, { ok: true, ...TASK, maxHeldIds: 5000 });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].nodeId, 'grimm');
     assert.equal(calls[0].claimant, 'grimm');
@@ -57,7 +57,7 @@ test('/claim answers idle with a retry delay when there is nothing to claim', as
   const s = await start({ deps: { claimNext: () => null } });
   try {
     const r = await s.post('/claim', { id: 'grimm' }, s.auth);
-    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 });
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 });
   } finally { await s.close(); }
 });
 
@@ -66,7 +66,7 @@ test('/claim never calls claimNext for a paused node and answers idle', async ()
   const s = await start({ paused: true, deps: { claimNext: () => { called += 1; return TASK; } } });
   try {
     const r = await s.post('/claim', { id: 'grimm' }, s.auth);
-    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 });
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 });
     assert.equal(called, 0);
   } finally { await s.close(); }
 });
@@ -164,6 +164,7 @@ test('dispatch-node heartbeat reconciles unheld claims and records node blocks',
       blocked: ['t1', 't5'],
     }, s.auth);
     assert.equal(r.status, 200);
+    assert.equal(r.body.maxHeldIds, 5000, 'a heartbeat reply names the held-id cap');
     assert.deepEqual(released, [{ claimant: 'grimm', inFlight: ['t3', 't4'], hasOpts: true }]);
     assert.deepEqual(blocked, [
       { pipelineDirs: ['/pipes/a'], taskId: 't1', nodeId: 'grimm', reason: 'blocked on the node' },
@@ -228,5 +229,141 @@ test('dispatch-node heartbeat works without inFlight or blocked', async () => {
     }, s.auth);
     assert.equal(r.status, 200);
     assert.deepEqual(released, [], 'no reconcile when fields are missing');
+  } finally { await s.close(); }
+});
+
+test('dispatch-node heartbeat passes blockedDetails reason and carried fields to applyNodeBlock', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    deps: {
+      releaseUnheldNodeClaims: () => ['t1', 't2'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => TASK,
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post('/heartbeat', {
+      id: 'grimm',
+      state: 'up',
+      load: 0,
+      freeRamGb: 8,
+      paused: false,
+      inFlight: ['t3'],
+      blocked: ['t1', 't2'],
+      blockedDetails: [
+        { id: 't1', blockedReason: 'waiting on model', priorPartialDiff: 'diff-abc', agenticContinuationNote: 'note1', agenticContinuationCount: 2, isAgenticContinuation: true },
+        { id: 't99', blockedReason: 'ignored', priorPartialDiff: 'diff-x' },
+      ],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: ['/pipes/a'], taskId: 't1', nodeId: 'grimm', reason: 'waiting on model', detail: { priorPartialDiff: 'diff-abc', agenticContinuationNote: 'note1', agenticContinuationCount: 2, isAgenticContinuation: true } },
+      { pipelineDirs: ['/pipes/a'], taskId: 't2', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('dispatch-node heartbeat falls back to fixed reason when blockedDetails is absent', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    deps: {
+      releaseUnheldNodeClaims: () => ['t1'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => TASK,
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post('/heartbeat', {
+      id: 'grimm',
+      state: 'up',
+      load: 0,
+      freeRamGb: 8,
+      paused: false,
+      inFlight: ['t3'],
+      blocked: ['t1'],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: ['/pipes/a'], taskId: 't1', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('dispatch-node claim passes blockedDetails reason and carried fields to applyNodeBlock', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    deps: {
+      releaseUnheldNodeClaims: () => ['t1'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => ({ task: { id: 't2' }, lease: { taskId: 't2', nodeId: 'grimm' }, repo: { root: '/pipes/a', remoteUrl: 'git@example.test:x/y.git' } }),
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post('/claim', {
+      id: 'grimm',
+      task: 't2',
+      inflight: ['t3'],
+      blocked: ['t1'],
+      blockedDetails: [
+        { id: 't1', blockedReason: 'waiting on reviewer', priorPartialDiff: 'diff-xyz', agenticContinuationNote: 'note2', agenticContinuationCount: 1, isAgenticContinuation: false },
+      ],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: ['/pipes/a'], taskId: 't1', nodeId: 'grimm', reason: 'waiting on reviewer', detail: { priorPartialDiff: 'diff-xyz', agenticContinuationNote: 'note2', agenticContinuationCount: 1, isAgenticContinuation: false } },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('dispatch-node claim falls back to fixed reason when blockedDetails is absent', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    deps: {
+      releaseUnheldNodeClaims: () => ['t1'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => ({ task: { id: 't2' }, lease: { taskId: 't2', nodeId: 'grimm' }, repo: { root: '/pipes/a', remoteUrl: 'git@example.test:x/y.git' } }),
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post('/claim', {
+      id: 'grimm',
+      task: 't2',
+      inflight: ['t3'],
+      blocked: ['t1'],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: ['/pipes/a'], taskId: 't1', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('/claim takes 5000 held ids of 130 characters, is not size-rejected, and reports maxHeldIds 5000', async () => {
+  const held = [];
+  for (let i = 0; i < 5000; i += 1) held.push(String(i).padStart(130, 'a'));
+  const seen = [];
+  const s = await start({ deps: { claimNext: (args) => { seen.push(args); return null; } } });
+  try {
+    const r = await s.post('/claim', { id: 'grimm', held }, s.auth);
+    assert.notEqual(r.status, 400, 'a claim with 5000 ids is not rejected for size');
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 });
+    assert.equal(seen[0].held.length, 5000);
   } finally { await s.close(); }
 });

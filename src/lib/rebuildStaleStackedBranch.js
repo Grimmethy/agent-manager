@@ -59,6 +59,7 @@ function dryRunConflictPaths({ run, mainRef, oldSha }) {
 const SHARED_DOCS_PATHS = new Set([
   'Docs/ARCH_IMPORT_CANDIDATES.md',
   'Docs/ARCH_REVIEW_CANDIDATES.md',
+  'Docs/CHANGE_REVIEW_CANDIDATES.md',
   'docs/candidates/arch-import-candidates.md',
   'docs/candidates/arch-review-candidates.md',
 ]);

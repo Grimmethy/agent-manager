@@ -52,7 +52,11 @@ function formerHubIds(queueDir) {
 }
 
 function taskIdExistsInQueue(id) {
-  const { pipelineDir } = getConfig();
+  return taskIdExistsInPipeline(getConfig().pipelineDir, id);
+}
+
+// The same question for a named pipeline dir (the node hand-out serves several).
+function taskIdExistsInPipeline(pipelineDir, id) {
   const queueDir = path.join(pipelineDir, 'queue');
   if (formerHubIds(queueDir).has(id)) return true;
   if (fs.existsSync(path.join(queueDir, 'done', '_archived_no_action', `${id}.json`))) return true;
@@ -64,6 +68,14 @@ function taskIdExistsInQueue(id) {
   // reasoning as the _archived_no_action check just above.
   if (listArchivedMonthDirs(pipelineDir).some((dir) => fs.existsSync(path.join(dir, `${id}.json`)))) return true;
   return idInQueueStates(queueDir, id, QUEUE_STATES);
+}
+
+// True when file is a queue/adhoc/ record whose id also sits elsewhere (another state folder or the archive): a leftover copy, not work to build.
+// The same rule the lane seeding applies (task-sources.js nextAdhocLikeTask), for the node hand-out. adhoc/ is not in QUEUE_STATES.
+function isLeftoverAdhocCopy(file) {
+  const dir = path.dirname(file);
+  if (path.basename(dir) !== 'adhoc') return false;
+  return taskIdExistsInPipeline(path.dirname(path.dirname(dir)), path.basename(file, '.json'));
 }
 
 // Does <id>.json sit in any of these queue/<state>/ dirs (drafting has per-worker subfolders)?
@@ -98,4 +110,4 @@ function taskIdHeldOnlyByFinishedTask(id) {
   return listArchivedMonthDirs(pipelineDir).some((dir) => fs.existsSync(path.join(dir, `${id}.json`)));
 }
 
-module.exports = { QUEUE_STATES, formerHubIds, taskIdExistsInQueue, idInQueueStates, taskIdHeldOnlyByFinishedTask };
+module.exports = { QUEUE_STATES, formerHubIds, taskIdExistsInQueue, isLeftoverAdhocCopy, idInQueueStates, taskIdHeldOnlyByFinishedTask };

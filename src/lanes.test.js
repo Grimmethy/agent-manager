@@ -142,6 +142,87 @@ test('CLI: --ids and --env print the registry lane for launch.sh', () => {
   assert.deepEqual(lines, ['OLLAMA_URL=http://100.96.112.78:11434', 'LOCAL_MODEL=qwen3-vl:8b-instruct', 'AGENT_MANAGER_GPU_YIELD_APPS=', 'LANE_TASK_CLASSES=', 'LANE_PROJECTS=', 'LANE_RAISED_FROM_PREFIX=', 'LANE_REVIEWS=']);
 });
 
+// --validate: the CLI and validateLanesFile (src/lanes.js). Fixtures are in test/fixtures; every run is isolated from the live registry.
+const LANES_JS = path.join(__dirname, 'lanes.js');
+const FIXTURE = (name) => path.join(__dirname, '..', 'test', 'fixtures', name);
+function runValidate(file) {
+  const { spawnSync } = require('node:child_process');
+  return spawnSync(process.execPath, [LANES_JS, '--validate', file], { env: { ...process.env, ...noRegistry, AGENT_MANAGER_LOCAL_GPU: '3090' }, encoding: 'utf8' });
+}
+
+test('--validate: the valid fixture exits 0 and every entry is accepted', () => {
+  const r = runValidate(FIXTURE('lanes-valid.json'));
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.entries.length, 2);
+  assert.ok(out.entries.every((e) => e.accept === true));
+});
+
+test('--validate: the colliding fixture exits non-zero; the shared ollamaUrl is refused and the replacing id is flagged', () => {
+  const r = runValidate(FIXTURE('lanes-colliding.json'));
+  assert.notEqual(r.status, 0);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.entries[1].accept, false);
+  assert.ok(out.entries[1].reason.includes('ollamaUrl'));
+  assert.ok(out.entries[1].reason.includes('http://10.0.0.1:11434'));
+  assert.equal(out.entries[2].accept, true);
+  assert.equal(out.entries[2].replaces, true, 'worker-rx580 replaces the earlier rx580 lane');
+});
+
+test('--validate: a missing file and a non-JSON file exit non-zero with a file-level error', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lanes-test-'));
+  const missing = runValidate(path.join(dir, 'nope.json'));
+  assert.notEqual(missing.status, 0);
+  assert.equal(JSON.parse(missing.stdout).error, 'file not found');
+  const bad = path.join(dir, 'bad.json');
+  fs.writeFileSync(bad, '{ not json');
+  const nonJson = runValidate(bad);
+  assert.notEqual(nonJson.status, 0);
+  assert.ok(JSON.parse(nonJson.stdout).error.startsWith('not valid JSON'));
+});
+
+test('validateLanesFile: a rejected entry is accept:false with the reason laneFromEntry gave; a valid sibling is still accepted', () => {
+  const { validateLanesFile } = require('./lanes.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lanes-test-'));
+  const file = path.join(dir, 'lanes.json');
+  fs.writeFileSync(file, JSON.stringify([{ gpu: 'bad1', model: 'm' }, RX580]));
+  const res = validateLanesFile(file);
+  assert.equal(res.error, undefined);
+  assert.equal(res.entries[0].accept, false);
+  assert.ok(res.entries[0].reason.includes('ollamaUrl'));
+  assert.equal(res.entries[1].accept, true);
+  assert.equal(res.entries[1].replaces, undefined);
+});
+
+test('--validate: a top level that is neither an array nor {"lanes": [...]} is a file-level error and exits 1', () => {
+  const r = runValidate(FIXTURE('lanes-not-a-list.json'));
+  assert.equal(r.status, 1);
+  const out = JSON.parse(r.stdout);
+  assert.ok(out.error.startsWith('not a JSON array of lanes'));
+  assert.deepEqual(out.entries, []);
+});
+
+test('--validate: a disabled entry sharing a URL is accepted with the disabled reason; the enabled entry on that URL is still accepted', () => {
+  const r = runValidate(FIXTURE('lanes-disabled-shares-url.json'));
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.entries[0].accept, true);
+  assert.equal(out.entries[0].reason, 'disabled, launches nothing');
+  assert.equal(out.entries[1].accept, true);
+  assert.equal(out.entries[1].replaces, undefined);
+});
+
+test('validateLanesFile: a replaced lane frees its old URL; a repeat of the same id and URL is accepted; a replacement onto a new URL frees the old one', () => {
+  const { validateLanesFile } = require('./lanes.js');
+  const res = validateLanesFile(FIXTURE('lanes-replace-frees-url.json'));
+  assert.equal(res.error, undefined);
+  assert.deepEqual(res.entries.map((e) => e.accept), [true, true, true, true]);
+  assert.equal(res.entries[0].replaces, undefined);
+  assert.equal(res.entries[1].replaces, true, 'same id, same URL is a replacement, not a collision');
+  assert.equal(res.entries[2].replaces, true);
+  assert.equal(res.entries[3].replaces, undefined, 'worker-y claims the URL the replaced lane freed');
+});
+
 test('slow: a registry lane may be marked slow (true/false only); the P40 always is; the host never is', () => {
   const env = withRegistry([{ ...RX580, slow: true }, { gpu: 'a770', ollamaUrl: 'http://b:11434', model: 'm', slow: 'yes' }]);
   const lanes = getLanes(env);
@@ -526,12 +607,12 @@ test('scope: both keys together, valid', () => {
 
 test('scope: laneAllowsTask fails on project mismatch', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'infra', raisedFrom: 'infra/fix' }), false);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'infra/fix' }, 'infra'), false);
 });
 
 test('scope: laneAllowsTask fails when raisedFrom is missing', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'core' }), false);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort' }, 'core'), false);
   assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/fix' }), false);
 });
 
@@ -544,13 +625,13 @@ test('scope: laneAllowsTask succeeds when both match', () => {
 test('scope: laneAllowsTask ignores scope for a reviewer lane', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
   const reviewer = { ...lane, reviewer: true };
-  assert.equal(laneAllowsTask(reviewer, { source: 'brain_dump_sort', project: 'wrong', raisedFrom: 'wrong/x' }), true);
+  assert.equal(laneAllowsTask(reviewer, { source: 'brain_dump_sort', raisedFrom: 'wrong/x' }, 'wrong'), true);
   assert.equal(laneAllowsTask(reviewer, { source: 'brain_dump_sort', raisedFrom: 'wrong/x' }), true, 'missing project is OK for reviewer');
 });
 
 test('scope: laneAllowsTask fails closed when project is null', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: null, raisedFrom: 'core/x' }), false);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/x' }, null), false);
 });
 
 test('scope: CLI --env prints LANE_PROJECTS and LANE_RAISED_FROM_PREFIX (empty for unscoped, comma-joined for scoped)', () => {

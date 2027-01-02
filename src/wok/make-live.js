@@ -11,6 +11,10 @@
 // call from the event bus.
 
 const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+
+const execFileAsync = promisify(execFile);
 
 const LIVE_CHECKOUT_DIR = process.env.AGENT_MANAGER_LIVE_CHECKOUT || path.join(process.cwd(), 'live');
 const CORE_PIPELINE_PATHS = ['src/pipeline', 'src/dashboard'];
@@ -21,7 +25,13 @@ async function handleMergeNotice(event, env = process.env) {
   const { repo, newHead, changedPaths, restartNeeded } = event.payload;
 
   // Check if the live checkout is clean and not diverged.
-  const checkoutState = await checkCheckoutState(LIVE_CHECKOUT_DIR, newHead, env);
+  let checkoutState;
+  try {
+    checkoutState = await checkCheckoutState(LIVE_CHECKOUT_DIR, newHead, env);
+  } catch (err) {
+    logWarning(`Live checkout state check failed: ${err.message}`);
+    return { action: 'skip', reason: 'checkout update failed', reasonDetail: err.message };
+  }
   if (!checkoutState.clean) {
     logWarning(`Live checkout is dirty: ${checkoutState.reason}`);
     return { action: 'skip', reason: 'checkout dirty', reasonDetail: checkoutState.reason };
@@ -32,7 +42,12 @@ async function handleMergeNotice(event, env = process.env) {
   }
 
   // Fast-forward the live checkout to the new head.
-  await fastForwardCheckout(LIVE_CHECKOUT_DIR, newHead, env);
+  try {
+    await fastForwardCheckout(LIVE_CHECKOUT_DIR, newHead, env);
+  } catch (err) {
+    logWarning(`Live checkout fast-forward failed: ${err.message}`);
+    return { action: 'skip', reason: 'checkout update failed', reasonDetail: err.message };
+  }
 
   // Identify plugins needing restart.
   const pluginsToRestart = identifyPluginsToRestart(changedPaths);
@@ -48,13 +63,36 @@ async function handleMergeNotice(event, env = process.env) {
 // diverged from the target head. Returns { clean: boolean, notDiverged: boolean,
 // reason?: string }.
 async function checkCheckoutState(checkoutDir, targetHead, env) {
-  // TODO: implement git status and git log to check cleanliness and divergence.
-  return { clean: true, notDiverged: true };
+  // Cleanliness: any porcelain output means uncommitted changes.
+  const status = await runGit(checkoutDir, ['status', '--porcelain'], env);
+  if (status.trim() !== '') {
+    const reason = status.trim().split('\n').slice(0, 5).join('; ').slice(0, 300);
+    return { clean: false, notDiverged: false, reason };
+  }
+
+  // Fetch so targetHead is present locally, then check that the live HEAD is an
+  // ancestor of targetHead (exit 0 = fast-forward possible, exit 1 = diverged).
+  await runGit(checkoutDir, ['fetch'], env);
+  try {
+    await runGit(checkoutDir, ['merge-base', '--is-ancestor', 'HEAD', targetHead], env);
+    return { clean: true, notDiverged: true };
+  } catch (err) {
+    if (err.code === 1) return { clean: true, notDiverged: false };
+    throw err;
+  }
 }
 
 // Fast-forwards the live checkout to the new head.
 async function fastForwardCheckout(checkoutDir, newHead, env) {
-  // TODO: implement git fetch and git reset --hard.
+  // --ff-only so this can never rewrite history; checkCheckoutState has already
+  // confirmed the live HEAD is an ancestor of newHead.
+  await runGit(checkoutDir, ['merge', '--ff-only', newHead], env);
+}
+
+// Runs a git command in dir with an argument array (no shell). Rejects on non-zero exit.
+async function runGit(dir, args, env) {
+  const { stdout } = await execFileAsync('git', args, { cwd: dir, env, maxBuffer: 10 * 1024 * 1024 });
+  return stdout;
 }
 
 // Identifies which plugins need restarting based on the changed paths.

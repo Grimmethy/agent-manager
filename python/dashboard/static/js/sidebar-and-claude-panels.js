@@ -138,8 +138,13 @@ async function renderClaudeSettingsPanel() {
   const tokenStatus = settings.tokenConfigured
     ? '<span style="color:var(--ok)">Subscription token configured</span>'
     : '<span style="color:var(--warn)">No subscription token set -- Claude toggle will fail until one is added</span>';
+  const hoursVal = settings.chatRoundsAheadHours != null ? settings.chatRoundsAheadHours : '';
+  const percentVal = settings.chatRoundsFreePercent != null ? settings.chatRoundsFreePercent : '';
+  const hoursMsg = escapeHtml(settings.weeklyPaceMessages && settings.weeklyPaceMessages.chatRoundsAheadHours || '');
+  const percentMsg = escapeHtml(settings.weeklyPaceMessages && settings.weeklyPaceMessages.chatRoundsFreePercent || '');
+  const usageLine = settings.weeklyUsageLine || 'no current reading';
   return `
-    <div class="grill-session" style="margin-bottom:16px">
+    <div class="grill-session" style="margin-bottom:16px;max-width:375px">
       <div class="field-label">Claude Subscription Defaults</div>
       <div class="meta" style="margin-bottom:8px">Used whenever a Discuss/Grill conversation is switched to Claude via its toggle, unless that conversation picks a different model/effort itself.</div>
       <div class="row" style="gap:8px;align-items:center">
@@ -147,6 +152,21 @@ async function renderClaudeSettingsPanel() {
         <label>Effort <select id="claude-default-effort">${effortOpts}</select></label>
         <button type="button" class="action" id="claude-settings-save">Save</button>
         <span id="claude-settings-status" class="meta"></span>
+      </div>
+      <div style="margin-top:14px">
+        <div class="field-label">Weekly pace</div>
+        <div class="meta" style="margin-bottom:6px">Controls how the Chat sidebar spreads Claude Code rounds across the week. Empty means no limit.</div>
+        <div style="margin-bottom:8px">
+          <label style="display:block;margin-bottom:2px">Hours ahead of an even spread</label>
+          <input type="number" min="0" step="1" id="claude-weekly-hours" placeholder="empty = no limit" value="${hoursVal}" style="width:100%;background:var(--panel);border:2px solid var(--border);color:var(--text);padding:6px 10px;border-radius:6px;font-family:monospace;font-size:12px">
+          <div class="meta" id="claude-weekly-hours-msg" style="margin-top:2px;min-height:1em">${hoursMsg}</div>
+        </div>
+        <div style="margin-bottom:8px">
+          <label style="display:block;margin-bottom:2px">Percent of week kept free</label>
+          <input type="number" min="0" max="100" step="1" id="claude-weekly-percent" placeholder="empty = no limit" value="${percentVal}" style="width:100%;background:var(--panel);border:2px solid var(--border);color:var(--text);padding:6px 10px;border-radius:6px;font-family:monospace;font-size:12px">
+          <div class="meta" id="claude-weekly-percent-msg" style="margin-top:2px;min-height:1em">${percentMsg}</div>
+        </div>
+        <div class="meta" style="margin-top:4px">Usage: <span id="claude-weekly-usage-line">${escapeHtml(usageLine)}</span></div>
       </div>
       <div class="field-label" style="margin-top:14px">Subscription Token</div>
       <div class="meta" style="margin-bottom:6px">${tokenStatus} -- generate one with <code>claude setup-token</code> (opens a browser to approve, then prints a token good for about a year). Pasted here, it's saved to <code>agent-manager.env</code> and never shown again, including to this page -- only whether one is set.</div>
@@ -163,16 +183,37 @@ function wireClaudeSettingsPanel() {
   if (btn) btn.onclick = async () => {
     const model = document.getElementById('claude-default-model').value;
     const effort = document.getElementById('claude-default-effort').value;
+    const hoursRaw = document.getElementById('claude-weekly-hours').value.trim();
+    const percentRaw = document.getElementById('claude-weekly-percent').value.trim();
     const status = document.getElementById('claude-settings-status');
+    const hoursMsg = document.getElementById('claude-weekly-hours-msg');
+    const percentMsg = document.getElementById('claude-weekly-percent-msg');
+    const usageLine = document.getElementById('claude-weekly-usage-line');
     try {
-      claudeSettingsCache = await (await fetch('/api/settings/claude', {
+      const paceRes = await fetch('/api/settings/claude-weekly-pace', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, effort }),
-      })).json();
+        body: JSON.stringify({
+          chatRoundsAheadHours: hoursRaw === '' ? null : Number(hoursRaw),
+          chatRoundsFreePercent: percentRaw === '' ? null : Number(percentRaw),
+        }),
+      });
+      const paceData = await paceRes.json();
+      if (!paceRes.ok) {
+        if (hoursMsg) hoursMsg.textContent = paceData.chatRoundsAheadHours || '';
+        if (percentMsg) percentMsg.textContent = paceData.chatRoundsFreePercent || '';
+        if (usageLine) usageLine.textContent = paceData.weeklyUsageLine || 'no current reading';
+        status.textContent = 'Save failed.';
+        setTimeout(() => { status.textContent = ''; }, 3000);
+        return;
+      }
+      if (hoursMsg) hoursMsg.textContent = paceData.chatRoundsAheadHours === 'removed' ? 'removed' : paceData.chatRoundsAheadHours || '';
+      if (percentMsg) percentMsg.textContent = paceData.chatRoundsFreePercent === 'removed' ? 'removed' : paceData.chatRoundsFreePercent || '';
+      if (usageLine) usageLine.textContent = paceData.weeklyUsageLine || 'no current reading';
       status.textContent = 'Saved.';
       setTimeout(() => { status.textContent = ''; }, 2000);
     } catch (e) {
       status.textContent = 'Save failed: ' + e.message;
+      setTimeout(() => { status.textContent = ''; }, 3000);
     }
   };
 
@@ -366,6 +407,13 @@ async function openNewTaskModal() {
   `;
   backdrop.classList.add('open');
   document.getElementById('nt-title').focus();
+  // Show a validation or server error inside the dialog (never a native alert, which blocks the tab).
+  const showNewTaskError = (msg) => {
+    const resultEl = document.getElementById('nt-result');
+    resultEl.hidden = false;
+    resultEl.textContent = msg;
+    resultEl.style.color = 'var(--err, #c0392b)';
+  };
   const submit = async () => {
     const title = document.getElementById('nt-title').value.trim();
     const repo = document.getElementById('nt-repo').value;
@@ -373,7 +421,7 @@ async function openNewTaskModal() {
     const premium = document.getElementById('nt-premium').checked;
     const raisedFrom = document.getElementById('nt-raised-from').value.trim() || undefined;
     if (!title || !repo) {
-      alert('Title and repo are required.');
+      showNewTaskError('Title and repo are required.');
       return;
     }
     const btn = document.getElementById('nt-submit-btn');
@@ -381,7 +429,7 @@ async function openNewTaskModal() {
     btn.textContent = 'Filing...';
     try {
       const body = { title, repo, description, premium };
-      if (raisedFrom) body.raised_from = raisedFrom;
+      if (raisedFrom) body.raisedFrom = raisedFrom;
       const r = await fetch('/api/new-task', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -414,7 +462,7 @@ async function openNewTaskModal() {
       }
       closeDetail();
     } catch (e) {
-      alert('Could not file task: ' + e.message);
+      showNewTaskError('Could not file task: ' + e.message);
       btn.disabled = false;
       btn.textContent = 'File task';
     }

@@ -223,7 +223,7 @@ test('buildWorkerRestartHtml: a Restart button on a switchable worker lane, none
   assert.match(html, /class="secondary worker-restart-btn" data-instance-id="worker-tuner"/);
   assert.match(html, /↻ Restart/);
   assert.doesNotMatch(html, /disabled/);
-  assert.equal(vm.runInContext('buildWorkerRestartHtml({ instanceId: "reviewer", switchable: true }, {})', ctx), '');
+  assert.equal(vm.runInContext('buildWorkerRestartHtml({ instanceId: "watchdog", switchable: true }, {})', ctx), '');
   assert.equal(vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-node", switchable: false }, {})', ctx), '');
   const busy = vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-3090", switchable: true, status: "working" }, {})', ctx);
   assert.match(busy, /the draft in flight stops now and the task resumes after the restart/);
@@ -374,4 +374,36 @@ test('wireWorkerSwitchButtons also wires the Stop buttons of the redrawn cards',
   ctx.__root = { querySelectorAll: (sel) => (sel === '.worker-stop-btn' ? [stop] : []) };
   vm.runInContext('wireWorkerSwitchButtons(__root)', ctx);
   assert.equal(typeof stop.onclick, 'function');
+});
+
+test('the reviewer card has a Restart button although it has no switch', () => {
+  const vm = require('node:vm');
+  const box = {};
+  vm.createContext(box);
+  vm.runInContext(require('node:fs').readFileSync(require('node:path').join(__dirname, 'worker-switch-ui.js'), 'utf8'), box);
+  for (const id of ['reviewer', 'reviewer-2']) assert.match(box.buildWorkerRestartHtml({ instanceId: id, status: 'idle' }, {}), /worker-restart-btn/);
+  assert.equal(box.buildWorkerRestartHtml({ instanceId: 'watchdog', status: 'idle' }, {}), '');
+});
+
+test('restartWorkerLane on the reviewer: a refusal (ok false) is a failure toast with no pending restart', async () => {
+  const refused = load({ fetch: async () => ({ ok: false, status: 409, json: async () => ({ ok: false, error: 'pid 9 is not scripts/review-runner.sh; nothing was signalled' }) }) });
+  assert.equal(await vm.runInContext('restartWorkerLane("reviewer")', refused.ctx), false);
+  assert.match(refused.calls.toasts[0], /Could not restart reviewer: pid 9 is not scripts\/review-runner.sh/);
+  assert.equal(vm.runInContext('workerRestartPending["reviewer"]', refused.ctx), undefined);
+  assert.equal(refused.calls.renders, 0);
+});
+
+test('restartWorkerLane on the reviewer: ok true without a pid shows the reviewer toast and writes no pending entry', async () => {
+  const sent = load({ fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, reviewer: 'reviewer', note: 'the reviewer restarts after its current review' }) }) });
+  assert.equal(await vm.runInContext('restartWorkerLane("reviewer")', sent.ctx), true);
+  assert.equal(vm.runInContext('workerRestartPending["reviewer"]', sent.ctx), undefined);
+  assert.match(sent.calls.toasts[0], /reviewer: the reviewer restarts after its current review/);
+  assert.equal(sent.calls.renders, 1);
+});
+
+test('restartWorkerLane on the reviewer: missing body.note falls back to the default wording (kills the || -> && mutant at line 235)', async () => {
+  const noNote = load({ fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, reviewer: 'reviewer' }) }) });
+  assert.equal(await vm.runInContext('restartWorkerLane("reviewer")', noNote.ctx), true);
+  assert.match(noNote.calls.toasts[0], /reviewer: the reviewer restarts after its current review/);
+  assert.equal(noNote.calls.renders, 1);
 });

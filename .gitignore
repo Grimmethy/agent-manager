@@ -91,3 +91,4 @@ task-logs/
 
 # replay lab output (src/replay-lab.js)
 replay-reports/
+design-question-triage.log.jsonl

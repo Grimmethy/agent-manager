@@ -138,6 +138,43 @@ function checksChangedAtMs(git, repoRoot, mainBranch) {
   } catch { return null; }
 }
 
+// What the pre-pass keeps of a candidate: the ids, the branch and the verdict fields the loop reads before it decides. The whole record is not kept (it can be large and holds
+// the history); requeue re-reads it from filePath and re-checks it first.
+function slimCandidate(name, filePath, task, pv, branch) {
+  return { name, filePath, id: task.id, branch, readmits: countReadmits(task), pv: pv ? { verdict: pv.verdict, kind: pv.kind, source: pv.source, sha: pv.sha, at: pv.at, reasons: pv.reasons } : null };
+}
+// Do two resolved verdicts say the same thing? The requeue re-check compares what it re-read with the verdict the pre-pass decided on.
+const sameVerdict = (a, b) => !!a && !!b && a.verdict === b.verdict && a.kind === b.kind && a.source === b.source && a.sha === b.sha && a.at === b.at;
+// Repair tasks that are still open hold their original: a needs-work original linked to one by a repaired-by link is not requeued, because requeueing deletes the branch the repair adds its commit to. Archived or finished-without-merge repairs do not hold.
+const OPEN_REPAIR_STATUSES = new Set(['adhoc', 'pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating']);
+const REPAIR_DIRS = new Set([...OPEN_REPAIR_STATUSES, 'awaiting-confirm', 'done']);
+const HELD_STAGE = 'defect-readmit-held';
+// { id, status } of the repair task named by a repaired-by link on the original, or null when there is no such link. status is null when the repair cannot be read;
+// the caller then holds the original (a link that cannot be followed must not release the branch).
+function linkedRepairOf(pipelineDir, task, fsImpl = fs) {
+  const links = (Array.isArray(task.links) ? task.links : []).filter((l) => l && l.kind === 'repaired-by' && typeof l.taskId === 'string' && l.taskId);
+  const repairs = links.map((l) => repairStatus(pipelineDir, l.taskId, fsImpl));
+  // A task can have been repaired several times: any repair that is open (or cannot be read) holds the original, not only the first one listed.
+  return repairs.find((r) => r.status === null || OPEN_REPAIR_STATUSES.has(r.status)) || repairs[0] || null;
+}
+function repairStatus(pipelineDir, id, fsImpl) {
+  if (!/^[A-Za-z0-9._-]+$/.test(id)) return { id, status: null };
+  const queueDir = path.join(pipelineDir, 'queue');
+  const dirs = [];
+  try {
+    for (const f of fsImpl.readdirSync(queueDir)) {
+      if (!REPAIR_DIRS.has(f)) continue;   // worklogs/ and node-packages/ hold files with the task's name that are not its record
+      dirs.push(path.join(queueDir, f));
+      if (f === 'drafting') { try { for (const lane of fsImpl.readdirSync(path.join(queueDir, f))) dirs.push(path.join(queueDir, f, lane)); } catch { /* no lane folders */ } }   // a claimed task sits in its lane's folder
+      if (f === 'done') { try { for (const m of fsImpl.readdirSync(path.join(queueDir, 'done', '_archived'))) dirs.push(path.join(queueDir, 'done', '_archived', m)); } catch { /* none archived */ } }
+    }
+  } catch { /* no queue folder */ }
+  for (const d of dirs) {
+    const rec = readJson(path.join(d, `${id}.json`), fsImpl);
+    if (rec && typeof rec === 'object') return { id, status: rec.status || null };
+  }
+  return { id, status: null };
+}
 // How many times this task was already sent back by this sweep.
 function countReadmits(task) {
   return (Array.isArray(task && task.history) ? task.history : []).filter((e) => e && e.stage === READMIT_STAGE).length;
@@ -148,7 +185,7 @@ async function sweepBranchDefects({
   pipelineDir, repoRoot, mainBranch = 'main', now = Date.now(), dryRun = false,
   git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs,
 } = {}) {
-  const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], stale: [], recheck: [], requeued: [], exhausted: [], fromStore: [], errors: 0, journal: { events: journalOn(env), fullScan: false, eventRun: false, idle: false, corrections: 0 } };
+  const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], stale: [], recheck: [], held: [], requeued: [], exhausted: [], fromStore: [], skipped: { gone: 0, unreadable: 0, changed: 0 }, errors: 0, journal: { events: journalOn(env), fullScan: false, eventRun: false, idle: false, corrections: 0 } };
   if (summary.mode === 'off' || !pipelineDir || !repoRoot) return summary;
   const live = summary.mode === 'on' && !dryRun;
   const queueDir = path.join(pipelineDir, 'queue');
@@ -179,6 +216,7 @@ async function sweepBranchDefects({
     reconcile = fullScan && !!scan;
     for (const e of drained.events) {
       if (e.type !== 'verdict_recorded' || !e.branch) continue;
+      if (e.refused === true) continue;                    // a verdict the writer refused (decideVerdictWrite): nothing was written, so nothing to re-admit
       const id = taskIdOfBranch(e.branch);
       announced.add(id);
       eventAt.set(id, e.at);
@@ -232,14 +270,14 @@ async function sweepBranchDefects({
     const pv = defectVerdict(task);
     if (!pv) {
       const branchOfTask = appliedBranch(task);
-      if (branchOfTask && storeMentionsDefect(store, branchOfTask)) { candidates.push({ name, filePath, task, pv: null, branch: branchOfTask }); continue; }   // the stamp was lost: the store has the verdict
+      if (branchOfTask && storeMentionsDefect(store, branchOfTask)) { candidates.push(slimCandidate(name, filePath, task, null, branchOfTask)); continue; }   // the stamp was lost: the store has the verdict
       const at = eventAt.get(name.replace(/\.json$/, ''));
       if (at && now - Date.parse(at) < STAMP_GRACE_MS) holdCommit = true;   // the dashboard stamps priorVerdict just after it records the verdict: read this event again
       continue;
     }
     const branch = appliedBranch(task);
     if (!branch) continue;
-    candidates.push({ name, filePath, task, pv, branch });
+    candidates.push(slimCandidate(name, filePath, task, pv, branch));
   }
   if (!candidates.length) {
     if (Object.keys(state).length) writeJson(statePath, nextState);    // an empty state stays as it is: no write when nothing would change
@@ -249,7 +287,7 @@ async function sweepBranchDefects({
   if (fetch) git(repoRoot, ['fetch', '-q', 'origin']);
 
   let checksChangedAt;   // when the named checks' own code last changed on main (ms); read once per run, only when a check-only verdict is met
-  for (const { name, filePath, task, pv: stamped, branch } of candidates) {
+  for (const { name, filePath, id, branch, readmits, pv: stamped } of candidates) {
     let pv = stamped;
     try {
       const head = git(repoRoot, ['rev-parse', '--verify', `origin/${branch}`]);
@@ -257,40 +295,59 @@ async function sweepBranchDefects({
       const sha = String(head.out).trim();
       const ahead = git(repoRoot, ['rev-list', '--count', `origin/${mainBranch}..origin/${branch}`]);
       if (ahead.code !== 0 || !(parseInt(ahead.out, 10) > 0)) continue;   // merged or empty
-      const shared = liveSiblingsOnBranch({ pipelineDir, branch, selfId: task.id, ...(summary.journal.events ? { snapshot: getSnapshot() } : {}) });
+      const shared = liveSiblingsOnBranch({ pipelineDir, branch, selfId: id, ...(summary.journal.events ? { snapshot: getSnapshot() } : {}) });
       if (shared.error || shared.siblings.length) continue;
 
       if (!pv) {                                           // no stamp on the task: the verdict recorded for the branch's current head, if any
         pv = storeDefectVerdict(store, branch, sha);
         if (!pv) continue;
-        summary.fromStore.push({ id: task.id, branch });
+        summary.fromStore.push({ id, branch });
       }
       summary.checked += 1;
-      if (pv.sha !== sha) { summary.stale.push({ id: task.id, branch }); continue; }   // the verdict is for an older commit
+      if (pv.sha !== sha) { summary.stale.push({ id, branch }); continue; }   // the verdict is for an older commit
       // A worker verdict that rests ONLY on named checks (package.json verifierChecks) is not a defect in the change when the check itself changed afterwards: it waits
       // for the verifier to read the branch again (see checkOnlyVerdict above). Reported as `recheck`, never requeued.
       if (checkOnlyVerdict(pv)) {
         if (checksChangedAt === undefined) checksChangedAt = checksChangedAtMs(git, repoRoot, mainBranch);
         const at = Date.parse(pv.at);
-        if (checksChangedAt !== null && Number.isFinite(at) && at < checksChangedAt) { summary.recheck.push({ id: task.id, branch }); continue; }
+        if (checksChangedAt !== null && Number.isFinite(at) && at < checksChangedAt) { summary.recheck.push({ id, branch }); continue; }
       }
-      if (countReadmits(task) >= MAX_READMITS) { summary.exhausted.push({ id: task.id, branch }); continue; }
+      if (readmits >= MAX_READMITS) { summary.exhausted.push({ id, branch }); continue; }
 
       const prev = state[branch];
       const same = prev && prev.sha === sha && prev.verdictAt === pv.at;
       const firstSeenAt = same ? prev.firstSeenAt : nowIso;
-      nextState[branch] = { sha, verdictAt: pv.at, firstSeenAt, taskId: task.id };
+      nextState[branch] = { sha, verdictAt: pv.at, firstSeenAt, taskId: id };
       if (!same) {
-        summary.observed.push({ id: task.id, branch });
-        if (reconcile && !announced.has(task.id)) missedEvents.push(task.id);   // found by the safety-net scan alone: a producer forgot to emit
+        summary.observed.push({ id, branch });
+        if (reconcile && !announced.has(id)) missedEvents.push(id);   // found by the safety-net scan alone: a producer forgot to emit
         continue;
       }
-      if (now - Date.parse(firstSeenAt) < SETTLE_MS) { summary.settling.push({ id: task.id, branch }); continue; }
+      if (now - Date.parse(firstSeenAt) < SETTLE_MS) { summary.settling.push({ id, branch }); continue; }
 
-      const entry = { id: task.id, branch };
+      const entry = { id, branch };
       if (!live) { summary.requeued.push({ ...entry, dryRun: true }); continue; }
 
       const first = String(pv.reasons.find((r) => typeof r === 'string' && r.trim()) || '').trim().slice(0, REASON_CHARS);
+      // Re-read the record from filePath: it may have been removed or changed since the pre-pass. A skipped record is never written.
+      if (!fsImpl.existsSync(filePath)) { summary.skipped.gone += 1; continue; }
+      const task = readJson(filePath, fsImpl);
+      if (!task || typeof task !== 'object') { summary.skipped.unreadable += 1; continue; }
+      const again = eligibleTask(task, { allowHumanPrioritised: true }) && appliedBranch(task) === branch ? (defectVerdict(task) || storeDefectVerdict(store, branch, sha)) : null;
+      if (!sameVerdict(again, pv) || countReadmits(task) !== readmits) { summary.skipped.changed += 1; continue; }
+      const repair = linkedRepairOf(pipelineDir, task, fsImpl);
+      if (repair && (repair.status === null || OPEN_REPAIR_STATUSES.has(repair.status))) {
+        // A repair is building on this branch: the original is left alone, and one history row names the repair (written once per repair).
+        summary.held.push({ id, branch, repair: repair.id });
+        task.history = Array.isArray(task.history) ? task.history : [];
+        const seen = task.history.some((e) => e && e.stage === HELD_STAGE && String(e.detail || '').includes(repair.id));
+        if (!seen) {
+          task.history.push({ stage: HELD_STAGE, at: nowIso, detail: `${branch} has a needs-work verdict but repair ${repair.id} is ${repair.status || 'unreadable'}; not requeued while the repair is open` });
+          writeJson(filePath, task);
+        }
+        continue;
+      }
+      pv = again;
       if (!task.promptContext || typeof task.promptContext !== 'object') continue;       // nowhere to carry the reasons: leave it
       task.promptContext.priorVerdict = pv;                                               // a verdict found in the store is stamped now; a stamped one is written back unchanged
       task.history = Array.isArray(task.history) ? task.history : [];
@@ -308,7 +365,7 @@ async function sweepBranchDefects({
       snapshot = null;                                       // the requeued task is now a live sibling on its branch: a stale snapshot would hide that
     } catch (e) {
       summary.errors += 1;
-      console.error(`[branch-defect-readmit] ${task && task.id || name}: ${e.message}`);
+      console.error(`[branch-defect-readmit] ${id || name}: ${e.message}`);
     }
   }
 
@@ -317,7 +374,7 @@ async function sweepBranchDefects({
   return summary;
 }
 
-module.exports = { sweepBranchDefects, defectVerdict, storeDefectVerdict, countReadmits, checkOnlyVerdict, checksChangedAtMs, SETTLE_MS, MAX_READMITS, STATE_FILE, READMIT_STAGE };
+module.exports = { taskIdOfBranch, sweepBranchDefects, slimCandidate, defectVerdict, storeDefectVerdict, countReadmits, checkOnlyVerdict, checksChangedAtMs, SETTLE_MS, MAX_READMITS, STATE_FILE, READMIT_STAGE };
 
 if (require.main === module) {
   const { getConfig } = require('./config.js');

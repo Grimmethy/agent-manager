@@ -28,6 +28,7 @@ ATTRIBUTES = ".gitattributes"
 class Carry:
     lock = threading.Lock()
     last = {}          # (repo, branch) -> {"head": sha, "base": sha, "result": dict}
+    squashed = {}      # (repo, branch) -> {"head": sha, "base": sha, "value": bool, "files": [path]}: is the branch's content on main already (app._branch_content_state)
     main_moves = {}    # (repo, old base, new base) -> frozenset of paths, or None when unreadable
     branch_files = {}  # (repo, head) -> frozenset of paths, or None when unreadable
     counts = {"checked": 0, "carried": 0, "shared": 0}
@@ -81,7 +82,7 @@ class Carry:
     @classmethod
     def reset(cls):
         with cls.lock:
-            cls.last.clear(); cls.main_moves.clear(); cls.branch_files.clear()
+            cls.last.clear(); cls.squashed.clear(); cls.main_moves.clear(); cls.branch_files.clear()
             cls.counts.update(checked=0, carried=0, shared=0); cls.in_flight.clear()
 
 
@@ -120,6 +121,9 @@ class Store:
                     continue
                 Carry.last[(repo, branch)] = {"head": head, "base": base, "result": Carry.copy(result)}
                 loaded += 1
+            for item in data.get("squashed", []) if isinstance(data, dict) else []:
+                if isinstance(item, dict) and all(isinstance(item.get(k), str) and item[k] for k in ("repo", "branch", "head", "base")) and isinstance(item.get("value"), bool):
+                    Carry.squashed[(item["repo"], item["branch"])] = {**{k: item[k] for k in ("head", "base", "value")}, "files": [f for f in item.get("files") or [] if isinstance(f, str)]}
             return loaded
 
     @classmethod
@@ -149,7 +153,7 @@ class Store:
         try:
             os.makedirs(os.path.dirname(cls.path) or ".", exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"version": 1, "answers": answers}, fh)
+                json.dump({"version": 1, "answers": answers, "squashed": [{"repo": k[0], "branch": k[1], **v} for k, v in Carry.squashed.items()]}, fh)
             os.replace(tmp, cls.path)
             cls.saved_at, cls.dirty = cls.clock(), False
         except OSError:
@@ -157,6 +161,33 @@ class Store:
                 os.unlink(tmp)
             except OSError:
                 pass   # nothing to clean up; the answers stay in memory and the next change tries again
+
+
+def squashed_answer(repo_root, branch, base_sha, head_sha, compute, run_git):
+    """Is the branch's content on main already? The carried answer while main's move touches none of the branch's files, else `compute()` -> True, False or None (unknown, never kept)."""
+    repo = str(repo_root)
+    key = (repo, branch)
+    if not base_sha or not head_sha:
+        return compute()
+    with Carry.lock:
+        prev = Carry.squashed.get(key)
+        if prev and prev["head"] == head_sha:
+            if prev["base"] == base_sha:
+                return prev["value"]
+            moved = Carry.main_changed(repo, prev["base"], base_sha, run_git)
+            mine = frozenset(prev["files"]) if prev.get("files") else Carry.files_of(repo, prev["base"], head_sha, run_git)
+            if mine and not prev.get("files"):
+                prev["files"] = sorted(mine)   # the same for as long as the head is the same: read once, kept on disk
+                Store.changed()
+            if moved is not None and mine is not None and not Carry.touches(moved, mine):
+                prev["base"] = base_sha
+                return prev["value"]
+    value = compute()
+    if isinstance(value, bool):
+        with Carry.lock:
+            Carry.squashed[key] = {"head": head_sha, "base": base_sha, "value": value}
+            Store.changed()
+    return value
 
 
 def conflict_answer(repo_root, branch, base_sha, head_sha, check, run_git):

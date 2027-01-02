@@ -31,6 +31,7 @@ const os = require('os');
 const childProcess = require('child_process'); // execFileSync looked up at call time so tests can stub `ps`
 const { hasLiveWorkerAncestor } = require('./dead-process-check.js');
 const { getLanes } = require('./lanes.js');
+const { readLogTail } = require('./audit/log-tail-reader.js');
 
 const CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly -- matches system-report.js's own hourly period, a natural fit since "completions in the last hour" IS the window this checks.
 const THROUGHPUT_WINDOW_MS = 60 * 60 * 1000;
@@ -163,7 +164,11 @@ function checkOrphanedModelCalls(ps) {
   return ps.filter((p) => p.ppid === 1 && /\blocal-draft\.js\b/.test(p.cmd));
 }
 
-function tailLogErrorSignatures(logDir, lines = 200) {
+// Upper bound on how much of each log file is read. A whole-file read of a large, growing
+// log (queue-watchdog.log hit this) throws ERR_STRING_TOO_LONG and the file goes unscanned.
+const LOG_TAIL_MAX_BYTES = 1024 * 1024;
+
+function tailLogErrorSignatures(logDir, lines = 200, maxBytes = LOG_TAIL_MAX_BYTES) {
   const findings = [];
   let names;
   try {
@@ -175,14 +180,20 @@ function tailLogErrorSignatures(logDir, lines = 200) {
   }
   for (const name of names) {
     let content;
+    let skippedBytes = 0;
     try {
-      content = fs.readFileSync(path.join(logDir, name), 'utf8');
+      const tail = readLogTail(path.join(logDir, name), maxBytes);
+      content = tail.text;
+      skippedBytes = tail.totalSize - Buffer.byteLength(tail.text, 'utf8');
     } catch (err) {
       console.warn(`tailLogErrorSignatures: failed to read "${name}": ${err.message} (${err.code || 'unknown'})`);
       findings.push(`${name}: unreadable (${err.message} ${err.code || 'unknown'})`);
       continue;
     }
-    const recentLines = content.split('\n').slice(-lines);
+    if (skippedBytes > 0) findings.push(`${name}: tail read, ${skippedBytes} bytes skipped (file exceeds ${maxBytes} bytes; only the last ${maxBytes} bytes were scanned)`);
+    let recentLines = content.split('\n');
+    // The reader already drops a partial first line, so every remaining line is whole.
+    recentLines = recentLines.slice(-lines);
     for (const sig of LOG_ERROR_SIGNATURES) {
       const hitCount = recentLines.filter((l) => sig.pattern.test(l)).length;
       if (hitCount > 0) findings.push(`${name}: ${hitCount} recent line(s) matching "${sig.key}"`);

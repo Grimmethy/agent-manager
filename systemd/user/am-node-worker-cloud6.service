@@ -1,0 +1,7 @@
+[Unit]
+Description=Agent Manager node worker cloud6
+
+[Service]
+WorkingDirectory=/{{REPO_DIR}}
+EnvironmentFile={{ENV_FILE}}
+ExecStart=/usr/bin/node /{{REPO_DIR}}/src/node-worker.js cloud6

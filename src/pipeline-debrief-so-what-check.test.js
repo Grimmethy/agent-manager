@@ -120,6 +120,32 @@ test('runSoWhatCitationCheck never blocks when the evidence itself has nothing r
   assert.equal(runSoWhatCitationCheck(t, draft).verdict, 'ok');
 });
 
+// Stored-text regression (2026-12-30): a SO WHAT that cites a real task id together with its history stage and model_calls row must pass.
+test('runSoWhatCitationCheck accepts a SO WHAT that cites a real task id with its history stage and model_calls row', () => {
+  const taskId = 'brain-dump-sort-bd-1788804236631-different-scope';
+  const evidence = [
+    'PIPELINE DETERMINISM AUDIT -- window 2026-12-30T00:00:00Z .. 2026-12-30T01:00:00Z (1 done)',
+    '',
+    `### COMPLETED 1: ${taskId}`,
+    'source=brain_dump_sort',
+    'history: critique-done: no-issues',
+    'model_calls:',
+    '  - stage=critique model=qwen2.5:3b evalTok=5 ~$0.0080',
+  ].join('\n');
+  const t = { source: 'pipeline_debrief', promptContext: { evidenceText: evidence, taskIds: [taskId] } };
+  const draft = [
+    'WHAT',
+    'One task ran a critique stage.',
+    '',
+    'SO WHAT',
+    `${taskId} ran a critique stage with history critique-done: no-issues and a model_calls row stage=critique model=qwen2.5:3b evalTok=5 ~$0.0080, which is a redundant call.`,
+    '',
+    'ALREADY-DETERMINISTIC CHECK',
+    'The gate exists.',
+  ].join('\n');
+  assert.equal(runSoWhatCitationCheck(t, draft).verdict, 'ok');
+});
+
 test('runSoWhatCitationCheck respects the AGENT_MANAGER_PIPELINE_DEBRIEF_SO_WHAT_CHECK=false kill switch', () => {
   const prev = process.env.AGENT_MANAGER_PIPELINE_DEBRIEF_SO_WHAT_CHECK;
   process.env.AGENT_MANAGER_PIPELINE_DEBRIEF_SO_WHAT_CHECK = 'false';

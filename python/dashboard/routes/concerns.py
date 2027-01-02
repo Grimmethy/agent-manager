@@ -9,8 +9,10 @@ blueprint and in the same queue: src/question.js is the only owner of a question
 Answering and passing up are the owner's actions. They are recorded as 'owner', so they are
 accepted only from a page this dashboard served (the browser's Origin names this host).
 """
+import datetime
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -27,7 +29,8 @@ _RESPONSE_QUEUE_CLI = _PACKAGE_ROOT / "src" / "response-queue-cli.js"
 _TIMEOUT_S = 25
 _OWNER = "owner"
 # A question in one of these states cannot be changed now; the page shows why.
-_CONFLICTS = ("question: not open to change", "question: already answered", "question: already closed")
+_CONFLICTS = ("question: not open to change", "question: already answered", "question: already closed", "question: held by", "question: owner-only kind")
+_ROLE_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
 def _run(*args, cli=None, what="concern", pipeline_dir=None):
@@ -70,9 +73,62 @@ def concerns_page():
     return render_template("concerns.html")
 
 
+def today_iso():
+    return datetime.date.today().isoformat()
+
+
+def checkin_line(daily, last_checkin, filed_at, today):
+    """The line under a card's title. None when the daily switch is off; otherwise one of three states."""
+    if not daily:
+        return None
+    if last_checkin == today:
+        return "checked daily"
+    if last_checkin:
+        return f"last check-in {last_checkin}"
+    return f"no check-in since {str(filed_at or '')[:10]}"
+
+
+def _last_checkin(log):
+    """The day of the newest 'on' daily entry in the concern's log, or None. Read from the record; no new store."""
+    for entry in reversed(log or []):
+        if entry.get("action") == "daily" and entry.get("on") is True:
+            return str(entry.get("at") or "")[:10] or None
+    return None
+
+
+def _checkin_fields(concern, today, refusal=None):
+    daily = concern.get("checkDaily") is True
+    last = _last_checkin(concern.get("log"))
+    return {"daily": daily, "last_checkin": last, "refusal": refusal, "checkin_line": checkin_line(daily, last, concern.get("filedAt"), today)}
+
+
+def _words(description):
+    text = str(description or "")
+    return text[len("concern: "):] if text.startswith("concern: ") else text
+
+
+def _daily(concern_id, decision):
+    """The daily switch. A refusal (a bad 'on', or a held or closed concern) comes back as the card with the reason in words; nothing is written."""
+    refusal = None
+    try:
+        _run("act", json.dumps({"id": concern_id, "decision": decision, "by": "person"}))
+    except HTTPException as error:
+        if error.code not in (400, 409):
+            raise
+        refusal = _words(error.description)
+    found = next((c for c in _run("list") if c.get("id") == concern_id), None)
+    if found is None:
+        abort(404, description="concern not found")
+    return jsonify({"id": found["id"], "state": found["state"], "role": found["role"], **_checkin_fields(found, today_iso(), refusal)})
+
+
 @concerns_bp.route("/api/concerns", methods=["GET"])
 def concerns_list():
-    return jsonify({"roles": _run("roles"), "concerns": _run("list")})
+    today = today_iso()
+    concerns = _run("list")
+    for c in concerns:
+        c.update(_checkin_fields(c, today))
+    return jsonify({"roles": _run("roles"), "concerns": concerns})
 
 
 @concerns_bp.route("/api/concerns", methods=["POST"])
@@ -90,6 +146,8 @@ def concerns_file():
 @concerns_bp.route("/api/concerns/<concern_id>/act", methods=["POST"])
 def concerns_act(concern_id):
     data = _body()
+    if data.get("action") == "daily":
+        return _daily(concern_id, data)
     record = _run("act", json.dumps({"id": concern_id, "decision": data, "by": "person"}))
     return jsonify({"id": record["id"], "state": record["concern"]["state"], "role": record["concern"]["role"]})
 
@@ -111,7 +169,7 @@ def questions_page():
 
 @concerns_bp.route("/api/questions", methods=["GET"])
 def questions_list():
-    return jsonify({"questions": _question("list")})
+    return jsonify({"questions": _question("list"), "cases": _question("cases")})
 
 
 def _response_queue():
@@ -158,6 +216,43 @@ def questions_up(question_id):
     _require_dashboard_page()
     data = _body()
     return _change("up", question_id, {"reason": data.get("reason"), "recommendation": data.get("recommendation")})
+
+
+def role_holder_from_body(profession, item_slug):
+    """The holder a chat's Developer answers as: (holder, None), or (None, (status, message)) when the body is refused.
+    Only profession 'developer' passes; an empty itemSlug is the general developer, a slug is developer:<slug>."""
+    if profession != "developer":
+        return None, (403, "only a developer may answer or pass up here")
+    if item_slug is None or item_slug == "":
+        return "developer", None
+    if not isinstance(item_slug, str) or not _ROLE_SLUG.match(item_slug):
+        return None, (400, "itemSlug is not a valid slug")
+    return f"developer:{item_slug}", None
+
+
+def _role_request(command, question_id, fields_from):
+    """A chat's Developer acts on a question it holds. Token first, then the body; 'by', 'role' and 'holder' from the body are never read."""
+    from routes.internal_chat import _require_internal_token
+    _require_internal_token()
+    data = _body()
+    holder, refusal = role_holder_from_body(data.get("profession"), data.get("itemSlug"))
+    if refusal:
+        abort(refusal[0], description=refusal[1])
+    chat_id = data.get("chatId")
+    if not isinstance(chat_id, str) or not chat_id.strip():
+        abort(400, description="chatId is required")
+    record = _question(command, json.dumps({**fields_from(data), "id": question_id, "holder": holder, "chatId": chat_id}))
+    return jsonify({"id": record["id"], "state": record["question"]["state"], "holder": record["question"]["holder"]})
+
+
+@concerns_bp.route("/api/questions/<question_id>/role-answer", methods=["POST"])
+def role_answer(question_id):
+    return _role_request("answer", question_id, lambda data: {"text": data.get("text")})
+
+
+@concerns_bp.route("/api/questions/<question_id>/role-pass-up", methods=["POST"])
+def role_pass_up(question_id):
+    return _role_request("up", question_id, lambda data: {})
 
 
 @concerns_bp.route("/api/questions/<question_id>/close", methods=["POST"])

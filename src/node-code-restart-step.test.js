@@ -131,6 +131,67 @@ test('real marker past its deadline and not confirmed: rolled back to the previo
   w.cleanup();
 });
 
+// --- finishing an attempted restart when the drain answers none ---
+const { PENDING_FILE } = require('./node-code-restart');
+
+function attemptedRecord(w, extra = {}) {
+  fs.writeFileSync(path.join(w.pipelineDir, 'instances', PENDING_FILE), JSON.stringify({ restartAttempted: true, newSha: TARGET, ...extra }));
+}
+
+test('an attempted record the drain answers none for is finished once with the checked-out sha when on', async () => {
+  const w = setup({ drain: 'none' });
+  attemptedRecord(w);
+  const seen = [];
+  w.opts.drain = { ...w.opts.drain, finishDrain: (a) => { seen.push(a); return 'restarted'; } };
+  const r = await codeRestartStep(w.opts);
+  assert.strictEqual(seen.length, 1);
+  assert.strictEqual(seen[0].checkedOutSha, TARGET);
+  assert.strictEqual(r.finish, 'restarted');
+  w.cleanup();
+});
+
+test('in dry-run an attempted record the drain answers none for is not finished', async () => {
+  const w = setup({ drain: 'none', mode: 'dry-run' });
+  attemptedRecord(w);
+  await codeRestartStep(w.opts);
+  assert.ok(!w.calls.includes('finishDrain'));
+  w.cleanup();
+});
+
+test('none with a record that is not attempted, or with no record, is not finished', async () => {
+  const w = setup({ drain: 'none' });
+  await codeRestartStep(w.opts);
+  fs.writeFileSync(path.join(w.pipelineDir, 'instances', PENDING_FILE), JSON.stringify({ restartAttempted: false, newSha: TARGET }));
+  await codeRestartStep(w.opts);
+  assert.ok(!w.calls.includes('finishDrain'));
+  w.cleanup();
+});
+
+test('a finish that fails on none does not mark the restart done', async () => {
+  const w = setup({ drain: 'none', finish: 'failed' });
+  attemptedRecord(w);
+  const r = await codeRestartStep(w.opts);
+  assert.strictEqual(r.finish, 'failed');
+  assert.ok(!w.calls.includes('markRestartDone'));
+  w.cleanup();
+});
+
+test('real drain module: an attempted record with no lanes left is finished by one restart call and the pending file is gone', async () => {
+  const w = setup();
+  delete w.opts.drain;
+  const record = { restartAttempted: true, lanesLeft: [], newSha: TARGET, oldSha: PREV, units: true, pipeline: true, matched: { units: [], pipeline: [] }, since: new Date(T0 - 60000).toISOString(), alerted: false };
+  fs.writeFileSync(path.join(w.pipelineDir, 'instances', PENDING_FILE), JSON.stringify(record));
+  const finishCalls = [];
+  w.opts.finishRun = (cmd, args) => { finishCalls.push([cmd, ...args]); return ''; };
+  w.opts.env = { AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_REPO_ROOT: w.dir };
+  const r = await codeRestartStep(w.opts);
+  assert.strictEqual(r.finish, 'restarted');
+  assert.strictEqual(finishCalls.length, 1);
+  assert.ok(finishCalls[0][0].endsWith('launch.sh'), finishCalls[0][0]);
+  assert.strictEqual(fs.existsSync(path.join(w.pipelineDir, 'instances', PENDING_FILE)), false);
+  w.cleanup();
+});
+
 test('the source runs only git rev-parse itself and starts no timer', () => {
   const src = fs.readFileSync(path.join(__dirname, 'node-code-restart-step.js'), 'utf8');
   const gitCalls = src.split('\n').filter((line) => /'git'/.test(line) && !/^\s*\/\//.test(line));

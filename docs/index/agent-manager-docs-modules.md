@@ -5,8 +5,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## dashboard
 
+- `docs/modules/dashboard-nav.md` -- The document describes the dashboard's sidebar and phone navigation, covering section order, a Quick select rule based on the 5 most-opened tabs over 7 days, shared desktop and phone builders, and planned drag-sort and phone expand features.
 - `docs/modules/dashboard-routes.md` -- Documents the dashboard routes module, covering the python/dashboard/routes Python files, though its body is still an unfinished TODO.
-- `docs/modules/dashboard-static.md` -- Documents the dashboard's static assets and templates module, currently a stub with a TODO and no content yet.
+- `docs/modules/dashboard-static.md` -- The file is a module doc with front matter listing covered paths under python/dashboard/static and templates, a dependency on dashboard, a TODO to document the module, and a link to dashboard-nav.md for sidebar and phone navigation.
 - `docs/modules/dashboard.md` -- Documentation stub for the dashboard module (python/dashboard/app.py and app_*.py), which depends on queue and hub-index, but it has no content yet.
 
 ## other

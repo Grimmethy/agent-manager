@@ -64,3 +64,24 @@ function renderLaneIdlePanel(rows) {
     ${body}
   </div>`;
 }
+
+// Developer solve rate, one line under the lane idle panel (GET /api/developer-cases). Fetched once per non-poll render (the tab opening), never on the poll, and not
+// awaited; a redraw shows the last answer again.
+let developerCasesState = null;
+
+function buildDeveloperCasesHtml(state) {
+  let text = 'Developer cases: checking…';
+  if (state && state.error) text = 'Developer cases: could not be read (' + laneIdleEsc(state.error) + ')';
+  else if (state && typeof state.line === 'string') {
+    text = laneIdleEsc(state.line) + (/none logged$/.test(state.line) ? ' (a case is opened only when AGENT_MANAGER_DEVELOPER_TURNS is dry-run or on)' : '');
+  }
+  return '<div id="developer-cases-line" class="meta" style="margin:8px 0; max-width:100%; overflow-wrap:anywhere;">' + text + '</div>';
+}
+
+function renderDeveloperCasesLine() { return buildDeveloperCasesHtml(developerCasesState); }
+
+async function refreshDeveloperCasesLine() {
+  try { developerCasesState = await fetchJson('/api/developer-cases'); } catch (e) { developerCasesState = { error: (e && e.message) || 'no answer' }; }
+  const el = document.getElementById('developer-cases-line');
+  if (el) el.outerHTML = buildDeveloperCasesHtml(developerCasesState);
+}

@@ -7,12 +7,13 @@
 
 const { normalizeList, parseCriteriaBlock } = require('./acceptance-criteria.js');
 
-const DECISION_MARK = 'HUMAN DESIGN DECISION'; // appended to the request's text by the answer route (src/chat-task-requeue.js)
+// Appended to the request's text by the answer route: a person's decision, or a chat's answer to a technical question.
+const DECISION_MARKS = ['HUMAN DESIGN DECISION', 'ANSWER FROM A CHAT ('];
 
 // True when the request carries a recorded owner decision: it may have moved a deliverable out of the task, so only the reviewer can say what is a gap.
 function decisionRecorded(task) {
   const pc = (task && task.promptContext) || {};
-  return String(pc.rawText || pc.body || '').includes(DECISION_MARK);
+  return DECISION_MARKS.some((mark) => String(pc.rawText || pc.body || '').includes(mark));
 }
 
 // The parent's acceptance lines as the planner numbered them: the task's own acceptanceCriteria, else the plan's CRITERIA block. The same
@@ -60,7 +61,7 @@ function coverageReportLines(task, decisionRecorded) {
   for (const u of cov.unknown) out.push(`Step ${u.step} says it covers line ${u.n}, which the parent does not have.`);
   if (cov.uncovered.length) {
     out.push(`COVERAGE GAP: ${cov.uncovered.map((u) => `line ${u.n}`).join(', ')} ${cov.uncovered.length === 1 ? 'is' : 'are'} covered by no step, so nothing makes ${cov.uncovered.length === 1 ? 'it' : 'them'} work where a person sees it.`
-      + (decisionRecorded ? ' A recorded HUMAN DESIGN DECISION in the request may have moved a line out of this task: such a line is not a gap.' : ' Weigh it with the coverage test above.'));
+      + (decisionRecorded ? ' A recorded HUMAN DESIGN DECISION or ANSWER FROM A CHAT in the request may have moved a line out of this task: such a line is not a gap.' : ' Weigh it with the coverage test above.'));
   }
   return out;
 }

@@ -70,4 +70,33 @@ function coverageGaps(names, pieces) {
   return { missing, duplicated };
 }
 
-module.exports = { requiredNames, coverageGaps };
+// NUMBERED CRITERIA: the task's own numbered lines ("1. ...", "2) ..."), in order, number text stripped.
+const NUMBERED_ITEM_RE = /^\s*\d+[.)]\s+/;
+
+function numberedCriteria(taskText) {
+  if (typeof taskText !== 'string' || !taskText) return [];
+  return taskText
+    .split(/\r?\n/)
+    .filter((l) => NUMBERED_ITEM_RE.test(l))
+    .map((l) => l.replace(NUMBERED_ITEM_RE, '').trim())
+    .filter((s) => s.length > 0);
+}
+
+// One gap string per numbered criterion that no piece names. Each gap contains 'criterion N' (1-based).
+// A criterion counts as named when some piece's rawText contains its text (normalized, same rule as coverageGaps).
+function missingCriterionGaps(taskText, pieces) {
+  const list = Array.isArray(pieces) ? pieces : [];
+  const texts = list.map((p) =>
+    normalize(p && typeof p === 'object' && typeof p.rawText === 'string' ? p.rawText : ''));
+  const gaps = [];
+  numberedCriteria(taskText).forEach((item, i) => {
+    const n = normalize(item);
+    if (!n) return;
+    if (!texts.some((t) => t.includes(n))) {
+      gaps.push(`criterion ${i + 1} "${item}" is named by no piece's rawText`);
+    }
+  });
+  return gaps;
+}
+
+module.exports = { requiredNames, coverageGaps, numberedCriteria, missingCriterionGaps };

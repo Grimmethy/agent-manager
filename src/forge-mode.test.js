@@ -48,6 +48,8 @@ function world({ availMB = 12000, io = 10, vm = 'running', acquireStatus = 200, 
       if (p === '/api/gpu/status') return { status: 200, json: { active: gpuActive } };
       return { status: 404 };
     },
+    processAlive: () => false,
+    watchDir: () => () => {},
     modelsMB: async () => 0,
   };
   return { home, calls, state, io: i, steps: () => calls.filter((c) => !c.startsWith('log:')), logs: () => calls.filter((c) => c.startsWith('log:')).join('\n') };

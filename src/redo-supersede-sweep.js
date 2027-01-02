@@ -25,6 +25,7 @@ const path = require('path');
 const { listProjects } = require('./chat-projects.js');
 const { httpRequest, fetchRows } = require('./chat-branch-verdict.js');
 const queueEvents = require('./queue-events.js');
+const finishedRecords = require('./finished-records.js');
 
 function mode(env = process.env) {
   const v = String(env.AGENT_MANAGER_REDO_SUPERSEDE || 'on').toLowerCase();
@@ -43,16 +44,49 @@ function redoFromTask(task, name, project) {
   return { id: task.id || name.replace(/\.json$/, ''), redoOf: redoOf.trim(), mergedAt: task.mergedAt, project };
 }
 
-function mergedRedos(project, fsImpl = fs) {
-  const dir = path.join(project.pipelineDir, 'queue', 'done');
+// The same redo test as redoFromTask, on the index facts (only short fields are needed, so no record is read in full).
+function redoFromFact(fact, project) {
+  if (!fact.redoOf || !fact.redoOf.trim()) return null;
+  if (fact.terminalDisposition !== 'merged' || !fact.mergedAt) return null;
+  return { id: fact.id || fact.file.replace(/\.json$/, ''), redoOf: fact.redoOf.trim(), mergedAt: fact.mergedAt, project };
+}
+
+// The facts of every record in one done folder, read directly (the same facts the finished-records index holds).
+function readFolderFacts(dir, fsImpl) {
   let names;
-  try { names = fsImpl.readdirSync(dir); } catch { return []; }
-  const out = [];
+  try { names = fsImpl.readdirSync(dir).filter((n) => n.endsWith('.json')).sort(); } catch { return []; }
+  const facts = [];
   for (const name of names) {
-    if (!name.endsWith('.json')) continue;
     let task;
     try { task = JSON.parse(fsImpl.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
-    const redo = redoFromTask(task, name, project);
+    if (task && typeof task === 'object') facts.push(finishedRecords.factsOfRecord(task, name));
+  }
+  return facts;
+}
+
+// The facts of one done folder through finished-records.js. With no index dir the folder is read directly. When the index cannot open,
+// one log line names this run and the folder is read directly. Any other error is rethrown unchanged.
+function doneFacts(dir, { indexDir = null, fs: fsImpl = fs, runId = null, log = (line) => console.error(line) } = {}) {
+  if (!indexDir) return readFolderFacts(dir, fsImpl);
+  const readRecord = (p) => { try { return JSON.parse(fsImpl.readFileSync(p, 'utf8')); } catch { return null; } };
+  let handle = null;
+  try {
+    handle = finishedRecords.openFinishedRecords({ indexDir, projects: { [dir]: dir }, runId, log, readRecord });
+    return handle.readFactsByProject(dir);
+  } catch (err) {
+    if (!err || err.code !== 'FINISHED_RECORDS_OPEN') throw err;
+    log(`redo-supersede-sweep: finished-records index unavailable (run ${runId}); reading ${dir} directly: ${err.message}`);
+    return readFolderFacts(dir, fsImpl);
+  } finally {
+    if (handle) handle.close();
+  }
+}
+
+function mergedRedos(project, fsImpl = fs, { indexDir = null, runId = null } = {}) {
+  const dir = path.join(project.pipelineDir, 'queue', 'done');
+  const out = [];
+  for (const fact of doneFacts(dir, { indexDir, fs: fsImpl, runId })) {
+    const redo = redoFromFact(fact, project);
     if (redo) out.push(redo);
   }
   return out;
@@ -91,13 +125,13 @@ function writeScanState(project, fsImpl, now) {
 }
 
 // -> { redos, fullScan, reconcile, announced:Set, finish(clean) } for one project.
-function planProject(project, { journal, now, env, fsImpl }) {
-  if (!journal) return { redos: mergedRedos(project, fsImpl), fullScan: true, reconcile: false, announced: new Set(), finish() {} };
+function planProject(project, { journal, now, env, fsImpl, indexDir = null, runId = null }) {
+  if (!journal) return { redos: mergedRedos(project, fsImpl, { indexDir, runId }), fullScan: true, reconcile: false, announced: new Set(), finish() {} };
   const drained = queueEvents.drain(project.pipelineDir, CONSUMER, { fs: fsImpl });
   const state = readScanState(project, fsImpl);
   const due = !state || !Number.isFinite(state.at) || now - state.at >= reconcileMs(env);
   const announced = new Set(drained.events.filter((e) => e.type === 'branch_merged' && e.taskId).flatMap((e) => [e.taskId, norm(e.taskId)]));
-  const redos = due ? mergedRedos(project, fsImpl) : redosNamedByEvents(project, drained.events, fsImpl);
+  const redos = due ? mergedRedos(project, fsImpl, { indexDir, runId }) : redosNamedByEvents(project, drained.events, fsImpl);
   return {
     redos, fullScan: due, reconcile: due && !!state, announced,
     finish(clean) {
@@ -110,13 +144,13 @@ function planProject(project, { journal, now, env, fsImpl }) {
 
 function safeReal(p) { try { return fs.realpathSync(p); } catch { return path.resolve(String(p)); } }
 const sameRepo = (row, project) => !!(row.project && row.project.repoRoot) && safeReal(row.project.repoRoot) === safeReal(project.repoRoot);
-async function sweep({ projects, request = httpRequest, env = process.env, fsImpl = fs, log = (l) => console.error(l), now = Date.now() } = {}) {
+async function sweep({ projects, request = httpRequest, env = process.env, fsImpl = fs, log = (l) => console.error(l), now = Date.now(), indexDir = null, runId = `redo-supersede-${now}` } = {}) {
   const m = mode(env);
   const summary = { mode: m, redos: 0, matched: 0, recorded: 0, wouldRecord: 0, skipped: {}, errors: 0, journal: { events: journalOn(env), fullScans: 0, eventRuns: 0, idle: 0, corrections: 0 } };
   if (m === 'off') return summary;
   const skip = (why) => { summary.skipped[why] = (summary.skipped[why] || 0) + 1; };
   const registry = projects || listProjects();
-  const plans = registry.map((p) => ({ project: p, plan: planProject(p, { journal: summary.journal.events, now, env, fsImpl }) }));
+  const plans = registry.map((p) => ({ project: p, plan: planProject(p, { journal: summary.journal.events, now, env, fsImpl, indexDir, runId }) }));
   for (const { plan } of plans) {
     if (plan.fullScan) summary.journal.fullScans += 1; else if (plan.redos.length) summary.journal.eventRuns += 1; else summary.journal.idle += 1;
   }
@@ -157,16 +191,21 @@ async function sweep({ projects, request = httpRequest, env = process.env, fsImp
   return summary;
 }
 
+// The configured done-record index folder, or null (direct reads, as before) when the config cannot be loaded.
+function configuredIndexDir() {
+  try { return require('./config.js').getConfig().doneRecordIndexDir || null; } catch { return null; }
+}
+
 async function main() {
   if (process.argv.includes('--dry-run')) process.env.AGENT_MANAGER_REDO_SUPERSEDE = 'dry-run';
   try {
-    process.stdout.write(`${JSON.stringify(await sweep())}\n`);
+    process.stdout.write(`${JSON.stringify(await sweep({ indexDir: configuredIndexDir() }))}\n`);
   } catch (e) {
     console.error(`[redo-supersede] ${e.message}`);
     process.stdout.write(`${JSON.stringify({ error: e.message })}\n`);
   }
 }
 
-module.exports = { sweep, mergedRedos, redosNamedByEvents, mode, norm };
+module.exports = { sweep, mergedRedos, doneFacts, redosNamedByEvents, mode, norm };
 
 if (require.main === module) main();

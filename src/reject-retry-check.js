@@ -43,6 +43,8 @@ const { reviewTextIsInfra } = require('./lib/infra-outage.js');
 const { strongerTierAvoid } = require('./lib/stronger-tier-retry.js');
 const { handleInconclusiveReview } = require('./lib/inconclusive-review-retry.js');
 const { escalateOversizedDraft } = require('./lib/escalate-oversized-draft.js');
+const { enqueueTask: defaultEnqueueTask } = require('./dispatch-enqueue.js');
+const { heldExactPatch, parkExactPatchFailed } = require('./lib/exact-patch.js');
 
 // Task-move lock (2026-09-27): every requeue/escalation below used to be a plain,
 // unguarded write-then-unlink -- no atomic rename, no check for whether a file for this
@@ -96,7 +98,7 @@ const READMIT_CLEAN_SLATE_FIELDS = [
   'retryableDraftBlock', 'turnBudgetExhausted', 'turnBudgetExhaustedBefore',
   'infraErrorRetry', 'infraErrorNote', 'prematureStopNote', 'adhocResolution', 'subTaskProposals', 'redoSplit',
   'priorRejectionFeedback', 'rawDiff', 'implementResponse', 'blockedReason', 'blockedStage', 'claimedAt',
-  'isAgenticContinuation', 'agenticContinuationCount', 'agenticContinuationNote', 'priorPartialDiff',
+  'isAgenticContinuation', 'agenticContinuationCount', 'agenticContinuationNote', 'priorPartialDiff', 'prematureStopCount',
   'adhocDiffSubstanceFeedback', 'adhocNoChangesClaimFeedback', 'premiseReadmitCount',
   '_prevBlockSignature',
   // 2026-09-22, root-caused live via pipeline-forensics-fix-ac-133: reviewInconclusive is
@@ -370,6 +372,19 @@ function discoverBlockedEntries({ blockedDir, adhocDir, derivedDir }) {
 // summary.exhausted exactly once per call regardless of outcome, so the total is
 // identical to the block it replaced. No behavioral change: same guard order, same
 // side-effect order, same payloads, same file moves.
+// Fulfillment sources must leave a trace whenever an idempotency guard bails out of
+// handleExhaustion, so a human reading history can see why a _fix task was not escalated.
+// Deduped against the last history entry so a per-tick skip does not grow history unboundedly.
+function noteFulfillmentSkip(task, filePath, reason) {
+  if (!isCandidateFulfillmentSource(task.source)) return;
+  const history = Array.isArray(task.history) ? task.history : [];
+  const last = history[history.length - 1];
+  if (last && last.stage === 'skipped' && JSON.stringify(last).includes(reason)) return;
+  appendHistoryEvent(task, 'skipped', `${task.id}: ${reason}`);
+  // The skip path returns without writing the task back, so persist the new entry here.
+  fs.writeFileSync(filePath, JSON.stringify(task, null, 2));
+}
+
 function handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, ghostRoot, retryCount }) {
   const filePath = path.join(sourceDir, name);
   // writeTaskAndUnlinkOld needs the per-instance lock dir; rejectRetryCheck derives it
@@ -382,7 +397,7 @@ function handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDi
   const isReviewVerdict = isReviewVerdictAdvisoryProseSource(task.source);
   if ((isAdhocTask(task) || isFulfillment || isReviewVerdict) && needsClarificationDir) {
     const alreadyEscalated = alreadyEscalatedSinceLastReadmission(task);
-    if (alreadyEscalated) return 'skipped';
+    if (alreadyEscalated) { noteFulfillmentSkip(task, filePath, 'already escalated to needs-clarification since the last readmission'); return 'skipped'; }
     // A task that exhausted its retries on a tagged tool/environment failure lands
     // with an honest reason:'infra-error' -- not design-decision -- so forensics and
     // the triage sweep see it for what it is. (nc.reason already carries non-
@@ -429,7 +444,7 @@ function handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDi
   // per ~30s tick) over about 12 minutes before this was caught, unbounded growth
   // for as long as the task sits there -- which, being exhausted, is indefinitely.
   const alreadyStamped = Array.isArray(task.history) && task.history.some((h) => h.stage === 'exhausted');
-  if (alreadyStamped) return 'skipped';
+  if (alreadyStamped) { noteFulfillmentSkip(task, filePath, 'already stamped exhausted on a prior tick'); return 'skipped'; }
   stampDeepDiveExhausted(task, deepDiveCoveragePath);
   stampBrainDumpSortExhausted(task, brainDumpPath);
   // Persist the exhaustion itself onto the task -- previously this branch never
@@ -471,7 +486,7 @@ function buildFeedbackString(ctx) {
   switch (branch) {
     case 'continuation':
     return [
-      'This is a CONTINUATION, not a fresh start. A prior pass got partway through and ran out of turns. It reported this remaining work:',
+      `This is a CONTINUATION, not a fresh start. A prior pass got partway through and ${require('./implement-stop-reason.js').hasNoTurnCap(task) ? 'stopped' : 'ran out of turns'}. It reported this remaining work:`,
       '',
       String(task.agenticContinuationNote || '').slice(0, 4000),
       task.priorPartialDiff
@@ -537,8 +552,9 @@ function buildFeedbackString(ctx) {
   }
 }
 
-function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome }) {
-  const summary = { checked: 0, requeued: 0, exhausted: 0, recovered: 0, errors: 0 };
+// Derives the sweep's directory and config context. Extracted from rejectRetryCheck so the
+// sweep body stays focused on per-entry handling. Behaviour is unchanged from the inline setup.
+function buildSweepContext({ blockedDir, pipelineDir, needsClarificationDir, approvedDir, repoRootOverride }) {
   // blockedDir is always <pipelineDir>/queue/blocked in every real caller -- this fallback
   // only matters for tests that don't bother passing pipelineDir explicitly (it was never
   // load-bearing before the move-lock existed); a real caller always passes it directly.
@@ -558,6 +574,23 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
   try { recoveryConfig = getConfig(); } catch { /* no live config (e.g. a unit test) -- recovery check just no-ops */ }
   // repoRoot: an explicit caller/test override wins over the live config (the stale-premise re-admission below checks files against it).
   const sweepRepoRoot = repoRootOverride || recoveryConfig.repoRoot;
+  return { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig };
+}
+
+function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, pipelineDir, approvedDir, repoRoot: repoRootOverride, lanes: lanesOverride = null, recordModelOutcome = defaultRecordModelOutcome, enqueueTask = defaultEnqueueTask }) {
+  const summary = { checked: 0, requeued: 0, exhausted: 0, recovered: 0, errors: 0 };
+  // Called after the move of every requeue. The first claim took the task's dispatch row away, so it gets a new one; after the move, never before it: enqueueTask reads the
+  // premium flag and the dependsOn from the record in the queue. A failure never undoes the requeue; the ranking pass adds the row later.
+  const countRequeue = (task) => {
+    summary.requeued++;
+    try {
+      const row = enqueueTask(task.id, pipelineDir, { event: 'requeued by reject-retry-check' });
+      if (row && row.reason === 'lock busy') console.warn('[reject-retry-check] no dispatch row for', task.id, '-- lock busy');
+    } catch (e) { console.warn('[reject-retry-check] no dispatch row for', task.id, '--', e.message); }
+  };
+  const { instancesDir, ghostRoot, approvedDirResolved, sweepRepoRoot, recoveryConfig } = buildSweepContext({
+    blockedDir, pipelineDir, needsClarificationDir, approvedDir, repoRootOverride,
+  });
   const entries = discoverBlockedEntries({ blockedDir, adhocDir, derivedDir });
 
   if (entries.length === 0) return summary;
@@ -569,6 +602,15 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
       if (!raw) continue;
       const task = JSON.parse(raw);
       summary.checked++;
+
+      // An exact patch that failed its own tests is parked for its writer before any retry rule can requeue it (lib/exact-patch.js).
+      if (needsClarificationDir && heldExactPatch(task)) {
+        parkExactPatchFailed(task);
+        fs.mkdirSync(needsClarificationDir, { recursive: true });
+        writeTaskAndUnlinkOld(instancesDir, task, path.join(needsClarificationDir, name), filePath);
+        summary.exhausted++;
+        continue;
+      }
 
       // A source can opt out of blind-redraft-and-retry entirely
       // (registerTaskSource(name, { noAutoRetry: true })) -- e.g. wikiforge's
@@ -626,7 +668,8 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
             if (ghostRoot) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'reject-retry-check:inconclusive-review-exhausted', pipelineDir: ghostRoot });
           },
         });
-        if (outcome) summary[outcome]++;
+        if (outcome === 'requeued' && !fs.existsSync(path.join(path.dirname(pendingDir), 'review', name))) countRequeue(task);   // a kept draft went to review/, which takes no dispatch row
+        else if (outcome) summary[outcome]++;
         continue;
       }
 
@@ -691,7 +734,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -711,7 +754,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -730,7 +773,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -747,7 +790,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -770,12 +813,19 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
       // Needs a human scope decision; checked before classifyBlockedTask so its generic escalation cannot pre-empt it.
       if (escalateOversizedDraft({ task, name, needsClarificationDir, ghostRoot, move: (destPath) => writeTaskAndUnlinkOld(instancesDir, task, destPath, filePath) })) {
+        summary.exhausted++;
+        continue;
+      }
+      // A structurally-oversized draft failure that the escalation declined (already escalated since its last
+      // readmission, or no needs-clarification dir) must never reach the blind-redraft path below: a redraft
+      // would reproduce the identical turn-exhaustion timeout. Leave it parked for a human scope decision.
+      if (isStructurallyOversizedDraftFailure(task)) {
         summary.exhausted++;
         continue;
       }
@@ -841,7 +891,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
         writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-        summary.requeued++;
+        countRequeue(task);
         continue;
       }
 
@@ -888,6 +938,14 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         continue;
       }
       if (blockSig !== null) task._prevBlockSignature = blockSig;
+      // 2026-12-23 (premature-stop loop): a budget tag that ends a pass early is counted on the task by agentic-draft-common.js (prematureStopCount).
+      // At the limit (2) the task takes the same exhausted path as a build that used its two continuations, instead of being requeued every sweep.
+      if (retryableDraftBlock && Number(task.prematureStopCount) >= 2) {
+        appendHistoryEvent(task, 'exhausted', `premature budget stop reached ${task.prematureStopCount} -- no further automatic continuation`);
+        handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, ghostRoot, retryCount });
+        summary.exhausted++;
+        continue;
+      }
       if (retryCount >= MAX_LOCAL_REJECT_RETRIES && !isContinuation) {
         // Exhaustion policy (which sources escalate to a human vs stamp-and-stay, the
         // idempotency guards, ghost-debt filing, file move) extracted to the standalone
@@ -1101,7 +1159,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
       // writeTaskAndUnlinkOld only unlinks when the source and destination genuinely
       // differ, or we'd delete the file we just wrote.
       writeTaskAndUnlinkOld(instancesDir, task, newPath, filePath);
-      summary.requeued++;
+      countRequeue(task);
     } catch (e) {
       console.warn('[reject-retry-check] requeue failed for', filePath, e.message, e.code);
       summary.errors++;

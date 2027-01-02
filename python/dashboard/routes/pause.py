@@ -30,6 +30,12 @@ def api_pause_set(scope):
     ok, error = set_pause(scope, (reason or "")[:200], ttl)
     if not ok:
         abort(500, description=error)
+    if scope == "node":
+        # The node pause also holds the background sweeps; their marker records the node pause as its source.
+        ok, error = set_pause("sweeps", (reason or "")[:200], ttl, source="node pause")
+        if not ok:
+            clear_pause("node")                      # do not leave the node pause without its sweeps half
+            abort(500, description=error)
     return jsonify(pause_status())
 
 
@@ -42,4 +48,8 @@ def api_pause_clear(scope):
     ok, error = clear_pause(scope)
     if not ok:
         abort(500, description=error)
+    if scope == "node":
+        ok, error = clear_pause("sweeps")
+        if not ok:
+            abort(500, description=error)
     return jsonify(pause_status())

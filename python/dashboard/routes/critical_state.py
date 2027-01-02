@@ -29,21 +29,20 @@ logger = logging.getLogger(__name__)
 NO_TARGET = 'clear needs "id" in the body, or "all": true to clear every item'
 
 CRITICAL_JS = Path(__file__).resolve().parent.parent.parent.parent / "src" / "critical-state.js"
-NODE_TIMEOUT_S = 15
 TYPES = {"task": "set-task", "feature": "set-feature"}
 # The same shape the JS side accepts (src/critical-state.js ID_RE). A leading dash is refused: the CLI would read it as a flag and clear every item.
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,299}")
 
 
 def _run_node(*args):
-    return subprocess.run(["node", str(CRITICAL_JS), *args], capture_output=True, text=True, timeout=NODE_TIMEOUT_S, env=os.environ.copy())
+    return subprocess.run(["node", str(CRITICAL_JS), *args], capture_output=True, text=True, env=os.environ.copy())
 
 
 def _answer(run, *args):
     """(the command's JSON object or None, its exit code or None, error text). Never raises."""
     try:
         done = (run or _run_node)(*args)
-    except Exception as exc:  # noqa: BLE001 - node missing or timed out
+    except Exception as exc:  # noqa: BLE001 - node missing or failed
         return None, None, str(exc)[:200]
     for line in reversed((done.stdout or "").strip().splitlines()):
         try:
@@ -96,18 +95,75 @@ def set_critical(body, run=None):
     return {"ok": False, "error": str(data.get("error") or err or "not set")}, 400
 
 
-def clear(ident, run=None):
+def clear(ident, run=None, by=None):
     """Remove the item with this id from the list, or every item when ident is None.
 
     The JS side answers {ok, cleared} where cleared is the removed item or null
     (for an id not on the list). Returns (payload, 200) on success, (payload,
     500) when the JS command fails or answers unexpectedly.
     """
-    args = ("clear", ident) if ident else ("clear",)
+    args = ["clear"] + ([ident] if ident else []) + (["--by", by] if by else [])
     data, code, err = _answer(run, *args)
     if data is None or code != 0 or data.get("ok") is not True:
         return {"ok": False, "error": err or "clear failed"}, 500
     return data, 200
+
+
+def replace_critical_entry(old_id: str, new_id: str) -> bool:
+    """Move the critical slot from ``old_id`` to ``new_id``.
+
+    Reads the current critical list, applies ``move_critical_slot`` from the
+    archive_replacement helper (which renames the old entry's id to the new
+    id, keeping its ``setBy`` and ``setAt``, or drops the old entry if
+    ``new_id`` is already on the list), and writes the result through the
+    existing critical-list writer (clear all, then re-add each item).
+
+    Returns ``True`` on success. Raises on write failure so the caller (the
+    archive route) can refuse the archive.
+
+    An ``old_id`` not on the list and a ``new_id`` already on the list are
+    normal results and not failures: they return ``True`` without raising.
+    """
+    # 1. Read the current list.
+    payload, _code = status()
+    if not payload.get("ok"):
+        # Status failed: cannot read the list, cannot proceed.
+        raise RuntimeError(payload.get("error") or "status failed")
+    items = payload.get("items")
+    if not isinstance(items, list):
+        raise RuntimeError("critical list has no items array")
+
+    # 2. Apply the slot move.
+    from archive_replacement import move_critical_slot  # noqa: E402 - lazy to avoid top-level cycle risk
+    new_items, changed = move_critical_slot(items, old_id, new_id)
+    if not changed:
+        # old_id was not on the list: nothing to do, but this is not an error.
+        return True
+
+    # 3. Write the updated list through the existing writer.
+    #    The writer only handles one item at a time, so clear first, then add
+    #    each item from the new list.
+    clear_payload, clear_code = clear(None)
+    if clear_code != 200:
+        raise RuntimeError(clear_payload.get("error") or "clear failed")
+
+    for entry in new_items:
+        entry_type = entry.get("type")
+        entry_id = entry.get("id")
+        entry_by = entry.get("setBy")
+        if not entry_type or not isinstance(entry_id, str) or not entry_id.strip():
+            continue
+        args = [f"set-{entry_type}", entry_id.strip()]
+        if isinstance(entry_by, str) and entry_by.strip():
+            args += ["--by", entry_by.strip()[:80]]
+        add_payload, add_code = _answer(None, *args)
+        if add_payload is None or add_code != 0:
+            raise RuntimeError(
+                add_payload.get("error") if isinstance(add_payload, dict) else (
+                    f"set-{entry_type} failed for {entry_id}"
+                )
+            )
+    return True
 
 
 @critical_state_bp.route("/api/critical", methods=["GET"])
@@ -130,7 +186,7 @@ def api_critical_clear():
     ident = body.get("id")
     ident = ident.strip() if isinstance(ident, str) else ""
     by = body.get("by")
-    by = by.strip()[:80] if isinstance(by, str) and by.strip() else "unset"
+    by = by.strip()[:80] if isinstance(by, str) and by.strip() else None
     if ident:
         if not ID_RE.fullmatch(ident):
             return jsonify({"ok": False, "error": "id is needed: a task id or a feature slug"}), 400
@@ -139,6 +195,6 @@ def api_critical_clear():
         mode, target = "all", None
     else:
         return jsonify({"ok": False, "error": NO_TARGET}), 400
-    payload, code = clear(target)
-    logger.info("critical clear mode=%s target=%s by=%s result=%s", mode, target or "all", by, "ok" if code == 200 else "error")
+    payload, code = clear(target, by=by)
+    logger.info("critical clear mode=%s target=%s by=%s result=%s", mode, target or "all", by or "unset", "ok" if code == 200 else "error")
     return jsonify(payload), code

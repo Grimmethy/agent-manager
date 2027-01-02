@@ -12,21 +12,22 @@ const UNWRITTEN_TYPE = 'failure-case-unwritten';
 
 // Holder is entry.developer, else fallbackDeveloper, else null. With no holder nothing is recorded as a case;
 // an unwritten marker is logged instead and null is returned.
-function openFailureCase(pipelineDir, { taskId, reasonClass, entry, fallbackDeveloper } = {}) {
+function openFailureCase(pipelineDir, { taskId, reasonClass, stage, entry, fallbackDeveloper } = {}) {
   const holder = (entry && entry.developer) || fallbackDeveloper || null;
   if (!holder) {
-    logPipelineEvent(pipelineDir, UNWRITTEN_TYPE, { taskId, reasonClass });
+    logPipelineEvent(pipelineDir, UNWRITTEN_TYPE, { taskId, reasonClass, stage });
     return null;
   }
-  const record = { taskId, reasonClass, holder, openedAt: new Date().toISOString() };
+  const record = { taskId, stage, reasonClass, holder, openedAt: new Date().toISOString() };
   logPipelineEvent(pipelineDir, CASE_TYPE, record);
   return record;
 }
 
 // Malformed lines are skipped by readPipelineHistory, so one corrupt line does not hide the rest.
 function listFailureCases(pipelineDir) {
-  return readPipelineHistory(pipelineDir, { type: CASE_TYPE }).map(({ taskId, reasonClass, holder, openedAt }) => ({
+  return readPipelineHistory(pipelineDir, { type: CASE_TYPE }).map(({ taskId, stage, reasonClass, holder, openedAt }) => ({
     taskId,
+    stage,
     reasonClass,
     holder,
     openedAt,

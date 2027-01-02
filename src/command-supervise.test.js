@@ -68,6 +68,23 @@ test('supervise: a tree whose only change per window is the same small timer rea
   assert.equal(await f.done, 124);
 });
 
+test('supervise: a tree where only a timer moves a few bytes, with a silent pipe reader beside it, is ended as stuck', async () => {
+  const f = fake([{ pids: [1, 2, 3], wrote: 16, piped: 40 }, { pids: [1, 2, 3], wrote: 32, piped: 40 }, { pids: [1, 2, 3], wrote: 48, piped: 40 }]);
+  f.tick();
+  f.tick();
+  assert.deepEqual(f.child.kills, ['SIGKILL']);
+  f.child.emit('close', null);
+  assert.equal(await f.done, 124);
+});
+
+test('supervise: a pipe reader that read a few bytes since the last window does not end the run', async () => {
+  const f = fake([{ pids: [1, 2], wrote: 0, piped: 0 }, { pids: [1, 2], wrote: 0, piped: 7 }, { pids: [1, 2], wrote: 0, piped: 14 }]);
+  for (let i = 0; i < 3; i += 1) f.tick();
+  assert.deepEqual(f.child.kills, []);
+  f.child.emit('close', 0);
+  assert.notEqual(await f.done, 124);
+});
+
 test('supervise: a window with a new pid does not end the run', async () => {
   const f = fake([{ pids: [1], wrote: 0 }, { pids: [1, 2], wrote: 0 }, { pids: [1, 3], wrote: 0 }]);
   for (let i = 0; i < 3; i += 1) f.tick();
@@ -90,6 +107,32 @@ test('supervise: a window with printed output does not end the run', async () =>
   assert.deepEqual(f.child.kills, []);
   f.child.emit('close', 0);
   assert.notEqual(await f.done, 124);
+});
+
+test('supervise: new process ids that run nothing new (a loop that only sleeps) are ended as stuck', async () => {
+  const f = fake([1, 2, 3].map((n) => ({ pids: [10, 10 + n], cmds: ['bash loop', 'sleep 30'], wrote: 0 })));
+  f.tick();
+  f.tick();
+  assert.deepEqual(f.child.kills, ['SIGKILL']);
+  f.child.emit('close', null);
+  assert.equal(await f.done, 124);
+});
+
+test('supervise: a command line the run has not had before keeps it going', async () => {
+  const f = fake(['a', 'b', 'c'].map((n, i) => ({ pids: [10, 11 + i], cmds: ['make', `cc ${n}.c`], wrote: 0 })));
+  for (let i = 0; i < 3; i += 1) f.tick();
+  assert.deepEqual(f.child.kills, []);
+  f.child.emit('close', 0);
+  assert.notEqual(await f.done, 124);
+});
+
+test('a real loop that only sleeps is ended as stuck', () => {
+  withRepo(1000, ({ draft }) => {
+    // It ends by itself after 30 s, so a broken supervisor cannot leave it running.
+    const r = draft('while [ $SECONDS -lt 30 ]; do sleep 0.7; done; echo done');
+    assert.equal(r.stoppedBecause, STUCK, JSON.stringify(r));
+    assert.equal(r.exitCode, 124);
+  });
 });
 
 test('readProgress: reads a process and its children, and refuses pid 1 and unreadable pids', () => {

@@ -168,6 +168,8 @@ function sandboxEnv(tmpDir, sandboxRoot) {
     // The differential check reverses the diff in this same worktree and re-runs. Python's .pyc cache is keyed on source mtime (whole seconds) and size, so a
     // file rewritten within the same second to a same-size variant would keep serving the DIFF's bytecode on the "base" run and blame the base for the diff's failure.
     PYTHONDONTWRITEBYTECODE: '1',
+    // This sandbox shares the network: without this a test that forgot its stub reaches the real model with no lock. Nothing listens here.
+    OLLAMA_URL: 'http://127.0.0.1:9',
   };
 }
 
@@ -204,6 +206,21 @@ function runSandboxed({ worktreeDir, bin, args, timeoutMs, pythonBin, mainRepoRo
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort */ }
   }
+}
+
+// Detects a run in which no test actually executed. Returns { noTestRan: true, reason } on detection, or null otherwise.
+// A pytest-style run whose interpreter has no pytest answers with only the interpreter's own 'No module named pytest' line (anchored, so a real FAILED run that mentions it is not misread).
+// Exit 5 counts as no test ran only on the runner's own summary line ('NO TESTS RAN', 'no tests ran in 0.01s') and never beside a listed failure or error:
+// unittest also exits 5 when setUpClass fails, and the code under test can print the same words.
+function classifyNoTestRan(r, args) {
+  if (!r || typeof r.exitCode !== 'number') return null;
+  const raw = String(r.fullOutput || r.output || '').replace(/\x1b\[[0-9;]*m/g, '').replace(/\r/g, '\n');   // colours and carriage returns must not hide a listed failure
+  const mod = args && args.includes('-m') ? args[args.indexOf('-m') + 1] : null;
+  if (mod === 'pytest' && r.exitCode !== 0 && /^(?:\S*python\S*:\s*|ModuleNotFoundError:\s*)no module named ['"]?pytest['"]?\s*$/i.test(raw.trim())) return { noTestRan: true, reason: 'pytest is not installed for this python' };
+  if (r.exitCode !== 5) return null;
+  if (/^[ \t]*(?:FAILED|ERROR|FAIL)\b/m.test(raw) || /\b[1-9]\d* (?:failed|errors?)\b/.test(raw)) return null;
+  if (!(mod === 'pytest' ? /^[= ]*no tests ran(?: in \d.*)?[= ]*$/m : /^NO TESTS RAN\b/m).test(raw)) return null;
+  return { noTestRan: true, reason: `no tests ran (${mod || 'python'})` };
 }
 
 // The worktree's node_modules is a PRIVATE COPY (copyNodeModules), so a relative link to a sibling checkout dangles there. Point each such link at its real
@@ -270,6 +287,14 @@ function hostPythonProbe(pythonBin, repoRoot) {
 // message individually (first failure's message stays intact), and append a marker to each capped
 // message stating how many characters were dropped. The caller parses the FULL output before any
 // MAX_OUTPUT_CHARS cap and then runs this on the parsed failures so no test name is lost to truncation.
+// The one cut for stored text: keep the first maxChars characters and append a marker saying how many were dropped.
+// Non-strings and text within the limit come back unchanged. capFailureMessages (reason text) and the test-name writes both use it.
+function cutText(text, maxChars) {
+  if (typeof text !== 'string' || text.length <= maxChars) return text;
+  const dropped = text.length - maxChars;
+  return text.slice(0, maxChars) + `\n[Gate output truncated: ${dropped} characters dropped]`;
+}
+
 function capFailureMessages(failures, maxChars) {
   if (!Array.isArray(failures) || failures.length === 0) return failures;
   const result = [];
@@ -282,16 +307,7 @@ function capFailureMessages(failures, maxChars) {
       result.push({ ...f, message: f.message });   // first failure: message kept intact
     } else {
       const msg = f.message || '';
-      if (msg.length > maxChars) {
-        const kept = msg.slice(0, maxChars);
-        const dropped = msg.length - maxChars;
-        result.push({
-          ...f,
-          message: kept + `\n[Gate output truncated: ${dropped} characters dropped]`,
-        });
-      } else {
-        result.push({ ...f, message: msg });
-      }
+      result.push({ ...f, message: cutText(msg, maxChars) });
     }
   }
   return result;
@@ -380,7 +396,7 @@ function extraCoveringMax(env = process.env) {
   return Number.isInteger(v) && v >= 0 ? v : 6;
 }
 
-function findTestsWithSymbolFallback(repoRoot, changedFiles, diff) {
+function selectCoveringTests(repoRoot, changedFiles, diff) {
   const primary = findAffectedTestFiles(repoRoot, changedFiles);
   const max = extraCoveringMax();
   if (max === 0) return primary.js.length || primary.py.length ? primary : findSymbolCoveringTests(repoRoot, changedFiles, extractChangedSymbols(diff));
@@ -478,17 +494,62 @@ function parseModifiedHunks(diff) {
   return out;
 }
 
+// Classifies a Python test file's text: 'pytest' when it imports pytest, or when it has module-level test_ functions and no unittest.TestCase class;
+// otherwise 'unittest'. Pure: no file or process access.
+function classifyPyTestFile(text) {
+  const src = String(text || '');
+  if (/^\s*class\s+\w+\s*\([^)]*\bTestCase\b/m.test(src)) return 'unittest';
+  if (/^\s*(?:import\s+pytest\b|from\s+pytest\b)/m.test(src)) return 'pytest';
+  if (/^def\s+test_\w*\s*\(/m.test(src)) return 'pytest';
+  return 'unittest';
+}
+
+// Failing test names from a pytest run (-rfE prints FAILED or ERROR <path>::<name> lines). Also reads the unittest FAIL:/ERROR: lines via
+// parsePyTestFailures. A run where pytest itself is missing names that, so the blocked reason says why instead of listing no test.
+function parsePythonFailures(output) {
+  const text = String(output || '');
+  const out = [];
+  const re = /^(?:FAILED|ERROR|SUBFAILED\b.*?) ([^\s:]+(?:::\S+|\.py(?=\s|$)))/gm;
+  let m;
+  while ((m = re.exec(text))) out.push(m[1]);
+  if (!out.length && /No module named pytest\b/.test(text)) return ['pytest is not installed for this python'];
+  return out.concat(parsePyTestFailures(text));
+}
+
 // The `python -m unittest` arguments for the covering Python test files. A file is named by its dotted module path (python/dashboard/test_x.py ->
 // python.dashboard.test_x), EXCEPT under a top-level `test/` directory: Python's own standard-library package `test` shadows it, so `test.test_x`
 // fails with ModuleNotFoundError and a correct change is blocked with zero model calls spent (JournalForge, SparForge, CutForge, VoiceForge, VideoForge
 // and CharacterForge all keep their tests there). Such a file runs by discovery from its own directory instead. The suites run one file per process,
 // so discovery is used only for a single-file list; a longer list keeps the dotted form.
-function pythonTestArgs(files) {
+function pythonTestArgs(files, readText) {
   const list = files || [];
+  // A single pytest-style file (no TestCase class, module-level test_ functions or an import of pytest) runs under pytest so its tests are found.
+  if (list.length === 1 && typeof readText === 'function' && classifyPyTestFile(readText(list[0])) === 'pytest') return ['-m', 'pytest', '-q', '-rfE', list[0]];
   if (list.length === 1 && /^test\//.test(list[0])) {
     return ['-m', 'unittest', 'discover', '-s', path.posix.dirname(list[0]), '-p', path.posix.basename(list[0])];
   }
   return ['-m', 'unittest', ...list.map((f) => f.replace(/\.py$/, '').replace(/\//g, '.'))];
+}
+
+// The interpreter a draft's own Python test command names: the worktree's .venv when resolvePython picks it, else python3 (also when root is undefined).
+function draftPython(root) {
+  if (root && resolvePython({ repoRoot: root }) === path.join(root, '.venv', 'bin', 'python')) return '.venv/bin/python';
+  return 'python3';
+}
+
+// The paragraph the write draft gets about its own Python test check. Its commands are built by pythonTestArgs (the reviewer's own rule), never copied.
+function pythonTestCommandNote(root) {
+  const py = draftPython(root);
+  const cmd = (files, readText) => `${py} ${pythonTestArgs(files, readText).join(' ')}`;
+  const unit = cmd(['<folder>/<test_file>.py'], () => '');
+  const discover = cmd(['test/<test_file>.py'], () => '');
+  const pytestForm = cmd(['<folder>/<test_file>.py'], () => 'import pytest\n');
+  return [
+    'If you add or change a Python test, your last check of it is the exact command below, run from the repo root, with no cd and no PYTHONPATH. If that command cannot import a module, fix it inside the test file (put the folder on sys.path there), never by changing the command. Report this command and its output.',
+    unit,
+    discover,
+    pytestForm,
+  ].join('\n');
 }
 
 // A hunk whose changed lines are all blank, comments, imports/requires or module.exports lines cannot change behavior a test could observe.
@@ -738,11 +799,14 @@ function checkChangedFilesSyntax({ worktreeDir, files, rawDiff, run, py, repoRoo
   return out;
 }
 
+// The default collaborators verifyDiff uses. Exported so a test can reach the real findTests entry through the same object review uses.
+const DEFAULT_VERIFY_DEPS = {
+  prepare: prepareAdhocWorktree, applyDiff: applyPartialDiff, unapplyDiff: unapplyPartialDiff, cleanup: cleanupAdhocWorktree, run: runSandboxed,
+  relink: relinkExternalDependencies, provision: copyPackageNodeModules, resolvePy: resolvePython, findTests: selectCoveringTests, pyProbe: hostPythonProbe, replay: (args) => require('./gate-replay.js').replayGates(args),
+};
+
 function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBranch, pythonBin, budgetMs = TOTAL_BUDGET_MS, checkUnpinned = false, pipelineDir = null, checkReplay = false, checkRepro = false, deps = {} }) {
-  const d = {
-    prepare: prepareAdhocWorktree, applyDiff: applyPartialDiff, unapplyDiff: unapplyPartialDiff, cleanup: cleanupAdhocWorktree, run: runSandboxed,
-    relink: relinkExternalDependencies, provision: copyPackageNodeModules, resolvePy: resolvePython, findTests: findTestsWithSymbolFallback, pyProbe: hostPythonProbe, replay: (args) => require('./gate-replay.js').replayGates(args), ...deps,
-  };
+  const d = { ...DEFAULT_VERIFY_DEPS, ...deps };
   const result = { status: 'inconclusive', reasons: [], apply: null, tests: null, commands: [] };
   const inconclusive = (reason) => { result.reasons.push(reason); return result; };
   if (!String(rawDiff || '').trim()) return inconclusive('no diff to verify');
@@ -784,6 +848,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     let flakyRetried = false;      // a failing file passed on a second run with the diff: the status is inconclusive, never failed or passed
     const failures = [];
     const failedSuites = [];       // suites that failed WITH the diff, pending attribution against the base
+    const ranNoTest = [];   // the covering files that could not run: no test ran in them, or they could not start
     const contradictedCmds = [];   // claimed-PASS commands that exited non-zero WITH the diff, pending attribution
     const runOne = (bin, args, timeoutMs, { tolerateTimeout = false, cwd } = {}) => {
       const remaining = deadline - Date.now();
@@ -803,7 +868,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     const suites = [];
     const depSuites = [];
     const jsArgs = (files) => ['--test', ...files];
-    const pyArgs = pythonTestArgs;
+    const pyArgs = (files) => pythonTestArgs(files, (f) => { try { return fs.readFileSync(path.join(worktreeDir, f), 'utf8'); } catch { return ''; } });
     // JS test files go to the runner their own package uses (lib/js-test-runner.js): node:test for plain .js, vitest for a package that declares it (.tsx!), and a
     // stated 'no runner' skip otherwise -- node cannot execute a .tsx, so running it anyway only ever produced a spurious failure.
     const jsPlan = partitionJsTests(worktreeDir, affected.js);
@@ -813,10 +878,10 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     if (noRunner.length) { result.noRunner = noRunner.map((x) => ({ file: x.file, reason: x.reason })).slice(0, 12); }
     if (jsPlan.nodeTest.length) suites.push({ label: 'js', bin: 'node', buildArgs: jsArgs, files: jsPlan.nodeTest, parse: parseNodeTestFailures });
     for (const [pkgRel, files] of jsPlan.vitest) suites.push(vitestSuite(pkgRel, files));
-    if (affected.py.length) suites.push({ label: 'py', bin: 'python', buildArgs: pyArgs, files: affected.py, parse: parsePyTestFailures });
+    if (affected.py.length) suites.push({ label: 'py', bin: 'python', buildArgs: pyArgs, files: affected.py, parse: parsePythonFailures });
     if (depJsPlan.nodeTest.length) depSuites.push({ label: 'js', bin: 'node', buildArgs: jsArgs, files: depJsPlan.nodeTest, parse: parseNodeTestFailures });
     for (const [pkgRel, files] of depJsPlan.vitest) depSuites.push(vitestSuite(pkgRel, files));
-    if (tiers.dependents.py.length) depSuites.push({ label: 'py', bin: 'python', buildArgs: pyArgs, files: tiers.dependents.py, parse: parsePyTestFailures });
+    if (tiers.dependents.py.length) depSuites.push({ label: 'py', bin: 'python', buildArgs: pyArgs, files: tiers.dependents.py, parse: parsePythonFailures });
     // A vitest suite needs its package's node_modules inside the sandbox worktree (copied on demand, size-capped). If it cannot be provided the files are
     // reported as 'no runner' with the reason -- never as a failure of the diff.
     const provisioned = new Map();
@@ -853,12 +918,28 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             }
           }
           const r = runOne(s.bin, one.buildArgs(one.files), TEST_TIMEOUT_MS, { cwd: s.cwd });
-          if (!r.ran) { result.tests = null; break; }
+          if (!r.ran) {
+            // A covering file that could not start is no pass either, also beside a confirmed command. What the other files showed is kept, and they still run.
+            ranNoTest.push({ file, runner: s.label, reason: r.reason });
+            result.tests.couldNotRun = ranNoTest;
+            if (result.tests.passed !== false) result.tests.passed = null;
+            continue;
+          }
           result.tests.ran.push(file);
           if (r.timedOut) { result.tests.timedOut = true; if (result.tests.passed !== false) result.tests.passed = null; (result.tests.timedOutFiles = result.tests.timedOutFiles || []).push(file); continue; }
-          if (r.exitCode !== 0) { result.tests.passed = false; failedSuites.push({ s: one, names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] }); }
+          if (r.exitCode !== 0) {
+            const noTestRan = classifyNoTestRan(r, one.buildArgs(one.files));
+            if (noTestRan) {
+              result.tests.ran = result.tests.ran.filter((f) => f !== file);   // a file that ran no test is not in `ran`
+              ranNoTest.push({ file, runner: s.label, reason: noTestRan.reason });
+              result.tests.couldNotRun = ranNoTest;
+              if (result.tests.passed !== false) result.tests.passed = null;   // never a pass; a real failure of another file stays a failure
+            } else {
+              result.tests.passed = false;
+              failedSuites.push({ s: one, names: capFailureMessages(s.parse(r.fullOutput), MAX_OUTPUT_CHARS), raw: r.fullOutput, missing: r.missingModules || [] });
+            }
+          }
         }
-        if (!result.tests) break;
       }
       // Files that ran to completion and passed (the evidence the reviewers can lean on even when another file could not finish).
       if (result.tests) {
@@ -959,7 +1040,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             else if (b.exitCode !== 0) {
               const baseNames = f.s.parse(b.fullOutput || b.output);
               const fresh = f.names.filter((n) => !baseNames.includes(n));
-              result.tests.preexisting = [...(result.tests.preexisting || []), ...f.names.filter((n) => baseNames.includes(n))];
+              result.tests.preexisting = [...(result.tests.preexisting || []), ...f.names.filter((n) => baseNames.includes(n)).map((n) => cutText(n, MAX_OUTPUT_CHARS))];
               attributable = (baseNames.length && fresh.length) ? fresh : null;   // base fails with no nameable test = a whole-suite/env failure: not the diff's doing
               // Every test that fails WITH the diff is named and fails identically on the base: the diff introduced nothing. The rest of that file ran and passed,
               // so this is NOT unattributable -- it is a clean result with listed pre-existing failures (2026-10-08: agentic-draft-common.test.js has one test that
@@ -982,7 +1063,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
                 continue;
               }
             }
-            result.tests.failures.push(...attributable);
+            result.tests.failures.push(...attributable.map((n) => cutText(n, MAX_OUTPUT_CHARS)));
             if (f.dependent) result.tests.passed = false;
             result.tests.raw = f.raw;
             failures.push(`covering ${f.s.label} tests failed`);
@@ -1018,17 +1099,20 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
       result.evidence = null;
       return result;
     }
-    if (unattributable.length) return inconclusive(unattributable.join('; '));
+    // A covering file that could not run (no test ran, or pytest missing) is never a pass: the reviewers get the file, runner and reason, also beside a timeout or a file that already fails on the base.
+    const couldNotRun = ranNoTest.map((c) => `covering ${c.runner} tests could not run on ${c.file}: ${c.reason}`);
+    if (unattributable.length) return inconclusive([...couldNotRun, ...unattributable].join('; '));
     if (sandboxMissing && !anyExecuted) {
       const reasons = [...notRunReasons];
       const onlySandbox = !reasons.length || reasons.every((x) => x === 'bwrap sandbox unavailable');
       return inconclusive(onlySandbox ? 'the bwrap sandbox is unavailable, so nothing was executed' : `nothing was executed: ${reasons.join('; ')}`);
     }
-    if (anyTimeout) {
-      const unverified = (result.tests && result.tests.timedOutFiles) || [];
-      return inconclusive(unverified.length
-        ? `covering tests timed out after ${Math.round(TEST_TIMEOUT_MS / 1000)}s or the review budget (${unverified.length} file(s) unverified, not a failure: ${unverified.join(', ')})`
-        : 'a check timed out, which is not a failure');
+    const unverified = (result.tests && result.tests.timedOutFiles) || [];
+    if (anyTimeout || couldNotRun.length) {
+      const late = unverified.length
+        ? [`covering tests timed out after ${Math.round(TEST_TIMEOUT_MS / 1000)}s or the review budget (${unverified.length} file(s) unverified, not a failure: ${unverified.join(', ')})`]
+        : anyTimeout ? ['a check timed out, which is not a failure'] : [];
+      return inconclusive([...couldNotRun, ...late].join('; '));
     }
     const confirmed = (result.tests && result.tests.passed === true) || result.commands.some((c) => c.outcome === 'confirmed');
     if (!confirmed) return inconclusive('no covering tests and no runnable acceptance commands were found');
@@ -1079,10 +1163,20 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
   }
 }
 
+// The verdict the prompt shows, from the verdictOf result in src/review-claim-verdict.js: 'passed' or 'failed' as is, and 'inconclusive' with the reason appended.
+// Not yet wired into the verdict prompt; that is the next step.
+function deriveVerdict(v) {
+  if (!v || typeof v !== 'object') return 'inconclusive';
+  if (v.verdict === 'passed' && (v.basis === 'tests' || v.basis === 'command')) return 'passed';
+  if (v.verdict === 'failed') return 'failed';
+  return v.reason ? `inconclusive:${v.reason}` : 'inconclusive';
+}
+
 module.exports = {
+  deriveVerdict,
   unpinnedBlockDecision,
   extraCoveringMax,
-  pythonTestArgs, checkChangedFilesSyntax, splitCoveringTiers, extractChangedSymbols, findSymbolCoveringTests, findTestsWithSymbolFallback,
+  pythonTestArgs, pythonTestCommandNote, draftPython, checkChangedFilesSyntax, splitCoveringTiers, extractChangedSymbols, findSymbolCoveringTests, selectCoveringTests, DEFAULT_VERIFY_DEPS,
   verifyDiff, addedTestNames, relinkExternalDependencies, sandboxUnresolvedDependency, pythonSandboxUnresolvedDependency, unapplyPartialDiff, parseModifiedHunks, isTrivialHunk, isTestFile, checkUnpinnedHunks, MAX_UNPINNED_HUNKS, extractChangedFiles, extractRunnableCommands, classifyCommand, tokenize, runSandboxed, worktreePaths, capFailureMessages,
   COMMAND_TIMEOUT_MS, TEST_TIMEOUT_MS, TOTAL_BUDGET_MS, resolveTestTimeoutMs, DEFAULT_TEST_TIMEOUT_MS,
   checkFailsOnBase, splitDiffFiles, checkTestPinning,

@@ -7,7 +7,7 @@
 // record into a registered project's pipeline. One entry that cannot be worked out or that fails never stops the others.
 //
 // Who starts it: scripts/scheduler-ensure.sh, from the watchdog's plugin loop (one copy, under a lock). It writes drain-scheduler.pid so that
-// scripts/stop.sh stops it with the pipeline. When its own source files change it exits once no job is running, and is started again with the new code.
+// scripts/stop.sh stops it with the pipeline. When its own source files, or any other module of this folder it has loaded, change it exits once no job is running, and is started again with the new code.
 //
 // Kill switch: AGENT_MANAGER_SCHEDULER=off. Registry: SCHEDULE_PATH, else <repo>/schedule.json. Ledger: see schedule-ledger.js.
 
@@ -28,6 +28,14 @@ const SETTLE_MS = 500;
 const OUTPUT_TAIL_BYTES = 400;
 const OWN_CODE = /^(scheduler|schedule-[a-z-]+)\.js$/;
 const REPO_ROOT = path.join(__dirname, '..');
+
+// Is `name`, a file in `dir`, a code change for this scheduler? Its own files always are. Any other .js module of the folder counts when the running
+// process has loaded it (`loadedKeys` is require.cache's keys). Test files never count. Pure: the loaded keys are passed in, so a test can fix them.
+function codeChangeCounts(name, loadedKeys, dir = __dirname) {
+  if (OWN_CODE.test(name)) return true;
+  if (!name.endsWith('.js') || name.endsWith('.test.js')) return false;
+  return loadedKeys.includes(path.join(dir, name));
+}
 
 const safeName = (id) => String(id).replace(/[^A-Za-z0-9._-]/g, '_');
 
@@ -278,11 +286,11 @@ function main(env = process.env) {
   process.on('SIGINT', () => leave('SIGINT: stopping'));
   const failWatch = (e) => leave(`file watch failed: ${e.message}`, 1);
   watchFolder(path.dirname(schedulePath), (name) => name === path.basename(schedulePath), () => scheduler.changed(), failWatch);
-  watchFolder(__dirname, (name) => OWN_CODE.test(name), () => { codeChanged = true; restartIfIdle(); }, failWatch);
+  watchFolder(__dirname, (name) => codeChangeCounts(name, Object.keys(require.cache)), () => { codeChanged = true; restartIfIdle(); }, failWatch);
   log(`running (pid ${process.pid}), ledger ${ledger.file}`);
   scheduler.start();
 }
 
 if (require.main === module) main();
 
-module.exports = { createScheduler, runCommand, queueTask, watchFolder, main, OWN_CODE };
+module.exports = { createScheduler, runCommand, queueTask, watchFolder, main, OWN_CODE, codeChangeCounts };

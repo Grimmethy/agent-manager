@@ -30,18 +30,29 @@ function criticalLines(items, claims) {
 }
 
 // Draw the lines into `container`: one block element per line, plain text only, wrapping inside a 375 px column instead of scrolling sideways.
-function renderCriticalLines(container, lines, doc) {
+function renderCriticalLines(container, lines, doc, numbers) {
   const d = doc || (container && container.ownerDocument) || (typeof document !== 'undefined' ? document : null);
   if (typeof container.replaceChildren === 'function') container.replaceChildren();
   else while (container.firstChild) container.removeChild(container.firstChild);
-  for (const line of Array.isArray(lines) && lines.length ? lines : ['Critical: idle']) {
+  const nums = Array.isArray(numbers) ? numbers : [];
+  const rows = Array.isArray(lines) && lines.length ? lines : ['Critical: idle'];
+  rows.forEach((line, i) => {
     const el = d.createElement('div');
     el.className = 'critical-line';
-    el.textContent = String(line);
     el.style.overflowWrap = 'anywhere';
     el.style.whiteSpace = 'normal';
+    if (nums[i] != null) {
+      // The number is text (not only a colour): the position from GET /api/critical, 1 = oldest.
+      const no = d.createElement('span');
+      no.className = 'critical-line-no';
+      no.textContent = `${nums[i]}. `;
+      el.appendChild(no);
+      el.appendChild(d.createTextNode(String(line)));
+    } else {
+      el.textContent = String(line);
+    }
     container.appendChild(el);
-  }
+  });
   return container;
 }
 

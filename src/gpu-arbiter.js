@@ -47,6 +47,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
 const sfl = require('./single-flight-lock.js');
 const memGuard = require('./mem-guard.js');
 
@@ -230,6 +231,24 @@ function waitForSlot(ticket, instancesDir, { deadline }) {
   }
 }
 
+// True when `dir` resolves to os.tmpdir(), /tmp or /dev/shm, or to a folder under one of them.
+// The separator check stops a sibling such as /tmpfoo from matching /tmp.
+function inTempDir(dir) {
+  const d = path.resolve(String(dir));
+  return [os.tmpdir(), '/tmp', '/dev/shm'].some((root) => {
+    const r = path.resolve(root);
+    return d === r || d.startsWith(r + path.sep);
+  });
+}
+
+// Under the test runner (NODE_TEST_CONTEXT set), ticket folders may only be created in a temp folder.
+// Any other folder is refused before it is made, so a test cannot leave real ticket state behind.
+function assertNotRealLineUnderTest(instancesDir) {
+  if (!process.env.NODE_TEST_CONTEXT) return;
+  if (inTempDir(instancesDir)) return;
+  throw new Error(`gpu-arbiter: ticket folder ${path.resolve(String(instancesDir))} refused inside a test run (use a temp folder)`);
+}
+
 // Register a ticket and block (busy-wait with sleeps, like single-flight-lock.js -- this
 // whole module blocks the calling process by design) until this ticket may proceed:
 // no higher-priority-class ticket exists, and this is the earliest ticket of its own
@@ -238,7 +257,8 @@ function waitForSlot(ticket, instancesDir, { deadline }) {
 // The caller MUST call handle.release() (use withGpu() to make that automatic). While
 // holding, a background interval re-touches the ticket and, if cancelRequested lands,
 // invokes onCancel() exactly once -- the caller wires that to abort its model call.
-function createTicket(instancesDir, { cls, key, model, taskId, phase }) {
+function createTicket(instancesDir, { cls, key, model, taskId, phase, oneCall }) {
+  assertNotRealLineUnderTest(instancesDir);
   const dir = ticketsDir(instancesDir, key);
   fs.mkdirSync(dir, { recursive: true });
 
@@ -250,18 +270,21 @@ function createTicket(instancesDir, { cls, key, model, taskId, phase }) {
 
   writeTicketAtomic(fp, {
     pid: process.pid, cls, taskId, phase, model,
-    startedAt: nowIso(), holding: false, cancelRequested: false,
+    startedAt: nowIso(), holding: false, cancelRequested: false, ...(oneCall ? { oneCall: true } : {}),
   });
 
   return { fp, name, myRank, mySeqNum, dir, key, cls, model, taskId, phase };
 }
 
 // This pid already has its spot for this key: a place ticket (holdPlace) or a ticket it is HOLDING right now (an outer withGpu around a
-// call that takes its own per-call ticket, e.g. runPlanWithTools inside a draft pass) of equal-or-higher priority. Waiting in the queue
+// call that takes its own per-call ticket, e.g. runPlanWithTools inside a draft pass). A place counts only in an equal or higher class. Waiting in the queue
 // then would deadlock: the outer holder keeps the flock while the inner waits behind a higher-class waiter that itself waits for the flock.
+// The tickets alone do not show every holder: withLock (a draft pass) takes the flock without a ticket, and a ticket that waited more than
+// TICKET_STALE_MS for the flock was swept (a hygiene sweep). So the lock's own in-process record is asked first (2026-12-30: the card idled 76% of 39 minutes).
 function shouldSkipWait(instancesDir, key, myRank) {
+  if (sfl.heldHere(instancesDir, key)) return true;
   return liveTickets(instancesDir, key).some(
-    (t) => t.pid === process.pid && (t.place || t.holding) && classRank(t.cls) <= myRank,
+    (t) => t.pid === process.pid && (t.holding || (t.place && classRank(t.cls) <= myRank)),
   );
 }
 
@@ -293,11 +316,11 @@ function acquireFlockWithCompat(instancesDir, key, cls, fp, holder) {
 // The caller MUST call handle.release() (use withGpu() to make that automatic). While
 // holding, a background interval re-touches the ticket and, if cancelRequested lands,
 // invokes onCancel() exactly once -- the caller wires that to abort its model call.
-function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = null, phase = null, onCancel = null } = {}) {
+function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = null, phase = null, onCancel = null, oneCall = false } = {}) {
   // lockKey overrides model as the actual serialization key when a caller passes one
   // (see this file's own header) -- model is still carried on the ticket as metadata.
   const key = lockKey || model; cls = effectiveClass(cls);
-  const ticket = createTicket(instancesDir, { cls, key, model, taskId, phase });
+  const ticket = createTicket(instancesDir, { cls, key, model, taskId, phase, oneCall });
   const { fp, name, myRank } = ticket;
   const ticketId = name.replace(/\.json$/, '');
 
@@ -395,6 +418,9 @@ function cancelBelow(instancesDir, model, cls) {
   const affected = [];
   for (const t of liveTickets(instancesDir, model)) {
     if (classRank(t.cls) <= myRank) continue;
+    // The lease of one model call (src/ollama-http.js): it ends with its answer, and the higher class is next in the line already. Killing the process would throw away
+    // a whole review or sweep for one answer.
+    if (t.oneCall) continue;
     patchTicket(t._fp, { cancelRequested: true });
     affected.push({ pid: t.pid, cls: t.cls, taskId: t.taskId, holding: !!t.holding });
   }
@@ -594,7 +620,7 @@ async function unloadLane(idOrGpu, { lanes, post = realPost, log = (m) => consol
 module.exports = {
   acquire, withGpu, holdPlace, cancelBelow, status,
   waitForSlot,
-  liveTickets, ticketsDir, pidAlive,
+  liveTickets, ticketsDir, pidAlive, inTempDir,
   CLASS_RANK, classRank,
   unloadLane, findLane,
   checkLoadFits, recordLoadKill, recordLoadSuccess, loadGuardStatus, readLoadGuard,

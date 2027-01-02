@@ -68,6 +68,24 @@ test('D: a refusal naming a data field with "is missing" is kept, not dropped', 
   assert.strictEqual(r.droppedClaims.length, 0);
 });
 
+test('F: "file does not exist in the repo" yields no symbol and the reason is kept', () => {
+  const dir = fixtureRepo('x = 1\n');
+  const reason = 'file does not exist in the repo';
+  assert.strictEqual(extractSymbolFromClaim(reason), null);
+  const r = verifySymbolClaims([reason], dir, 'master');
+  assert.deepStrictEqual(r.verifiedReasons, [reason]);
+  assert.strictEqual(r.droppedClaims.length, 0);
+});
+
+test('G: "the files and tests do not exist" yields no symbol and the reason is kept', () => {
+  const dir = fixtureRepo('x = 1\n');
+  const reason = 'the files and tests do not exist';
+  assert.strictEqual(extractSymbolFromClaim(reason), null);
+  const r = verifySymbolClaims([reason], dir, 'master');
+  assert.deepStrictEqual(r.verifiedReasons, [reason]);
+  assert.strictEqual(r.droppedClaims.length, 0);
+});
+
 test('C: prompt carries the standing no-timer rule sentence', () => {
   const { REVIEW_LINES } = require('../src/lib/poll-avoidance-lines.js');
   const text = Array.isArray(REVIEW_LINES) ? REVIEW_LINES.join(' ') : String(REVIEW_LINES);

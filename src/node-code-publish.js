@@ -15,13 +15,18 @@ const GIT_TIMEOUT_MS = 25000;
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const SHA_RE = /^[0-9a-f]{40}$/;
 
-function defaultRun(args, cwd) {
-  return execFileSync('git', args, {
-    cwd: cwd || undefined,
-    encoding: 'utf8',
-    timeout: GIT_TIMEOUT_MS,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+// Returns the git runner for one publish: timeoutMs reaches every git call it makes. exec is injectable for tests.
+function makeDefaultRun(timeoutMs, exec) {
+  const timeout = timeoutMs === undefined ? GIT_TIMEOUT_MS : timeoutMs;
+  const execFn = exec || execFileSync;
+  return function run(args, cwd) {
+    return execFn('git', args, {
+      cwd: cwd || undefined,
+      encoding: 'utf8',
+      timeout,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  };
 }
 
 function checkName(label, value) {
@@ -30,13 +35,21 @@ function checkName(label, value) {
   }
 }
 
+// A kept scratch repo is usable only when git's own markers are present. Without them git would look
+// for an enclosing repo and write into it, so such a folder is removed and made again.
+function isBareRepo(dir, fs) {
+  return ['HEAD', 'objects', 'refs'].every((name) => fs.existsSync(path.join(dir, name)));
+}
+
+// Two publishes never run at the same moment: the watchdog starts this step under a single-instance lock,
+// so the kept scratch repo `.scratch-<repo>.git` under outDir is only ever used by one run.
 function buildBundle(options) {
   const opts = options || {};
   const repoDir = opts.repoDir;
   const outDir = opts.outDir;
   const repo = opts.repo === undefined ? 'agent-manager' : opts.repo;
   const branch = opts.branch === undefined ? 'master' : opts.branch;
-  const run = opts.run || defaultRun;
+  const run = opts.run || makeDefaultRun(opts.timeoutMs, opts.exec);
   const fs = opts.fs || nodeFs;
   const now = opts.now || Date.now;
 
@@ -56,26 +69,44 @@ function buildBundle(options) {
   const partPath = finalPath + '.part';
 
   fs.mkdirSync(outDir, { recursive: true });
-  let scratch = null;
-  try {
-    scratch = fs.mkdtempSync(path.join(os.tmpdir(), `node-code-publish-${now()}-`));
-    run(['init', '--bare', '-q', scratch], undefined);
-    run(['fetch', '-q', repoDir, `${sourceRef}:${headRef}`], scratch);
-    run(['bundle', 'create', partPath, headRef], scratch);
-    run(['bundle', 'verify', partPath], scratch);
-    const listing = String(run(['ls-remote', partPath, headRef], scratch)).split('\n')[0] || '';
+  const scratchPath = path.join(outDir, `.scratch-${repo}.git`);
+  const kept = fs.existsSync(scratchPath);
+
+  // One attempt: an unusable scratch repo is made new, then the fetch forces the branch ref,
+  // and the ref check, bundle, verify and listed-sha check run as before.
+  const build = () => {
+    if (!isBareRepo(scratchPath, fs)) {
+      fs.rmSync(scratchPath, { recursive: true, force: true });
+      run(['init', '--bare', '-q', scratchPath], undefined);
+    }
+    run(['fetch', '-q', repoDir, `+${sourceRef}:${headRef}`], scratchPath);
+    const have = String(run(['rev-parse', '--verify', headRef], scratchPath)).trim();
+    if (have !== sha) {
+      throw new Error(`node-code-publish: scratch ${headRef} is ${have || 'missing'} after fetch but expected ${sha}`);
+    }
+    run(['bundle', 'create', partPath, headRef], scratchPath);
+    run(['bundle', 'verify', partPath], scratchPath);
+    const listing = String(run(['ls-remote', partPath, headRef], scratchPath)).split('\n')[0] || '';
     const listed = listing.split(/\s+/)[0];
     if (listed !== sha) {
       throw new Error(`node-code-publish: refusing, bundle ${headRef} is ${listed || 'missing'} but expected ${sha}`);
     }
     fs.renameSync(partPath, finalPath);
+  };
+
+  try {
+    try {
+      build();
+    } catch (err) {
+      if (!kept) throw err;
+      // The kept scratch repo failed somewhere: drop it and do the whole step once more with a new folder.
+      fs.rmSync(scratchPath, { recursive: true, force: true });
+      build();
+    }
   } catch (err) {
     try { fs.rmSync(partPath, { force: true }); } catch (_) { /* best effort */ }
+    try { fs.rmSync(scratchPath, { recursive: true, force: true }); } catch (_) { /* best effort */ }
     throw err;
-  } finally {
-    if (scratch) {
-      try { fs.rmSync(scratch, { recursive: true, force: true }); } catch (_) { /* best effort */ }
-    }
   }
 
   return { sha, bundle: bundleName, branch };
@@ -138,7 +169,7 @@ function publishCode(options) {
   const opts = options || {};
   const repo = opts.repo === undefined ? 'agent-manager' : opts.repo;
   const branch = opts.branch === undefined ? 'master' : opts.branch;
-  const run = opts.run || defaultRun;
+  const run = opts.run || makeDefaultRun(opts.timeoutMs, opts.exec);
   const fs = opts.fs || nodeFs;
   if (!opts.repoDir || typeof opts.repoDir !== 'string') throw new Error('node-code-publish: repoDir is required');
   checkName('repo', repo);

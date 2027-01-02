@@ -42,6 +42,8 @@ Plugins and companion apps (extra task sources, dashboard tabs) are listed under
 
 ## Architecture
 
+How the pipeline handles context, and what stops two workers taking one task: [docs/agents/context-handling.md](docs/agents/context-handling.md).
+
 Four always-on loops, started as background processes by `scripts/launch.sh`:
 
 - **`scripts/local-worker.sh`** — claims a pending task and runs `src/local-draft.js`: a Plan

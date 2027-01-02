@@ -2,11 +2,15 @@ from flask import Blueprint, abort, jsonify, request, send_file
 
 import plugin_process_manager
 import os
+import urllib.error
 import urllib.request
 from pathlib import Path
+import json
 import subprocess
+import sys
 
 from git_checkout_ref import _checkout_git_ref
+from plugin_turn_status import plugin_turn_status
 
 # The app.py helpers these views call (PLUGINS_MANIFEST_PATH, _installed_plugin_version, _pipeline_running, _plugin_name_from_path, _plugins_install_dir, _read_plugin_catalog, _read_plugins_manifest, _restart_pipeline, _run_plugin_subprocess, _version_tuple, _wait_for_plugin_health, _write_plugins_manifest) are
 # imported lazily inside each view: app.py imports THIS module to register the
@@ -389,6 +393,45 @@ def api_plugin_ensure_started(name):
     })
 
 
+_QUIET_ASK_TIMEOUT_SECONDS = 20
+
+
+def _post_plugin(entry, path, body):
+    url = str(entry["url"]).rstrip("/") + path
+    return urllib.request.urlopen(urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
+                                                         headers={"Content-Type": "application/json"}), timeout=_QUIET_ASK_TIMEOUT_SECONDS)
+
+
+def _ask_plugin_to_wait(entry):
+    """Asks the plugin to restart at a quiet moment. ("waiting", its answer); ("cannot", None) when nothing listens there or the
+    plugin does not know the route; ("no-answer", None) for anything else, a slow answer included: then nothing is restarted."""
+    try:
+        with _post_plugin(entry, "/api/chat/restart-when-quiet", {}) as r:
+            return ("waiting", json.loads(r.read().decode("utf-8"))) if r.status == 202 else ("no-answer", None)
+    except urllib.error.HTTPError as exc:
+        return ("cannot" if exc.code in (404, 405) else "no-answer"), None
+    except urllib.error.URLError as exc:
+        return ("cannot" if isinstance(exc.reason, ConnectionRefusedError) else "no-answer"), None
+    except Exception:
+        return "no-answer", None
+
+
+def _confirm_quiet(entry, token):
+    """The last look before the stop: None when the plugin says go, else the body of the refusal. No answer is a refusal."""
+    try:
+        with _post_plugin(entry, "/api/chat/restart-when-quiet/confirm", {"token": token}) as r:
+            if r.status == 200 and json.loads(r.read().decode("utf-8")).get("go") is True:
+                return None
+    except urllib.error.HTTPError as exc:
+        try:
+            return {"busy": json.loads(exc.read().decode("utf-8")).get("busy") is True}
+        except Exception:
+            return {"busy": False}
+    except Exception:
+        pass
+    return {"busy": False}
+
+
 @plugins_bp.route("/api/plugins/<name>/restart", methods=["POST"])
 def api_plugin_restart(name):
     """Restart a plugin's companion process: stop the process that serves it (the pid in our pidfile, and the entry's
@@ -397,7 +440,12 @@ def api_plugin_restart(name):
     names, 400 when the entry has no process block (nothing this dashboard knows how to start).
 
     2026-12-08: this used to refuse every entry without a slot or processName (featureforge, grillbot, books and 30
-    more), so a merged plugin change could only go live by someone running `kill <pid>` in a shell."""
+    more), so a merged plugin change could only go live by someone running `kill <pid>` in a shell.
+
+    Optional manifest key `turnStatusPath` (GET target at url + turnStatusPath): when present, the route asks the plugin
+    whether a chat turn is running. A running turn returns 409 {"error": "turn-running", "turnRunning": true, "reason"}
+    and an unknown status returns 409 {"error": "turn-status-unknown", "turnRunning": null, "reason"}; neither stops the
+    process. Query string `?force=true` overrides both, and the success body then carries "forced": true."""
     from app import _read_plugins_manifest, _wait_for_plugin_health
     manifest = _read_plugins_manifest()
     entry = next((p for p in manifest if p.get("name") == name), None)
@@ -406,25 +454,64 @@ def api_plugin_restart(name):
     if not entry.get("process"):
         abort(400, description=f"plugin '{name}' has no process block -- the dashboard cannot start it, so it cannot restart it")
 
+    # Turn guard: a plugin that declares turnStatusPath may be in the middle of a chat turn; refuse the restart unless
+    # the caller passes ?force=true (query string only). Plugins without turnStatusPath skip the probe entirely.
+    forced = request.args.get("force") == "true"
+    overridden = False
+    if entry.get("turnStatusPath"):
+        state, reason = plugin_turn_status(entry)
+        if state == "running" and not forced:
+            return jsonify({"error": "turn-running", "turnRunning": True, "reason": reason}), 409
+        if state == "unknown" and not forced:
+            return jsonify({"error": "turn-status-unknown", "turnRunning": None, "reason": reason}), 409
+        overridden = forced and state in ("running", "unknown")
+
+    # The chat plugin restarts at a quiet moment: it holds what would start by itself, waits for what runs, then calls this route with
+    # ?quiet_token=. ?force=true is a person's restart at once; it cuts running replies.
+    quiet_token = request.args.get("quiet_token")
+    if entry.get("slot") == "chat-sidebar" and not forced:
+        if quiet_token:
+            refusal = _confirm_quiet(entry, quiet_token)
+            if refusal is not None:
+                return jsonify({"name": name, "restarted": False, "error": "quiet-refused", "busy": refusal["busy"]}), 409
+        else:
+            state, answer = _ask_plugin_to_wait(entry)
+            if state == "waiting":
+                return jsonify({"name": name, "restarted": False, "waiting": True, "working": answer.get("working") or []}), 202
+            if state == "no-answer":
+                return jsonify({"name": name, "restarted": False, "error": "not-asked", "description": (
+                    "The chat plugin did not answer, so nothing was restarted. If it did get the request it restarts by itself "
+                    "when quiet. Try again, or restart now, which cuts running replies.")}), 503
+
     stopped = plugin_process_manager.stop_entry(entry)
     if not stopped.get("stopped"):
         return jsonify({"name": name, "restarted": False, "health": False, "previousPids": stopped.get("pids") or [],
                         "error": "the old process did not exit"}), 500
     started = plugin_process_manager.start(entry)
     healthy = started and _wait_for_plugin_health(entry)
+    retried = not healthy
+    if retried:  # it did not come up: once more (start() does nothing while the first process still lives)
+        started = plugin_process_manager.start(entry)
+        healthy = started and _wait_for_plugin_health(entry)
+        print(f"[plugin-restart] {name} did not come up, started once more: healthy={bool(healthy)}", file=sys.stderr, flush=True)
 
     pm = plugin_process_manager.PluginProcessManager()
     behind_info = pm.behind_checkout(entry)
     restart_needed = bool(behind_info.get("behind"))
 
-    return jsonify({
+    response = {
         "name": name,
         "restarted": bool(started),
         "health": healthy,
         "pid": plugin_process_manager.current_pid(entry),
         "previousPids": stopped.get("pids") or [],
         "restartNeeded": restart_needed,
-    }), (200 if started else 500)
+    }
+    if retried:
+        response["startRetried"] = True
+    if overridden:
+        response["forced"] = True
+    return jsonify(response), (200 if started else 500)
 
 
 _PLUGIN_PROBE_TIMEOUT_SECONDS = 1.0

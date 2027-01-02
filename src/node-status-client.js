@@ -42,13 +42,10 @@ function readToken(file) {
 // An unconfigured node (no nodes config env var, or no entry for it) gets the shared AGENT_MANAGER_LENDER_TOKEN_FILE.
 // Any other config problem throws, and askNode answers 'unknown'.
 function resolveTokenFile(nodeId, env) {
-  if (!String(env.AGENT_MANAGER_NODES_CONFIG || '').trim()) return env.AGENT_MANAGER_LENDER_TOKEN_FILE;
-  try {
-    return getNodeSettings(nodeId, env).tokenFile;
-  } catch (e) {
-    if (/^unknown node id: /.test(String(e && e.message))) return env.AGENT_MANAGER_LENDER_TOKEN_FILE;
-    throw e;
-  }
+  if (!String(env.NODES_CONFIG_FILE || '').trim()) return env.AGENT_MANAGER_LENDER_TOKEN_FILE;
+  const settings = getNodeSettings(nodeId, env);
+  if (settings === null) return env.AGENT_MANAGER_LENDER_TOKEN_FILE;
+  return settings.tokenFile;
 }
 
 function statusUrl(address, env) {

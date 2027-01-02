@@ -103,9 +103,18 @@ test('a suggested answer goes back to pending/ for the CEO', () => {
   assert.equal(saved.terminalDisposition, undefined);
 });
 
-test('an owner-only question waits in questions/, where no lane claims it', () => {
+test('an owner-only question from a dev-manager goes one step up, to the CEO', () => {
   const box = sandbox();
   const { r, id } = tick(box, 'dev-manager', { kind: 'money', action: 'up', reason: 'r', recommendation: 'no' });
+  assert.deepEqual(box.holds(id), ['pending'], r.stderr);
+  assert.equal(box.read('pending', id).question.holder, 'ceo');
+});
+
+test('an owner-only question from the CEO waits in questions/, where no lane claims it', () => {
+  const box = sandbox();
+  fs.mkdirSync(path.join(box.root, 'skills', 'ceo'), { recursive: true });
+  fs.writeFileSync(path.join(box.root, 'skills', 'ceo', 'SKILL.md'), '# CEO\n');
+  const { r, id } = tick(box, 'ceo', { kind: 'money', action: 'up', reason: 'r', recommendation: 'no' });
   assert.deepEqual(box.holds(id), ['questions'], r.stderr);
   assert.equal(box.read('questions', id).question.holder, 'owner');
 });

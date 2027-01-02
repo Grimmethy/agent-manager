@@ -98,7 +98,15 @@ test('resetToMain auto-stashes an untracked file too (stash -u), then pops it ba
   assert.equal(git(['stash', 'list'], repoDir).trim(), '');
 });
 
-test('resetToMain: fallback on stash timeout preserves work and cleans worktree', () => {
+test('resetToMain: fallback on stash timeout preserves work and cleans worktree', (t) => {
+  // Its own backup folder: the default one is a fixed folder in /tmp, which is read-only in the merge check and shared with the live runner.
+  const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stash-backup-'));
+  const oldBackupDir = process.env.AGENT_MANAGER_STASH_BACKUP_DIR;
+  process.env.AGENT_MANAGER_STASH_BACKUP_DIR = backupDir;
+  t.after(() => {
+    if (oldBackupDir === undefined) delete process.env.AGENT_MANAGER_STASH_BACKUP_DIR; else process.env.AGENT_MANAGER_STASH_BACKUP_DIR = oldBackupDir;
+    fs.rmSync(backupDir, { recursive: true, force: true });
+  });
   const { repoDir } = makeRepoWithOrigin();
   const fakeExec = (cmd, args, opts) => {
     if (cmd === 'git' && args[0] === 'stash' && args[1] === 'push') {
@@ -122,7 +130,6 @@ test('resetToMain: fallback on stash timeout preserves work and cleans worktree'
     console.error = origError;
   }
 
-  const backupDir = process.env.AGENT_MANAGER_STASH_BACKUP_DIR || '/tmp/agent-manager-stash-backup';
   const fallbackDirs = fs.readdirSync(backupDir).filter(d => d.startsWith('fallback-'));
   assert.ok(fallbackDirs.length > 0, 'a fallback directory was created');
   const fallbackDir = path.join(backupDir, fallbackDirs[fallbackDirs.length - 1]);
@@ -188,6 +195,27 @@ test('gated default: resetToMain does NOT push a local-only commit to origin mai
   assert.ok(rescue, 'a rescue branch exists');
   assert.equal(git(['rev-parse', rescue], repoDir).trim(), localCommit, 'the local commit is preserved on it');
   assert.equal(git(['rev-parse', rescue], bareDir).trim(), localCommit, 'and the rescue BRANCH (not main) was pushed');
+});
+
+test('resetToMain throws when origin is configured but its directory is gone', () => {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
+  fs.rmSync(bareDir, { recursive: true, force: true });
+  assert.throws(() => quietly(() => createRealGitRunner(repoDir).resetToMain()), (err) => err instanceof Error && err.message.includes(bareDir));
+});
+
+test('a non-lock fetch failure is not retried or paused (throws in under 1000 ms)', () => {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
+  fs.rmSync(bareDir, { recursive: true, force: true });
+  const start = process.hrtime.bigint();
+  assert.throws(() => quietly(() => createRealGitRunner(repoDir).resetToMain()));
+  const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
+  assert.ok(elapsedMs < 1000, `took ${elapsedMs}ms`);
+});
+
+test('a removed origin surfaces git own error text, not a reworded message', () => {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
+  fs.rmSync(bareDir, { recursive: true, force: true });
+  assert.throws(() => quietly(() => createRealGitRunner(repoDir).resetToMain()), (err) => /does not appear to be a git repository|Could not read from remote repository/.test(err.message));
 });
 
 test('gated default: pushMain refuses outright', () => {
@@ -416,6 +444,31 @@ test('fetchBranch never throws for an unknown branch', () => {
   const { repoDir } = makeRepoWithOrigin();
   const runner = createRealGitRunner(repoDir);
   assert.doesNotThrow(() => runner.fetchBranch('agent/decompose-does-not-exist'));
+});
+
+test('fetchBranch returns null and logs one [git-runner] line when the fetch fails', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  const realError = console.error;
+  const lines = [];
+  console.error = (...args) => lines.push(args.join(' '));
+  let got;
+  try {
+    got = runner.fetchBranch('agent/decompose-does-not-exist');
+  } finally {
+    console.error = realError;
+  }
+  assert.equal(got, null);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^\[git-runner\] fetchBranch\(agent\/decompose-does-not-exist\) failed:/);
+});
+
+test('fetchBranch returns the fetch output (not null) when the fetch succeeds', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  const got = runner.fetchBranch('main');
+  assert.notEqual(got, null);
+  assert.equal(typeof got, 'string');
 });
 
 // --- prepareStackedBranch (2026-09-08) --------------------------------------------------
@@ -890,8 +943,10 @@ test('retryPushAfterRebase: a non-conflicting push rejection recovers via fetch+
 
   assert.equal(runner.retryPushAfterRebase('agent/triage-queue'), true);
   assert.equal(git(['status', '--porcelain'], repoDir).trim(), '', 'rebase left a clean tree');
-  assert.ok(fs.existsSync(path.join(repoDir, 'other-entry.txt')), 'their entry is present');
-  assert.ok(fs.existsSync(path.join(repoDir, 'my-entry.txt')), 'my entry is present');
+  // The helper returns an agent/ start to main, so the entries are checked on the branch itself, not the working tree.
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir).trim(), 'main', 'returned to main after the push');
+  assert.ok(git(['show', 'agent/triage-queue:other-entry.txt'], repoDir).includes('someone else'), 'their entry is present on the branch');
+  assert.ok(git(['show', 'agent/triage-queue:my-entry.txt'], repoDir).includes('my batch'), 'my entry is present on the branch');
   const remoteTip = git(['ls-remote', bareDir, 'refs/heads/agent/triage-queue'], repoDir).trim().split(/\s+/)[0];
   assert.equal(remoteTip, git(['rev-parse', 'agent/triage-queue'], repoDir).trim(), 'the rebased commit actually landed on origin');
   assert.notEqual(remoteTip, myTip, 'the commit was rebased onto a new base, so its own SHA changed');

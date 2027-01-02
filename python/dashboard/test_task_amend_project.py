@@ -37,6 +37,15 @@ def _fake_qdir(body=None, queue_only=False):
 
 _stub.api_task_requeue = _fake_requeue
 _stub._qdir_for_request = _fake_qdir
+# The clean-slate helper and its field list come from routes/task.py itself (same list as the blocked path), not a copy.
+import ast as _ast
+from pathlib import Path as _Path
+_TASK_TREE = _ast.parse((_Path(__file__).resolve().parent / "routes" / "task.py").read_text(encoding="utf-8"))
+_CLEAN_NAMES = {"_NC_READMIT_CLEAN_SLATE_FIELDS", "_clean_slate_for_fresh_adhoc_attempt"}
+_CLEAN_NODES = [n for n in _TASK_TREE.body if (isinstance(n, _ast.Assign) and any(getattr(t, "id", None) in _CLEAN_NAMES for t in n.targets)) or (isinstance(n, _ast.FunctionDef) and n.name in _CLEAN_NAMES)]
+_CLEAN_NS = {}
+exec(compile(_ast.Module(body=_CLEAN_NODES, type_ignores=[]), "routes/task.py", "exec"), _CLEAN_NS)
+_stub._clean_slate_for_fresh_adhoc_attempt = _CLEAN_NS["_clean_slate_for_fresh_adhoc_attempt"]
 
 spec = importlib.util.spec_from_file_location("task_amend_project_under_test", ROUTE_FILE)
 mod = importlib.util.module_from_spec(spec)

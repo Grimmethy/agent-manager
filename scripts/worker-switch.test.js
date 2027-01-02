@@ -234,3 +234,47 @@ test('a finished draft with no history (status needs-review but no succeeded att
   assert.ok(!fs.existsSync(path.join(own, 'no-history.json')), 'moved out of drafting/');
   assert.match(r.stderr, /\[worker-worker-x\] lane switched off by the operator -- released leftover no-history\.json back to pending\//);
 });
+
+// Lane-scoped node pause (step 1): a node pause may name the lanes it holds (marker.lanes); without a list it holds every lane, as before.
+test('node pause scoped to lanes holds only the listed lane', () => {
+  const sb = sandbox();
+  const WS = require(SWITCH);
+  WS.setPause('node', { reason: 'scoped', source: 'operator', lanes: ['worker-a'] }, sb.env);
+  assert.equal(WS.nodePauseHolds('worker-a', sb.env), true);
+  assert.equal(WS.nodePauseHolds('worker-b', sb.env), false);
+});
+
+test('node pause without lanes holds every lane, as before', () => {
+  const sb = sandbox();
+  const WS = require(SWITCH);
+  WS.setPause('node', { reason: 'all', source: 'operator' }, sb.env);
+  assert.equal(WS.nodePauseHolds('worker-a', sb.env), true);
+  assert.equal(WS.nodePauseHolds('worker-b', sb.env), true);
+});
+
+test('setPause throws when lanes is not a list of non-empty names', () => {
+  const sb = sandbox();
+  const WS = require(SWITCH);
+  assert.throws(() => WS.setPause('node', { lanes: 'worker-a' }, sb.env), /invalid lanes/);
+  assert.throws(() => WS.setPause('node', { lanes: ['worker-a', ''] }, sb.env), /invalid lanes/);
+  assert.throws(() => WS.setPause('node', { lanes: ['worker-a', 3] }, sb.env), /invalid lanes/);
+  assert.throws(() => WS.setPause('node', { lanes: [' '] }, sb.env), /invalid lanes/);
+  assert.equal(WS.readPause('node', sb.env), null, 'no marker is written for an invalid lanes value');
+});
+
+test('lanes are trimmed and duplicates removed in the marker', () => {
+  const sb = sandbox();
+  const WS = require(SWITCH);
+  const marker = WS.setPause('node', { lanes: [' worker-a ', 'worker-b', 'worker-a'] }, sb.env);
+  assert.deepEqual(marker.lanes, ['worker-a', 'worker-b']);
+  assert.deepEqual(WS.readPause('node', sb.env).lanes, ['worker-a', 'worker-b']);
+});
+
+test('a site-traffic node pause without lanes still lets a cloud lane work', () => {
+  const sb = sandbox();
+  const WS = require(SWITCH);
+  WS.setPause('node', { source: 'site-traffic' }, sb.env);
+  const deps = { laneById: (id) => (id === 'worker-cloud' ? { cloud: true } : { cloud: false }) };
+  assert.equal(WS.nodePauseHolds('worker-cloud', sb.env, Date.now(), deps), false);
+  assert.equal(WS.nodePauseHolds('worker-local', sb.env, Date.now(), deps), true);
+});

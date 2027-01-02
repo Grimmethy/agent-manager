@@ -47,18 +47,40 @@ function isEmptyImplementedNoop(record) {
   return isSilentNoop(record);
 }
 
+// An 'abandoned' mark on a record whose history shows its code WAS applied to a branch, with no mergedAt and no later 'branch-verdict' whose
+// detail says discard, is a wrong mark (2026-12-24: step 1 of a chain released four dependents while its code was still an unmerged branch).
+// Such a record does not release. A shared-hub piece (stacked.branch) is exempt here, so it keeps releasing its dependents as before.
+function appliedThenAbandonedWithoutDiscard(record) {
+  if (!record || record.terminalDisposition !== 'abandoned' || record.mergedAt) return false;
+  if (record.stacked && record.stacked.branch) return false;
+  const history = Array.isArray(record.history) ? record.history : [];
+  let lastApplied = -1;
+  history.forEach((entry, i) => { if (entry && entry.stage === 'applied') lastApplied = i; });
+  if (lastApplied === -1) return false;
+  const discarded = history.some((entry, i) => i > lastApplied && entry && entry.stage === 'branch-verdict' && typeof entry.detail === 'string' && /discard/i.test(entry.detail));
+  return !discarded;
+}
+
+// A step of a shared-branch chain that was archived and never applied put nothing on that branch, so it releases nothing
+// (2026-12-30: HUB0008-01 was archived unbuilt and its tests step was built against a module that did not exist).
+function archivedUnbuilt(record) {
+  const stages = Array.isArray(record.history) ? record.history.map((h) => h && h.stage) : [];
+  return stages.includes('archived') && !stages.includes('applied');
+}
+
 function defaultReleaseSignals(record) {
   // 'applied-direct' commits straight to main (directToMain sources) -- the code is
   // already there just as surely as a 'merged' mergedAt stamp says it is.
   if (record && (record.mergedAt || record.terminalDisposition === 'applied-direct')) return true;
   if (isEmptyImplementedNoop(record)) return false;
+  if (appliedThenAbandonedWithoutDiscard(record)) return false;
   if (record && NO_CODE_COMING_DISPOSITIONS.has(record.terminalDisposition)) return true;
   // Stacked file-decompose child (file-decompose-to-hub.js `mode: 'stacked'`): the whole
   // stack commits onto ONE shared branch and merges to main as a single unit later, so a
   // per-step merge to main is NEVER the release signal for the next step. Reaching
   // queue/done/ means this move's diff is committed on the shared branch -- that IS "the
   // previous step is done", which is all the next step waits on.
-  if (record && record.stacked && record.stacked.branch) return true;
+  if (record && record.stacked && record.stacked.branch && !archivedUnbuilt(record)) return true;
   return false;
 }
 

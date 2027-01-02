@@ -1,5 +1,7 @@
 'use strict';
 
+const { priorFeedbackBlock } = require('./prior-feedback-block.js');
+
 // prompt-blocks.js -- extracted from src/prompts.js ([[hub-task-integration]] node-module decompose).
 
 function statedAcceptanceBlock(task) {
@@ -36,16 +38,7 @@ function fixedLiteralsBlock(task) {
 }
 
 function priorRejectionBlock(task) {
-  const feedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
-  if (feedback.length === 0) return '';
-  const lines = [
-    '',
-    `HARD CONSTRAINT: This task has been attempted ${feedback.length} time(s) before and rejected each time. You MUST NOT repeat any of the specific mistakes listed below. If a rejection reason states that a particular line, field, or piece of content already exists, you MUST NOT re-derive or restate that line -- do not produce it again. Read each entry below and ensure your new attempt genuinely avoids the stated mistake:`,
-    '',
-  ];
-  feedback.forEach((reason, i) => lines.push(`${i + 1}. ${reason}`));
-  lines.push('');
-  return lines.join('\n');
+  return priorFeedbackBlock(task, 'plan');
 }
 
 // A chat/manual needs-work verdict on the task's previous branch is stamped onto promptContext.priorVerdict by

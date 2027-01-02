@@ -34,6 +34,7 @@ const fs = require('fs');
 const path = require('path');
 const { citedFileOnHub } = require('./cited-file-on-hub.js');
 const { findInNamedProject } = require('./premise-cross-repo.js');
+const { extractAnchors, relocateTarget } = require('./decompose-anchor.js');
 
 // A file path mentioned in prose, optionally backtick-quoted, optionally followed by a
 // line reference (":N", "line N", "~line N"). No backtick requirement -- adhoc task text
@@ -41,7 +42,7 @@ const { findInNamedProject } = require('./premise-cross-repo.js');
 // backtick-per-citation convention candidate-fulfillment markdown docs use.
 // bin/, test/, tests/, tools/, plugins/, web/, public/ and server/ count too (2026-12-04: a line cited in bin/post-merge-check-drain.js was
 // credited to the src/ file named before it, because bin/ paths were invisible here, and the piece was blocked as stale four times).
-const PATH_RE = /`?((?:src|python|scripts|lib|docs|bin|test|tests|tools|plugins|web|public|server)\/[\w./-]+\.\w{1,5})`?/g;
+const PATH_RE = /`?((?<![\w.-])(?:\.{1,2}\/)*(?:src|python|scripts|lib|docs|bin|test|tests|tools|plugins|web|public|server)\/[\w./-]+\.\w{1,5})`?/g;
 // Cited line refs: "line N", "~line N", or a ".ext:N" suffix (path.js:22). A bare key:digits
 // pair such as num_ctx:49152 or port:8080 is not a citation -- the colon must follow an extension.
 const LINE_REF_RE = /(?:~?\s*line\s+|\.[A-Za-z]\w{0,4}:)(\d{2,6})\b/gi;
@@ -104,6 +105,40 @@ function realLineCount(repoRoot, relPath) {
   }
 }
 
+// Full text of a real file (anchor re-grounding needs content, not just its length).
+// Null when unreadable. Injectable via detectStaleDecomposePremise's textFn option.
+function readRealFileText(repoRoot, relPath) {
+  try {
+    return fs.readFileSync(path.join(repoRoot, relPath), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+// Anchors used to re-locate a cited line, in order: the citation's own anchor (if a
+// non-empty string), then quoted/backticked text from the task body, then from its title.
+function anchorsFor(citationAnchor, rawText, title) {
+  const out = [];
+  if (typeof citationAnchor === 'string' && citationAnchor.trim()) out.push(citationAnchor.trim());
+  for (const a of extractAnchors(String(rawText || ''))) if (!out.includes(a)) out.push(a);
+  for (const a of extractAnchors(String(title || ''))) if (!out.includes(a)) out.push(a);
+  return out;
+}
+
+// Line-overshoot verdict after anchor re-grounding. Returns null when the cited target is
+// still in the file (valid citation, no finding); otherwise the finding detail. When the
+// file text is unreadable there is nothing to re-ground against, so the existing
+// line-count detail stands.
+function overshootDetail({ text, anchors, relPath, resolvedPath, citedLine, lines }) {
+  if (typeof text === 'string') {
+    if (relocateTarget(text, anchors) !== null) return null;
+    const named = anchors.length ? anchors.map((a) => `\`${a}\``).join(', ') : 'none';
+    const where = resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : '';
+    return `cites the anchors ${named} in \`${relPath}\`${where}: target not found`;
+  }
+  return `cites line ${citedLine} of \`${relPath}\`${resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : ''}, but that file is only ${lines} lines long now -- it has likely been restructured (a decompose, a split) since this citation was written`;
+}
+
 // Given a raw path string that may or may not include an allowed root prefix (src/, python/,
 // scripts/, lib/, docs/), build a deduplicated list of candidate repo-relative paths and
 // return the first one that actually exists on disk (per lineCountFn), or the raw form if
@@ -159,7 +194,7 @@ const SUFFIX_MATCH_CAP = 200; // findByBasename defaults to 10; a common basenam
 function resolveCitedFile(repoRoot, relPath, { findFn } = {}) {
   try {
     const find = findFn || require('./fact-checker.js').findByBasename;
-    const cited = String(relPath).replace(/\\/g, '/').replace(/^\.?\//, '');
+    const cited = String(relPath).replace(/\\/g, '/').replace(/^(?:\.{1,2}\/|\/)+/, '');
     const hits = find(repoRoot, path.basename(cited), SUFFIX_MATCH_CAP) || [];
     const matches = [...new Set(hits
       .map((h) => path.relative(repoRoot, h).replace(/\\/g, '/'))
@@ -224,18 +259,52 @@ function sentenceAround(text, index) {
   return text.slice(a, b);
 }
 
-function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
+// Requeue feedback (promptContext.priorRejectionFeedback) can name the file a corrected
+// citation really points at. Read-only here: this gate never writes the field.
+function feedbackFilePaths(entries) {
+  const out = [];
+  const re = new RegExp(PATH_RE.source, 'g');
+  for (const e of entries) {
+    const text = typeof e === 'string' ? e : (e && typeof e === 'object' ? String(e.text || e.reason || '') : '');
+    let m;
+    while ((m = re.exec(text))) if (!out.includes(m[1])) out.push(m[1]);
+  }
+  return out;
+}
+
+// True when a file the feedback names still contains the cited target: the citation was
+// corrected by the requeue feedback, so it is not a stale premise.
+function relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors }) {
+  for (const fp of feedbackPaths) {
+    const text = textFn(repoRoot, fp);
+    if (typeof text === 'string' && relocateTarget(text, anchors) !== null) return true;
+  }
+  return false;
+}
+
+// The files the split's SHARED CONTRACT paragraph names. It is the same text in every step and lists what each step defines, also the steps that come
+// after this one, so a file named there may not exist yet and is no sign that the codebase moved on. The paragraph ends at a blank line or at the
+// step's own Files:/Run:/Expected: line, so a step's own file is never read as contract text.
+function sharedContractFiles(rawText) {
+  const m = /^SHARED CONTRACT\b[\s\S]*?(?=\n\s*\n|\n[ \t]*(?:Files|Run|Expected):|$(?![\s\S]))/m.exec(rawText);
+  if (!m || !/DEFINED BY SUBTASK \d/.test(m[0])) return [];
+  return [...m[0].matchAll(new RegExp(PATH_RE.source, 'g'))].map((x) => x[1]);
+}
+
+function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, textFn = readRealFileText, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
   if (!isEnabled()) return null;
   const pc = (task && task.promptContext) || {};
   if (!pc.decomposedFrom) return null; // only ever a decompose product -- see header
   const rawText = String(pc.rawText || '');
+  const overshootAnchors = anchorsFor(undefined, rawText, task && task.title);
+  const feedbackPaths = feedbackFilePaths(Array.isArray(pc.priorRejectionFeedback) ? pc.priorRejectionFeedback : []);
   if (!rawText || !repoRoot) return null;
 
   // Context from the decomposition: which files this sub-task creates, and which files
   // its siblings create. Used to suppress "missing-file" findings for paths that are
   // expected to be created (by this task or a sibling) rather than truly missing.
   const createdFiles = new Set(context.createdFiles || []);
-  const siblingCreatedFiles = new Set(context.siblingCreatedFiles || []);
+  const siblingCreatedFiles = new Set([...(context.siblingCreatedFiles || []), ...sharedContractFiles(rawText)]);
 
   const pathMap = new Map();
   let pm;
@@ -423,10 +492,12 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
         continue;
       }
       if (ref.line > lines + LINE_OVERSHOOT_SLACK) {
-        findings.push({
-          kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lines,
-          detail: `cites line ${ref.line} of \`${relPath}\`${resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : ''}, but that file is only ${lines} lines long now -- it has likely been restructured (a decompose, a split) since this citation was written`,
-        });
+        const detail = relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors: overshootAnchors }) ? null : overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines });
+        if (detail !== null) {
+          findings.push({
+            kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lines, detail,
+          });
+        }
       }
       continue;
     }
@@ -529,10 +600,12 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
       continue;
     }
     if (ref.line > lineCount + LINE_OVERSHOOT_SLACK) {
-      findings.push({
-        kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lineCount,
-        detail: `cites line ${ref.line} of \`${relPath}\`${resolvedPath ? ` (resolved to \`${resolvedPath}\`)` : ''}, but that file is only ${lineCount} lines long now -- it has likely been restructured (a decompose, a split) since this citation was written`,
-      });
+      const detail = relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors: overshootAnchors }) ? null : overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines: lineCount });
+      if (detail !== null) {
+        findings.push({
+          kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lineCount, detail,
+        });
+      }
     }
   }
   // A file cited more than once (missing-file / same overshoot) is reported once, not per line ref.
@@ -584,4 +657,32 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   };
 }
 
-module.exports = { detectStaleDecomposePremise, citedFileOnHub, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath };
+// Paths a decomposed sub-task says it will CREATE: the same path tokens and create-verb
+// guard the staleness check uses (createVerbFor), so a path returned here is exactly a path
+// the check would suppress as "expected to be created". Pure: no I/O.
+function createIntentFiles(rawText) {
+  const text = String(rawText || '');
+  const pathMap = new Map();
+  const pre = new RegExp(PATH_RE.source, 'g');
+  let pm;
+  while ((pm = pre.exec(text))) if (!pathMap.has(pm[1])) pathMap.set(pm[1], pm.index);
+  const paths = [...pathMap.entries()].map(([relPath, index]) => ({ relPath, index, bare: false }));
+  const bareRe = new RegExp(BARE_FILE_RE.source, 'g');
+  const bare = [];
+  let bm;
+  while ((bm = bareRe.exec(text))) {
+    const name = bm[1];
+    if (!name.includes('/')) {
+      const covered = paths.some((p) => p.index <= bm.index + name.length && p.index + p.relPath.length >= bm.index);
+      if (!covered) bare.push({ relPath: name, index: bm.index, bare: true });
+    }
+  }
+  const allPaths = [...paths, ...bare].sort((a, b) => a.index - b.index);
+  const out = [];
+  for (const p of allPaths) {
+    if (createVerbFor(text, p.index, allPaths) && !out.includes(p.relPath)) out.push(p.relPath);
+  }
+  return out;
+}
+
+module.exports = { detectStaleDecomposePremise, citedFileOnHub, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath, feedbackFilePaths, createIntentFiles };
