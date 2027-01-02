@@ -28,6 +28,7 @@ const { detectDefaultBranch } = require('./git-runner.js');
 const { applyGroupB } = require('./apply-group-b.js');
 const { stageDraftChanges } = require('./lib/draft-side-effects.js');
 const { resolveGroundingRef } = require('./stacked-grounding.js');
+const { resolveDraftBase } = require('./agentic-draft-common.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const GIT_TIMEOUT_MS = 60_000;
@@ -108,11 +109,12 @@ function normalizeDiffOutput(rawDiff) {
  */
 function captureGroupBDiffInWorktree({ repoRoot, pipelineDir, implementResponse, worktreeSuffix, task }) {
   const mainBranch = detectDefaultBranch(repoRoot);
-  const groundingBranch = (task && resolveGroundingRef(task, repoRoot)) || mainBranch;
+  // Use resolveDraftBase for the diff base, falling back to groundingBranch for stacked tasks
+  const diffBase = (task && resolveGroundingRef(task, repoRoot)) || resolveDraftBase(mainBranch, repoRoot);
   const worktreeDir = path.join(os.tmpdir(), `agent-manager-groupb-worktree-${worktreeSuffix}`);
   const branchName = `throwaway/groupb-${worktreeSuffix}`;
 
-  runGit(['fetch', 'origin', groundingBranch], repoRoot);
+  runGit(['fetch', 'origin', diffBase], repoRoot);
   runGit(['worktree', 'add', worktreeDir, '-b', branchName, `origin/${groundingBranch}`], repoRoot);
   if (!registerDraftWorktree(repoRoot, worktreeDir)) throw new Error('the new worktree is not listed by the repository');
 
