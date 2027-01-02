@@ -52,7 +52,14 @@ async function takeAction({ task, action, reason, by, text, acceptanceCriteria, 
   const taskId = task.id;
   const base = { action, reason, by };
   // true only when the audit line was written: appendHistory answers false for a missing record or a failed write.
-  const record = async (event, fields) => (await routes.appendHistory(taskId, event, { ...base, ...fields })) !== false;
+  // A throwing appendHistory counts as a failed write: record answers false, so the refusal still returns its own { ok: false, refusedBy, reason } shape.
+  const record = async (event, fields) => {
+    try {
+      return (await routes.appendHistory(taskId, event, { ...base, ...fields })) !== false;
+    } catch {
+      return false;
+    }
+  };
   const historyFailed = (extra = {}) => ({ ok: false, refusedBy: 'history', reason: 'audit history write failed: no manager-action line was recorded on the task', historyWritten: false, ...extra });
   const refuse = async (refusedBy, why) => {
     const count = bumpRefusal(taskId, action);
