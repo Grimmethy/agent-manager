@@ -3,6 +3,7 @@
 `client(testcase)` is a Flask test client with the gate bypassed (the gate's one documented switch, AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH=true, for the
 length of the test case): the merge-route tests exercise the routes with fake branches, and the gate has its own tests.
 """
+import contextlib
 import json
 import os
 import sys
@@ -76,3 +77,37 @@ class EdgeBase(unittest.TestCase):
         with mock.patch.object(merge_gate_rows, "merge_gate_rows", return_value=([], 0.0)) as listing:
             resp = self.client.post(path, json=json or {})
         return resp, listing
+
+
+class DestructiveCallBlocked(RuntimeError):
+    """Raised when a test reaches a destructive pipeline handler while the tripwire is on."""
+
+
+DESTRUCTIVE_TARGETS = (
+    ("app", "_stop_pipeline"),
+    ("app", "_start_pipeline"),
+)
+
+
+def _tripwire_writer(target):
+    def writer(*args, **kwargs):
+        raise DestructiveCallBlocked(f"destructive call blocked by test tripwire: {target}")
+    return writer
+
+
+@contextlib.contextmanager
+def destructive_tripwires():
+    modules = {"app": app}
+    with contextlib.ExitStack() as stack:
+        for module, attr in DESTRUCTIVE_TARGETS:
+            target = f"{module}.{attr}"
+            stack.enter_context(mock.patch.object(modules[module], attr, new=_tripwire_writer(target)))
+        yield
+
+
+class DestructiveTripwireMixin(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        cm = destructive_tripwires()
+        cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
