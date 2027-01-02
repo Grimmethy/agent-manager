@@ -70,6 +70,7 @@ def _files_line(files):
 def _apply_amendment(record, raw_text, files, reason, from_state=None, acceptance=None):
     pc = record.setdefault("promptContext", {})
     text = pc.get("rawText", "")
+    previous_text = text
     if raw_text:
         text = raw_text
     if files:
@@ -86,6 +87,9 @@ def _apply_amendment(record, raw_text, files, reason, from_state=None, acceptanc
         event["from"] = from_state
     if acceptance:
         event["acceptance"] = acceptance
+    # Keep the replaced text on the record so a directive line dropped by a rawText amend is never lost silently.
+    if previous_text and previous_text != text:
+        event["previousRawText"] = previous_text
     history.append(event)
     return record
 
