@@ -5,9 +5,12 @@ This module imports nothing from branch_verdicts.py.
 """
 import fcntl
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 STORE_NAME = "branch-verdicts.json"
 
@@ -27,7 +30,8 @@ def load_verdicts(queue_dir):
         return {}
     try:
         data = json.loads(_store_path(queue_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        logger.warning("verdict store unreadable at %s: %s; returning {}", _store_path(queue_dir), exc)
         return {}
     return data if isinstance(data, dict) else {}
 
