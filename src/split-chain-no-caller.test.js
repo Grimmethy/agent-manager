@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { noCallerYetLine, filesOfPiece, addBeforeFiles } = require('./split-chain.js');
+const { noCallerYetLine, findChainCallers, filesOfPiece, addBeforeFiles } = require('./split-chain.js');
 const { queueSubTasks } = require('./apply-adhoc-diff.js');
 const { inertExemptionPhrase } = require('./review-advisory-checks.js');
 
@@ -66,7 +66,7 @@ test('queueSubTasks: the independent first step says it has no caller yet; a ste
   const texts = fs.readdirSync(adhoc).map((f) => JSON.parse(fs.readFileSync(path.join(adhoc, f), 'utf8')).promptContext.rawText);
   const parser = texts.find((t) => t.startsWith('Create handoff_directive.py'));
   const store = texts.find((t) => t.startsWith('Create chat_handoff.py'));
-  assert.match(parser, /Step 3 of 3 names handoff_directive\.py .*no caller yet\.\nFiles: handoff_directive\.py$/);
+  assert.match(parser, /Step 3 of 3 names handoff_directive\.py .*no caller yet, inert until step 3\.\nFiles: handoff_directive\.py$/);
   assert.ok(exempt(parser));
   assert.ok(!exempt(store), store);
 });
@@ -84,4 +84,49 @@ test('queueSubTasks: a piece that is part of a nested chain or already has a cha
   const texts = fs.readdirSync(adhoc).map((f) => JSON.parse(fs.readFileSync(path.join(adhoc, f), 'utf8')).promptContext.rawText);
   assert.equal(texts.length, 3);
   for (const t of texts) assert.ok(!/has no caller yet/.test(t), t);
+});
+
+// The stored texts of chain 1798592603381 (2026-12-30): steps 2 and 4 name only the new function, never the new file, so steps 1 and 3 were refused.
+const SAW = 'SHARED CONTRACT (use exactly these names, do not invent others):\nDEFINED BY SUBTASK 0: buildExhaustionRecord(lastVerdict) in src/retries-exhausted-record.js returns an object with fields `category` and `reason` copied from lastVerdict. DEFINED BY SUBTASK 2: checkDraftBeforeBuild(draft, plan) in src/prebuild-criteria-check.js returns an array of {category, reason}; an empty array means the draft passes.\n\n';
+const SAW_STEPS = [
+  ['Add the failure-record builder', 'Create a new module that takes the last rejection verdict and returns the failure record fields, including its category and reason. This piece does not touch the existing exhaustion writer.', ['src/retries-exhausted-record.js', 'test/retries-exhausted-record.test.js']],
+  ['Wire the exhaustion writer', 'Before editing, grep `retries-exhausted` under src. When retries run out, the writer must pass the last verdict through buildExhaustionRecord so the category and reason reach the failure record. If the writer is not in src/local-client.js, stop and report instead of editing.', ['src/local-client.js', 'test/retries-exhausted-cause.test.js'], [0]],
+  ['Add the pre-build criteria check', 'Create a new module with one function that checks a draft before build and returns a reason for each rejection.', ['src/prebuild-criteria-check.js', 'test/prebuild-criteria-check.test.js']],
+  ['Call the pre-build check', 'Wire checkDraftBeforeBuild into the existing draft pipeline so each rejection is returned to the drafter with its reason. Do not change the existing gates.', ['src/local-client.js', 'test/draft-prebuild-wiring.test.js'], [1, 2]],
+  ['Report the counts', 'Add the counts to the status page.', ['src/status-counts.js'], [3]],
+];
+const sawPieces = () => SAW_STEPS.map(([title, body, files, after]) => ({ title, rawText: SAW + body, files, ...(after ? { after } : {}) }));
+
+test('the SAW chain: steps 1 and 3 say the later step that calls their new function, so the review exempts them', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'no-caller-saw-'));
+  queueSubTasks(sawPieces(), dir, 'parent-3', { id: 'parent-3', source: 'manual', promptContext: { rawText: 'x' } });
+  const adhoc = path.join(dir, 'queue', 'adhoc');
+  const records = fs.readdirSync(adhoc).map((f) => JSON.parse(fs.readFileSync(path.join(adhoc, f), 'utf8')));
+  const text = (title) => records.find((r) => r.title.includes(title)).promptContext.rawText;
+  assert.match(text('Add the failure-record builder'), /Step 2 of 5 names src\/retries-exhausted-record\.js .*no caller yet, inert until step 2\./);
+  assert.match(text('Add the pre-build criteria check'), /Step 4 of 5 names src\/prebuild-criteria-check\.js .*no caller yet, inert until step 4\./);
+  for (const [title] of SAW_STEPS) assert.equal(/inert until/.test(text(title)), /^Add the/.test(title), title);
+  assert.ok(exempt(text('Add the failure-record builder')));
+});
+
+test('findChainCallers: numbers the using steps; none for an unused addition, or when later steps are only tests or documents', () => {
+  const chain = sawPieces().map((p) => ({ text: p.rawText, files: p.files }));
+  assert.deepEqual(findChainCallers(0, chain), [2]);
+  assert.deepEqual(findChainCallers(2, chain), [4]);
+  assert.deepEqual(findChainCallers(4, chain), []);
+  const use = 'Call buildExhaustionRecord here.';
+  assert.deepEqual(findChainCallers(0, [chain[0], { text: 'Change the page.', files: ['src/page.js'] }]), []);
+  assert.deepEqual(findChainCallers(0, [chain[0], { text: use, files: ['test/a.test.js', 'docs/a.md'] }]), []);
+  assert.deepEqual(findChainCallers(0, [chain[0], { text: 'Do not call buildExhaustionRecord.', files: ['src/page.js'] }]), []);
+  assert.deepEqual(findChainCallers(0, [chain[0], { text: SAW + 'Other work.', files: ['src/page.js'] }]), []);
+});
+
+test('findChainCallers: only a name declared for the new file counts', () => {
+  const callers = (own, later, files = ['src/new-thing.js']) => findChainCallers(0, [{ text: own, files }, { text: later, files: ['src/page.js'] }]);
+  for (const own of ['Create src/new-thing.js exporting makeThing.', 'src/new-thing.js: makeThing() builds it.', 'makeThing(a) -> { ok } (src/new-thing.js).', 'Add makeThing(a) to src/new-thing.js.']) assert.deepEqual(callers(own, 'Use makeThing.'), [2], own);
+  assert.deepEqual(callers('Create src/new-thing.js, which calls readFileSync(p).', 'Use readFileSync.'), []);
+  assert.deepEqual(callers('Create src/new-thing.js; src/old.js: oldThing() stays.', 'Use oldThing.'), []);
+  assert.deepEqual(callers('Create src/new-thing.js beside src/old.js, where readRows(a) -> rows stays.', 'Use readRows.'), []);
+  assert.deepEqual(callers('makeThing(a) in src/other.js is used.', 'Use makeThing.'), []);
+  assert.deepEqual(callers('Create src/new-thing.js exporting run.', 'Then run it.'), []);
 });

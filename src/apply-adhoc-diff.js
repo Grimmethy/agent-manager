@@ -676,7 +676,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
       const at = survivingIndices.indexOf(i);
       const root = record.generatedForRepoRoot || (parentTask && parentTask.generatedForRepoRoot);
       const line = noCallerYetLine({
-        step: at + 1, steps: survivingIndices.length, files: filesOfPiece(declared, record.promptContext.rawText),
+        step: at + 1, steps: survivingIndices.length, files: filesOfPiece(declared, record.promptContext.rawText), text: sub.rawText,
         later: survivingIndices.slice(at + 1).map((j) => ({ text: subTasks[j].rawText, files: filesOfPiece(validProposalFiles(subTasks[j].files), subTasks[j].rawText) })),
         exists: (f) => !!root && fs.existsSync(path.join(root, f)),
       });

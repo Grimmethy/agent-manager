@@ -19,7 +19,7 @@ function firstStepNote(total) {
 
 // A step that waits for nothing gets no chain note, so the no-caller check refused its correct build although a later step uses the new file.
 // Returns the line that says so, or null. It exempts the step from that check, so it is written only when every code file the step declares is new
-// (exists() says no) and is named by a LATER step that changes other code. later: [{ text, files }], the text without the tests folded into it.
+// (exists() says no) and is used by a LATER step that changes other code. text: this step's own words. later: [{ text, files }], the text without the tests folded into it.
 const GENERIC = new Set(['index', 'main', 'mod', 'lib', 'init', '__init__', '__main__']);
 // Sentences that name a file without using it.
 const NOT_A_USE = /\b(?:do not|don['’]t|never|without)\b|\bunchanged\b|\bsame \w+ as\b|\bin the style of\b/i;
@@ -39,16 +39,59 @@ function namesFile(text, file) {
   return false;
 }
 
-function noCallerYetLine({ step, steps, files, later, exists = () => false }) {
+const CODE_PATH = /[\w./-]+\.(?:cjs|mjs|js|ts|py|sh|rs|gd|cs)\b/g;
+
+// The names a step declares for one of its new files, so a later step that names only the function still counts. Read from sentences that name that
+// code file and no other one: `name(..) in|to <file>`, `<file>: name(`, `name(..) -> ..` and `exports name`. Only a camelCase or _ name counts.
+function namesDeclared(text, file) {
+  const names = new Set();
+  const own = (p) => p === file || file.endsWith(`/${p}`);
+  const path = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const forms = [
+    new RegExp(`(\\w+)\\s*\\([^()\\n]*\\)\\s+(?:in|to)\\s+\\W?${path}`, 'g'),
+    new RegExp(`${path}\\W?:\\s*(\\w+)\\s*\\(`, 'g'),
+    /(\w+)\s*\([^()\n]*\)\s*->/g,
+    /\bexport(?:s|ing)\s+(?:(?:a|an|the)\s+)?(?:(?:pure\s+)?function\s+)?(\w+)/g,
+  ];
+  for (const sentence of String(text || '').split(/\n|[.;!?]\s/)) {
+    const paths = sentence.match(CODE_PATH) || [];
+    if (!paths.length || !paths.every(own)) continue;
+    for (const form of forms) for (const m of sentence.matchAll(form)) if (/_|[a-z0-9][A-Z]/.test(m[1])) names.add(m[1]);
+  }
+  return [...names];
+}
+
+// Does a sentence of the text, outside the ones that only mention it, carry this name as a whole word?
+function namesSymbol(text, name) {
+  const word = new RegExp(`\\b${name}\\b`);
+  return text.split(/\n|[.;!?]\s/).some((sentence) => !NOT_A_USE.test(sentence) && word.test(sentence));
+}
+
+// The numbers (1-based) of the later steps that use what this step adds: for each of its code files, the first later step that changes other code and
+// names the file or a name the step declares for it. Empty when any file has no such step. chain: every step as { text, files }, in order.
+function findChainCallers(stepIndex, chain) {
   const { isTestPath } = require('./review-inert');
   const isCode = (f) => !isTestPath(f) && !/\.md$/i.test(f);
-  const code = (files || []).filter(isCode);
+  const step = chain[stepIndex] || {};
+  const code = (step.files || []).filter(isCode);
+  // A shared contract names every file in every step, so it does not count as a use.
+  const later = chain.slice(stepIndex + 1).map((s) => ({ text: String(s.text || '').replace(/shared contract[\s\S]*?(\n\s*\n|$)/gi, ''), files: (s.files || []).filter(isCode) }));
+  const users = code.map((f) => {
+    const names = namesDeclared(step.text, f);
+    return later.findIndex((s) => s.files.some((x) => !code.includes(x)) && (namesFile(s.text, f) || names.some((n) => namesSymbol(s.text, n))));
+  });
+  if (users.some((u) => u < 0)) return [];
+  return [...new Set(users.map((u) => stepIndex + 2 + u))].sort((x, y) => x - y);
+}
+
+function noCallerYetLine({ step, steps, files, text, later, exists = () => false }) {
+  const { isTestPath } = require('./review-inert');
+  const code = (files || []).filter((f) => !isTestPath(f) && !/\.md$/i.test(f));
   if (!code.length || code.some((f) => exists(f))) return null;
-  // A shared contract names every file in every step, so it does not count.
-  const own = (later || []).map((s) => ({ text: String(s.text || '').replace(/shared contract[\s\S]*?(\n\s*\n|$)/gi, ''), files: (s.files || []).filter(isCode) }));
-  const users = code.map((f) => own.findIndex((s) => s.files.some((x) => !code.includes(x)) && namesFile(s.text, f)));
-  if (users.some((u) => u < 0)) return null;
-  return `\n\nStep ${step + 1 + Math.min(...users)} of ${steps} names ${code.join(', ')} and comes after this one, so this step has no caller yet.`;
+  const chain = [...Array(step - 1).fill({}), { text, files }, ...(later || [])];
+  const [first] = findChainCallers(step - 1, chain);
+  if (!first) return null;
+  return `\n\nStep ${first} of ${steps} names ${code.join(', ')} and comes after this one, so this step has no caller yet, inert until step ${first}.`;
 }
 
 // The files of a piece: its declared list, else its `Files:` line without the remarks in brackets.
@@ -199,4 +242,4 @@ function findAlreadyOnBase(subTasks, readBaseFile) {
   return { kept, dropped, readFailures };
 }
 
-module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote, noCallerYetLine, filesOfPiece, addBeforeFiles, findAlreadyOnBase, alreadyOnMainLine };
+module.exports = { cutLoses, keepWhole, becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote, noCallerYetLine, findChainCallers, filesOfPiece, addBeforeFiles, findAlreadyOnBase, alreadyOnMainLine };
