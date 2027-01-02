@@ -51,6 +51,16 @@ class TestArchiveDependents(unittest.TestCase):
         self.assertNotIn("terminalDisposition", rec)
         self.assertNotIn("manualArchive", rec)
 
+    def test_a_shared_branch_step_archived_while_others_wait_releases_nothing(self):
+        import subprocess
+        self.put("adhoc", "adhoc-a-1797000000001", stacked={"branch": "agent/x"})
+        self.archive("adhoc-a-1797000000001")
+        rule = Path(__file__).resolve().parents[2] / "src" / "dependency-release.js"
+        script = "const r=require(process.argv[1]);process.stdout.write(String(r.defaultReleaseSignals(JSON.parse(require('fs').readFileSync(process.argv[2])))))"
+        record = self.q / "done" / "_archived_no_action" / "adhoc-a-1797000000001.json"
+        out = subprocess.run(["node", "-e", script, str(rule), str(record)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout, "false", out.stderr)
+
     def test_the_keep_choice_is_the_same_as_no_choice(self):
         r = self.archive("adhoc-a-1797000000001", dependents="keep")
         self.assertEqual(r.get_json()["dependentsReleased"], False)
