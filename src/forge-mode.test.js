@@ -20,7 +20,7 @@ function procDir(availMB, io) {
   const d = tmp();
   fs.mkdirSync(path.join(d, 'pressure'));
   fs.writeFileSync(path.join(d, 'meminfo'), `MemTotal: 20000000 kB\nMemAvailable: ${Math.round(availMB * 1024)} kB\n`);
-  fs.writeFileSync(path.join(d, 'pressure', 'io'), `some avg10=${io} avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n`);
+  fs.writeFileSync(path.join(d, 'pressure', 'io'), `some avg60=${io} avg10=0.00 avg300=0.00 total=1\nfull avg60=0.00 avg10=0.00 avg300=0.00 total=1\n`);
   return d;
 }
 
@@ -55,12 +55,12 @@ function world({ availMB = 12000, io = 10, vm = 'running', acquireStatus = 200, 
   return { home, calls, state, io: i, steps: () => calls.filter((c) => !c.startsWith('log:')), logs: () => calls.filter((c) => c.startsWith('log:')).join('\n') };
 }
 
-test('preflight: MemAvailable after the plan needs 10240 MB (boundary included), I/O some 10 s must be under 50, unreadable memory refuses', () => {
-  assert.equal(fm.preflight({ availMB: 10240, io: 49.9 }).ok, true);
+test('preflight: MemAvailable after the plan needs 10240 MB (boundary included), I/O some 60 s must be under 80, unreadable memory refuses', () => {
+  assert.equal(fm.preflight({ availMB: 10240, io: 79.9 }).ok, true);
   assert.equal(fm.preflight({ availMB: 10239, io: 10 }).ok, false);
   assert.equal(fm.preflight({ availMB: 6000, io: 10, plannedFreeMB: 4300 }).ok, true);
   assert.equal(fm.preflight({ availMB: 5000, io: 10, plannedFreeMB: 4300 }).ok, false);
-  const hi = fm.preflight({ availMB: 20000, io: 50 });
+  const hi = fm.preflight({ availMB: 20000, io: 80 });
   assert.equal(hi.ok, false);
   assert.match(hi.reasons[0], /I\/O pressure/);
   assert.equal(fm.preflight({ availMB: null, io: 1 }).ok, false);
@@ -79,8 +79,8 @@ test('on refuses with the numbers, the top memory holders and a hint, and change
 
 test('on refuses on high I/O pressure even with plenty of memory', async () => {
   const w = world({ availMB: 15000, io: 80 });
-  assert.equal(await fm.on({}, w.io), 1);
-  assert.match(w.logs(), /I\/O pressure \(some, 10 s\) is 80%/);
+  assert.equal(await fm.on({}, w.io), 4);
+  assert.match(w.logs(), /I\/O pressure \(some, 60 s\) is 80%/);
   assert.deepEqual(w.steps(), []);
 });
 
@@ -187,7 +187,7 @@ test('expiry: ends by itself after 6 hours or when the GPU session is gone, not 
 test('status: what is paused, who holds the GPU, memory, I/O and the age', async () => {
   const w = world({ availMB: 9000, io: 12.5 });
   let s = await fm.status(w.io);
-  assert.deepEqual([s.paused, s.ageMin, s.vm.state, s.memAvailMB, s.ioSome10], [false, null, 'running', 9000, 12.5]);
+  assert.deepEqual([s.paused, s.ageMin, s.vm.state, s.memAvailMB, s.ioAvg60], [false, null, 'running', 9000, 12.5]);
   await fm.on({}, (() => { const x = world({ availMB: 12000 }); Object.assign(w.io.env, { FORGE_MODE_PROC: x.io.env.FORGE_MODE_PROC }); return w.io; })());
   await w.io.sleep(90 * 60000);
   s = await fm.status(w.io);
@@ -288,14 +288,14 @@ function addProc(procRoot, pid, comm, cmdline, bytes) {
 }
 
 test('on refuses for I/O pressure and names the processes producing it, marking the pipeline ones', async () => {
-  const w = world({ availMB: 20000, io: 68.81 });
+  const w = world({ availMB: 20000, io: 85 });
   const proc = w.io.env.FORGE_MODE_PROC;
   addProc(proc, 111, 'git', 'git gc --prune=now /media/model-cache/github/agent-manager', 0);
   addProc(proc, 222, 'rsync', 'rsync -a /home/a /media/b', 0);
   addProc(proc, 333, 'idle', 'idle', 0);
   w.io.sleep = async () => { addProc(proc, 111, 'git', 'git gc --prune=now /media/model-cache/github/agent-manager', 90 * 1048576); addProc(proc, 222, 'rsync', 'rsync -a /home/a /media/b', 10 * 1048576); };
-  assert.equal(await fm.on({ vm: 'keep' }, w.io), 1);
-  assert.match(w.logs(), /refused: I\/O pressure \(some, 10 s\) is 68\.81%, the limit is under 50%; producing it now: git \(pid 111\) 90\.0 MB\/s \[pipeline\], rsync \(pid 222\) 10\.0 MB\/s/);
+  assert.equal(await fm.on({ vm: 'keep' }, w.io), 4);
+  assert.match(w.logs(), /refused: I\/O pressure \(some, 60 s\) is 85%, the limit is under 80%; producing it now: git \(pid 111\) 90\.0 MB\/s \[pipeline\], rsync \(pid 222\) 10\.0 MB\/s/);
   assert.doesNotMatch(w.logs(), /idle/);
   assert.doesNotMatch(w.logs(), /rsync \(pid 222\) 10\.0 MB\/s \[pipeline\]/);
   assert.deepEqual(w.steps(), []);
@@ -303,7 +303,7 @@ test('on refuses for I/O pressure and names the processes producing it, marking 
 });
 
 test('status lists the I/O holders only while the pressure is over the limit', async () => {
-  const hot = world({ io: 70 });
+  const hot = world({ io: 85 });
   addProc(hot.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 0);
   hot.io.sleep = async () => addProc(hot.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 5 * 1048576);
   assert.deepEqual((await fm.status(hot.io)).ioTop, ['node (pid 5) 5.0 MB/s [pipeline]']);
@@ -316,5 +316,5 @@ test('status lists the I/O holders only while the pressure is over the limit', a
 });
 
 test('preflight with no readable holders keeps the old message', () => {
-  assert.equal(fm.preflight({ availMB: 20000, io: 50 }).reasons[0], 'I/O pressure (some, 10 s) is 50%, the limit is under 50%');
+  assert.equal(fm.preflight({ availMB: 20000, io: 80 }).reasons[0], 'I/O pressure (some, 60 s) is 80%, the limit is under 80%');
 });

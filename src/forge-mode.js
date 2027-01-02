@@ -10,8 +10,7 @@
 //   P40 VM      --vm off shuts the libvirt domain down gracefully and waits for 'shut off'; `off` starts it again only if forge mode shut it down. Default: keep.
 // `on` order (2026-12-29): (1) MemAvailable check, refused with the numbers and what holds the memory when it would be under 10 GB after the planned steps; no marker and no pressure read yet.
 // (2) pipeline-paused marker written (settling true, ownerPid, startedAt). (3) wait for the drains and sweeps to exit (src/forge-drain-wait.js, at most DRAIN_WAIT_MS); a program still alive then refuses the run and is named.
-// (4) ONE I/O pressure read (some, 10 s), taken after the drains exit: 50 percent or more refuses, names the holders and removes the marker. (5) GPU session, then the VM, then the marker is rewritten with settling false.
-// Open question (HUB0775-05, not resolved here): whether avg10 or the one-minute average is the right 'still busy' measure for step (4).
+// (4) ONE I/O pressure read (some, 60 s), taken after the drains exit: 80 percent or more refuses (avg60), names the holders and removes the marker. (5) GPU session, then the VM, then the marker is rewritten with settling false.
 // A failing step rolls the earlier ones back. Forge mode ends by itself after 6 hours or when the GPU session is gone (`expire`, called by the watchdog). One log line per step.
 // Standard library only; every side effect goes through an injectable `io` so the tests never touch the machine.
 
@@ -24,7 +23,7 @@ const { waitForDrains } = require('./forge-drain-wait.js');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
 
 const MIN_AVAIL_MB = 10240;
-const MAX_IO_SOME10 = 50;
+const IO_AVG60_LIMIT = 80;
 const MAX_AGE_MIN = 360;
 const VM_WAIT_S = 180;
 // Longest wait for the drains and sweeps to exit after the pipeline-paused marker is written. on() takes drainWaitMs to inject a shorter one in tests.
@@ -55,7 +54,7 @@ function readings(env = process.env) {
   const proc = env.FORGE_MODE_PROC || '/proc';
   let availMB = null, io = null;
   try { const m = /MemAvailable:\s+(\d+) kB/.exec(fs.readFileSync(path.join(proc, 'meminfo'), 'utf8')); if (m) availMB = Number(m[1]) / 1024; } catch { /* unreadable */ }
-  try { const m = /^some avg10=([\d.]+)/m.exec(fs.readFileSync(path.join(proc, 'pressure', 'io'), 'utf8')); if (m) io = Number(m[1]); } catch { /* unreadable */ }
+  try { const m = /^some avg60=([\d.]+)/m.exec(fs.readFileSync(path.join(proc, 'pressure', 'io'), 'utf8')); if (m) io = Number(m[1]); } catch { /* unreadable */ }
   return { availMB, io };
 }
 
@@ -69,7 +68,7 @@ function readMem(env = process.env) {
 // I/O pressure alone, read once after the drain wait. null when unreadable.
 function readIo(env = process.env) {
   const proc = env.FORGE_MODE_PROC || '/proc';
-  try { const m = /^some avg10=([\d.]+)/m.exec(fs.readFileSync(path.join(proc, 'pressure', 'io'), 'utf8')); if (m) return Number(m[1]); } catch { /* unreadable */ }
+  try { const m = /^some avg60=([\d.]+)/m.exec(fs.readFileSync(path.join(proc, 'pressure', 'io'), 'utf8')); if (m) return Number(m[1]); } catch { /* unreadable */ }
   return null;
 }
 
@@ -113,14 +112,14 @@ function topRss(exec, n = 5) {
 }
 
 // -> { ok, reasons[], top[] }. plannedFreeMB: what the planned steps will give back (the VM when it goes, the models PromptForge evicts).
-function preflight({ availMB, io, plannedFreeMB = 0, minAvailMB = MIN_AVAIL_MB, maxIo = MAX_IO_SOME10, top = [], counted = null, ioTop = [] }) {
+function preflight({ availMB, io, plannedFreeMB = 0, minAvailMB = MIN_AVAIL_MB, maxIo = IO_AVG60_LIMIT, top = [], counted = null, ioTop = [] }) {
   const reasons = [];
   if (availMB === null || availMB === undefined) reasons.push('MemAvailable is unreadable');
   else if (availMB + plannedFreeMB < minAvailMB) {
     const c = counted ? ` (VM ${Math.round(counted.vmMB)} MB + resident models ${Math.round(counted.modelsMB)} MB${counted.modelsError ? `; models not counted, ${counted.modelsError}` : ''})` : '';
     reasons.push(`MemAvailable ${Math.round(availMB)} MB + ${Math.round(plannedFreeMB)} MB freed by the plan = ${Math.round(availMB + plannedFreeMB)} MB, under the ${minAvailMB} MB needed${c}`);
   }
-  if (io !== null && io !== undefined && io >= maxIo) reasons.push(`I/O pressure (some, 10 s) is ${io}%, the limit is under ${maxIo}%${ioTop.length ? `; producing it now: ${ioTop.join(', ')}` : ''}`);
+  if (io !== null && io !== undefined && io >= maxIo) reasons.push(`I/O pressure (some, 60 s) is ${io}%, the limit is under ${maxIo}%${ioTop.length ? `; producing it now: ${ioTop.join(', ')}` : ''}`);
   return { ok: reasons.length === 0, reasons, top };
 }
 
@@ -222,10 +221,11 @@ async function on({ vm = 'keep', drainWaitMs = DRAIN_WAIT_MS } = {}, io = realIo
   if (!drained.done || drained.stillRunning.length) return fail(`still running at the wait limit: ${drained.stillRunning.join(', ')}`);
   // Step 3: the one I/O pressure reading, taken after the drains have exited.
   const after = readIo(env);
-  if (after !== null && after >= MAX_IO_SOME10) {
+  if (after !== null && after >= IO_AVG60_LIMIT) {
     const holders = await ioHolders(io);
-    io.log(`refused: I/O pressure (some, 10 s) is ${after}%, the limit is under ${MAX_IO_SOME10}%${holders.length ? `; producing it now: ${holders.join(', ')}` : ''}`);
-    return fail('I/O pressure still over the limit after the drain wait');
+    io.log(`refused: I/O pressure (some, 60 s) is ${after}%, the limit is under ${IO_AVG60_LIMIT}%${holders.length ? `; producing it now: ${holders.join(', ')}` : ''}`);
+    for (const u of undo.reverse()) await u();
+    return 4;
   }
   io.log(`I/O pressure after the drain wait: ${after === null ? 'unreadable' : `${after}%`}`);
   // Sweeps marker: forge mode holds the background sweeps too. A sweeps pause the owner already set is kept as it is (and left alone on off).
@@ -288,7 +288,7 @@ async function status(io = realIo()) {
   const mm = await modelsReading(io);
   const age = st ? Math.max(0, Math.round((io.now() - Date.parse(st.since)) / 60000)) : null;
   return { paused: !!st, since: st ? st.since : null, ageMin: age, expiresInMin: st ? Math.max(0, MAX_AGE_MIN - age) : null, vm: { domain: domain(env), state: vmState(io), shutDownByForgeMode: !!(st && st.vmShutDown) },
-    gpuSession: { active: !!(g.json && g.json.active), reachable: g.status === 200 }, memAvailMB: rd.availMB === null ? null : Math.round(rd.availMB), ioSome10: rd.io, modelsMB: Math.round(mm.modelsMB), modelsError: mm.modelsError, top: topRss(io.exec, 3), ioTop: rd.io !== null && rd.io !== undefined && rd.io >= MAX_IO_SOME10 ? await ioHolders(io) : [] };
+    gpuSession: { active: !!(g.json && g.json.active), reachable: g.status === 200 }, memAvailMB: rd.availMB === null ? null : Math.round(rd.availMB), ioAvg60: rd.io, modelsMB: Math.round(mm.modelsMB), modelsError: mm.modelsError, top: topRss(io.exec, 3), ioTop: rd.io !== null && rd.io !== undefined && rd.io >= IO_AVG60_LIMIT ? await ioHolders(io) : [] };
 }
 
 async function expire(io = realIo()) {
@@ -314,4 +314,4 @@ async function main(argv, io = realIo()) {
 
 if (require.main === module) main(process.argv.slice(2)).then((c) => process.exit(c)).catch((e) => { process.stderr.write(`[forge-mode] failed: ${e && e.message ? e.message : e}\n`); process.exit(1); });
 
-module.exports = { SHORT_LIMIT_MS, ACQUIRE_LIMIT_MS, MIN_AVAIL_MB, MAX_IO_SOME10, MAX_AGE_MIN, VM_WAIT_S, markerPath, readMarker, readings, preflight, on, off, status, expire, main, realIo };
+module.exports = { SHORT_LIMIT_MS, ACQUIRE_LIMIT_MS, MIN_AVAIL_MB, IO_AVG60_LIMIT, MAX_AGE_MIN, VM_WAIT_S, markerPath, readMarker, readings, preflight, on, off, status, expire, main, realIo };
