@@ -72,6 +72,33 @@ test('buildCritiquePrompt has no pre-checks section when there are no preFilterF
   assert.ok(!prompt.includes('DETERMINISTIC PRE-CHECKS'));
 });
 
+// Behavioural-criteria rules (HUB0749 follow-up 2/3): buildPlanPrompt appends the shared
+// BEHAVIOURAL_CRITERIA_RULES block to every plan prompt. Each rule line must reach the prompt
+// verbatim, and the block must come last, after the source plan text.
+const BEHAVIOURAL_CRITERIA_HEADER = 'CRITERIA RULES (apply to every criterion you write):';
+const BEHAVIOURAL_CRITERIA_BULLETS = [
+  '- Each criterion states what the code does once the change is made, and must be checked by running tests in this repo, or by a command whose output proves that behaviour. Take every criterion from a sentence of the request, not from a guess about how the code is named.',
+  '- A criterion must not require a grep for an identifier name the request did not give you. Name a symbol in a check only when the request names it.',
+  '- For a change that adds behaviour, a check reads the lines the change ADDS and runs them.',
+  '- When the request asks to remove, rename or replace something, a "no match" grep for it over the whole files is the right check.',
+  '- A grep or a file check is enough when the request changes only comments, docs or config; a behaviour change needs a test that runs.',
+  '- Put any check that can only run after the branch merges on its own line starting AFTER MERGE:. Those lines are for the human reviewer and are not criteria.',
+];
+
+test('buildPlanPrompt includes the behavioural-criteria header and every rule line verbatim', () => {
+  const prompt = buildPlanPrompt(brainDumpSortTask());
+  assert.ok(prompt.includes(BEHAVIOURAL_CRITERIA_HEADER), 'missing criteria rules header');
+  for (const line of BEHAVIOURAL_CRITERIA_BULLETS) {
+    assert.ok(prompt.includes(line), `missing criteria rule: ${line}`);
+  }
+});
+
+test('buildPlanPrompt appends the behavioural-criteria rules block last, after the plan text', () => {
+  const prompt = buildPlanPrompt(brainDumpSortTask());
+  const tail = ['', BEHAVIOURAL_CRITERIA_HEADER, ...BEHAVIOURAL_CRITERIA_BULLETS].join('\n');
+  assert.ok(prompt.endsWith(tail), 'expected the criteria rules block to end the plan prompt');
+});
+
 // brain_dump_sort's selfProjectLabel carve-out (2026-08-16): confirmed live a real
 // self-referential note ("brain dump entries should track an interaction count") was
 // classified actionable:false, belongsToProject:null despite being a genuine feature
