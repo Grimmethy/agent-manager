@@ -133,6 +133,21 @@ function replaceFilesLine(rawText, answer) {
   };
 }
 
+// What a chat's answer is good for, said in the label itself. The owner's matters come from owner-categories.json (the same words as the Python writer, clarification_text.py).
+// An unreadable list gives no line: the label then says only that the answer is not the owner's approval.
+const OWNER_CATEGORIES_FILE = path.join(__dirname, 'owner-categories.json');
+function answerReachLine(file = OWNER_CATEGORIES_FILE) {
+  let names;
+  try {
+    names = JSON.parse(fs.readFileSync(file, 'utf8')).join(', ');
+  } catch (err) {
+    console.error(`[chat-task-requeue] owner categories unreadable, label left short: ${err.message}`);
+    return '';
+  }
+  return 'What this answer is good for: a technical answer (scope inside the same repo, file list, design, wording, test form) is part of the request, and where it differs from the older text the answer counts. '
+    + `It is not enough for these owner matters: ${names}. For those, park the task for the owner.\n`;
+}
+
 // Mirrors api_task_answer_clarification, python/dashboard/routes/task.py:406-454.
 async function answerNeedsClarification(pipelineDir, taskId, answer) {
   if (typeof taskId !== 'string' || !taskId.trim()) {
@@ -152,7 +167,7 @@ async function answerNeedsClarification(pipelineDir, taskId, answer) {
   const swapped = replaceFilesLine(data.promptContext.rawText || '', trimmed);
   const prior = swapped.rawText;
   data.promptContext.rawText = prior
-    + `\n\nANSWER FROM A CHAT (the chat panel, ${nowIso()}; it settles the technical question it answers and is not the owner's approval):\n${trimmed.replace(/HUMAN\s+DESIGN\s+DECISION/gi, 'human-design-decision').replace(/OWNER\s+YES/gi, 'owner-yes')}\n`
+    + `\n\nANSWER FROM A CHAT (the chat panel, ${nowIso()}; it settles the technical question it answers and is not the owner's approval):\n${answerReachLine()}${trimmed.replace(/HUMAN\s+DESIGN\s+DECISION/gi, 'human-design-decision').replace(/OWNER\s+YES/gi, 'owner-yes')}\n`
     + 'This answer resolves the open question(s) above -- implement against it directly rather than re-asking for clarification.';
   delete data.needsClarification;
   data.history = data.history || [];
@@ -569,6 +584,7 @@ function recordMissingDataBlocker(task, stop = {}, { pipelineDir = process.env.A
 }
 
 module.exports = {
+  answerReachLine,
   answerNeedsClarification, resolveNeedsClarification, markNeedsClarificationDone, requeueBlockedTask, withdrawTask, replaceFilesLine,
   repeatedBlockerMatch, // exported for direct unit testing
   recordMissingDataBlocker,
