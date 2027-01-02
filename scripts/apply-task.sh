@@ -389,6 +389,19 @@ for file in "${other_files[@]}"; do
   report_id_mismatch "$file" "$task_id"
   printf '[apply-task] applying %s...\n' "$task_id"
 
+  # HUB1266 apply gate: only a structured majorityVote approval lets a task apply. The decision comes from
+  # python/dashboard/apply_gate_authority.py and never reads history text or detail. A missing or unreadable
+  # gate holds the task (fail closed); the task stays in approved/ with an apply-gate-held history entry.
+  gate_out="$(python3 -I -c 'import json,sys; sys.path.insert(0,sys.argv[1]); import apply_gate_authority as g; r=json.load(open(sys.argv[2])); mv=r.get("majorityVote") if isinstance(r,dict) else None; a,why=(False,g.HOLD_REASON_NO_STRUCTURED_VOTE) if not isinstance(mv,dict) or not isinstance(mv.get("approved"),bool) else g.apply_decision(r); print(("1" if a else "0")+"\t"+why)' "${REPO_DIR}/python/dashboard" "$file" 2>/dev/null)" || gate_out=""
+  gate_allow="${gate_out%%$'\t'*}"
+  gate_reason="${gate_out#*$'\t'}"
+  if [[ "$gate_allow" != "1" ]]; then
+    if [[ -z "$gate_reason" || "$gate_reason" == "$gate_out" ]]; then gate_reason="apply-gate-unavailable"; fi
+    node -e 'const fs=require("fs");const [p,tid,reason]=process.argv.slice(1);const t=JSON.parse(fs.readFileSync(p,"utf8"));t.history=Array.isArray(t.history)?t.history:[];t.history.push({stage:"apply-gate-held",reason,taskId:tid});fs.writeFileSync(p,JSON.stringify(t,null,2));' "$file" "$task_id" "$gate_reason" 2>/dev/null || true
+    printf '[apply-task] %s: held by apply gate -- %s\n' "$task_id" "$gate_reason"
+    continue
+  fi
+
   result="$(node "${REPO_DIR}/src/apply-task.js" "$file" 2>"${TEMP_DIR}/apply-stderr-${$}.tmp")"
   APPLY_EXIT_STATUS=$?
   apply_stderr="$(cat "${TEMP_DIR}/apply-stderr-${$}.tmp")"
