@@ -90,6 +90,22 @@ class AmendRouteTests(unittest.TestCase):
         amended = [h for h in out["history"] if h["stage"] == "amended"][-1]
         self.assertIn("BUILD IT WHOLE, do not split", amended["previousRawText"])
 
+    def test_unchanged_raw_text_amend_omits_previous_raw_text(self):
+        # Text unchanged: the amended event must not carry previousRawText (kills the 'and -> or' mutant on the guard).
+        r = self.client.post("/api/task/blocked/T1/amend", json={"reason": "requeue as is", "rawText": "Do the thing.\nFiles: a.py"})
+        self.assertEqual(r.status_code, 200)
+        rec = json.loads(self.target.read_text(encoding="utf-8"))
+        self.assertEqual(rec["promptContext"]["rawText"], "Do the thing.\nFiles: a.py")
+        amended = [h for h in rec["history"] if h["stage"] == "amended"][-1]
+        self.assertNotIn("previousRawText", amended)
+
+    def test_changed_raw_text_amend_records_exact_previous_text(self):
+        r = self.client.post("/api/task/blocked/T1/amend", json={"reason": "fixed", "rawText": "New text."})
+        self.assertEqual(r.status_code, 200)
+        rec = json.loads(self.target.read_text(encoding="utf-8"))
+        amended = [h for h in rec["history"] if h["stage"] == "amended"][-1]
+        self.assertEqual(amended["previousRawText"], "Do the thing.\nFiles: a.py")
+
     def test_rejects_done_and_archived_without_writing(self):
         for state in ("done", "archived"):
             before = self.target.read_text(encoding="utf-8")
