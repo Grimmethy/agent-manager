@@ -10,7 +10,7 @@ const { PLAN_LINES: POLL_PLAN_LINES, IMPLEMENT_LINES: POLL_IMPLEMENT_LINES } = r
 const { PLAN_LINES: IO_PLAN_LINES, IMPLEMENT_LINES: IO_IMPLEMENT_LINES } = require('./lib/io-avoidance-lines.js');
 
 const path = require('path');
-const { groundingBlockForTask } = require('./prompt-grounding.js');
+const { groundingBlock, groundingBlockForTask } = require('./prompt-grounding.js');
 const { requestText, requestJson } = require('./lib/request-text.js');
 
 // Builds the actual prompt text handed to the local model for each task domain/source.
@@ -1813,6 +1813,17 @@ function rustGuideBlock() {
   } catch { return ''; }
 }
 
+// Ground-truth section for the implement prompt: the real ALL_CAPS constant lines of each target file, so the model
+// quotes actual names before it writes code. The wrapper header lives here; per-file lines come from groundingBlock so
+// the module's own HEADER is not repeated. Empty (no change to the prompt) when the task names no target paths.
+function implementGroundingSection(task) {
+  const targets = Array.isArray(task.targetPaths) ? task.targetPaths : [];
+  if (targets.length === 0) return '';
+  const root = task.repoRoot || process.cwd();
+  const sections = targets.map((p) => groundingBlock(p, root));
+  return ['Ground truth from target file. Do not invent alternative names.', ...sections].join('\n\n') + '\n\n';
+}
+
 function buildImplementPrompt(task, planText, options) {
   const sourceName = resolveSourceName(task);
   const source = getRegisteredSource(sourceName);
@@ -1821,7 +1832,8 @@ function buildImplementPrompt(task, planText, options) {
     ? source.buildImplementPrompt(task, planText)
     : genericFallbackImplementPrompt(task, planText);
   const strict = (options && options.strictCite) ? strictCiteConstraintBlock(task) : '';
-  return (prior ? prior + base : base) + '\n\nDo not cite file:line references (e.g. src/foo.js:42) unless the file was confirmed in the pre-check; unconfirmed citations are stripped before review.' + strict;
+  const grounding = implementGroundingSection(task);
+  return prior + grounding + base + '\n\nDo not cite file:line references (e.g. src/foo.js:42) unless the file was confirmed in the pre-check; unconfirmed citations are stripped before review.' + strict;
 }
 
 // Independent second-opinion pass: a fresh model call reviews the drafter's own Implement
