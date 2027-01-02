@@ -284,6 +284,36 @@ function fakeLocalCall(response) {
   return async () => ({ response, degenerate: null, attempts: 1 });
 }
 
+// Records the prompt sent on the implement call (stage 'implement'); every other call gets a plan-like reply.
+function implementCapturingCall(captured) {
+  return async (opts) => {
+    if (opts && opts.stage === 'implement') captured.prompt = opts.prompt;
+    return { response: BINDING_PLAN_ONE_STEP, degenerate: null, attempts: 1 };
+  };
+}
+
+test('implement task text: task.implementTaskText is a non-empty string equal to the exact prompt sent to the implement model (no prompt field on the task)', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'impl-text-set', domain: 'default', source: 'secondbrain', title: 't', promptContext: { rawText: 'do the thing' } };
+    const captured = {};
+    await draftTask(task, { localCall: implementCapturingCall(captured), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    assert.equal(typeof captured.prompt, 'string', 'the implement call must have been made');
+    assert.ok(task.implementTaskText && typeof task.implementTaskText === 'string', 'implementTaskText must be a non-empty string');
+    assert.equal(task.implementTaskText, captured.prompt, 'implementTaskText must equal the exact prompt sent to the model');
+    assert.equal(task.prompt, undefined, 'the task has no prompt field');
+  });
+});
+
+test('implement task text: the prompt sent to the implement model is still the buildImplementPrompt output (model-facing prompt unchanged)', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'impl-text-same', domain: 'default', source: 'secondbrain', title: 't', promptContext: { rawText: 'do the thing' } };
+    const captured = {};
+    await draftTask(task, { localCall: implementCapturingCall(captured), withLockFn: async (d, fn) => fn(), ...declineLocalTiers() });
+    const { buildImplementPrompt } = require('./prompts.js');
+    assert.equal(captured.prompt, buildImplementPrompt(task, task.planResponse), 'the model-facing implement prompt must match buildImplementPrompt');
+  });
+});
+
 // A plan string with enough substance (>=200 chars, >=2 numbered steps) to clear
 // runPlanPass's adhoc thin-plan gate, so a test exercising downstream tier/lock/history
 // behaviour doesn't also trip the one-time plan re-roll.

@@ -1888,6 +1888,7 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   }
 
   const implPrompt = buildImplementPrompt(task, task.planResponse);
+  task.implementTaskText = implPrompt;
   const budget = computeImplementBudget(task, implPrompt);
   const { hasFixedLiterals, implNoThink, implNumPredict, implNumCtx, allowEmptyImplement } = budget;
 
@@ -1940,6 +1941,7 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
       implResult = retryResult;
       implLatencyMs = retryLatencyMs;
       task.implementResponse = retryResult.response;
+      task.implementTaskText = strictPrompt;
     }
   }
 
