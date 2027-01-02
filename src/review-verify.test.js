@@ -2,7 +2,35 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { capFailureMessages, pythonTestArgs, pythonTestCommandNote } = require('./review-verify.js');
+const { capFailureMessages, pythonTestArgs, pythonTestCommandNote, deriveVerdict } = require('./review-verify.js');
+
+describe('deriveVerdict', () => {
+  it('a passed verdict resting on tests or on a confirmed command is passed', () => {
+    assert.equal(deriveVerdict({ verdict: 'passed', basis: 'tests' }), 'passed');
+    assert.equal(deriveVerdict({ verdict: 'passed', basis: 'command' }), 'passed');
+  });
+
+  it('a passed verdict with no recognised basis is NOT passed (no false applied claim)', () => {
+    assert.equal(deriveVerdict({ verdict: 'passed', basis: 'inconclusive', reason: 'noTestRan' }), 'inconclusive:noTestRan');
+    assert.equal(deriveVerdict({ verdict: 'passed' }), 'inconclusive');
+  });
+
+  it('an inconclusive verdict is never passed, even with a tests basis', () => {
+    assert.equal(deriveVerdict({ verdict: 'inconclusive', basis: 'tests' }), 'inconclusive');
+    assert.equal(deriveVerdict({ verdict: 'inconclusive', basis: 'inconclusive', reason: 'notRun' }), 'inconclusive:notRun');
+  });
+
+  it('an ordinary failure stays failed and never gains a reason', () => {
+    assert.equal(deriveVerdict({ verdict: 'failed', basis: 'tests' }), 'failed');
+    assert.equal(deriveVerdict({ verdict: 'failed', basis: 'tests', reason: 'x' }), 'failed');
+  });
+
+  it('a missing or non-object verdict is inconclusive', () => {
+    assert.equal(deriveVerdict(null), 'inconclusive');
+    assert.equal(deriveVerdict(undefined), 'inconclusive');
+    assert.equal(deriveVerdict('passed'), 'inconclusive');
+  });
+});
 
 describe('python test command note', () => {
   it('each command line is the reviewer pythonTestArgs for the same placeholder path', () => {
