@@ -63,3 +63,20 @@ test('never returns a tried scope at any zero-hit ladder position', () => {
     }
   }
 });
+
+test('empty scope ladder closes with the no-ladder reason', () => {
+  const got = decideGrounding({ hits: [], scopesTried: [], scopeLadder: [] });
+  assert.strictEqual(got.action, 'closed-empty-search');
+  assert.ok(got.reason.includes('no scope ladder configured'), got.reason);
+});
+
+test('non-empty ladder with an untried scope yields next-scope for that scope', () => {
+  const got = decideGrounding({ hits: [], scopesTried: [], scopeLadder: ['a', 'b'] });
+  assert.deepStrictEqual(got, { action: 'next-scope', scope: 'a' });
+});
+
+test('non-empty ladder with every scope tried closes with the all-tried reason', () => {
+  const got = decideGrounding({ hits: [], scopesTried: ['a', 'b'], scopeLadder: ['a', 'b'] });
+  assert.strictEqual(got.action, 'closed-empty-search');
+  assert.ok(got.reason.includes('all ladder scopes tried'), got.reason);
+});
