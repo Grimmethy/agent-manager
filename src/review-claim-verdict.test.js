@@ -239,3 +239,41 @@ test('a REJECT that quotes no test name is handled as before, with no advisory',
   assert.equal(r.needNewVote, false);
   assert.deepEqual(r.advisories, []);
 });
+
+test('a bare title followed by a fails-word and extra text keeps the vote', () => {
+  const file = 'a.test.js';
+  const testTexts = { [file]: "test('parses', () => {});" };
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('parses fails; the draft also edits docs/readme.md')]]), executedVerification: PASS([file]), testTexts });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+  assert.equal(r.needNewVote, false);
+});
+
+test('test 2 fails with two covering files keeps the vote because test N needs exactly one covering file', () => {
+  const file1 = 'a.test.js';
+  const file2 = 'b.test.js';
+  const testTexts = { [file1]: "test('first', () => {});", [file2]: "test('second', () => {});" };
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('test 2 fails')]]), executedVerification: PASS([file1, file2]), testTexts });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+  assert.equal(r.needNewVote, false);
+});
+
+test('a reason naming src/review-claim-verdict.jsx does not match covering src/review-claim-verdict.js', () => {
+  const file = 'src/review-claim-verdict.js';
+  const testTexts = { [file]: "test('parses', () => {});" };
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('"src/review-claim-verdict.jsx" fails')]]), executedVerification: PASS([file]), testTexts });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+  assert.equal(r.needNewVote, false);
+});
+
+test('quotedNames extracts both names from two not ok segments, so a source containing the second name keeps the vote', () => {
+  const file = 'a.test.js';
+  const testTexts = { [file]: "test('first case', () => {});" };
+  const ev = { ...PASS([file]), output: 'not ok 52 - second case.' };
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('not ok 1 - first case.; not ok 2 - second case.')]]), executedVerification: ev, testTexts });
+  assert.equal(r.dropped.length, 0);
+  assert.equal(r.votes.length, 1);
+  assert.deepEqual(r.advisories, []);
+});
