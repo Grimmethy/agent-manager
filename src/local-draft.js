@@ -106,6 +106,11 @@ const { canonicalizeEdits } = require('./lib/find-canonicalize.js');
 const { resolveDraftContext, runStalenessFastpath, draftAdhocBranch, draftResearchBranch, runUiVisibilityFastpath } = require('./lib/draft-context.js');
 const { computePlanNumPredict, tryDeterministicScriptExtractEdit, tryDeterministicOnePassDecompose, tryDeterministicNodeModuleDecompose, tryDeterministicBlueprintDecompose, tryDeterministicLiteralEdit } = require('./lib/deterministic-extract.js');
 const { runCritiqueAndRevision, computeImplementBudget, callImplementModel } = require('./lib/implement-critique.js');
+const { preFlightConflictCheck } = require('./lib/draft-plan-tools.js');
+const { buildResearchPlanTools, computeAllowEmptyPlan, planLen, derivePlanCapContext } = require('./lib/draft-plan.js');
+const { runHarnessSearchStep, executePlanRolls, mergeAnswers, withCitedPrinciples } = require('./lib/draft-implement.js');
+const { isImplementOutputCompliant, canonicalizeImplementFinds } = require('./lib/draft-validate.js');
+const { seqAwaitIntentMode } = require('./lib/draft-sequence.js');
 
 // 2026-11-04, this task: conflict check runs before implement to catch file overlap with
 // other open branches EARLY (the dashboard's _check_conflicts only runs during review, too
@@ -208,63 +213,6 @@ function runPlanPathStage(task, planText, repoRoot) {
   if (!ambiguous.length) return null;
   const detail = ambiguous.map((r) => `${r.path} could be ${r.candidates.join(' or ')}`).join('; ');
   return { blocked: true, reason: `plan cites missing-file target(s) with more than one tracked match: ${detail}; name the exact path to resolve` };
-}
-
-async function preFlightConflictCheck(task, { pipelineDir, repoRoot }) {
-  if (!pipelineDir || !repoRoot) return null;
-  try {
-    const proposedFiles = task.promptContext?.proposeFiles || task.promptContext?.files || [];
-    if (!proposedFiles.length) return null;
-    
-    const openBranches = [];
-    const pendingDir = path.join(pipelineDir, 'queue', 'pending');
-    if (fs.existsSync(pendingDir)) {
-      const files = fs.readdirSync(pendingDir).filter(f => f.endsWith('.json'));
-      for (const file of files) {
-        if (file === `${task.id}.json`) continue; // Skip self
-        try {
-          const otherTask = JSON.parse(fs.readFileSync(path.join(pendingDir, file), 'utf8'));
-          if (otherTask.id?.startsWith('adhoc/triage-queue')) continue;
-          const match = otherTask.id?.match(/^agent\/(.+)$/);
-          if (match) {
-            const branch = match[1];
-            const r = await new Promise((resolve) => {
-              const { execFileSync } = require('child_process');
-              try {
-                const out = execFileSync('git', ['diff', '--name-only', 'origin/main', `origin/${branch}`], { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, timeout: 30_000 });
-                resolve({ files: out.split('\n').map(l => l.trim()).filter(Boolean) });
-              } catch (e) {
-                resolve({ files: [] });
-              }
-            });
-            openBranches.push({ branch, files: r.files });
-          }
-        } catch (e) {
-          // Skip unreadable
-        }
-      }
-    }
-    
-    const conflicts = [];
-    for (const open of openBranches) {
-      const overlap = proposedFiles.filter(pf => open.files.includes(pf));
-      if (overlap.length) {
-        conflicts.push({ branch: open.branch, files: overlap });
-      }
-    }
-    
-    if (conflicts.length) {
-      return {
-        verdict: 'needs-human-decision',
-        reason: `it conflicts with ${conflicts.length} other open branch(es) that touch the same files (${conflicts.map(c => c.branch).join(', ')}); keep one`,
-        conflicts,
-      };
-    }
-  } catch (e) {
-    // Best-effort: a conflict check failure must never break the draft
-    console.error(`Conflict check failed: ${e.message}`);
-  }
-  return null;
 }
 
 // 2026-09-08, Grimmethy: "fix worker-1" -- see gpu-arbiter.js's own header for the
@@ -400,27 +348,6 @@ function helpersDeclaredIn(text) {
 // reason. Checked right before the implement->critique hand-off, in both implement
 // paths (finalizeCandidateFulfillment and runImplementPass's own tail) -- harmless for a
 // normal Group-B diff response, which is already valid JSON and passes immediately.
-function isImplementOutputCompliant(task, implementResponse) {
-  // Scoped to sources that actually use groupBJsonInstructions (prompts.js) -- the
-  // instruction block this FALSE POSITIVE escape line lives in, and the only shape this
-  // gate knows how to validate. A source with its own custom apply() (usesGroupB false --
-  // advisoryProse candidate write-ups, product_spec's outline/markdown, etc.) was never
-  // asked to produce JSON or a FALSE POSITIVE line in the first place; its own compliant
-  // output is prose by design, so there is nothing for this gate to check. Confirmed live:
-  // without this scoping, an advisoryProse source's normal "### AC-NNN" candidate
-  // write-up and a product_spec_outline's markdown both got misread as non-compliant,
-  // triggering a spurious extra implement call.
-  if (!usesGroupB(task)) return true;
-  const trimmed = (implementResponse || '').trim();
-  if (trimmed.includes('FALSE POSITIVE')) return true;
-  try {
-    const parsed = parseJsonMaybeFenced(trimmed);
-    return parsed !== null && parsed !== undefined;
-  } catch {
-    return false;
-  }
-}
-
 // implementResponse + the candidate's fetched files (+ optionally the flagged code snippet,
 // the candidate's declared Files: list) -> the first problem found, or null. Verifies the
 // SAME things apply-group-b.js will eventually check PLUS the two integration failures the
@@ -783,19 +710,10 @@ function bestPriorPlan(task) {
 // Research-only tool grant: WebSearch/WebFetch for the research_task plan pass so its
 // fact-like claims are looked up, not guessed; null for every other source (which
 // keeps its plain no-tool completion exactly as before).
-function buildResearchPlanTools(task) {
-  return task.domain === 'research' ? { allowedTools: 'WebSearch,WebFetch', maxTurns: 8 } : null;
-}
-
 // Allow-empty-plan policy: emptyApproval-generator sources (minus candidate-
 // fulfillment sources, which have a specific candidate to implement) and
 // advisory-prose sources (whose plan output is supplementary grounding, never a
 // required artifact) may legitimately produce an empty plan.
-function computeAllowEmptyPlan(task) {
-  return (isEmptyApprovalSource(task.source) && !isCandidateFulfillmentSource(task.source))
-    || isAdvisoryProseSource(resolveSourceName(task));
-}
-
 // Adhoc substance gate: gate the plan on real substance for adhoc tasks only, and --
 // for adhoc only -- seed the pass with the best prior plan on this task (bestPriorPlan
 // above) rather than cold-rolling every retry. Never blocks on its own: a thin plan
@@ -810,8 +728,6 @@ function computeSubstanceGate(task) {
 // response beats a degenerate one in the "keep whichever roll carries more content"
 // comparison below. (HUB0079 1/3: hoisted out of runPlanPass so attemptSeedReroll can
 // use it at module scope -- behavior identical to the inline arrow it replaced.)
-const planLen = (r) => (r && !r.degenerate ? ((r.response || '').trim().length) : -1);
-
 // Extracted from runPlanPass (2026-09-xx, HUB0079 1/3): the thin-plan re-roll + seed
 // fallback sequence. runPlanPass used to inline all of this -- the one-shot re-roll of a
 // thin (but not degenerate) adhoc plan, the stillThin calculation, and the
@@ -832,12 +748,6 @@ const planLen = (r) => (r && !r.degenerate ? ((r.response || '').trim().length) 
 // observability_review finding that the review already dismissed counts as an expected
 // dismissal; a bare silent-catch-block rule never does, so a genuine finding's plan is never
 // truncated. Logs 'plan-done-capped' only when the text actually shrinks.
-function derivePlanCapContext(task) {
-  const ruleId = (task.promptContext && (task.promptContext.originalRule || task.promptContext.rule)) || '';
-  const expectedDisposition = (task.source === 'observability_review' && task.reviewDisposition === 'dismissed') ? 'dismiss' : null;
-  return { ruleId, expectedDisposition };
-}
-
 // ruleId / expectedDisposition may be passed in (runPlanPass derives them once); when omitted they are derived from the task.
 function capPlanForTask(task, text, appendHistoryEvent, ruleIdArg, expectedArg) {
   const derived = derivePlanCapContext(task);
@@ -913,18 +823,6 @@ async function attemptSeedReroll({
 // `harnessSearch` registration, and -- when one is registered -- the runner's result is returned
 // so runPlanPass can honor its networkUnavailable short-circuit. Pulled out so "which sources
 // trigger a harness search" is unit-testable in isolation without driving the whole plan pass.
-async function runHarnessSearchStep(task, projectSearchFetch, archImportFetch) {
-  const sourceName = resolveSourceName(task);
-  const harnessKind = getRegisteredSource(sourceName)?.harnessSearch;
-  if (!harnessKind) return null;
-  // Cross-repo (2026-09-04): every 'archImport'-kind source is fundamentally "what does
-  // this pipeline's own code do" -- collapses to [repoRoot] with zero plugins loaded, so
-  // this is additive only (see accessible-roots.js's own header for the incident this
-  // closes). 'projectSearch' ignores `roots` entirely (external API, not a repo grep).
-  const roots = resolveAccessibleRoots();
-  return await runHarnessSearch(harnessKind, task, { projectSearchFetch, archImportFetch, roots, ...(harnessKind === 'projectSearch' ? { isOnlineFn: isOnline } : {}) });
-}
-
 // The plan pass plus its harness-search grounding step. Mutates task.planResponse (and,
 // for a harnessSearch source, task.promptContext.harnessHits/searchResults) and emits the
 // plan-done / harness-search history events. Returns { blocked: true, blockedReason } --
@@ -982,26 +880,6 @@ function keepPlanCall(task, attempt, info) {
 // same argument object. planLen is accepted as the comparison helper the re-roll policy
 // consumes (owned by attemptSeedReroll, HUB0079 1/3) -- it is NOT referenced by this
 // function and is threaded through purely so the caller can pass it onward.
-async function executePlanRolls(callPlan, planLen, { substanceGated, recordModelCall, task }) {
-  // Records the plan pass into model-stats.db, same as callImplementModel's own
-  // recordModelCall below in this file -- previously the ONLY stage ever recorded there
-  // at all, leaving the plan stage (and any re-roll -- a second, genuinely separate call)
-  // entirely invisible to every cost/degenerate-rate/token-efficiency stat this pipeline
-  // computes (2026-09-06, Grimmethy: "We need to fix cost tracking before we can even
-  // begin to properly work on this problem"). recordModelCall may be omitted by a test
-  // double, same optional-call convention callImplementModel's callers already rely on.
-  let startedAt = new Date().toISOString();
-  let startMs = Date.now();
-  const planResult = await callPlan();
-  if (recordModelCall) {
-    recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: planResult, source: task.source, stage: 'plan' });
-  }
-  // The optional RETRY_TEMPERATURE re-roll + its own recordModelCall around the second
-  // call are owned by attemptSeedReroll (HUB0079 1/3), which runPlanPass invokes right
-  // after this via handlePlanResult -- the call order is unchanged.
-  return { planResult, totalAttempts: planResult.attempts || 1, reRolled: false, planLen };
-}
-
 // Extracted from runPlanPass (HUB0094 · 2/2): the result-handling branches -- the
 // degenerate guard (recordPlan -> appendHistoryEvent('blocked') -> return blocked) that
 // used to sit inline after the initial roll, followed by the non-degenerate dispatch to
@@ -1092,12 +970,6 @@ function citedInTaskText(task) {
 }
 
 // The first list wins an id; a later list only adds the ids it lacks.
-function mergeAnswers(...lists) {
-  const out = [];
-  for (const p of lists.flat()) if (p && p.id && !out.some((o) => o.id === p.id)) out.push(p);
-  return out;
-}
-
 // The answers of a skipped plan: the task text's, then those the planner gave earlier for this task. A retry skips the plan pass, so an answer dropped here could never be given again.
 function answersForSkippedPlan(task) {
   const earlier = task.plan && Array.isArray(task.plan.principles) ? task.plan.principles : [];
@@ -1105,10 +977,6 @@ function answersForSkippedPlan(task) {
 }
 
 // The answers go in front of the CRITERIA block under '## Principles'; nothing is added when there are none.
-function withCitedPrinciples(principles, text) {
-  return principles.length ? `## Principles\n${principles.map((p) => `${p.id}: ${p.answer}`).join('\n')}\n\n${text}` : text;
-}
-
 // A skipped plan that adds a new non-Rust module needs a P-2 answer, from the task text or an earlier plan of this task. Without it the skip is refused and the plan pass runs.
 // Only applies when the principles file is readable and names P-2 (P-4). Returns true when the skip is refused.
 function refuseSkipForNewModule(task, text) {
@@ -1656,17 +1524,6 @@ async function runPlanPass(task, {
 // model writes straight quotes, or a literal \u201c escape, for the file's real “ ”) is rewritten to the file's real text, and the
 // replacement gets the same characters back. See lib/find-canonicalize.js (PF function-length-fix-ac-3). Runs on the implement output
 // and again on any retry, before the verbatim-find check below would reject it.
-function canonicalizeImplementFinds(task) {
-  try {
-    const canon = canonicalizeEdits(task.implementResponse, task.promptContext && task.promptContext.fetchedFiles);
-    if (!canon.changed) return;
-    task.implementResponse = canon.text;
-    appendHistoryEvent(task, 'advisory', `canonicalized ${canon.fixes.length} find string(s) to the file's real typography: ${canon.fixes.map((f) => `${f.file} (${f.changedChars} char(s))`).join(', ')}`);
-  } catch (e) {
-    console.warn('[local-draft] find canonicalization failed (advisory):', (e && e.message) || e);
-  }
-}
-
 async function finalizeCandidateFulfillment(task, {
   maybeLocked, maybeLockedOn, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink,
 }, { implResult, implPrompt, hasFixedLiterals, implNoThink, implNumPredict, implNumCtx, allowEmptyImplement, attempt }) {
@@ -2228,13 +2085,6 @@ function tryPreDispatchGate(task) {
 }
 
 const SEQUENTIAL_AWAIT_RULE_ID = 'sequential-await-in-loop';
-function seqAwaitIntentMode() {
-  const v = String(process.env.AGENT_MANAGER_SEQ_AWAIT_INTENT_GATE || '').trim().toLowerCase();
-  if (v === 'on') return 'on';
-  if (v === 'off' || v === 'false') return 'off';
-  return 'shadow';
-}
-
 // selectDraftStrategy -- HUB0060 · 2/5 (function-length-fix-ac-4): the multi-way
 // backend selection that currently sits inline in runDraftPasses, extracted as an
 // isolated, table-testable unit. Pure with respect to the task: it reads only
