@@ -92,16 +92,16 @@ function resolveRepoRootForCheck({ task, workDir, deepDiveCoveragePath }) {
   return repoRootForCheck;
 }
 
-// The grounding source text for the reviewers (get-grounding-source.js); '' when generation fails.
+// The grounding source text for the reviewers (get-grounding-source.js); null when generation fails (a failure is not the same as an empty source).
 function buildGroundingText(task) {
   const taskPathForGrounding = path.join(require('os').tmpdir(), `review-grounding-${task.id}.json`);
-  let groundingText = '';
+  let groundingText = null;
   try {
     fs.writeFileSync(taskPathForGrounding, JSON.stringify(task));
     groundingText = execFileSync('node', [path.join(__dirname, 'get-grounding-source.js'), taskPathForGrounding], { encoding: 'utf8' });
   } catch (e) {
     console.error(`[review-task] grounding-source generation failed for ${taskPathForGrounding}: ${e.stack || e.message || String(e)}`);
-    groundingText = '';
+    groundingText = null;
   } finally {
     try { fs.unlinkSync(taskPathForGrounding); } catch (e) { /* best-effort cleanup */ }
   }
@@ -153,9 +153,11 @@ function prepareFactCheck({ task, repoRoot, secondBrainDir, domainsPath, deepDiv
   const workDir = getWorkDir(domainCfg, { repoRoot, secondBrainDir });
   const repoRootForCheck = resolveRepoRootForCheck({ task, workDir, deepDiveCoveragePath });
   // The stored generation text (written by draft-context.js at generation time) wins; buildGroundingText is the fallback when none is stored.
-  const groundingText = (typeof task.generationGroundingText === 'string' && task.generationGroundingText !== '')
-    ? task.generationGroundingText
-    : buildGroundingText(task);
+  const hasStoredGrounding = typeof task.generationGroundingText === 'string' && task.generationGroundingText !== '';
+  const builtGroundingText = hasStoredGrounding ? null : buildGroundingText(task);
+  // A build that was attempted and returned null failed: the gate must fail closed rather than read it as an empty source.
+  const groundingFailed = !hasStoredGrounding && builtGroundingText === null;
+  const groundingText = hasStoredGrounding ? task.generationGroundingText : builtGroundingText;
   const factCheckExtraRoots = resolveExtraRoots({ repoRootForCheck, workDir });
   // 2026-09-08, root-caused live: a stacked task correctly citing a sibling's real,
   // committed-but-unmerged value was hard-blocked as "cites a value that appears nowhere
@@ -166,7 +168,7 @@ function prepareFactCheck({ task, repoRoot, secondBrainDir, domainsPath, deepDiv
   const groundingRef = (repoRootForCheck === workDir) ? resolveGroundingRef(task, repoRootForCheck) : null;
   const early = preValidationGate({ task, repoRootForCheck, factCheckExtraRoots, pipelineDir, recordModelOutcome });
   if (early) return { early };
-  const factCheck = checkDraft(task.implementResponse || '', repoRootForCheck, groundingText || undefined, factCheckExtraRoots, groundingRef, task);
+  const factCheck = checkDraft(task.implementResponse || '', repoRootForCheck, groundingText || undefined, factCheckExtraRoots, groundingRef, task, { groundingFailed });
   // `imprecise-file-path` is informational (a real file cited with a sloppy prefix) --
   // it must not by itself flip the verdict label to "flagged".
   const factCheckVerdict = (factCheck.flags || []).some((f) => f.type !== 'imprecise-file-path') ? 'flagged' : 'pass';
