@@ -471,6 +471,22 @@ def api_task_drafting_stop(task_id):
     return jsonify(current)
 
 
+def _mark_archived(src):
+    """An archive that keeps dependents waiting leaves no stamp, so it says 'archived' in the history: src/dependency-release.js reads that
+    line, and an archived shared-branch step that never applied releases nothing. False when the record cannot be marked."""
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+        data.setdefault("history", []).append({
+            "stage": "archived", "at": datetime.now(timezone.utc).isoformat(),
+            "detail": "archived by a human via the dashboard; the tasks that wait on it were not released"})
+        tmp = src.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(src)
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 @task_bp.route("/tasks/<task_id>/retire-superseded", methods=["POST"])
 def api_task_retire_superseded(task_id):
     """Retire a stuck task as superseded by a merged task or branch (HUB0501 2/4).
@@ -621,6 +637,8 @@ def api_task_archive(state, task_id):
     waiting = [] if (resolved_state not in _GIVE_UP_ARCHIVE_STATES or refiled_ids(body.get("reason"), [task_id])) else open_dependents(qdir, task_id)
     keep_waiting = bool(waiting) and choice != "release"
     stamped = False if keep_waiting else _stamp_manual_archive(src, resolved_state, body.get("reason"), reason_code)
+    if keep_waiting and not _mark_archived(src):
+        return jsonify({"error": f"'{task_id}' was not archived: its record could not be marked, and an unmarked shared-branch step releases the tasks that wait on it", "holdingLane": None}), 500
     try:
         _archive_task_file(qdir, src)
     except FileExistsError as e:
