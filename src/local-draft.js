@@ -1080,6 +1080,10 @@ function applyPlanAcceptanceCriteria(task) {
   if (Array.isArray(ac.replaced) && ac.replaced.length) {
     task.replacedCriteria = ac.replaced;
   }
+  // Set only when the plan has AFTER MERGE lines; otherwise the field stays absent so existing records are unchanged.
+  if (Array.isArray(ac.afterMergeChecks) && ac.afterMergeChecks.length) {
+    task.afterMergeChecks = ac.afterMergeChecks.slice();
+  }
 }
 
 // The P- answers of the request's own lines (plan-principles.js requestLines). Empty when there are none or the principles file is unreadable.

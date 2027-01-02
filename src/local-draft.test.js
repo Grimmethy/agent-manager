@@ -123,6 +123,24 @@ test('plan path: (h) the only full path stands in a "do not edit" line, no file 
   const out = runPlanPathCase(`Do not edit \`${PLAN_A}\`.\nUpdate \`${PLAN_SHORT}\`.`, null);
   assertPlanPathBlocks(out);
 });
+// afterMergeChecks on the task record (applyPlanAcceptanceCriteria, the confirm path): set only when the plan has AFTER MERGE lines.
+test('confirm path: a plan without AFTER MERGE lines leaves the task record without an afterMergeChecks field', () => withFixtureRepo(() => {
+  const { applyPlanAcceptanceCriteria } = require('./local-draft.js');
+  const task = { id: 'after-merge-none', title: 'change it', promptContext: { rawText: 'change it' }, planResponse: 'CRITERIA:\n- `node --test src/x.test.js` passes\n' };
+  applyPlanAcceptanceCriteria(task);
+  assert.equal(Object.prototype.hasOwnProperty.call(task, 'afterMergeChecks'), false);
+}));
+
+test('confirm path: a plan with one AFTER MERGE line sets afterMergeChecks to a one-element string array', () => withFixtureRepo(() => {
+  const { applyPlanAcceptanceCriteria } = require('./local-draft.js');
+  const task = { id: 'after-merge-one', title: 'change it', promptContext: { rawText: 'change it' }, planResponse: 'CRITERIA:\n- `node --test src/x.test.js` passes\n\nAFTER MERGE: run `node --test src/y.test.js` on master\n' };
+  applyPlanAcceptanceCriteria(task);
+  assert.ok(Array.isArray(task.afterMergeChecks), 'afterMergeChecks must be an array');
+  assert.equal(task.afterMergeChecks.length, 1);
+  assert.equal(typeof task.afterMergeChecks[0], 'string');
+  assert.ok(task.afterMergeChecks[0].includes('node --test src/y.test.js'));
+}));
+
 const { isValidDuplicateMatch } = require('./apply-group-a-brain-dump.js');
 
 // The real decompose-pass primitive (prompt building + parsing) moved to the
