@@ -9,7 +9,7 @@ function assertArray(name, value) {
   }
 }
 
-function partialCheckStatus({ ranSteps, requiredSteps, failures } = {}) {
+function partialCheckStatus({ ranSteps, requiredSteps, failures = [] } = {}) {
   assertArray('ranSteps', ranSteps);
   assertArray('requiredSteps', requiredSteps);
   assertArray('failures', failures);

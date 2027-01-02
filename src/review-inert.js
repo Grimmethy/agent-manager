@@ -24,7 +24,7 @@ const BROWSER_LOAD_RE = /(?:\bsrc|\bhref)\s*=|\bimport\b/;
 const TEMPLATE_RE = /\.(?:html|jinja2?|j2)$/;
 const NAME_STOPLIST = new Set(['main', 'test', 'run', 'get', 'set', 'init', 'setUp', 'tearDown', 'constructor', 'render', 'handler', 'wrapper', 'helper', 'callback']);
 const TEST_PATH_RE = /(^|\/)test_[^/]*\.py$|_test\.py$|\.(?:test|spec)\.[cm]?js$|(^|\/)(?:tests?|__tests__)\//;
-const SOURCE_RE = /\.(?:[cm]?js|py)$/;
+const { SOURCE_RE } = require('./source-file-patterns.js');
 
 function isTestPath(file) { return TEST_PATH_RE.test(String(file || '')); }
 

@@ -147,3 +147,67 @@ test('inertExemptionPhrase reads only rawText and returns null when absent or em
   assert.equal(inertExemptionPhrase(makeTask({ promptContext: undefined })), null);
   assert.equal(inertExemptionPhrase(makeTask({ promptContext: { rawText: 42 } })), null);
 });
+
+function chainTask(rawText, extra = {}) {
+  return makeTask(Object.assign({ promptContext: { rawText } }, extra));
+}
+
+test('chain (A): step 1 of 3 that adds a module with no caller passes and its advisory line names the file', () => {
+  const task = chainTask('Step 1 of 3 of a chain. Add the module first, move callers later.');
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
+  assert.ok(!isReviewBlock(result), 'expected no review block');
+  const advisory = task.history.filter((e) => e && e.stage === 'advisory' && JSON.stringify(e).includes(MODULE));
+  assert.ok(advisory.length >= 1, 'expected an advisory history event naming ' + MODULE);
+});
+
+test('chain (B): step 3 of 3 with the same diff is blocked with the no-caller reason', () => {
+  const task = chainTask('Step 3 of 3 of a chain. Remove the old path last.');
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
+  assert.ok(isReviewBlock(result), 'expected a review block');
+  assert.ok(result.blockedReason.includes('Blocked: unreferenced addition with no caller'), 'expected the no-caller reason');
+});
+
+test('chain (C): a chain note only in the draft response does not exempt, and a task with no note is blocked', () => {
+  const draftOnly = chainTask('add a license override helper', {
+    implementResponse: 'Step 1 of 3 of a chain. Add the module first.',
+  });
+  const r1 = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], draftOnly));
+  assert.ok(isReviewBlock(r1), 'draft-only note must not exempt');
+  assert.equal(inertExemptionPhrase(draftOnly), null);
+
+  const noNote = chainTask('add a license override helper');
+  const r2 = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], noNote));
+  assert.ok(isReviewBlock(r2), 'task with no note must be blocked');
+});
+
+test('chain (D): a note that is not two integers with N < M is blocked', () => {
+  const bad = [
+    'Step one of three of a chain.',
+    'Step 2 of 2 of a chain.',
+    'Step 3 of 2 of a chain.',
+    'Step 0 of 3 of a chain.',
+    'Step 1 of a chain.',
+  ];
+  for (const rawText of bad) {
+    const task = chainTask(rawText);
+    assert.equal(inertExemptionPhrase(task), null, 'expected no exemption for: ' + rawText);
+    const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
+    assert.ok(isReviewBlock(result), 'expected a review block for: ' + rawText);
+  }
+});
+
+test('chain boundary: N=1 and N=M-1 are exempt, N=0, N=M and N>M are not, through inertExemptionPhrase', () => {
+  assert.equal(inertExemptionPhrase(chainTask('Step 1 of 3 of a chain.')), 'Step 1 of 3 of a chain');
+  assert.equal(inertExemptionPhrase(chainTask('Step 2 of 3 of a chain.')), 'Step 2 of 3 of a chain');
+  assert.equal(inertExemptionPhrase(chainTask('Step 3 of 3 of a chain.')), null);
+  assert.equal(inertExemptionPhrase(chainTask('Step 0 of 3 of a chain.')), null);
+  assert.equal(inertExemptionPhrase(chainTask('Step 4 of 2 of a chain.')), null);
+});
+
+test('chain (E): step 2 of 3 through the gate is not review-blocked and writes an advisory naming the module', () => {
+  const task = chainTask('Step 2 of 3 of a chain. Wire the callers next.');
+  const result = withEnv('AGENT_MANAGER_REVIEW_INERT_BLOCK', undefined, () => runCheck(() => [], task));
+  assert.ok(!isReviewBlock(result), 'expected no review block for step 2 of 3');
+  const advisory = task.history.filter((e) => e && e.stage === 'advisory' && JSON.stringify(e).includes(MODULE));
+  assert.ok(advisory.length >= 1, 'expected an advisory history event naming ' + MODULE);
+});

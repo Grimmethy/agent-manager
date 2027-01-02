@@ -6,7 +6,7 @@
 // Endpoint: https://registry.npmjs.org/-/v1/search?text=<query>
 // The registry returns `{ objects: [{ package: { name, version, license, description,
 // date, links: { repository } }, score: {...}, downloads: { weekly } }, ...] }`.
-// Stars are not available from the registry, so they are set to null (unknown).
+// The registry gives weekly downloads, last publish date and repository.
 // Downloads come from `downloads.weekly` on each object. The last release date
 // comes from `package.date`. The repository URL comes from `package.links.repository`
 // and is normalized to a plain https address (git+ / .git / git:// / ssh://git@ stripped).
@@ -92,7 +92,6 @@ function parseNpmSearchOutput(data) {
       name,
       url,
       license,
-      stars: null,
       description,
       version,
       downloads,

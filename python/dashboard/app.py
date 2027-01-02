@@ -42,6 +42,7 @@ from werkzeug.exceptions import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import event_stream  # noqa: E402
 import branch_git_memo  # noqa: E402
+import branch_base_facts  # noqa: E402
 import branch_conflict_carry  # noqa: E402
 import hub_index  # noqa: E402
 import graph_build  # noqa: E402
@@ -935,6 +936,17 @@ def reviewer_instance_ids() -> list[str]:
     return ids
 
 
+def lane_does_review() -> bool:
+    """True only when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true' (the same exact match as src/next-claimable-task.js). Lanes then do their own review,
+    so no separate reviewer daemon is expected or shown."""
+    return os.environ.get("AGENT_MANAGER_LANE_DOES_REVIEW") == "true"
+
+
+def is_reviewer_instance_id(instance_id: str) -> bool:
+    """True for the plain `reviewer` and every `reviewer-<gpu>` daemon id."""
+    return instance_id == "reviewer" or instance_id.startswith("reviewer-")
+
+
 def _expected_instance_ids() -> list[str]:
     """Every daemon scripts/launch.sh starts: one worker lane per GPU (worker_lane_ids()), the
     review daemons (reviewer_instance_ids()) and the queue-watchdog, which are listed only when an active repo root is set
@@ -947,7 +959,8 @@ def _expected_instance_ids() -> list[str]:
     # project (repo root) is active, so they are listed only then.
     ids = [lane["id"] for lane in worker_lane_defs() if lane.get("id")]
     if get_active_repo_root():
-        ids += reviewer_instance_ids()
+        if not lane_does_review():
+            ids += reviewer_instance_ids()
         ids.append("watchdog")
     return ids
 
@@ -2467,14 +2480,14 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
 _TRIAGE_SUBJECT_RE = re.compile(r"^Triage batch: \d+ candidate-doc update\(s\)$")
 
 
-def _triage_candidate_count(repo_root, main_branch, full_ref, subject, label):
+def _triage_candidate_count(repo_root, main_branch, full_ref, subject, label, remember=lambda compute: compute()):
     if os.environ.get("AGENT_MANAGER_BRANCH_TITLE_COUNT", "").strip().lower() == "false":
         return None
     if label.get("matchedTaskState") is not None or not _TRIAGE_SUBJECT_RE.match((subject or "").strip()):
         return None
     try:
         import branch_removals  # lazy: keeps app.py's import block untouched
-        n = branch_removals.count_added_candidates(_run_git, repo_root, main_branch, full_ref)
+        n = remember(lambda: branch_removals.count_added_candidates(_run_git, repo_root, main_branch, full_ref))
     except Exception:  # noqa: BLE001 -- a title decoration must never break the listing
         return None
     return n if isinstance(n, int) and n >= 1 else None
@@ -2542,6 +2555,10 @@ def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_
     if repo_root and isinstance(branches, list):
         # The other project's parked verdicts drain here, once its list is built (idempotent: a drained verdict is never recorded twice).
         drain_parked_for_project({"repo_root": str(repo_root), "qdir": Path(pipeline_dir or repo_root) / "queue"}, branches)
+    if isinstance(branches, list):
+        # One read of checker-queue.json for the whole list: attach checkerAhead.
+        import checker_queue
+        branches = checker_queue.attach_checker_ahead(branches)
     return branches
 
 
@@ -2561,7 +2578,7 @@ def _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo
         # Already fully merged (e.g. landed by hand, or a stale ref pending prune on
         # the remote) -- nothing for a human to act on, would just be clutter here.
         return None
-    if memo(repo_root, base_sha, head_sha, "squashed", lambda: _branch_content_state(repo_root, main_branch, full_ref), final=lambda v: v is not None) is True:
+    if branch_conflict_carry.squashed_answer(repo_root, branch, base_sha, head_sha, lambda: _branch_content_state(repo_root, main_branch, full_ref), _run_git) is True:
         # Landed by SQUASH (or an identical hand-applied change): the commits are "ahead" by ancestry but there is nothing left to merge.
         return None
 
@@ -2578,7 +2595,7 @@ def _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo
 
     try:
         label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
-        candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label)
+        candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label, remember=lambda compute: memo(repo_root, base_sha, head_sha, "candidates", compute, final=lambda v: v is not None))
         try:
             trailers = memo(repo_root, base_sha, head_sha, "trailers", lambda: branch_trailer_ids(_run_git, repo_root, main_branch, full_ref))
         except (RuntimeError, subprocess.SubprocessError, OSError):
@@ -2623,6 +2640,7 @@ def _scan_progress_safe(fn, *args):
         logger.warning("branch scan progress %s failed (non-fatal)", fn, exc_info=True)
 
 
+@hub_index.one_listing()
 def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
     """The ACTIVE project's list by default. repo_root/pipeline_dir name another registered project (branch_projects.py): it always fetches (the caller owns that
     project's timer) and leaves the active project's held-hub cache and fetch timer alone."""
@@ -2674,7 +2692,7 @@ def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=N
             base_sha = _run_git(["rev-parse", "--verify", "--quiet", f"origin/{main_branch}"], repo_root).strip()
         except (RuntimeError, subprocess.SubprocessError, OSError):
             base_sha = ""
-        memo = branch_git_memo.get
+        memo = branch_base_facts.memo_for(repo_root, main_branch, _run_git, branch_git_memo.get)
         branches = []
         for full_ref, head_sha, pushed_at, subject in scan_lines:
             started = time.time()
@@ -2724,8 +2742,8 @@ def _apply_parked_verdicts_to(branches):
         repo_root = get_active_repo_root() if qdir else None
         if qdir and repo_root:
             parked = len(bvp.list_pending_verdicts(qdir))
-            # A miss refreshes once through the normal path; the _parked_apply_active flag makes the nested store skip this apply (re-entry guard).
-            bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: list_unmerged_branches(force=True) if force else branches, _run_git, bv)
+            # a verdict whose branch is not in this list stays parked for the next build (no second scan here; the verdict route drops the cached list, so the next build lists the branch).
+            bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: branches, _run_git, bv)
             if len(bvp.list_pending_verdicts(qdir)) != parked:
                 bv.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
             still_parked = {p.get("branch") for p in bvp.list_pending_verdicts(qdir)}
@@ -2762,6 +2780,8 @@ def _refresh_branch_list_in_background():
         _store_branch_list(_list_unmerged_branches_uncached(force_fetch=False))
     except (RuntimeError, subprocess.SubprocessError, OSError) as e:
         print(f"[branches] background refresh failed (non-fatal): {e}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 -- an unexpected error must be logged here, not left as an uncaught traceback on the refresh thread
+        print(f"[branches] background refresh failed (non-fatal): {type(e).__name__}: {e}", file=sys.stderr)
     finally:
         with _branch_cache_lock:
             _branch_fetch_state["refreshing"] = False
@@ -3681,11 +3701,13 @@ from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
 from routes.failures import failures_bp  # noqa: E402
 from routes.concerns import concerns_bp  # noqa: E402
+from routes.post_op import post_op_bp  # noqa: E402
 from routes.ceo_rules import ceo_rules_bp  # noqa: E402
 from routes.schedule import schedule_bp; from routes.nav_usage import nav_usage_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
+from routes.lanes_admin import lanes_admin_bp  # noqa: E402
 from routes.stranded_sources import stranded_sources_bp  # noqa: E402
-from routes.owner_holds import owner_holds_bp; from routes.work_queue import work_queue_bp; from routes.wikilink_card import wikilink_card_bp  # noqa: E402,E702 -- one line: the file's tail is size-frozen
+from routes.owner_holds import owner_holds_bp; from routes.work_queue import work_queue_bp; from routes.wikilink_card import wikilink_card_bp; from routes.dirty_repo_card import dirty_repo_card_bp  # noqa: E402,E702 -- one line: the file's tail is size-frozen
 from routes.held_hub_actions import register_held_hub_actions  # noqa: E402
 from routes.unlaunched_workers import unlaunched_workers_bp  # noqa: E402
 
@@ -3714,9 +3736,11 @@ app.register_blueprint(plugin_proxy_bp)
 app.register_blueprint(unlaunched_workers_bp)
 app.register_blueprint(failures_bp)
 app.register_blueprint(concerns_bp)
+app.register_blueprint(post_op_bp)
 app.register_blueprint(ceo_rules_bp)
 app.register_blueprint(schedule_bp); app.register_blueprint(nav_usage_bp)
 app.register_blueprint(lane_idle_bp)
+app.register_blueprint(lanes_admin_bp)
 app.register_blueprint(stranded_sources_bp)
 app.register_blueprint(project_bp)
 app.register_blueprint(task_anywhere_1_more_bp)
@@ -3741,7 +3765,7 @@ app.register_blueprint(context_worker_bp)
 app.register_blueprint(task_bp)
 app.register_blueprint(task_amend_bp)
 app.register_blueprint(shared_misc_bp)
-app.register_blueprint(owner_holds_bp); app.register_blueprint(work_queue_bp); app.register_blueprint(wikilink_card_bp)  # noqa: E702
+app.register_blueprint(owner_holds_bp); app.register_blueprint(work_queue_bp); app.register_blueprint(wikilink_card_bp); app.register_blueprint(dirty_repo_card_bp)  # noqa: E702
 register_held_hub_actions(app)
 
 
@@ -3856,4 +3880,9 @@ if __name__ == "__main__":
     from reload_hold import install_gate
     install_gate()
 
-    app.run(host=host, port=port, debug=False, use_reloader=True, threaded=True, ssl_context=ssl_context)
+    # Werkzeug's stat reloader ignores test files (test_*.py anywhere under python/dashboard).
+    # Editing a test must not restart the live dashboard and cut in-flight chat turns.
+    # Every other .py file still triggers the restart as before. Werkzeug matches these
+    # patterns with fnmatch against the absolute path, so "*/test_*.py" hits only test files.
+    app.run(host=host, port=port, debug=False, use_reloader=True, threaded=True, ssl_context=ssl_context,
+            exclude_patterns=["*/test_*.py"])

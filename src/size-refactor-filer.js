@@ -136,9 +136,23 @@ function readOpenTasks(pipelineDir) {
       for (const name of names) {
         const full = path.join(dir, name);
         const { task } = readTaskCached(cache, full);
+        if (!task) {
+          // The cache entry does not keep parseError, so a null task is re-checked directly.
+          // A vanished file is skipped; a corrupt one halts the filer.
+          try { JSON.parse(fs.readFileSync(full, 'utf8')); } catch (e) {
+            if (e.code === 'ENOENT') continue;
+            throw new Error(`corrupt task file ${full}: ${e.message}`);
+          }
+        }
         if (task) tasks.push({ ...task, state });
       }
-    } catch (_) { /* directory missing or unreadable */ }
+    } catch (e) {
+      // Only a missing state directory is tolerated. Any other failure (locked dir,
+      // unreadable or corrupt task file) must halt the filer: a partial read of the
+      // queues could make decide() file duplicate tasks.
+      if (e.code === 'ENOENT') continue;
+      throw e;
+    }
   }
   return tasks;
 }
@@ -187,6 +201,7 @@ function resolveMode() {
 // File refactor tasks. Never throws.
 async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew = 5 }) {
   const result = { filed: [], skipped: [], wouldFile: [], errors: [] };
+  let stage = 'readState';
 
   try {
     const mode = resolveMode();
@@ -232,7 +247,9 @@ async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew
       result.skipped.push({ file, reason: 'state-file-dedup' });
     }
     
+    stage = 'readOpenTasks';
     const openTasks = readOpenTasks(pipelineDir);
+    stage = 'decide';
     const tasks = decide(filteredOffenders, openTasks);
     
     // Add all tasks to wouldFile
@@ -267,7 +284,7 @@ async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew
         result.filed.push({ ...task, id: record.id });
         filedCount++;
       } catch (e) {
-        result.errors.push({ file: task.file, error: e.message });
+        result.errors.push({ stage: 'fileTask', file: task.file, error: e.message });
       }
     }
     
@@ -293,7 +310,7 @@ async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew
       fs.writeFileSync(statePath, JSON.stringify({ history: newHistory }, null, 2));
     }
   } catch (e) {
-    result.errors.push({ error: e.message });
+    result.errors.push({ stage, error: e.message });
     result.mode = true;
   }
 

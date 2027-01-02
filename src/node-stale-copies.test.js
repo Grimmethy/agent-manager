@@ -295,6 +295,27 @@ test('does not log when nothing is moved', () => {
   }
 });
 
+test('a new stamp for this node moves the old node-review copy aside', () => {
+  const dir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'stale-nr-'));
+  const file = require('node:path').join(dir, 'queue', 'node-review', 't-1.json');
+  require('node:fs').mkdirSync(require('node:path').dirname(file), { recursive: true });
+  require('node:fs').writeFileSync(file, '{}');
+  require('node:assert').strictEqual(require('./node-stale-copies.js').archiveTerminalCopies(dir, 't-1', { log: () => {} }), 1);
+  require('node:assert').strictEqual(require('node:fs').existsSync(file), false);
+});
+
+test('a node-review copy of a newer attempt is enough to move an old adhoc copy aside', () => {
+  const base = makePipeline({
+    'queue/adhoc/nr1.json': { id: 'nr1', attempt: 100 },
+    'queue/node-review/nr1.json': { id: 'nr1', attempt: 300 },
+  });
+  try {
+    require('node:assert').strictEqual(require('./node-stale-copies.js').cleanStaleCopies(base, 'nr1', 300, 'node-1', { log: () => {} }), 1);
+  } finally {
+    cleanup(base);
+  }
+});
+
 // archiveTerminalCopies: a task stamped for the node again (escalation) must not be shadowed by the node's old copies.
 const { archiveTerminalCopies } = require('./node-stale-copies.js');
 

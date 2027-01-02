@@ -27,6 +27,8 @@ const { logToolLoopEvent, buildTurnEndEntry, buildEmptyAttemptEntry, buildToolOu
 const { buildTrajectory, writeTrajectory } = require('./trajectory.js');
 const { withLock } = require('./single-flight-lock.js');
 const gpuArbiter = require('./gpu-arbiter.js');
+const { selectCoveringTests, pythonTestArgs, draftPython } = require('./review-verify.js');
+const { partitionJsTests, vitestArgs } = require('./lib/js-test-runner.js');
 const { localOllamaLockKey } = require('./lib/ollama-lock-key.js');
 const { PINNED_NUM_CTX, laneNumBatch } = require('./gpu-capacity.js');
 const CHAT_OPTIONS = { num_ctx: PINNED_NUM_CTX, ...(laneNumBatch() ? { num_batch: laneNumBatch() } : {}) };
@@ -523,7 +525,13 @@ const MODEL = process.env.LOCAL_MODEL;
 // agentic draft) takes a 'draft' arbiter ticket per model call (2026-12-08: it used to
 // keep the plain flock inside one whole-pass draft ticket, which starved interactive turns).
 const CHAT_IS_INTERACTIVE = !!process.env.AGENT_MANAGER_PRIORITY_HOLDER;
+// A cloud lane's endpoint (provider 'cloud', src/lanes.js isCloudEndpoint) is the rented gateway, not this host's GPU: its calls skip the local lock so several
+// escalations on one rented server run at the same time. A local URL is never a cloud lane, so it keeps the lock. An unreadable lanes file -> false -> the lock is taken.
+function cloudEndpointSkipsLock() {
+  try { return require('./lanes.js').isCloudEndpoint(OLLAMA_URL, process.env); } catch { return false; }
+}
 function turnLock(instancesDir, fn) { if (/^claude[-:]/i.test(MODEL || '')) return fn();   // a Claude model has no local GPU to queue for: its turns take no local Ollama lock
+  if (cloudEndpointSkipsLock()) return fn();
   if (CHAT_IS_INTERACTIVE) {
     // lockKey = this process's Ollama ENDPOINT, the same key every worker draft on this GPU uses (draft-context.js): keyed by model name the chat never
     // shared a ticket dir or flock with the lane it is supposed to take over. The P40 lane is a different endpoint, so it is never touched.
@@ -766,12 +774,54 @@ function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = [], o
   // Paths this drafting pass has written so far: run_bash uses them to name the covering test files when it refuses a whole-suite command.
   const changedFiles = [];
   const noteChanged = (p) => { if (typeof p === 'string' && p && !changedFiles.includes(p)) changedFiles.push(p); };
+  // Covering-test note for the builder: the tests review will run for this pass's changes, shown once per distinct selection (lastCoveringKey).
+  // Runs only after a successful write/edit. A throw is reported in the field and never fails the edit.
+  let lastCoveringKey = null;
+  const repoRoot = allowedRoots[0];
+  const repoRelative = (p) => { try { return path.relative(repoRoot, path.resolve(repoRoot, p)).split(path.sep).join('/'); } catch { return p; } };
+  // One command per listed file, built from the reviewer's own runner choice (partitionJsTests, vitestArgs, pythonTestArgs).
+  const testCommands = (js, py) => {
+    const read = (f) => { try { return fs.readFileSync(path.join(repoRoot, f), 'utf8'); } catch { return ''; } };
+    const plan = partitionJsTests(repoRoot, js);
+    return [
+      ...plan.nodeTest.map((f) => `node --test ${f}`),
+      ...[...plan.vitest].flatMap(([pkgRel, files]) => files.map((f) => `${pkgRel ? `(cd ${pkgRel} && ` : ''}node ${vitestArgs(pkgRel, [f]).join(' ')}${pkgRel ? ')' : ''}`)),
+      ...py.map((f) => `${draftPython(repoRoot)} ${pythonTestArgs([f], read).join(' ')}`),
+    ];
+  };
+  const coveringTestsNote = () => {
+    try {
+      const rel = changedFiles.map(repoRelative);
+      const c = require('./lib/draft-git.js').draftGitCall(['diff'], repoRoot);
+      const diff = execFileSync('git', c.args, { cwd: repoRoot, env: c.env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      const sel = selectCoveringTests(repoRoot, rel, diff) || {};
+      const js = [...(sel.js || [])];
+      const py = [...(sel.py || [])];
+      const files = [...js, ...py];
+      if (!files.length) return null;
+      const key = [...js].sort().join('\n') + '|' + [...py].sort().join('\n');
+      if (key === lastCoveringKey) return null;
+      lastCoveringKey = key;
+      return [
+        `Review will run these tests for your changes: ${files.join(', ')}`,
+        'After your last edit, run each listed test, one command per file, and report each result. If one fails, fix it, or say why it already fails without your change.',
+        ...testCommands(js, py),
+      ].join('\n');
+    } catch (e) {
+      return `covering tests not listed: ${e && e.message ? e.message : String(e)}`;
+    }
+  };
+  const withCovering = (r) => {
+    if (!r || typeof r !== 'object' || !(r.written || r.edited)) return r;
+    const note = coveringTestsNote();
+    return note ? { ...r, coveringTests: note } : r;
+  };
   const runBash = (args) => runBashTool(allowedRoots, { command: args.command, readOnlyRoots, changedFiles, allowWholeSuite: options.allowWholeSuite === true });
   // A drafting command ends itself only when stuck (runBashTool), so executeToolCalls puts no tool time limit on it: that limit would discard the result of a long test.
   runBash.endsOnlyWhenStuck = true;
   return {
-    write_file: (args) => { noteChanged(args.path); return writeFileTool(allowedRoots, { path: args.path, content: args.content, readOnlyRoots }); },
-    edit_file: (args) => { noteChanged(args.path); return editFileTool(allowedRoots, { path: args.path, find: args.find, replace: args.replace, readOnlyRoots }); },
+    write_file: (args) => { noteChanged(args.path); const r = writeFileTool(allowedRoots, { path: args.path, content: args.content, readOnlyRoots }); return r && typeof r.then === 'function' ? r.then(withCovering) : withCovering(r); },
+    edit_file: (args) => { noteChanged(args.path); const r = editFileTool(allowedRoots, { path: args.path, find: args.find, replace: args.replace, readOnlyRoots }); return r && typeof r.then === 'function' ? r.then(withCovering) : withCovering(r); },
     run_bash: runBash,
     queue_reviewed_task: (args) => queueReviewedTaskTool(pipelineDir, { title: args.title, description: args.description }),
   };

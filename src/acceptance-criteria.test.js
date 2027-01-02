@@ -3,8 +3,47 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions } = require('./acceptance-criteria.js');
+const { resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, applyWholeSuiteFilter } = require('./acceptance-criteria.js');
+const { COVERING_TESTS_CRITERION } = require('./lib/whole-suite-criteria.js');
 const { runAcceptanceCommand } = require('./acceptance-command-gate.js');
+
+test('applyWholeSuiteFilter: a whole-suite criterion in a task that does not ask for the whole suite is replaced', () => {
+  const r = applyWholeSuiteFilter(['The full existing test suite passes after the change.'], { rawText: 'Edit src/x.js.' });
+  assert.deepEqual(r.criteria, [COVERING_TESTS_CRITERION]);
+  assert.equal(r.replaced.length, 1);
+});
+
+test('applyWholeSuiteFilter: the same criterion is kept when the task asks for the whole suite', () => {
+  const c = ['The full existing test suite passes after the change.'];
+  const r = applyWholeSuiteFilter(c, { rawText: 'Edit src/x.js, then run the whole suite before merging.' });
+  assert.deepEqual(r.criteria, c);
+  assert.deepEqual(r.replaced, []);
+});
+
+test('applyWholeSuiteFilter: a criterion naming a test file is kept in both cases', () => {
+  const c = ['`node --test src/x.test.js` passes'];
+  assert.deepEqual(applyWholeSuiteFilter(c, { rawText: 'Edit src/x.js.' }).criteria, c);
+  assert.deepEqual(applyWholeSuiteFilter(c, { rawText: 'Run the whole suite.' }).criteria, c);
+});
+
+test('resolveAcceptanceCriteria: a whole-suite plan criterion is kept when the task text itself asks for the whole suite (the task promptContext is what gets read)', () => {
+  const task = {
+    promptContext: { rawText: 'Edit src/x.js, then run the whole suite before merging.' },
+    planResponse: '1. edit\n\nCRITERIA:\n- The full existing test suite passes after the change.',
+  };
+  const r = resolveAcceptanceCriteria(task);
+  assert.deepEqual(r.criteria, ['The full existing test suite passes after the change.']);
+  assert.equal(r.scopeDropped, undefined);
+});
+
+test('resolveAcceptanceCriteria: the same whole-suite plan criterion is swapped for the covering-tests criterion when the task text does not ask for the whole suite', () => {
+  const task = {
+    promptContext: { rawText: 'Edit src/x.js.' },
+    planResponse: '1. edit\n\nCRITERIA:\n- The full existing test suite passes after the change.',
+  };
+  const r = resolveAcceptanceCriteria(task);
+  assert.deepEqual(r.criteria, [COVERING_TESTS_CRITERION]);
+});
 
 test('resolveAcceptanceCriteria: a plan criterion naming a file outside a "Change nothing else" closed list is dropped and recorded', () => {
   const task = {
@@ -24,6 +63,27 @@ test('resolveAcceptanceCriteria: git show | git apply -- a plan criterion naming
   const r = resolveAcceptanceCriteria(task, { refFiles: () => ['src/y.js'] });
   assert.deepEqual(r.criteria, ['`src/y.js` has foo', 'no file named here']);
   assert.deepEqual(r.scopeDropped, [{ criterion: '`src/z.js` has bar', rule: 'diff of abc123' }]);
+});
+
+test('resolveAcceptanceCriteria: git show | git apply -- a file named in the task text but not in the ref is kept (2026-12-26, task 1798244486930)', () => {
+  const task = {
+    promptContext: { rawText: 'Apply the change with `git show abc123 | git apply`. Also run `node --test src/branch-defect-readmit-sweep.test.js` to verify.' },
+    planResponse: '1. apply\n\nCRITERIA:\n- `src/branch-defect-readmit-sweep.test.js` passes\n- `src/phantom.js` has bar',
+  };
+  const r = resolveAcceptanceCriteria(task, { refFiles: () => ['src/real.js'] });
+  assert.deepEqual(r.criteria, ['`src/branch-defect-readmit-sweep.test.js` passes']);
+  assert.deepEqual(r.scopeDropped, [{ criterion: '`src/phantom.js` has bar', rule: 'diff of abc123' }]);
+});
+
+test('resolveAcceptanceCriteria: git show | git apply -- a file named in neither the task text nor the ref is dropped', () => {
+  const task = {
+    promptContext: { rawText: 'Apply the change with `git show abc123 | git apply`.' },
+    planResponse: '1. apply\n\nCRITERIA:\n- `src/phantom.js` has foo\n- `src/also-phantom.js` has bar',
+  };
+  const r = resolveAcceptanceCriteria(task, { refFiles: () => ['src/real.js'] });
+  assert.deepEqual(r.criteria, []);
+  assert.equal(r.scopeDropped.length, 2);
+  assert.deepEqual(r.scopeDropped.map((d) => d.rule), ['diff of abc123', 'diff of abc123']);
 });
 
 test('resolveAcceptanceCriteria: a list written on the task is never scope-dropped', () => {

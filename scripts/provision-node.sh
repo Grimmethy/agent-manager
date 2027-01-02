@@ -5,6 +5,8 @@
 # Usage: scripts/provision-node.sh <node-id> <pipeline-dir> <node-repo-dir> [unit-dir]
 #   [unit-dir] is optional and defaults to $HOME/.config/systemd/user (the systemd user unit directory).
 #
+# --registry-only (no other argument): writes only the projects registry from AGENT_MANAGER_NODE_REPOS_DIR (see write_projects_registry), then exits.
+#
 # Creates (and keeps whatever already exists):
 #   <pipeline-dir>/queue/{pending,adhoc,drafting,review,blocked,needs-clarification,done,node-outbox,node-sent}
 #   <pipeline-dir>/task-domains.json  every standard domain (scripts/ensure-task-domains.sh: written when missing, missing domains added when present)
@@ -24,6 +26,56 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 refuse() { printf 'provision-node: %s\n' "$1" >&2; exit 2; }
+
+# Writes the projects registry (AGENT_MANAGER_PROJECTS_REGISTRY_PATH, else projects.json in the package root) with one {"repoRoot": <abs path>} entry
+# for each direct subdirectory of AGENT_MANAGER_NODE_REPOS_DIR whose .git is a directory. Existing entries are kept exactly as parsed; only checkouts
+# not already listed are added. An unparseable registry exits 1 naming the file and writes nothing. The write goes through a temp file in the same
+# directory followed by mv.
+write_projects_registry() {
+  local registry="${AGENT_MANAGER_PROJECTS_REGISTRY_PATH:-$PACKAGE_ROOT/projects.json}"
+  local repos="${AGENT_MANAGER_NODE_REPOS_DIR:-}"
+  if [[ -z "$repos" || ! -d "$repos" ]]; then
+    printf 'provision-node: AGENT_MANAGER_NODE_REPOS_DIR is not a directory (%s); no registry entries added\n' "$repos" >&2
+    return 0
+  fi
+  local reg_dir tmp rc=0
+  reg_dir="$(dirname "$registry")"
+  mkdir -p "$reg_dir"
+  tmp="$(mktemp "$reg_dir/.projects.json.XXXXXX")"
+  "$NODE_BIN" -e '
+    const fs = require("fs"); const path = require("path");
+    const [reg, repos, tmp] = process.argv.slice(1);
+    let list = [];
+    if (fs.existsSync(reg)) {
+      let parsed;
+      try { parsed = JSON.parse(fs.readFileSync(reg, "utf8")); } catch (e) { parsed = undefined; }
+      if (!Array.isArray(parsed)) { process.stderr.write("provision-node: cannot parse " + reg + "; nothing was written\n"); process.exit(1); }
+      list = parsed;
+    }
+    const known = new Set(list.filter((e) => e && typeof e.repoRoot === "string").map((e) => path.resolve(e.repoRoot)));
+    let added = 0;
+    for (const name of fs.readdirSync(repos).sort()) {
+      const abs = path.resolve(repos, name);
+      try { if (!fs.statSync(abs).isDirectory() || !fs.statSync(path.join(abs, ".git")).isDirectory()) continue; } catch (e) { continue; }
+      if (known.has(abs)) continue;
+      list.push({ repoRoot: abs }); known.add(abs); added++;
+    }
+    fs.writeFileSync(tmp, JSON.stringify(list, null, 2) + "\n");
+    process.stdout.write(added + " checkout(s) added to " + reg + "\n");
+  ' "$registry" "$repos" "$tmp" || rc=$?
+  if [[ $rc -ne 0 ]]; then rm -f "$tmp"; return "$rc"; fi
+  chmod 644 "$tmp"
+  if ! mv -f "$tmp" "$registry"; then rm -f "$tmp"; printf 'provision-node: could not move the registry into place: %s\n' "$registry" >&2; return 1; fi
+}
+
+if [[ "${1:-}" == "--registry-only" ]]; then
+  [[ $# -eq 1 ]] || refuse "--registry-only takes no other argument"
+  NODE_BIN="$(command -v node || true)"
+  [[ -n "$NODE_BIN" ]] || { printf 'provision-node: node is not on PATH; install node first\n' >&2; exit 1; }
+  case "$NODE_BIN" in /*) ;; *) printf 'provision-node: node path is not absolute: %s\n' "$NODE_BIN" >&2; exit 1 ;; esac
+  write_projects_registry
+  exit $?
+fi
 
 [[ $# -ge 3 && $# -le 4 ]] || refuse "usage: scripts/provision-node.sh <node-id> <pipeline-dir> <node-repo-dir> [unit-dir]"
 NODE_ID="$1"; PIPELINE_DIR="$2"; REPO_DIR="$3"; UNIT_DIR="${4:-$HOME/.config/systemd/user}"

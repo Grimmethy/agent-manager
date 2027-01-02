@@ -337,3 +337,109 @@ test('the plan pass a refused skip runs is told to answer the P-n the review nam
     assert.match(sent.join('\n'), /The review refused the plan for not citing P-4/);
   });
 });
+
+for (const [name, file] of [['a Python file', 'src/bar.py'], ['a JavaScript file', 'src/bar.js']]) {
+  test(`a new module named only on the task's Files: line, ${name}, refuses the skip`, async () => {
+    await withPrinciplesRepo(async (dir) => {
+      const task = makeTask({ promptContext: { acceptanceCriteria: CHECKLIST, rawText: `Add the commands.\nFiles: ${file}, test_role_commands.py` }, generatedForRepoRoot: dir });
+      const calls = { n: 0 };
+      try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* only the skip decision is under test */ }
+      const refused = task.history.find((e) => e.stage === 'plan-skip-refused');
+      assert.ok(refused, 'expected a plan-skip-refused history event');
+      assert.ok(JSON.stringify(refused).includes(file));
+      assert.ok(calls.n >= 1, 'the plan pass must run');
+    });
+  });
+}
+
+test('a Files: line naming only files that exist, or only tests, keeps the skip', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ promptContext: { acceptanceCriteria: CHECKLIST, rawText: 'Change foo.\nFiles: src/foo.js, test_new.py, notes.md' }, generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    await runPlanPass(task, planOptions(calls));
+    assert.equal(calls.n, 0);
+  });
+});
+
+for (const [name, rawText, file] of [
+  ['a root-level file', 'Add no timer.  Create role_commands.py.  Facts follow.', 'role_commands.py'],
+  ['a file in a folder, in backticks', 'Repo: this repo. Create `src/draft-adoption.js` with a function.', 'src/draft-adoption.js'],
+  ['a list line', 'Steps:\n- Create a new module `adoption.py`\n- wire it', 'adoption.py'],
+]) {
+  test(`a task sentence that says to create ${name} refuses the skip`, async () => {
+    await withPrinciplesRepo(async (dir) => {
+      const task = makeTask({ promptContext: { acceptanceCriteria: CHECKLIST, rawText }, generatedForRepoRoot: dir });
+      const calls = { n: 0 };
+      try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* only the skip decision is under test */ }
+      const refused = task.history.find((e) => e.stage === 'plan-skip-refused');
+      assert.ok(refused, 'expected a plan-skip-refused history event');
+      assert.ok(JSON.stringify(refused).includes(file));
+    });
+  });
+}
+
+test('the skip stays for "Do not create", an existing file, a test file and a file only mentioned', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const rawText = 'Do not create job_threads.py. Create src/foo.js. Create test_new.py. Read helper.py first.';
+    const task = makeTask({ promptContext: { acceptanceCriteria: CHECKLIST, rawText }, generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    await runPlanPass(task, planOptions(calls));
+    assert.equal(calls.n, 0, JSON.stringify(task.history));
+  });
+});
+
+test('the AGENT_MANAGER_ADHOC_CHECKLIST_SKIP=false kill switch turns the checklist skip off', async () => {
+  const saved = process.env.AGENT_MANAGER_ADHOC_CHECKLIST_SKIP;
+  process.env.AGENT_MANAGER_ADHOC_CHECKLIST_SKIP = 'false';
+  try {
+    assert.equal(isDeterministicChecklist(makeTask()), false);
+    await withPrinciplesRepo(async (dir) => {
+      const task = makeTask({ generatedForRepoRoot: dir });
+      const calls = { n: 0 };
+      try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* only the skip decision is under test */ }
+      assert.equal(task.history.some((e) => /skipped plan pass: deterministic checklist/.test(JSON.stringify(e))), false);
+      assert.ok(calls.n >= 1, 'the plan pass must run when the kill switch is off');
+    });
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_MANAGER_ADHOC_CHECKLIST_SKIP; else process.env.AGENT_MANAGER_ADHOC_CHECKLIST_SKIP = saved;
+  }
+});
+
+test('a deterministic checklist from a non-adhoc source is not skipped', () => {
+  assert.equal(isDeterministicChecklist(makeTask({ source: 'brain_dump' })), false);
+});
+
+test('a checklist item with no check wording makes the checklist not deterministic', () => {
+  const criteria = [CHECKLIST[0], CHECKLIST[1], 'src/foo.js is well organised'];
+  assert.equal(isDeterministicChecklist(makeTask({ promptContext: { acceptanceCriteria: criteria } })), false);
+});
+
+test('a checklist item with no file path makes the checklist not deterministic', () => {
+  const criteria = [CHECKLIST[0], CHECKLIST[1], 'the bar function contains 42'];
+  assert.equal(isDeterministicChecklist(makeTask({ promptContext: { acceptanceCriteria: criteria } })), false);
+});
+
+test('a 4-item deterministic checklist is skipped and its history line counts 4 items', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const criteria = [...CHECKLIST, 'src/foo.js exports bar and `node -e "require(\'./src/foo.js\')"` exits 0'];
+    const task = makeTask({ promptContext: { acceptanceCriteria: criteria, rawText: 'In src/foo.js add bar.' }, generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    const result = await runPlanPass(task, planOptions(calls));
+    assert.equal(result.blocked, false);
+    assert.equal(calls.n, 0, 'the 4-item checklist must skip the plan pass');
+    assert.ok(task.history.some((e) => e.stage === 'plan-done' && /skipped plan pass: deterministic checklist \(4 items\)/.test(JSON.stringify(e))));
+  });
+});
+
+test('a skipped plan stores the criteria as lastGoodPlan and planResponse, with no principles section when none apply', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    await runPlanPass(task, planOptions(calls));
+    const expected = `CRITERIA:\n${CHECKLIST.map((c) => `- ${c}`).join('\n')}`;
+    assert.equal(calls.n, 0);
+    assert.equal(task.lastGoodPlan, expected);
+    assert.equal(task.planResponse, expected);
+    assert.doesNotMatch(task.planResponse, /## Principles/);
+  });
+});

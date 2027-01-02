@@ -101,11 +101,18 @@ function summariseSkipPaths(r) {
 
 // The one exemption both inert checks share: a phrase in the task's own text (promptContext.rawText), never the draft's own response. Returns the matched phrase or null.
 const INERT_EXEMPTION_RE = /foundation only|inert until|no caller yet/i;
+const CHAIN_NOTE_RE = /Step\s+(\d+)\s+of\s+(\d+)\s+of a chain/i;
 function inertExemptionPhrase(task) {
   const text = task && task.promptContext && task.promptContext.rawText;
   if (typeof text !== 'string' || !text.trim()) return null;
   const m = text.match(INERT_EXEMPTION_RE);
-  return m ? m[0] : null;
+  if (m) return m[0];
+  // A chain step (split-chain.js stepNote) is exempt only when it reads as two integers with 1 <= N < M; anything else stays blocked.
+  const c = text.match(CHAIN_NOTE_RE);
+  if (!c) return null;
+  const step = Number(c[1]);
+  const total = Number(c[2]);
+  return step >= 1 && step < total ? c[0] : null;
 }
 
 function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutcome, findInertFn, findCallers = (file) => require('./review-callers.js').findImporters(file, repoRoot) }) {
@@ -120,7 +127,10 @@ function inertAdditionsCheck({ task, repoRoot, factCheckVerdict, recordModelOutc
       && task.adhocResolution === 'implemented'
       && typeof task.rawDiff === 'string' && task.rawDiff.trim()) {
     const addedFiles = parseDiffFiles(task.rawDiff).filter((f) => f.isNew).map((f) => f.file);
-    const reason = inertAdditionBlock(task, { addedFiles, hubChild: isHubChildTask(task), findCallers, env: process.env });
+    const reason = inertAdditionBlock(task, {
+      addedFiles, hubChild: isHubChildTask(task), findCallers, env: process.env,
+      onDeclaredConsumer: (consumer, units) => appendHistoryEvent(task, 'advisory', `inert-addition check: declared consumer ${consumer} for ${units.join(', ')}; not blocked`),
+    });
     const exemptPhrase = reason ? inertExemptionPhrase(task) : null;
     if (reason && exemptPhrase) {
       appendHistoryEvent(task, 'advisory', `inert-addition check: exempt by task text ("${exemptPhrase}"); no caller for ${addedFiles.join(', ')}`);

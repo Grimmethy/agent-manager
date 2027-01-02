@@ -10,6 +10,9 @@ const { MODEL_STAGES } = require('./stall-rules');
 const HOLD_FIELDS = ['claimedBy', 'leasedBy', 'leaseUntil', 'leasedTo', 'held', 'hold'];
 // History stages that mean the task was requeued or abandoned after the stall.
 const MOVED_STAGES = ['requeued', 'abandoned'];
+// The reason src/dispatch-claim.js gives for a task a lane passed over, and the history line the skip-list rule leaves (src/stall-rules.js).
+const ON_SKIP_LIST = /on this lane's skip list/;
+const SKIP_LIST_LEFT = /\(rule: lane-skip-list\)/;
 
 // A lane here writes 'blocked'; a lane on another node is written as 'node-blocked <node id>'.
 const isBlock = (stage) => stage === 'blocked' || String(stage).startsWith('node-blocked ');
@@ -33,6 +36,8 @@ function ruleFacts({ record, folder, stalled, askedAt, dependencyMerged } = {}) 
     blockedSinceAnswer: history && asked
       ? history.some((e) => Boolean(e) && isBlock(e.stage) && after(e))
       : undefined,
+    onSkipList: Boolean(stalled) && ON_SKIP_LIST.test(String(stalled.reason || '')),
+    skipListLeftBefore: history ? history.some((e) => Boolean(e) && SKIP_LIST_LEFT.test(String(e.detail || ''))) : undefined,
   };
 }
 

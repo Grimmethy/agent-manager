@@ -14,8 +14,14 @@
 // Size and retention, from the measured run volume (pipeline-history.log context-budget checks,
 // 28 active days to 2026-10-18): ~113 agentic runs/day mean, 254 peak; final context p50 ~21k
 // tokens, p90 ~32k, max ~49k, i.e. roughly 85-195 KB of text per run before gzip. Each message
-// is capped at MAX_MESSAGE_CHARS; files older than the retention window (default 14 days,
-// AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS) are pruned at most once an hour.
+// is stored whole: no per-message cap, so a recording is the complete run (messages, reasoning
+// text, tool-call ids and, when the caller passes meta.tools, the tool list). Files older than
+// the retention window (default 365 days, AGENT_MANAGER_TRAJECTORY_RETENTION_DAYS) are pruned at
+// most once a day.
+//
+// Version 2 adds: tools (the tool list the model was offered, or null), complete (true when
+// meta.tools was passed), per-message thinking text and tool-call ids. Version 1 files have none
+// of these and still load unchanged.
 //
 // On by default; AGENT_MANAGER_TRAJECTORY=off (or 0/false) disables it, read at write time.
 // Best-effort: a write failure must never break the run.
@@ -27,9 +33,9 @@ const path = require('path');
 const zlib = require('zlib');
 
 const TRAJECTORY_DIRNAME = 'trajectories';
-const MAX_MESSAGE_CHARS = 20000;
-const DEFAULT_RETENTION_DAYS = 14;
-const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const TRAJECTORY_VERSION = 2;
+const DEFAULT_RETENTION_DAYS = 365;
+const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const PRUNE_MARKER = '.last-prune';
 
 function isTrajectoryEnabled() {
@@ -51,33 +57,38 @@ function safeSegment(s, fallback) {
   return v || fallback;
 }
 
-function capText(s) {
-  if (typeof s !== 'string') return s;
-  if (s.length <= MAX_MESSAGE_CHARS) return s;
-  return `${s.slice(0, MAX_MESSAGE_CHARS)}\n...[trajectory: truncated ${s.length - MAX_MESSAGE_CHARS} more chars]`;
-}
-
+// Stores the message whole. Non-string content is serialized; nothing is truncated.
 function capMessage(m) {
   if (!m || typeof m !== 'object') return m;
   const out = { role: m.role };
   if (m.final) out.final = true;
-  if (m.content != null) out.content = capText(typeof m.content === 'string' ? m.content : JSON.stringify(m.content));
-  if (typeof m.thinking === 'string') out.thinkingChars = m.thinking.length;
+  if (m.tool_call_id != null) out.tool_call_id = m.tool_call_id;
+  if (m.content != null) out.content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
+  if (typeof m.thinking === 'string') {
+    out.thinking = m.thinking;
+    out.thinkingChars = m.thinking.length;
+  }
   if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
     out.tool_calls = m.tool_calls.map((c) => {
       const fn = (c && c.function) || {};
       const args = fn.arguments;
-      return { name: fn.name || 'unknown', arguments: capText(typeof args === 'string' ? args : JSON.stringify(args == null ? {} : args)) };
+      const call = {
+        name: fn.name || 'unknown',
+        arguments: typeof args === 'string' ? args : JSON.stringify(args == null ? {} : args),
+      };
+      if (c && c.id != null) call.id = c.id;
+      return call;
     });
   }
   return out;
 }
 
-// meta: { taskId, stage, source, lane, model, startedMs, endedMs }. result: the object
-// runPlanWithTools returns (its summary fields are kept). runPlanWithTools returns the model's
-// final answer (and a forced-summary reply) WITHOUT pushing it onto `messages`, so the final
-// response is appended here as an assistant message marked `final: true` -- unless the last
-// message already is that reply.
+// meta: { taskId, stage, source, lane, model, startedMs, endedMs, tools }. meta.tools is the tool
+// list the model was offered; when it is passed (an array) the recording holds it and complete is
+// true. result: the object runPlanWithTools returns (its summary fields are kept).
+// runPlanWithTools returns the model's final answer (and a forced-summary reply) WITHOUT pushing
+// it onto `messages`, so the final response is appended here as an assistant message marked
+// `final: true` -- unless the last message already is that reply.
 function buildTrajectory({ meta = {}, messages = [], turns = [], result = {} }) {
   const startedMs = meta.startedMs || Date.now();
   const list = Array.isArray(messages) ? messages.slice() : [];
@@ -87,8 +98,10 @@ function buildTrajectory({ meta = {}, messages = [], turns = [], result = {} }) 
     list.push({ role: 'assistant', content: result.response, final: true });
   }
   const endedMs = meta.endedMs || Date.now();
+  const toolsGiven = Array.isArray(meta.tools);
   return {
-    version: 1,
+    version: TRAJECTORY_VERSION,
+    complete: toolsGiven,
     taskId: meta.taskId || null,
     stage: meta.stage || null,
     source: meta.source || null,
@@ -97,6 +110,7 @@ function buildTrajectory({ meta = {}, messages = [], turns = [], result = {} }) 
     startedAt: new Date(startedMs).toISOString(),
     endedAt: new Date(endedMs).toISOString(),
     durationMs: endedMs - startedMs,
+    tools: toolsGiven ? meta.tools.slice() : null,
     result: {
       responseChars: typeof result.response === 'string' ? result.response.length : null,
       turnsUsed: result.turnsUsed == null ? null : result.turnsUsed,
@@ -109,6 +123,18 @@ function buildTrajectory({ meta = {}, messages = [], turns = [], result = {} }) 
     turns: Array.isArray(turns) ? turns : [],
     messages: list.map(capMessage),
   };
+}
+
+const TRAJECTORY_NAME_RE = /^(\d{8}T\d{6}Z)-(.+)-\d+\.json\.gz$/;
+
+// Parses a trajectory file name (<startedAt>-<stage>-<pid>.json.gz). This is the one parser that
+// listing and pruning both use. ms is the startedAt instant in UTC, or null when the name has no date.
+function parseTrajectoryName(n) {
+  const m = TRAJECTORY_NAME_RE.exec(String(n));
+  if (!m) return { startedAt: null, stage: null, ms: null };
+  const s = m[1];
+  const ms = Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8), +s.slice(9, 11), +s.slice(11, 13), +s.slice(13, 15));
+  return { startedAt: s, stage: m[2], ms };
 }
 
 function maybePrune(pipelineDir, now = Date.now()) {
@@ -137,7 +163,10 @@ function pruneTrajectories(pipelineDir, { now = Date.now(), days = retentionDays
       if (!n.endsWith('.json.gz')) continue;
       const fp = path.join(dir, n);
       try {
-        if (fs.statSync(fp).mtimeMs < cutoff) { fs.unlinkSync(fp); removed += 1; }
+        const { ms } = parseTrajectoryName(n);
+        // io-ok: the name carries no date, so judge this file by its own mtime
+        const when = ms != null ? ms : fs.statSync(fp).mtimeMs;
+        if (when < cutoff) { fs.unlinkSync(fp); removed += 1; }
       } catch { /* raced */ }
     }
     try { if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir); } catch { /* not empty / raced */ }
@@ -145,6 +174,7 @@ function pruneTrajectories(pipelineDir, { now = Date.now(), days = retentionDays
   return removed;
 }
 
+// Best-effort: any failure (large file, unwritable dir, disk full) returns null and never throws.
 function writeTrajectory(pipelineDir, traj) {
   try {
     if (!pipelineDir || !isTrajectoryEnabled() || !traj) return null;
@@ -173,15 +203,15 @@ function listTrajectories(pipelineDir, taskId) {
   try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json.gz')); } catch { return []; }
   return names.map((n) => {
     const fp = path.join(dir, n);
-    const m = /^(\d{8}T\d{6}Z)-(.+)-\d+\.json\.gz$/.exec(n);
+    const { startedAt, stage } = parseTrajectoryName(n);
     let bytes = null;
     try { bytes = fs.statSync(fp).size; } catch { /* raced */ }
-    return { file: fp, startedAt: m ? m[1] : null, stage: m ? m[2] : null, bytes };
+    return { file: fp, startedAt, stage, bytes };
   }).sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
 }
 
 module.exports = {
-  TRAJECTORY_DIRNAME, MAX_MESSAGE_CHARS, DEFAULT_RETENTION_DAYS, PRUNE_INTERVAL_MS,
+  TRAJECTORY_DIRNAME, TRAJECTORY_VERSION, DEFAULT_RETENTION_DAYS, PRUNE_INTERVAL_MS,
   isTrajectoryEnabled, trajectoriesRoot, capMessage, buildTrajectory, writeTrajectory,
   pruneTrajectories, maybePrune, readTrajectory, listTrajectories,
 };

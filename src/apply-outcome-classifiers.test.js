@@ -122,10 +122,10 @@ test('a non-advisory unclassifiable apply still falls through to the noop defaul
   assert.ok(TERMINAL_STAGES.has(result.stage), 'noop must be a TERMINAL_STAGES member');
 });
 
-test('TERMINAL_STAGES is unchanged: exactly the 9 pre-existing values (the classifier adds no new stage)', () => {
+test('TERMINAL_STAGES is unchanged: exactly the 10 terminal values (the classifier adds no new stage)', () => {
   const sorted = [...TERMINAL_STAGES].sort();
-  assert.equal(sorted.length, 9, 'TERMINAL_STAGES must still have exactly 9 members (the 8 named stages plus the pre-existing aged-out)');
-  assert.deepEqual(sorted, ['abandoned', 'aged-out', 'applied-direct', 'dismissed', 'filed', 'merged', 'noop', 'pending-merge', 'superseded']);
+  assert.equal(sorted.length, 10, 'TERMINAL_STAGES must have exactly 10 members (the classifier adds no stage)');
+  assert.deepEqual(sorted, ['abandoned', 'aged-out', 'applied-direct', 'dismissed', 'filed', 'merged', 'noop', 'pending-merge', 'recorded', 'superseded']);
 });
 
 test('tolerates a minimal ctx (missing detail/taskId/mainBranch/shipCtx/applied) without throwing', () => {

@@ -74,11 +74,83 @@ class PlanBlockedRequeueTests(unittest.TestCase):
         self.assertFalse(plan["partialKept"])
         self.assertTrue(plan["resumes"].strip())
 
+    def test_done_origin_record_keeps_captured_fields(self):
+        source = {
+            "priorPartialDiff": "diff --git a/y.py b/y.py\n",
+            "headCommit": "abc123def456",
+            "keepRef": "refs/keep/T1",
+        }
+        plan = plan_blocked_requeue(source, "", False)
+        self.assertTrue(plan["partialKept"])
+        self.assertEqual(plan["fields"]["priorPartialDiff"], source["priorPartialDiff"])
+        self.assertEqual(plan["fields"]["headCommit"], "abc123def456")
+        self.assertEqual(plan["fields"]["keepRef"], "refs/keep/T1")
+        self.assertIs(plan["fields"]["isAgenticContinuation"], False)
+        self.assertTrue(plan["resumes"].strip())
+
+    def test_done_origin_record_fresh_keeps_nothing(self):
+        source = {
+            "priorPartialDiff": "diff --git a/y.py b/y.py\n",
+            "headCommit": "abc123def456",
+            "keepRef": "refs/keep/T1",
+        }
+        plan = plan_blocked_requeue(source, "", True)
+        self.assertFalse(plan["partialKept"])
+        self.assertEqual(plan["fields"], {})
+
+    def test_diff_without_keep_ref_or_continuation_not_carried(self):
+        plan = plan_blocked_requeue({"priorPartialDiff": "diff --git a/z.py b/z.py\n"}, "", False)
+        self.assertEqual(plan["fields"], {})
+        self.assertFalse(plan["partialKept"])
+
     def test_non_dict_source_and_non_str_feedback(self):
         plan = plan_blocked_requeue(None, None, False)
         self.assertEqual(plan["fields"], {})
         self.assertFalse(plan["partialKept"])
         self.assertTrue(plan["resumes"].strip())
+
+    def test_requeue_origin_fresh_keeps_nothing(self):
+        source = {
+            "priorPartialDiff": "diff --git a/w.py b/w.py\n",
+            "headCommit": "abc123def456",
+            "keepRef": "refs/keep/T2",
+        }
+        plan = plan_blocked_requeue(source, "start over", True)
+        self.assertFalse(plan["partialKept"])
+        self.assertEqual(plan["fields"], {})
+        self.assertEqual(plan["history"], [])
+        self.assertEqual(plan["resumes"], "Starts from a clean worktree.")
+
+    def test_whitespace_keep_ref_is_not_requeue_origin(self):
+        source = {"priorPartialDiff": "diff --git a/y.py b/y.py\n", "keepRef": "   "}
+        plan = plan_blocked_requeue(source, "", False)
+        self.assertEqual(plan["fields"], {})
+        self.assertFalse(plan["partialKept"])
+        self.assertTrue(plan["resumes"].strip())
+
+    def test_requeue_origin_head_commit_must_be_nonempty_string(self):
+        for head in ("  ", 123, None):
+            source = {
+                "priorPartialDiff": "diff --git a/y.py b/y.py\n",
+                "headCommit": head,
+                "keepRef": "refs/keep/T3",
+            }
+            plan = plan_blocked_requeue(source, "", False)
+            self.assertTrue(plan["partialKept"], msg=repr(head))
+            self.assertEqual(plan["fields"]["keepRef"], "refs/keep/T3", msg=repr(head))
+            self.assertNotIn("headCommit", plan["fields"], msg=repr(head))
+
+    def test_requeue_origin_empty_note_feedback_has_no_leading_newline(self):
+        source = {"priorPartialDiff": "diff --git a/y.py b/y.py\n", "keepRef": "refs/keep/T4"}
+        plan = plan_blocked_requeue(source, "use X", False)
+        self.assertEqual(plan["fields"]["agenticContinuationNote"], "Operator feedback: use X")
+
+    def test_requeue_origin_count_missing_or_bool_is_zero(self):
+        base = {"priorPartialDiff": "diff --git a/y.py b/y.py\n", "keepRef": "refs/keep/T5"}
+        plan = plan_blocked_requeue(dict(base), "", False)
+        self.assertEqual(plan["fields"]["agenticContinuationCount"], 0)
+        plan = plan_blocked_requeue(dict(base, agenticContinuationCount=True), "", False)
+        self.assertEqual(plan["fields"]["agenticContinuationCount"], 0)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ const childProcess = require('child_process');
 const { PENDING_FILE, AUDIT_FILE } = require('./node-code-restart.js');
 const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
 const { checkLaneOwner } = require('./pid-check.js');
-const { readMarker, writeMarker, MARKER_FILE } = require('./node-code-rollback.js');
+const { readMarker, writeMarker, markRestartDone, MARKER_FILE } = require('./node-code-rollback.js');
 
 const defaultNotify = notifyModule.notify || notifyModule;
 
@@ -152,6 +152,13 @@ function laneDraftBusy(pipelineDir, laneId, drafts) {
   }
 }
 
+// Does this node really run the lane? A heartbeat record under instances/ (an unreadable one counts: its status is null) or a task in its drafting folder.
+// A lane with neither is not running here (for example worker-local on a node that runs cloud lanes only): it is skipped, not waited for.
+function laneRunsHere(pipelineDir, laneId, statusOf, drafts) {
+  if (statusOf.has(laneId) && statusOf.get(laneId) !== undefined) return true;
+  return laneDraftBusy(pipelineDir, laneId, drafts);
+}
+
 // The lanes switched on in src/lanes.js (injectable as laneIds()).
 function switchedOnLaneIds(env, laneIds) {
   if (laneIds) return laneIds();
@@ -195,13 +202,20 @@ function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = wo
     return 'blocked';
   }
 
-  const ids = switchedOnLaneIds(env, laneIds);
+  const allIds = switchedOnLaneIds(env, laneIds);
   const statusList = normalizeLanes(lanes ? lanes() : readLanes(pipelineDir, procReader));
   const statusOf = new Map(statusList.map((lane) => [lane.laneId, lane.status]));
+  // Lanes this node does not run are not waited for (and never restarted). They are named once in the record as skipped; the record is removed when the update ends.
+  const runsHere = (id) => laneRunsHere(pipelineDir, id, statusOf, drafts);
+  const ids = allIds.filter(runsHere);
   // record.lanesLeft is the list the marker still holds; null on the first step, before this drain has written one.
-  const previous = Array.isArray(record.lanesLeft) ? record.lanesLeft : null;
+  // A marker already on disk may name a lane this node does not run: that lane is dropped from the list so the drain can finish.
+  const onDisk = Array.isArray(record.lanesLeft) ? record.lanesLeft : null;
+  const previous = onDisk === null ? null : onDisk.filter(runsHere);
   const held = previous || [];
   const seen = Array.isArray(record.lanesSeen) ? record.lanesSeen : [];
+  const skippedNow = [...allIds, ...(onDisk || [])].filter((id) => !runsHere(id));
+  const lanesSkipped = [...new Set([...(Array.isArray(record.lanesSkipped) ? record.lanesSkipped : []), ...skippedNow])];
   const laneFree = (id) => {
     const status = statusOf.get(id);
     return (status === 'idle' || status === 'disabled') && !laneDraftBusy(pipelineDir, id, drafts);
@@ -231,7 +245,7 @@ function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = wo
   const left = [...held.filter((id) => !restarted.includes(id)), ...firstSeen];
   const lanesSeen = [...new Set([...seen, ...ids, ...restarted])];
   const done = left.length === 0;
-  writeRecord(file, { ...record, lanesLeft: left, lanesSeen, ...(done ? { restartAttempted: true, restartAt: new Date(nowMs).toISOString() } : {}) });
+  writeRecord(file, { ...record, lanesLeft: left, lanesSeen, lanesSkipped, ...(done ? { restartAttempted: true, restartAt: new Date(nowMs).toISOString() } : {}) });
   if (done) {
     if (current && current.source === OWN_SOURCE) pauses.clearPause('node', env);
     return 'ready';
@@ -267,17 +281,49 @@ function auditLine(pipelineDir, line) {
   } catch (e) { /* best effort */ }
 }
 
+// Finishes a restart that drainStep already marked attempted (every lane restarted, lanesLeft empty) but whose finish never ran: launch.sh, the pending
+// file removal and markRestartDone. It acts only when the checked-out sha is the record's newSha (checkedOutSha, else git rev-parse HEAD in
+// AGENT_MANAGER_REPO_ROOT); otherwise it returns 'none'. Unit restarts are not run again. Any throw returns 'failed' and leaves restartDone false.
+function finishAttempted({ pipelineDir, env, run, now, record, file, checkedOutSha }) {
+  if (!Array.isArray(record.lanesLeft) || record.lanesLeft.length !== 0) return 'none';
+  const at = new Date(toMs(now)).toISOString();
+  try {
+    let head = checkedOutSha;
+    if (head == null) {
+      const root = env.AGENT_MANAGER_REPO_ROOT;
+      if (!root) return 'none';
+      head = String(run('git', ['-C', root, 'rev-parse', 'HEAD'])).trim();
+    }
+    if (head !== record.newSha) return 'none';
+    if (record.pipeline === true && !checkNoPipeline({ env })) {
+      const root = env.AGENT_MANAGER_REPO_ROOT;
+      if (!root) throw new Error('AGENT_MANAGER_REPO_ROOT is not set');
+      run(path.join(root, 'scripts', 'launch.sh'), [], { cwd: root });
+      auditLine(pipelineDir, { at, newSha: record.newSha, step: 'launch.sh', ok: true, error: null });
+    } else {
+      auditLine(pipelineDir, { at, newSha: record.newSha, step: 'launch.sh', ok: true, result: 'skipped', reason: record.pipeline === true ? 'no pipeline on this node' : 'record has no pipeline', error: null });
+    }
+    try { fs.unlinkSync(file); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    markRestartDone({ pipelineDir });
+    return 'restarted';
+  } catch (e) {
+    auditLine(pipelineDir, { at, newSha: record.newSha, step: 'finish', ok: false, error: String((e && e.message) || e) });
+    return 'failed';
+  }
+}
+
 // Runs the restart for a record that drainStep reported ready. Units run first (systemctl --user restart), then launch.sh.
 // Returns 'off' (AGENT_MANAGER_CODE_PULL is not on or dry-run), 'none' (no record, or already attempted), 'dry-run',
 // 'restarted' or 'failed'. The record is marked restartAttempted before any command, so a later heartbeat never repeats it.
 // On failure the record stays, the pause is still cleared (the node is not left paused) and ONE notice is sent.
-function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify = defaultNotify, now = Date.now, pauses = workerSwitch } = {}) {
+function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify = defaultNotify, now = Date.now, pauses = workerSwitch, checkedOutSha } = {}) {
   if (!pipelineDir) return 'none';
   const mode = String(env.AGENT_MANAGER_CODE_PULL == null ? 'off' : env.AGENT_MANAGER_CODE_PULL).trim();
   if (!RESTART_MODES.includes(mode)) return 'off';
   const file = path.join(pipelineDir, 'instances', PENDING_FILE);
   const record = readRecord(file);
-  if (!record || record.restartAttempted === true) return 'none';
+  if (!record) return 'none';
+  if (record.restartAttempted === true) return finishAttempted({ pipelineDir, env, run, now, record, file, checkedOutSha });
 
   const nowMs = toMs(now);
   const at = new Date(nowMs).toISOString();
@@ -364,4 +410,4 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
   return 'restarted';
 }
 
-module.exports = { drainStep, finishDrain, readLanes, readLaneStatuses, draftingHasTask, workerUnits, DRAIN_PAUSE_TTL_MIN, DEFAULT_MAX_MIN };
+module.exports = { drainStep, finishDrain, readLanes, readLaneStatuses, draftingHasTask, workerUnits, restartUnits, DRAIN_PAUSE_TTL_MIN, DEFAULT_MAX_MIN };

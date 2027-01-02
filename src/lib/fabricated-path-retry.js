@@ -162,6 +162,49 @@ async function runDegenerateRetry(task, { localCall, attempts }) {
   return degenerate;
 }
 
+// One revision of a draft that cites paths the verifier could not confirm. The prompt names each
+// unverified path and asks for it to be removed or labelled as a file to be created. The revision is
+// stored on the attempt record for the caller to apply; nothing is replaced here.
+// localCall is called at most once. Resolves { failed, revision }: failed is true when localCall throws.
+async function runUnverifiedPathRevision(task, draft, unverifiedPaths, { localCall, attempts }) {
+  if (!Array.isArray(unverifiedPaths) || unverifiedPaths.length === 0) return { failed: false, revision: null };
+  const prompt = [
+    'Your previous draft cites file paths that could not be verified against the repository or the search results:',
+    ...unverifiedPaths.map((p) => `- ${p}`),
+    '',
+    'Regenerate the draft. For each path above, either remove it or label it explicitly as a file to be created.',
+    '',
+    'Draft:',
+    String(draft || ''),
+  ].join('\n');
+
+  let revised;
+  try {
+    revised = await localCall(prompt);
+  } catch (err) {
+    const record = { stage: 'unverified-path-revision', outcome: 'call-failed', error: String(err && err.message || err) };
+    attempts.push(record);
+    recordHistory(task, record);
+    return { failed: true, revision: null };
+  }
+
+  const record = { stage: 'unverified-path-revision', outcome: 'revised', revision: revised };
+  attempts.push(record);
+  recordHistory(task, record);
+  return { failed: false, revision: revised };
+}
+
+// Bounded recovery for a draft that cites paths absent from the repository. runGroundedRedraft is
+// called exactly once (no loop). Resolves { fabricated: [] } when the draft is clean afterwards, or
+// { fabricated, attempts } naming the paths the draft still cites. This helper never blocks the task;
+// the caller decides what to do with the returned paths.
+async function recoverFabricatedPaths(task, { localCall, repoRoot, attempts }) {
+  const stillFabricated = await runGroundedRedraft(task, { localCall, repoRoot, attempts });
+  if (!stillFabricated) return { fabricated: [] };
+  const fabricated = checkDraftGrounding(task.implementResponse || '', listRealPaths(repoRoot));
+  return { fabricated, attempts };
+}
+
 // Blocks the task for human review with the fabricated path and the attempts made.
 function blockWithFabricatedPath(task, fabricatedPath, attempts = []) {
   const summary = attempts.length
@@ -188,4 +231,6 @@ module.exports = {
   isDegenerateRevision,
   runDegenerateRetry,
   blockWithFabricatedPath,
+  runUnverifiedPathRevision,
+  recoverFabricatedPaths,
 };

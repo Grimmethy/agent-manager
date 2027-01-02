@@ -45,9 +45,11 @@ const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { notify } = require('./notify.js');
 const { normalizeIp, bearer, TASK_ID_RE } = require('./node-intake-server.js');
 const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
-const { storeNodeReview, onPrimaryVerdict } = require('./node-review-ledger.js');
+const { storeNodeReview } = require('./node-review-ledger.js');
 const { duplicateGate } = require('./local-tool-task-tools.js');
 const { queueAdhocTask } = require('./queue-adhoc-task.js');
+const { mergeNodeWorkLog } = require('./work-log.js');
+const { adoptUndeliverable, validateNotice } = require('./draft-adoption.js');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -139,6 +141,46 @@ function findOriginal(pipelineDir, taskId, extraDirs = []) {
   return null;
 }
 
+// The original of an undeliverable notice can sit in any queue folder, and its folder, not record.status, says where it stands (a parked record often still says
+// "pending"). Live folders are read first; drafting/ holds one folder per worker. queue/done/_archived/<month>/ counts as done; the other done/ subfolders
+// (denied or superseded work) keep their own name, so nothing is adopted from them.
+const ADOPTION_QUEUES = ['pending', 'adhoc', 'drafting', 'review', 'approved', 'awaiting-confirm', 'coordinating', 'research', 'needs-clarification', 'blocked', 'done'];
+
+function subDirs(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch (e) {
+    return [];
+  }
+}
+
+function adoptionFolders(queueDir) {
+  const folders = [];
+  for (const name of ADOPTION_QUEUES) {
+    const dir = path.join(queueDir, name);
+    folders.push([name, dir]);
+    if (name === 'drafting') for (const sub of subDirs(dir)) folders.push([name, path.join(dir, sub)]);
+    if (name !== 'done') continue;
+    for (const sub of subDirs(dir)) {
+      if (sub !== '_archived') folders.push([sub, path.join(dir, sub)]);
+      else for (const month of subDirs(path.join(dir, sub))) folders.push(['done', path.join(dir, sub, month)]);
+    }
+  }
+  return folders;
+}
+
+function findAdoptionOriginal(pipelineDir, taskId, extraDirs = []) {
+  for (const root of [pipelineDir, ...extraDirs]) {
+    for (const [status, dir] of adoptionFolders(path.join(root, 'queue'))) {
+      const file = path.join(dir, `${taskId}.json`);
+      try {
+        if (JSON.parse(fs.readFileSync(file, 'utf8')).id === taskId) return { file, status, pipelineDir: root };
+      } catch (e) { /* not in this folder, or unreadable: not the original */ }
+    }
+  }
+  return null;
+}
+
 // The pipeline an original record sits in: <pipeline>/queue/<sub>/<name>.json. The draft is filed in THAT pipeline, so a task of another project (grillbot, cloud-providers, pipeline-ops) is reviewed and
 // applied where it belongs, not in the intake server's own pipeline. Falls back to the given pipeline when the path does not have that shape.
 function pipelineOfOriginal(originalFile, fallback) {
@@ -172,14 +214,29 @@ function replaceWithDraft(pipelineDir, originalFile, pkg, atMs) {
   const draft = stop ? { ...pkg.record, fromNode: pkg.nodeId } : { ...pkg.record, fromNode: pkg.nodeId, status: 'needs-review' };
   delete draft.leasedTo;
   const at = new Date(atMs).toISOString();
+  // A draft's work log is merged BEFORE the review write, so the reviewer never sees a draft without its log. A failure leaves the draft stored and says why in its history line.
+  const logFailure = !stop && pkg.workLog !== undefined ? storeDraftWorkLog(pipelineDir, pkg, at) : '';
   const entry = stop
     ? { stage: 'node-stop-received', at, detail: `stopped on ${pkg.nodeId}: ${pkg.record.needsClarification.reason}` }
-    : { stage: 'node-draft-received', at, detail: `drafted on ${pkg.nodeId}` };
+    : { stage: 'node-draft-received', at, detail: `drafted on ${pkg.nodeId}${logFailure ? `; work log not stored: ${logFailure}` : ''}` };
   draft.history = [...(Array.isArray(draft.history) ? draft.history : []), entry];
   const dir = path.join(pipelineDir, 'queue', stop ? 'needs-clarification' : 'review');
   fs.mkdirSync(dir, { recursive: true });
   writeJsonAtomicSync(path.join(dir, path.basename(originalFile)), draft);
   fs.unlinkSync(originalFile);
+}
+
+// Merges a draft's work log into the pipeline under the task's id, tagged with the node and the draft's receive time (so it counts as the current attempt).
+// Returns '' when it is stored, or the reason it is not: a log for another task, a refusal from mergeNodeWorkLog, or a throw.
+function storeDraftWorkLog(pipelineDir, pkg, at) {
+  const log = pkg.workLog;
+  if (log && typeof log === 'object' && log.taskId !== undefined && log.taskId !== pkg.taskId) return 'it is for another task';
+  try {
+    const result = mergeNodeWorkLog(pkg.taskId, scrub(log), pkg.nodeId, at, pipelineDir);
+    return result && result.ok === true ? '' : String((result && result.reason) || 'not merged');
+  } catch (e) {
+    return String((e && e.message) || e);
+  }
 }
 
 // Compute sha256 of a string or buffer, returning the hex digest.
@@ -205,6 +262,7 @@ function validateNodeReview(nodeReview) {
   if (typeof nodeReview.taskId !== 'string' || nodeReview.taskId.length === 0) return 'nodeReview.taskId must be a non-empty string';
   if (typeof nodeReview.diffSha !== 'string' || !/^[0-9a-f]{64}$/.test(nodeReview.diffSha)) return 'nodeReview.diffSha must be a 64-char hex string';
   if (!nodeReview.claims || typeof nodeReview.claims !== 'object') return 'nodeReview.claims must be an object';
+  if (!['approved', 'rejected'].includes(nodeReview.claims.verdict)) return 'nodeReview.claims.verdict must be approved or rejected';
   if (!nodeReview.derivedFacts || typeof nodeReview.derivedFacts !== 'object') return 'nodeReview.derivedFacts must be an object';
   return '';
 }
@@ -258,12 +316,8 @@ function takeShadowReview(pipelineDir, pkg) {
   const hasTests = Array.isArray(touchedFiles) && touchedFiles.some((f) => /(^|\/)test[^/]*\.test\.(js|ts|py|mjs)$/.test(f));
   const claims = nodeReview.claims || {};
   const derivedFacts = { touchedFiles, hasTests, codeSha, baseSha };
-  const stored = storeNodeReview(pipelineDir, pkg.taskId, { claims, derivedFacts, diffSha, submittedAt: new Date().toISOString() });
+  const stored = storeNodeReview(pipelineDir, pkg.taskId, { verdict: claims.verdict, claims, derivedFacts, diffSha, submittedAt: new Date().toISOString() });
   if (!stored) return { ok: false, reason: 'storeNodeReview failed' };
-  // If a primary verdict already exists for this diffSha, append a ledger line.
-  if (record && typeof record.primaryVerdict === 'string') {
-    onPrimaryVerdict(pipelineDir, pkg.taskId, diffSha, record.primaryVerdict, record.primaryReasons);
-  }
   const prompt = buildReviewPrompt(pkg.taskId, touchedFiles, hasTests, codeSha, baseSha, diffSha);
   return { ok: true, prompt };
 }
@@ -311,6 +365,17 @@ function fileFiling(res, pkg, pipelineDir, env) {
   }
 }
 
+// The filing path for an adopted draft: a new reviewable task in the pipeline the original sits in (queueAdhocTask, as fileFiling does).
+function undeliverableFileTask(originalPipeline, env) {
+  return ({ title, description }) => {
+    const { record } = queueAdhocTask(
+      { title, promptContext: { rawText: description, raisedFrom: 'undeliverable-draft' } },
+      { pipelineDir: originalPipeline, domainsPath: String(env.AGENT_MANAGER_DOMAINS_PATH || '').trim() || path.join(originalPipeline, 'task-domains.json') },
+    );
+    return { taskId: record.id };
+  };
+}
+
 function createServer({ env = process.env, now = () => Date.now(), send: sendNotice = notify } = {}) {
   const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
   if (!pipelineDir) throw new Error('AGENT_MANAGER_PIPELINE_DIR must be set');
@@ -336,6 +401,33 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
         const listed = (published || []).some((entry) => entry && typeof entry === 'object' && entry.bundle === bundleName);
         if (!listed) return send(res, 404, { ok: false, error: 'not found' });
         return streamBundle(res, path.join(publishDir(env, pipelineDir), bundleName));
+      }
+      // POST /undeliverable: a node could not deliver a finished draft (its original moved on). Adopted by src/draft-adoption.js; a repeat files nothing new.
+      if (url === '/undeliverable') {
+        if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'POST only' });
+        let notice;
+        try {
+          notice = JSON.parse(await readBody(req));
+        } catch (e) {
+          if (e.status) res.once('finish', () => req.destroy());
+          return send(res, 400, { ok: false, error: e.status ? e.message : 'body must be JSON' }, e.status ? { Connection: 'close' } : {});
+        }
+        const why = validateNotice(notice);
+        if (why) return send(res, 400, { ok: false, error: why });
+        if (!verifyToken(notice.nodeId, bearer(req.headers.authorization), env)) return send(res, 401, { ok: false, error: 'bad or missing token' });
+        const registeredNode = loadNodes(env)[notice.nodeId];
+        if (registeredNode && registeredNode.address && normalizeIp(req.socket.remoteAddress) !== registeredNode.address) {
+          return send(res, 403, { ok: false, error: 'request does not come from the registered address' });
+        }
+        const original = findAdoptionOriginal(pipelineDir, notice.taskId, nodePipelineDirs(env));
+        const result = adoptUndeliverable(notice, {
+          pipelineDir,
+          originalStatus: original ? original.status : null,
+          originalFile: original ? original.file : null,
+          fileTask: undeliverableFileTask(original ? original.pipelineDir : pipelineDir, env),
+          now,
+        });
+        return send(res, 200, { ok: true, ...result });
       }
       if (url !== '/package') return send(res, 404, { ok: false, error: 'not found' });
       if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'POST only' });
@@ -367,7 +459,8 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
       const registry = loadNodes(env);
       const nodeReviewMode = reviewCapableMode(registry, nodeId);
       if (nodeReviewMode === 'shadow' && pkg.nodeReview) {
-        const result = takeShadowReview(pipelineDir, pkg);
+        // Beside the queue the task's own reviewer works in: another project's review looks in its own pipeline folder.
+        const result = takeShadowReview(original ? pipelineOfOriginal(original, pipelineDir) : pipelineDir, pkg);
         if (!result.ok) {
           // Failure is non-fatal: the draft is still accepted through storePackage below.
         }

@@ -44,6 +44,33 @@ test('rejectRetryCheck requeues a review-rejected task under the retry cap', () 
   assert.equal(requeued.localRejectCount, 1);
 });
 
+test('rejectRetryCheck with pipelineDir omitted derives the ghost root from needsClarificationDir and still requeues', () => {
+  const { root, blockedDir, pendingDir } = setupDirs();
+  const needsClarificationDir = path.join(root, 'queue', 'needs-clarification');
+  fs.mkdirSync(needsClarificationDir, { recursive: true });
+  writeBlockedTask(blockedDir, 'task-fallback', { localRejectCount: 0 });
+
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
+
+  assert.equal(summary.requeued, 1);
+  assert.equal(summary.exhausted, 0);
+  assert.ok(fs.existsSync(path.join(pendingDir, 'task-fallback.json')));
+});
+
+test('a noAutoRetry source counts as checked (summary.checked++ runs before the opt-out) but requeues nothing', () => {
+  clearRegistry();
+  registerTaskSource('fixture_wiki_transcript_extract', { priority: 90, next: () => null, noAutoRetry: true });
+  const { blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'wiki-task-3', { source: 'fixture_wiki_transcript_extract', localRejectCount: 0 });
+
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
+
+  assert.equal(summary.checked, 1);
+  assert.equal(summary.requeued, 0);
+  assert.ok(fs.existsSync(path.join(blockedDir, 'wiki-task-3.json')));
+  clearRegistry();
+});
+
 test('rejectRetryCheck clears stale planResponse/implementResponse on a genuine review-rejection requeue (AC-131)', () => {
   const { blockedDir, pendingDir } = setupDirs();
   writeBlockedTask(blockedDir, 'task-1', {
@@ -1273,6 +1300,10 @@ test('isDraftFailureBlock / isStructurallyOversizedDraftFailure recognize blocke
   assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'STRUCTURALLY OVERSIZED: ran out of turns twice' }), true);
   assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'draft call failed 5 times in a row' }), false);
   assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'review', blockedReason: 'STRUCTURALLY OVERSIZED' }), false);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'structurally oversized, lowercase' }), true);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft' }), false);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'draft', blockedReason: 'OVERSIZED without the required phrase' }), false);
+  assert.equal(isStructurallyOversizedDraftFailure({ blockedStage: 'implement', blockedReason: 'STRUCTURALLY OVERSIZED' }), false);
 });
 
 test('rejectRetryCheck escalates a structurally-oversized draft failure straight to needs-clarification, never blind-retrying it', () => {
@@ -1295,6 +1326,34 @@ test('rejectRetryCheck escalates a structurally-oversized draft failure straight
   assert.equal(escalated.needsClarification.reason, 'design-decision');
   assert.match(escalated.needsClarification.openQuestions, /ran out of turns twice/);
   assert.ok(escalated.history.some((h) => h.stage === 'needs-clarification' && /structurally-oversized/.test(h.detail || '')));
+});
+
+test('rejectRetryCheck parks a structurally-oversized draft failure when escalation is declined (no needs-clarification dir), never redrafting it', () => {
+  const { blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'task-1', {
+    blockedStage: 'draft',
+    blockedReason: 'STRUCTURALLY OVERSIZED: ran out of turns twice in a row on the very first attempt',
+    localRejectCount: 0,
+  });
+
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
+
+  assert.equal(summary.requeued, 0);
+  assert.equal(summary.exhausted, 1);
+  assert.ok(fs.existsSync(path.join(blockedDir, 'task-1.json')), 'oversized task stays parked in blocked/');
+  assert.ok(!fs.existsSync(path.join(pendingDir, 'task-1.json')), 'oversized task must not be redrafted into pending/');
+});
+
+test('rejectRetryCheck treats an OVERSIZED string on a non-draft task exactly like a generic block (guard does not fire)', () => {
+  const run = (reason) => {
+    const { blockedDir, pendingDir } = setupDirs();
+    writeBlockedTask(blockedDir, 'task-1', { blockedStage: 'review', blockedReason: reason, localRejectCount: 0 });
+    const summary = rejectRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
+    return { summary, requeued: fs.existsSync(path.join(pendingDir, 'task-1.json')) };
+  };
+  const oversized = run('STRUCTURALLY OVERSIZED: ran out of turns twice in a row');
+  const generic = run('review rejected the draft: missing test coverage');
+  assert.deepEqual(oversized, generic);
 });
 
 test('rejectRetryCheck blind-retries a generic (non-oversized) draft-call failure under the retry cap', () => {
@@ -1456,6 +1515,20 @@ test('rejectRetryCheck escalates a plan-degenerate block to needs-clarification 
     assert.ok(!fs.existsSync(path.join(pendingDir, 'task-1.json')), `count ${count}: not requeued`);
     const moved = JSON.parse(fs.readFileSync(path.join(needsClarificationDir, 'task-1.json'), 'utf8'));
     assert.equal(moved.needsClarification.reason, 'plan-quality', `count ${count}`);
+  }
+});
+
+test('rejectRetryCheck gives a degenerate plan to the larger lane it was just escalated to, and escalates when that lane fails too', () => {
+  const block = [{ stage: 'blocked', at: '2026-12-30T17:54:56Z' }, { stage: 'draft-attempt', at: '2026-12-30T17:54:56Z' }];
+  const up = { stage: 'lane-escalated', at: '2026-12-30T17:54:56Z' };
+  for (const [label, history, requeued] of [['just escalated', [...block, up], 1], ['no larger lane left', [...block, up, ...block], 0]]) {
+    const { blockedDir, pendingDir } = setupDirs();
+    writeBlockedTask(blockedDir, 'task-1', { status: 'pending', blockedStage: 'plan', blockedReason: 'Plan pass degenerate: truncated', localRejectCount: 0, avoidLanes: ['worker-a'], history });
+    const needsClarificationDir = path.join(pendingDir, '..', 'needs-clarification');
+    fs.mkdirSync(needsClarificationDir, { recursive: true });
+    const summary = rejectRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
+    assert.equal(summary.requeued, requeued, label);
+    assert.equal(summary.exhausted, 1 - requeued, label);
   }
 });
 
@@ -2138,4 +2211,28 @@ test('a skipped fulfillment escalation (already escalated) appends a history ent
   assert.match(JSON.stringify(skips[0]), /obs-skip-hist/);
   assert.match(JSON.stringify(skips[0]), /already escalated/);
   clearRegistry();
+});
+
+test('a requeued task gets a dispatch row, asked for once and only after its record is back in the queue', () => {
+  const { root, blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'row-review', { premiumPriority: true });
+  writeBlockedTask(blockedDir, 'row-premise', { blockedStage: undefined, blockedReason: INVALID_PREMISE, source: 'arch_import_review' });
+  writeBlockedTask(blockedDir, 'row-draft', { blockedStage: 'draft', blockedReason: 'Local draft call failed: timed out' });
+  const calls = [];
+  const enqueueTask = (id, project) => { calls.push([id, project, fs.existsSync(path.join(pendingDir, `${id}.json`)), fs.existsSync(path.join(blockedDir, `${id}.json`))]); return { added: true }; };
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, pipelineDir: root, enqueueTask, recordModelOutcome: () => {} });
+  assert.equal(summary.requeued, 3);
+  assert.deepEqual(calls.sort(), [['row-draft', root, true, false], ['row-premise', root, true, false], ['row-review', root, true, false]]);
+});
+
+test('a task that stays blocked gets no dispatch row, and a row that cannot be added never undoes a requeue', () => {
+  const { root, blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'row-stays', { blockedStage: 'apply', blockedReason: 'git conflict' });
+  writeBlockedTask(blockedDir, 'row-throws');
+  const calls = [];
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, pipelineDir: root, enqueueTask: (id) => { calls.push(id); throw new Error('disk full'); }, recordModelOutcome: () => {} });
+  assert.deepEqual(calls, ['row-throws']);
+  assert.deepEqual([summary.requeued, summary.errors], [1, 0]);
+  assert.ok(fs.existsSync(path.join(pendingDir, 'row-throws.json')));
+  assert.ok(fs.existsSync(path.join(blockedDir, 'row-stays.json')));
 });

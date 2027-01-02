@@ -269,7 +269,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // Critical-borrow tick: a task not on the critical list is not claimable here, pinned or not (see borrowOnly above).
     if (borrowOnly && (!task || criticalRank(task, criticalList, { pipelineDir, cache: featureSlugCache }) === Infinity)) continue;
     // Hold check: a task whose own hold is active (hold.id names this task) is skipped. Predicate only skips; it never accepts a task.
-    if (task && task.hold && task.hold.active === true && task.hold.id === task.id) { skippedHeld.push(task.id); continue; }
+    if (isOnHold(task)) { skippedHeld.push(task.id); continue; }
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
     const supNote = pinnedWorker === instanceId ? null : supersededNote(task);
     if (supNote) { // flagged superseded by a merged sibling: skipped like a record pinned elsewhere, and the skip says why
@@ -343,6 +343,15 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // A lane with a taskClasses allowlist (lanes.js; e.g. an 8 GB GPU given only small bounded sources) is only offered tasks of
     // those sources. Fail closed: a task whose source can't be resolved is not offered to a restricted lane. An operator pin to
     // this lane was handled above and bypasses this, same as it bypasses lane avoidance.
+    // listedLanesOnly (derived_recheck, task-sources.js): a waiting task of a source registered with this flag is taken only by a lane whose own taskClasses
+    // list names that source. A lane without a list, and a cloud lane, leave it pending. The probing exception below does not apply to it.
+    if (task) {
+      let listedName = null;
+      try { listedName = resolveSourceName(task); } catch (_) { listedName = null; }
+      const listedSrc = listedName ? getRegisteredSource(listedName) : null;
+      if (listedSrc && listedSrc.listedLanesOnly === true && !(thisLane && Array.isArray(thisLane.taskClasses) && thisLane.taskClasses.includes(listedName))) continue;
+    }
+
     if (task && thisLane && Array.isArray(thisLane.taskClasses)) {
       let sourceName = null;
       try { sourceName = resolveSourceName(task); } catch (_) { sourceName = null; }
@@ -469,8 +478,14 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
 // directly (it claims as many pending items as fit in one tick, not just one); this
 // exists for callers/tests that only care about "what would this instance claim next."
 function pickNextPendingTask(pendingDir, instanceId) {
-  const [first] = pickClaimableTasks(pendingDir, instanceId);
-  return first || null;
+  // FF-26: the claim order goes through the manager's dependency-aware pick (src/manager-assign.js).
+  const { pickAssignment } = require('./manager-assign.js');
+  const rankedPending = pickClaimableTasks(pendingDir, instanceId).map((name) => {
+    const { task } = readTaskSafe(path.join(pendingDir, name));
+    return { taskId: name.replace(/\.json$/, ''), dependsOn: (task && task.dependsOn) || [] };
+  });
+  const pick = pickAssignment({ pipelineDir: path.join(pendingDir, '..', '..'), freeLane: instanceId, rankedPending });
+  return pick ? `${pick.taskId}.json` : null;
 }
 
 // The Workers tab's "assign a task to this worker" dropdown (2026-09-06/07, Grimmethy:
@@ -608,7 +623,12 @@ function listAssignableTasks(queueDir, instanceId, opts = {}) {
   return out;
 }
 
-module.exports = { rankReason, listRankReasons, pickClaimableTasks, pickNextPendingTask, preferredLaneIsIdle, lanePreferenceGraceMs, listAssignableTasks, effectivePriority, rankPriorityOfTask, BOT_ADHOC_PRIORITY_PENALTY };
+// A task's own active hold: set and released by the dashboard's hold routes (python/dashboard/routes/task.py). A hold that names another task does not count.
+function isOnHold(task) {
+  return Boolean(task && task.hold && task.hold.active === true && task.hold.id === task.id);
+}
+
+module.exports = { isOnHold, rankReason, listRankReasons, pickClaimableTasks, pickNextPendingTask, preferredLaneIsIdle, lanePreferenceGraceMs, listAssignableTasks, effectivePriority, rankPriorityOfTask, BOT_ADHOC_PRIORITY_PENALTY };
 
 // --- CLI --------------------------------------------------------------------------
 // Two modes:

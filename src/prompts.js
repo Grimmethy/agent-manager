@@ -3,12 +3,15 @@
 const { ONE_REPLY_RULE } = require('./plan-reply.js');
 const { PLAN_UNITS_LINES } = require('./plan-units.js');
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
+const { WHOLE_SUITE_RULE } = require('./lib/whole-suite-criteria.js');
 const { isRustRepo } = require('./lib/rust-detect.js');
 const { candidateSplitToHubEnabled } = require('./lib/candidate-split-route.js');
 const { PLAN_LINES: POLL_PLAN_LINES, IMPLEMENT_LINES: POLL_IMPLEMENT_LINES } = require('./lib/poll-avoidance-lines.js');
 const { PLAN_LINES: IO_PLAN_LINES, IMPLEMENT_LINES: IO_IMPLEMENT_LINES } = require('./lib/io-avoidance-lines.js');
 
 const path = require('path');
+const { groundingBlock, groundingBlockForTask } = require('./prompt-grounding.js');
+const { requestText, requestJson } = require('./lib/request-text.js');
 
 // Builds the actual prompt text handed to the local model for each task domain/source.
 // Kept in Node (not shell string interpolation) deliberately: prompts embed raw file
@@ -213,11 +216,30 @@ function archDiscoveryPlanPrompt(task) {
 // task.draftAttempts[].plan.text / task.lastGoodPlan), hand it to the plan pass as a
 // starting point instead of cold-rolling from scratch every retry -- a reject-retry or
 // cross-repo requeue otherwise regenerates each time and can trade a good plan for a stub.
-// Returns [] (no lines) when there is no seed. Kept as trailing lines so it never displaces
-// the stable instruction text.
-function seedPlanBlock(task) {
+// Verbatim lines that start with a principle id (P-n:) from the given strings, in order.
+// Returns [] when texts is not an array.
+function exactPrincipleLines(texts) {
+  if (!Array.isArray(texts)) return [];
+  const out = [];
+  for (const text of texts) {
+    for (const line of String(text == null ? '' : text).split('\n')) {
+      if (/^P-\d+:/.test(line)) out.push(line);
+    }
+  }
+  return out;
+}
+
+// Returns [] (no lines) when there is no seed and no exactLines. Kept as trailing lines so it never displaces
+// the stable instruction text. exactLines (optional array of verbatim lines) renders under a heading after the seed block.
+function seedPlanBlock(task, exactLines) {
   const seed = task && typeof task._seedPlan === 'string' ? task._seedPlan.trim() : '';
-  if (!seed) return [];
+  const exact = Array.isArray(exactLines) ? exactLines : [];
+  const exactBlock = exact.length ? ['', 'PRINCIPLE LINES (keep these verbatim in your plan):', '', ...exact] : [];
+  if (!seed) return exactBlock;
+  return [...seedBlockLines(seed), ...exactBlock];
+}
+
+function seedBlockLines(seed) {
   return [
     '',
     'A PRIOR attempt on this exact task already produced this plan:',
@@ -334,7 +356,7 @@ function adhocPlanPrompt(task) {
     '',
     `Title: ${task.title}`,
     '',
-    truncate(JSON.stringify(ctx), 4000),
+    requestJson(ctx),
     '',
     ...brainDumpDirective,
     ...decomposeMoveDirective,
@@ -343,6 +365,7 @@ function adhocPlanPrompt(task) {
     'Write a numbered, actionable PLAN.',
     'PATH RULES: For every NEW file the plan will create, label it as a create target in the exact form ``create `<path>` `` (for example ``create `src/new-module.js` ``). Before citing any EXISTING path in the plan, check it against the repository content in this prompt; if nothing here shows it exists, say \'assuming it exists - verify\', or label it as a create target if the task creates it.',
     GIT_OWNERSHIP_RULE,
+    WHOLE_SUITE_RULE,
     POLL_PLAN_LINES,
     IO_PLAN_LINES,
     'IMPORTANT: This promptContext\'s shape is NOT standardized. Treat anything not explicitly stated in it as unknown — do not assume a field exists just because a similar-sounding one appeared in another kind of task.',
@@ -352,7 +375,8 @@ function adhocPlanPrompt(task) {
     'The draft sandbox has no browser, no running dashboard or other live service, and no network, so a check that needs any of them cannot be run during the draft. A CRITERION is something a repo command can show: a unit test of rendered HTML or CSS, a route test through the test client, or a grep. A live check (a browser, a running server, a deployed URL) goes on its own line starting with the literal "AFTER MERGE:" and is NOT a criterion; put those lines after the last CRITERIA bullet, never between bullets.',
     'End your PLAN with a line "CRITERIA:" followed by 2-5 bullets, each a concrete, checkable definition of done for this task that a repo command can show (a unit test, a route test through the test client, a grep that would pass, or a file that would contain X). Every bullet must meet that rule. These are what the implementation and the review will be held to.',
     'Write each criterion as BEHAVIOUR: it states what the code does, and it is checked by running tests in this repo (a grep or a file check is enough when the request changes only comments, docs or config). A criterion must not require a grep for an identifier name (a function, test or constant) that the request did not specify; if the request names no identifier, describe the behaviour instead. Every criterion must come from a sentence of the request. When the request asks to remove, rename or replace something, a "no match" grep for it over the whole files is the right check; otherwise a "no match" grep is about the lines the change ADDS, because the file may have held a match before. A criterion must be checkable by a test in this repo: not by another repo\'s command, not by a live page.',
-    ...seedPlanBlock(task),
+    WHOLE_SUITE_RULE,
+    ...seedPlanBlock(task, exactPrincipleLines([task && task.promptContext && task.promptContext.rawText])),
     ...planCritiqueFeedbackBlock(task),
     ...adhocPlanSizeBlock(task),
     ...planGroundingBlock(task),
@@ -1276,7 +1300,7 @@ function pipelineDebriefImplementPrompt(task, planText) {
 // same shape, not a new apply path.
 function adhocHarnessSearchPlanPrompt(task) {
   const ctx = task.promptContext || {};
-  const rawText = ctx.rawText || truncate(JSON.stringify(ctx), 4000);
+  const rawText = requestText(ctx);
   // 2026-09-06, root-caused live: a file-decompose "move these symbols" sub-task names its
   // exact symbols in backticks, yet the harness-search tier picked the SOURCE file's own
   // path as its query instead -- a path mentioned in dozens of unrelated tests/docs/scripts
@@ -1321,7 +1345,7 @@ function adhocHarnessSearchImplementPrompt(task, planText) {
     '',
     `Title: ${task.title || ''}`,
     '',
-    ctx.rawText || truncate(JSON.stringify(ctx), 4000),
+    requestText(ctx),
     '',
     anchorFilesPromptBlock(task),
     'The harness ran those searches against this repo\'s real, current content, AND any loaded plugin repo\'s (e.g. agent-manager-hygiene) -- a hit tagged `[repo-name]` is from that OTHER repo, not this one; see the note on any such file below before proposing a diff. Real matches:',
@@ -1762,8 +1786,21 @@ function buildPlanPrompt(task) {
   const base = source && typeof source.buildPlanPrompt === 'function'
     ? source.buildPlanPrompt(task)
     : genericFallbackPlanPrompt(task);
-  return rustGuideBlock() + (prior ? prior + base : base);
+  return rustGuideBlock() + (prior ? prior + base : base) + BEHAVIOURAL_CRITERIA_RULES;
 }
+
+// Behavioural-criteria rules, appended to every plan prompt by buildPlanPrompt below (shared,
+// not per-source), so each criterion is a check on behaviour the test run or a command can prove.
+const BEHAVIOURAL_CRITERIA_RULES = [
+  '',
+  'CRITERIA RULES (apply to every criterion you write):',
+  '- Each criterion states what the code does once the change is made, and must be checked by running tests in this repo, or by a command whose output proves that behaviour. Take every criterion from a sentence of the request, not from a guess about how the code is named.',
+  '- A criterion must not require a grep for an identifier name the request did not give you. Name a symbol in a check only when the request names it.',
+  '- For a change that adds behaviour, a check reads the lines the change ADDS and runs them.',
+  '- When the request asks to remove, rename or replace something, a "no match" grep for it over the whole files is the right check.',
+  '- A grep or a file check is enough when the request changes only comments, docs or config; a behaviour change needs a test that runs.',
+  '- Put any check that can only run after the branch merges on its own line starting AFTER MERGE:. Those lines are for the human reviewer and are not criteria.',
+].join('\n');
 
 // Rust guide for local models: loaded into the prompt only when the repo the pipeline
 // builds for has a Cargo.toml at its root (isRustRepo). Static text, read per prompt build.
@@ -1776,6 +1813,17 @@ function rustGuideBlock() {
   } catch { return ''; }
 }
 
+// Ground-truth section for the implement prompt: the real ALL_CAPS constant lines of each target file, so the model
+// quotes actual names before it writes code. The wrapper header lives here; per-file lines come from groundingBlock so
+// the module's own HEADER is not repeated. Empty (no change to the prompt) when the task names no target paths.
+function implementGroundingSection(task) {
+  const targets = Array.isArray(task.targetPaths) ? task.targetPaths : [];
+  if (targets.length === 0) return '';
+  const root = task.repoRoot || process.cwd();
+  const sections = targets.map((p) => groundingBlock(p, root));
+  return ['Ground truth from target file. Do not invent alternative names.', ...sections].join('\n\n') + '\n\n';
+}
+
 function buildImplementPrompt(task, planText, options) {
   const sourceName = resolveSourceName(task);
   const source = getRegisteredSource(sourceName);
@@ -1784,7 +1832,8 @@ function buildImplementPrompt(task, planText, options) {
     ? source.buildImplementPrompt(task, planText)
     : genericFallbackImplementPrompt(task, planText);
   const strict = (options && options.strictCite) ? strictCiteConstraintBlock(task) : '';
-  return (prior ? prior + base : base) + '\n\nDo not cite file:line references (e.g. src/foo.js:42) unless the file was confirmed in the pre-check; unconfirmed citations are stripped before review.' + strict;
+  const grounding = implementGroundingSection(task);
+  return prior + grounding + base + '\n\nDo not cite file:line references (e.g. src/foo.js:42) unless the file was confirmed in the pre-check; unconfirmed citations are stripped before review.' + strict;
 }
 
 // Independent second-opinion pass: a fresh model call reviews the drafter's own Implement
@@ -1859,14 +1908,22 @@ function buildRevisionPrompt(task) {
     '',
     critiqueText ? `=== CRITIQUE (flagged problems) ===\n${critiqueText}\n=== END CRITIQUE ===\n` : '',
     feedbackBlock,
-  ].join('\n');
+  ].join('\n') + targetGroundingSuffix(task);
+}
+
+// Optional: when a task names target paths, append their ground-truth constant lines so the
+// model quotes real names. Empty (no change to the prompt) when no targets are set.
+function targetGroundingSuffix(task) {
+  const targets = Array.isArray(task.targetPaths) ? task.targetPaths : [];
+  if (targets.length === 0) return '';
+  return '\n\n' + groundingBlockForTask(task.repoRoot || process.cwd(), targets);
 }
 
 module.exports = {
   adhocPlanSizeBlock,
   consumerLabel, deepDivePlanPrompt,
   buildPlanPrompt, buildImplementPrompt, truncate, buildCritiquePrompt, buildRevisionPrompt, groupBJsonInstructions, candidateSplitInstructions, formatFileContents, priorRejectionBlock, priorVerdictBlock,
-  adhocHarnessSearchPlanPrompt, adhocHarnessSearchImplementPrompt, skipPathDirective, seedPlanBlock, planGroundingBlock, hubStatusGroundingBlock, planCritiqueFeedbackBlock,
+  adhocHarnessSearchPlanPrompt, adhocHarnessSearchImplementPrompt, skipPathDirective, seedPlanBlock, exactPrincipleLines, planGroundingBlock, hubStatusGroundingBlock, planCritiqueFeedbackBlock,
   pipelineForensicsPlanPrompt, pipelineForensicsImplementPrompt,
   secondBrainOpportunitiesPlanPrompt, secondBrainOpportunitiesImplementPrompt,
   pipelineDebriefPlanPrompt, pipelineDebriefImplementPrompt,

@@ -5,8 +5,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## candidate
 
-- `src/sdk/candidate-fulfillment.js`
-- `src/sdk/candidate-fulfillment.test.js` -- Unit tests for the confidence-tier behavior of 'windowFetchedFileContent' (strong, weak, or none anchoring, including fuzzy Snippet matching and the AC-111 regression).
+- `src/sdk/candidate-fulfillment.js` -- The file is a JavaScript SDK module that turns "### AC-NNN" candidate docs into grounded fulfillment tasks by parsing them, selecting the oldest actionable Strong candidate, and windowing referenced file content.
+- `src/sdk/candidate-fulfillment.test.js` -- Unit tests for confidence-tiered anchoring in windowFetchedFileContent, covering bare-identifier anchoring, Snippet fuzzy matching, weak fallbacks for over-common symbols, and flat truncation when no anchors exist.
 
 ## path
 

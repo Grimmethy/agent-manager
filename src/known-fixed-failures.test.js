@@ -49,6 +49,41 @@ const entry = KNOWN_FIXED.find((e) => e.id === 'ungrounded-field-new-env-var');
 const BLOCK = (name) => `Deterministic gate: draft cites a value that appears nowhere in its real grounding source -- ungrounded-field: ${name}. This fact-check flag is high-precision`;
 const DIFF = (lines) => ['Summary', '', '=== DIFF ===', 'diff --git a/src/a.js b/src/a.js', '@@ -1 +1,2 @@', ...lines].join('\n');
 
+// --- node-draft-ungrounded-field-before-work-log (2026-12-26) -------------------------------------------------------------
+test('node-draft-ungrounded-field-before-work-log: matches only a node build with only ungrounded-field lines and no stored work log', () => {
+  const e = KNOWN_FIXED.find((x) => x.id === 'node-draft-ungrounded-field-before-work-log');
+  assert.ok(e, 'entry registered');
+  assert.equal(KNOWN_FIXED.filter((x) => x.id === 'node-draft-ungrounded-field-before-work-log').length, 1, 'exactly one entry with this id');
+  assert.deepEqual(e.dirs, ['blocked', 'needs-clarification']);
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const pathMod = require('node:path');
+  const cfg = require('./config.js');
+  const realGet = cfg.getConfig;
+  const base = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'kff-nodelog-'));
+  fs.mkdirSync(pathMod.join(base, 'queue', 'worklogs'), { recursive: true });
+  const nodeBuild = {
+    id: 'HUB0001',
+    fromNode: 'node-a',
+    history: [{ stage: 'draft-done', at: '2026-12-26T10:00:00Z' }, { stage: 'node-draft-received', at: '2026-12-26T10:01:00Z', detail: 'drafted on node-a' }],
+    blockedReason: BLOCK('FOO_BAR'),
+  };
+  try {
+    cfg.getConfig = () => ({ pipelineDir: base, repoRoot: base });
+    assert.equal(e.applies(nodeBuild), true, 'node build with only an ungrounded-field line and no work log');
+    assert.equal(e.applies({ ...nodeBuild, blockedReason: `${BLOCK('FOO_BAR')}\n${BLOCK('BAZ_QUX')}` }), true, 'two ungrounded-field lines');
+    assert.equal(e.applies({ ...nodeBuild, fromNode: undefined }), false, 'a local task with the same failure');
+    assert.equal(e.applies({ ...nodeBuild, blockedReason: `${BLOCK('FOO_BAR')}\nthe block was a wrong block` }), false, 'node build with an extra failure reason');
+    assert.equal(e.applies({ ...nodeBuild, blockedReason: 'something else entirely' }), false, 'node build with no ungrounded-field line');
+    assert.equal(e.applies({ ...nodeBuild, history: [{ stage: 'node-draft-received', at: '2026-12-26T10:01:00Z', detail: 'drafted on node-a; work log not stored: write failed' }] }), false, 'work log attempt failed (post-fix)');
+    fs.writeFileSync(pathMod.join(base, 'queue', 'worklogs', 'HUB0001.json'), '{}');
+    assert.equal(e.applies(nodeBuild), false, 'a stored work log means a post-fix build');
+  } finally {
+    cfg.getConfig = realGet;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('ungrounded-field-new-env-var: re-admits only when every flagged name is an env read in the task own diff', () => {
   assert.ok(entry, 'entry registered');
   assert.deepEqual(entry.dirs, ['blocked', 'needs-clarification']);

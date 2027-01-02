@@ -6,11 +6,15 @@
 //
 // Usage: node scripts/mutation-spot-check.js --repo <dir> --base <ref> --tests <cmd>
 //        [--max 12] [--timeout-ms 60000]
-// Exit: 0 ok (survivors allowed), 2 bad args, 3 baseline tests fail, 4 tree not restored.
+// Rust repos (Cargo.toml at the root) run one `cargo mutants --in-diff` instead of the JS loop.
+// Exit: 0 ok (survivors allowed, or a tool not installed), 2 bad args, 3 baseline tests fail,
+// 4 tree not restored, 5 cargo mutants exited non-zero.
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { isRustRepo } = require('../src/lib/rust-detect');
 
 const OPS = [
   ['>=', '>'],
@@ -47,7 +51,7 @@ function parseArgs(argv) {
 }
 
 function isSourceFile(file) {
-  if (!file || !file.endsWith('.js') || file.endsWith('.test.js')) return false;
+  if (!file || !/\.m?js$/.test(file) || /\.test\.m?js$/.test(file)) return false;
   return !file.split('/').some((seg) => seg === 'test' || seg === 'tests');
 }
 
@@ -89,10 +93,33 @@ function pickMutant(text) {
   return null;
 }
 
+// Rust repo: one `cargo mutants --in-diff` run over the branch diff, in place of the JS operator loop.
+function runRust(opts, deps) {
+  const notRun = (tool) => ({ exitCode: 0, note: `not run: ${tool} is not installed` });
+  if (deps.spawn('cargo', ['--version'], opts.repo).status !== 0) return notRun('cargo');
+  if (deps.spawn('cargo', ['mutants', '--version'], opts.repo).status !== 0) return notRun('cargo-mutants');
+  const diff = deps.git(['diff', `${opts.base}...HEAD`], opts.repo);
+  if (diff.status !== 0) return { exitCode: 2, message: `git diff failed against base ${opts.base}` };
+  // The diff file and cargo's output live in a temp folder outside the repo.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mutants-'));
+  try {
+    const diffFile = path.join(scratch, 'branch.diff');
+    fs.writeFileSync(diffFile, diff.stdout || '');
+    const r = deps.spawn('cargo', ['mutants', '--in-diff', diffFile, '--output', path.join(scratch, 'out')], opts.repo);
+    if (r.status !== 0) {
+      return { exitCode: 5, message: `cargo mutants --in-diff exited non-zero (status ${r.status}): mutants were missed or the run failed` };
+    }
+    return { exitCode: 0, note: 'cargo mutants --in-diff: exit code 0, no missed mutants' };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 function run(opts, deps) {
+  if (deps.isRust && deps.isRust(opts.repo)) return runRust(opts, deps);
   const timeoutMs = opts.timeoutMs || 60000;
   const max = opts.max || 12;
-  const diff = deps.git(['diff', '--unified=0', `${opts.base}...HEAD`, '--', '*.js'], opts.repo);
+  const diff = deps.git(['diff', '--unified=0', `${opts.base}...HEAD`, '--', '*.js', '*.mjs'], opts.repo);
   if (diff.status !== 0) return { exitCode: 2, message: `git diff failed against base ${opts.base}` };
   const sites = changedLines(diff.stdout || '');
 
@@ -126,14 +153,25 @@ function run(opts, deps) {
 
   const after = deps.git(['status', '--porcelain'], opts.repo).stdout;
   if (after !== before) return { exitCode: 4, message: 'TREE NOT RESTORED' };
+  const note = sites.length > 0 && total === 0
+    ? 'note: added source lines were found but no operator could be mutated, so nothing was tried'
+    : null;
   return {
     exitCode: 0,
+    note,
     report: { killed, survived: survivors.length, total, survivors },
   };
 }
 
 function realDeps() {
   return {
+    isRust(repo) {
+      return isRustRepo(repo);
+    },
+    spawn(cmd, args, cwd) {
+      const r = spawnSync(cmd, args, { cwd, stdio: 'ignore' });
+      return { status: r.status };
+    },
     run(cmd, cwd, timeoutMs) {
       const r = spawnSync(cmd, { cwd, shell: true, stdio: 'ignore', timeout: timeoutMs });
       return {
@@ -159,6 +197,7 @@ function main() {
   }
   const result = run(opts, realDeps());
   if (result.message) process.stderr.write(`${result.message}\n`);
+  if (result.note) process.stdout.write(`${result.note}\n`);
   if (result.report) process.stdout.write(`${JSON.stringify(result.report)}\n`);
   process.exitCode = result.exitCode;
 }

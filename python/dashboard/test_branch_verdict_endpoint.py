@@ -208,3 +208,15 @@ class TestVerdictOnHeldHubBranch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HeldForReader(Endpoint):
+    def test_the_history_and_the_answer_say_hold(self):
+        (self.q / "done").mkdir(exist_ok=True)
+        (self.q / "done" / "t1.json").write_text(json.dumps({"id": "t1", "promptContext": {"rawText": "HOLD AND SECOND READER before it merges.", "priorVerdict": {"verdict": "needs-work"}}}))
+        r = self.post({"verdict": "merge", "reasons": ["checks passed"], "source": "worker"})
+        self.assertEqual(r.get_json()["verdict"], "hold")
+        rec = json.loads((self.q / "done" / "t1.json").read_text())
+        self.assertIn("hold", rec["history"][-1]["detail"])
+        self.assertNotIn("merge verdict", rec["history"][-1]["detail"].lower())
+        self.assertIn("priorVerdict", rec["promptContext"])

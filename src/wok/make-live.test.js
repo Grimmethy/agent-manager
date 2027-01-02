@@ -102,3 +102,64 @@ test('git failure during checkout check is skipped, never applied', async () => 
   assert.equal(res.action, 'skip');
   assert.equal(res.reason, 'checkout update failed');
 });
+
+test('dirty reason keeps at most five status lines', async () => {
+  const fx = makeFixture();
+  const newHead = advanceOrigin(fx, 'two\n');
+  for (let i = 1; i <= 7; i++) fs.writeFileSync(path.join(fx.live, `f${i}.txt`), 'x\n');
+  const { handleMergeNotice } = loadHandler(fx.live);
+  const res = await handleMergeNotice(mergeEvent(newHead), process.env);
+  assert.equal(res.action, 'skip');
+  assert.equal(res.reason, 'checkout dirty');
+  assert.equal(res.reasonDetail.split('; ').length, 5);
+});
+
+test('dirty reason is capped at 300 characters', async () => {
+  const fx = makeFixture();
+  const newHead = advanceOrigin(fx, 'two\n');
+  for (let i = 1; i <= 7; i++) fs.writeFileSync(path.join(fx.live, `${'x'.repeat(90)}${i}.txt`), 'x\n');
+  const { handleMergeNotice } = loadHandler(fx.live);
+  const res = await handleMergeNotice(mergeEvent(newHead), process.env);
+  assert.equal(res.action, 'skip');
+  assert.equal(res.reason, 'checkout dirty');
+  assert.equal(res.reasonDetail.length, 300);
+});
+
+test('restart notice names only the core pipeline plugin', async () => {
+  const fx = makeFixture();
+  const newHead = advanceOrigin(fx, 'two\n');
+  const event = { payload: { repo: 'test', newHead, changedPaths: ['src/pipeline/x.js', 'docs/readme.md'], restartNeeded: true } };
+  const { handleMergeNotice } = loadHandler(fx.live);
+  const res = await handleMergeNotice(event, process.env);
+  assert.equal(res.action, 'applied');
+  assert.deepEqual(res.pluginsToRestart, ['pipeline']);
+});
+
+test('no plugins are reported for restart when restartNeeded is false', async () => {
+  const fx = makeFixture();
+  const newHead = advanceOrigin(fx, 'two\n');
+  const event = { payload: { repo: 'test', newHead, changedPaths: ['src/pipeline/x.js', 'docs/readme.md'], restartNeeded: false } };
+  const { handleMergeNotice } = loadHandler(fx.live);
+  const res = await handleMergeNotice(event, process.env);
+  assert.equal(res.action, 'applied');
+  assert.deepEqual(res.pluginsToRestart, []);
+});
+
+test('restart requested with no core path changed sends no restart notice', async () => {
+  const fx = makeFixture();
+  const newHead = advanceOrigin(fx, 'two\n');
+  const event = { payload: { repo: 'test', newHead, changedPaths: ['src/other.js'], restartNeeded: true } };
+  const { handleMergeNotice } = loadHandler(fx.live);
+  const logged = [];
+  const origInfo = console.info;
+  console.info = (msg) => logged.push(String(msg));
+  let res;
+  try {
+    res = await handleMergeNotice(event, process.env);
+  } finally {
+    console.info = origInfo;
+  }
+  assert.equal(res.action, 'applied');
+  assert.deepEqual(res.pluginsToRestart, []);
+  assert.equal(logged.some((m) => m.includes('Notifying plugins to restart')), false);
+});

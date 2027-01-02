@@ -11,6 +11,9 @@ const { main, flag } = require('./node-package-send.js');
 const { createServer } = require('./package-intake-server.js');
 const { registerNode } = require('./node-registry.js');
 const { lendLease, leaseFor } = require('./lease-ledger.js');
+const crypto = require('node:crypto');
+const { recordHeartbeat } = require('./node-registry.js');
+const { writeQueue, readQueue } = require('./dispatch-queue-store.js');
 
 // Built from parts so the file holds no quoted credential-shaped literal (the merge check's credential scan flags one); the value is still tok-SECRET-1234567890.
 const FAKE_NODE_TOKEN = ['tok', 'SECRET', '1234567890'].join('-');
@@ -42,6 +45,23 @@ async function run(s, { post, extra, now } = {}) {
 
 const ok = async () => ({ status: 200 });
 const REC = (id) => ({ id, title: 'T', rawDiff: 'diff --git a b', implementResponse: 'did it', leasedTo: 'grimm', localVotes: [1], history: [2], apiToken: 'x' });
+
+test('a record with nodeReview is packaged as pkg.nodeReview with none on pkg.record; a record without it is sent unchanged', async () => {
+  const s = setup();
+  const NR = { taskId: 'a', diffSha: 'a'.repeat(64), claims: { verdict: 'approved' }, derivedFacts: {} };
+  put(s, 'a.json', { ...REC('a'), nodeReview: NR });
+  put(s, 'b.json', REC('b'));
+  const seen = [];
+  const post = async (url, headers, body) => { seen.push(JSON.parse(body)); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.deepEqual(r.result, { sent: 2, failed: 0, refused: 0, remaining: 0 });
+  const withNr = seen.find((p) => p.taskId === 'a');
+  assert.deepEqual(withNr.nodeReview, NR);
+  assert.equal('nodeReview' in withNr.record, false);
+  const without = seen.find((p) => p.taskId === 'b');
+  assert.equal('nodeReview' in without, false);
+  assert.equal('nodeReview' in without.record, false);
+});
 
 test('flag returns the value after a flag and nothing for an absent, last or flag-followed flag', () => {
   assert.equal(flag(['--url', 'u'], '--url'), 'u');
@@ -186,6 +206,42 @@ test('a plan-stage question with no draft is sent as a stop carrying the questio
   assert.deepEqual(fs.readdirSync(s.sent), ['q.json']);
 });
 
+test('a stop record with a blank openQuestions is not sent as a question and is not posted to the package route', async () => {
+  const s = setup();
+  put(s, 'w.json', { id: 'HUB8-04-x', title: 'T', needsClarification: { reason: 'design-decision', openQuestions: '   ' } });
+  const urls = [];
+  const post = async (url) => { urls.push(url); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(urls.filter((u) => u.endsWith('/package')), []);
+  assert.deepEqual(fs.readdirSync(s.outbox), ['w.json']);
+});
+
+test('a stop record whose openQuestions is not a string is not sent as a question and does not throw', async () => {
+  const s = setup();
+  put(s, 'n.json', { id: 'HUB8-05-x', title: 'T', needsClarification: { reason: 'design-decision', openQuestions: 42 } });
+  const urls = [];
+  const post = async (url) => { urls.push(url); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(urls.filter((u) => u.endsWith('/package')), []);
+  assert.deepEqual(fs.readdirSync(s.outbox), ['n.json']);
+});
+
+test('a needsClarification with a question but no reason is not a stop record, so it is not sent as a question', async () => {
+  const s = setup();
+  put(s, 'r.json', { id: 'HUB8-06-x', title: 'T', needsClarification: { openQuestions: 'Which branch?' } });
+  const urls = [];
+  const post = async (url) => { urls.push(url); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(urls.filter((u) => u.endsWith('/package')), []);
+  assert.deepEqual(fs.readdirSync(s.outbox), ['r.json']);
+});
+
 test('a draft with a question is sent with its draft as before', async () => {
   const s = setup();
   put(s, 'd.json', { ...REC('d'), needsClarification: { reason: 'design-decision', openQuestions: 'Q?' } });
@@ -245,6 +301,38 @@ test('a 400 whose refile into node-refused fails leaves the record in the outbox
   assert.deepEqual(r.result, { sent: 0, failed: 1, refused: 0, remaining: 1 });
   assert.deepEqual(fs.readdirSync(s.outbox), ['a.json']);
   assert.equal(fs.statSync(refusedDir).isFile(), true);
+});
+
+test('a filing record with no draft is sent once to the package url with the node token, moved to node-sent, and its content is kept', async () => {
+  const s = setup();
+  const filing = { id: 'F-1', kind: 'filing', title: 'T', note: 'x' };
+  put(s, 'f1.json', filing);
+  const calls = [];
+  const post = async (url, headers, body) => { calls.push({ url, headers, body }); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 0 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://127.0.0.1:1/package');
+  assert.equal(calls[0].headers.Authorization, `Bearer ${FAKE_NODE_TOKEN}`);
+  assert.deepEqual(JSON.parse(calls[0].body), filing);
+  assert.deepEqual(fs.readdirSync(s.outbox), []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.sent, 'f1.json'), 'utf8')), filing);
+});
+
+test('a filing whose transport throws stays in the outbox unchanged, is posted once, and is not sent to the undeliverable route', async () => {
+  const s = setup();
+  put(s, 'f2.json', { id: 'F-2', kind: 'filing', title: 'T' });
+  const before = fs.readFileSync(path.join(s.outbox, 'f2.json'), 'utf8');
+  const calls = [];
+  const post = async (url, headers, body) => { calls.push({ url, headers, body }); throw new Error('down'); };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(calls.map((c) => c.url), ['http://127.0.0.1:1/package']);
+  assert.equal(fs.readFileSync(path.join(s.outbox, 'f2.json'), 'utf8'), before);
+  assert.equal(fs.existsSync(s.sent), false);
+  assert.match(r.errs.join(''), /filing kept f2\.json/);
 });
 
 test('401, 403, 409, 503 and a thrown send are transient: the record stays in the outbox, nothing is refused, failed 1, exit 3', async () => {
@@ -367,6 +455,68 @@ test('a real round trip: the package intake on wok replaces the leased original 
     assert.equal(leaseFor('HUB7-01-x', env).state, 'returned');
     assert.deepEqual(fs.readdirSync(s.sent), ['HUB7-01-x.json']);
   } finally { server.close(); server.closeAllConnections(); }
+});
+
+// A result the node recorded without a draft (a repair whose branch is gone): the node's final answer on the task.
+const GONE = 'repair target branch agent/x is no longer on origin (merged or removed); nothing to repair';
+const RECORDED = (id, extra = {}) => ({ id, title: 'T', status: 'recorded', terminalDisposition: 'recorded', leasedTo: 'grimm', history: [{ stage: 'recorded', detail: GONE }], ...extra });
+
+test('a recorded result with no draft is sent with its reason, also when an earlier run had marked it as having no question', async () => {
+  const s = setup();
+  put(s, 'r.json', RECORDED('r', { reportedNoQuestion: '2026-12-30T21:18:14.000Z' }));
+  const posted = [];
+  const post = async (url, headers, body) => { posted.push({ url, body: JSON.parse(body) }); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 0 });
+  assert.deepEqual(posted.map((p) => p.url), ['http://127.0.0.1:1/package']);
+  assert.equal(posted[0].body.handlerDetail, GONE);
+  assert.deepEqual(fs.readdirSync(s.sent), ['r.json']);
+});
+
+test('--archive-no-draft does not list a recorded result', async () => {
+  const s = setup();
+  put(s, 'r.json', RECORDED('r'));
+  put(s, 'u.json', { id: 'u', title: 'T' });
+  const lines = [];
+  const code = await main(['--outbox', s.outbox, '--archive-no-draft', '--apply'], {}, {}, (l) => lines.push(l), () => {});
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(lines[0]).archiveNoDraft.candidates, ['u.json']);
+  assert.deepEqual(fs.readdirSync(s.outbox), ['r.json']);
+});
+
+test('a real round trip of a recorded result under a dispatch claim: the original leaves pending for done with the reason, and the claim is given back', async () => {
+  const s = setup();
+  const wok = fs.mkdtempSync(path.join(os.tmpdir(), 'wok-recorded-'));
+  const env = { HOME: wok, AGENT_MANAGER_NODES_DIR: path.join(wok, 'nodes'), AGENT_MANAGER_PIPELINE_DIR: path.join(wok, 'pipeline'), AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(wok, 'projects.json') };
+  const { token } = registerNode({ id: 'grimm', address: '', cores: 4, ramGb: 15, concurrencyCap: 2 }, env);
+  fs.writeFileSync(s.tokenFile, token, { mode: 0o600 });
+  recordHeartbeat({ id: 'grimm' }, env, Date.now());
+  const queue = path.join(env.AGENT_MANAGER_PIPELINE_DIR, 'queue');
+  fs.mkdirSync(path.join(queue, 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(queue, 'pending', 'HUB9-01-x.json'), JSON.stringify({ id: 'HUB9-01-x', title: 'T', leasedTo: 'grimm' }));
+  put(s, 'HUB9-01-x.json', RECORDED('HUB9-01-x'));
+  const saved = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+  process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(wok, 'dispatch-queue.json');
+  const at = new Date().toISOString();
+  const entry = (taskId, extra) => ({ id: crypto.randomUUID(), taskId, project: 'p', laneTypes: ['node'], size: 'normal', reason: 'r', ...extra });
+  writeQueue([entry('HUB9-01-x', { claimedBy: 'grimm', claimedAt: at, takenAt: at }), entry('other-task', {})]);
+  const server = createServer({ env, send: async () => {} });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const r = await run(s, { extra: { '--url': `http://127.0.0.1:${server.address().port}/package` } });
+    assert.equal(r.code, 0, r.errs.join(''));
+    assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 0 });
+    const closed = JSON.parse(fs.readFileSync(path.join(queue, 'done', 'HUB9-01-x.json'), 'utf8'));
+    assert.equal('leasedTo' in closed, false);
+    assert.equal(closed.history[closed.history.length - 1].detail, GONE);
+    assert.equal(fs.existsSync(path.join(queue, 'pending', 'HUB9-01-x.json')), false);
+    assert.equal(fs.existsSync(path.join(queue, 'review', 'HUB9-01-x.json')), false);
+    assert.deepEqual(readQueue().map((e) => e.taskId), ['other-task']);
+  } finally {
+    server.close(); server.closeAllConnections();
+    if (saved === undefined) delete process.env.AGENT_MANAGER_DISPATCH_QUEUE; else process.env.AGENT_MANAGER_DISPATCH_QUEUE = saved;
+  }
 });
 
 test('the command line exits 2 with the usage line when it is given nothing', () => {
@@ -677,4 +827,64 @@ test('a run with only skipped no-draft leftovers exits 0 and sends nothing', asy
   assert.equal(r.code, 0);
   assert.equal(posts, 0);
   assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 2 });
+});
+
+// Runs main with a stubbed sendPackage (no network) and the given readWorkLog; returns the packages it was asked to send.
+async function runWithLog(s, { readWorkLog, env = {} }) {
+  const sent = [];
+  const errs = [];
+  const deps = { post: ok, sendPackage: async (pkg) => { sent.push(pkg); return { ok: true, status: 200, body: '' }; } };
+  if (readWorkLog) deps.readWorkLog = readWorkLog;
+  const code = await main(argvFor(s), env, deps, () => {}, (e) => errs.push(e));
+  return { code, sent, errs };
+}
+
+test('a work log that cannot be read is reported once and the record is sent without a workLog', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const r = await runWithLog(s, { readWorkLog: () => { throw new Error('unreadable'); } });
+  assert.equal(r.code, 0);
+  assert.equal(r.errs.filter((e) => e.startsWith('work log not sent a: ')).length, 1);
+  assert.equal(r.errs.join('').match(/work log not sent/g).length, 1);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].workLog, undefined);
+});
+
+test('only the tiers of the latest attempt go in the package', async () => {
+  const s = setup();
+  put(s, 'a.json', { ...REC('a'), history: [{ stage: 'draft-started', at: '2026-12-20T10:00:00.000Z' }] });
+  const doc = { taskId: 'a', tiers: [
+    { at: '2026-12-20T09:00:00.000Z', calls: [{ resultPreview: 'old attempt' }] },
+    { at: '2026-12-20T11:00:00.000Z', calls: [{ resultPreview: 'new attempt' }] },
+  ] };
+  const r = await runWithLog(s, { readWorkLog: () => doc });
+  assert.equal(r.code, 0);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].workLog.tiers.length, 1);
+  assert.equal(r.sent[0].workLog.tiers[0].calls[0].resultPreview, 'new attempt');
+});
+
+test('a work log over the body limit loses its oldest calls first, and the record is still sent', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const tiers = [0, 1, 2, 3, 4].map((i) => ({ at: `2026-12-20T0${i + 1}:00:00.000Z`, calls: [{ resultPreview: `${i}:` + 'x'.repeat(1000000) }] }));
+  const r = await runWithLog(s, { readWorkLog: () => ({ taskId: 'a', tiers }) });
+  assert.equal(r.code, 0);
+  assert.equal(r.sent.length, 1);
+  const kept = r.sent[0].workLog.tiers.flatMap((t) => t.calls.map((c) => c.resultPreview.slice(0, 2)));
+  assert.deepEqual(kept, ['1:', '2:', '3:', '4:']);
+  assert.ok(Buffer.byteLength(JSON.stringify(r.sent[0])) <= 4 * 1024 * 1024);
+  assert.equal(r.errs.filter((e) => e === 'work log not sent a: shortened to fit the body limit\n').length, 1);
+});
+
+test('with an empty environment and no pipeline option, the log beside the outbox is sent', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const dir = path.join(s.dir, 'queue', 'worklogs');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'a.json'), JSON.stringify({ taskId: 'a', tiers: [{ at: '2026-12-20T10:00:00.000Z', calls: [{ resultPreview: 'ran it' }] }] }));
+  const r = await runWithLog(s, { env: {} });
+  assert.equal(r.code, 0);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].workLog.tiers[0].calls[0].resultPreview, 'ran it');
 });

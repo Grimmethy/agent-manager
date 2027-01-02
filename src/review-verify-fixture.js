@@ -20,6 +20,7 @@ function makeDeps(mode) {
   let applied = false;
   let diffRuns = 0;
   const calls = [];
+  const cleanups = [];
   const deps = {
     resolvePy: () => 'python3',
     prepare: (repoRoot, mainBranch, worktreeDir) => {
@@ -33,7 +34,7 @@ function makeDeps(mode) {
     precheck: { check: () => ({ ok: true }) },
     applyDiff: () => { applied = true; return { applied: true }; },
     unapplyDiff: () => { applied = false; return { applied: true }; },
-    cleanup: (repoRoot, worktreeDir) => { try { fs.rmSync(worktreeDir, { recursive: true, force: true }); } catch { /* best-effort */ } },
+    cleanup: (repoRoot, worktreeDir) => { cleanups.push(worktreeDir); try { fs.rmSync(worktreeDir, { recursive: true, force: true }); } catch { /* best-effort */ } },
     findTests: () => ({ js: [TEST_FILE], py: [] }),
     run: ({ bin, args }) => {
       calls.push({ bin, args, applied });
@@ -61,7 +62,7 @@ function makeDeps(mode) {
       return { ran: true, exitCode: 0, timedOut: false, output: 'ok 1 - parses input\n', fullOutput: 'ok 1 - parses input\n', missingModules: [] };
     },
   };
-  return { deps, calls };
+  return { deps, calls, cleanups };
 }
 
 module.exports = { makeDeps, longName, TEST_FILE, RAW_DIFF };

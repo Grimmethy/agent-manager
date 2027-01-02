@@ -7,14 +7,16 @@
 
 const fs = require('fs');
 const { spawnSync } = require('child_process');
+const { draftGitCall } = require('./draft-git.js');
 
 function captureWorktreeDiff({ worktree, revArgs = [], outFile, timeoutMs }) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error('captureWorktreeDiff: timeoutMs must be a positive number');
   }
   try {
-    const argv = ['-C', worktree, 'diff', `--output=${outFile}`, ...revArgs];
-    const result = spawnSync('git', argv, { encoding: 'utf8', timeout: timeoutMs });
+    // The worktree was written by a draft: pinned git folders, hooks and external diff off (lib/draft-git.js).
+    const call = draftGitCall(['diff', `--output=${outFile}`, ...revArgs], worktree);
+    const result = spawnSync('git', ['-C', worktree, ...call.args], { env: call.env, encoding: 'utf8', timeout: timeoutMs });
     const stderr = String(result.stderr || '').trim();
     if (result.error) {
       throw new Error(`git diff could not run: ${result.error.message}${stderr ? ` (stderr: ${stderr})` : ''}`);

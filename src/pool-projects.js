@@ -253,14 +253,63 @@ function premiumTaskClaimable(pipelineDir, task, cache) {   // cache: one Map pe
   return true;
 }
 
+// Reviewer only: a lazily built check that a queue/review/ draft has no LIVE claim. It reuses src/review-unclaimed.js (the one claim rule, the same one
+// critical-review-pick.js uses; claims live in the HOME instances dir). A failed read counts every draft as free, the pre-fix behaviour.
+function reviewerFreeCheck(pipelineDir, instancesDir) {
+  let free = null;
+  return (name) => {
+    if (free === null) {
+      try { free = new Set(require('./review-unclaimed.js').unclaimedReviews(pipelineDir, instancesDir || undefined)); } catch { free = true; }
+    }
+    return free === true || free.has(name);
+  };
+}
+
 // Is there a task in `dir` (one stage directory) with a top-level premiumPriority === true that a lane could claim? `names` are its .json files and `read`
 // turns a full path into { task }: the cached reader normally, a direct read when the cache layer itself broke.
-function stageHasPremium(pipelineDir, stage, dir, names, read) {
+// The lane's own job list (lanes.js taskClasses) applied to a premium task, by the rule next-claimable-task.js uses. A lane with a list may claim only a
+// task of an allowed source. Outside its list a task is still counted when the capability probe would OFFER it (the same probeSelected call
+// next-claimable-task.js makes, and only in enforce mode, where that call offers it). A task whose source does not resolve is counted as before.
+// Returns null when no list applies: a role other than worker, no lane, an unknown lane, a lane without a taskClasses list, or a cloud lane.
+// The lane is looked up once per call (laneClaimFilter is called once per hasPremium / premiumProjects call).
+let laneListWarned = false;
+function laneClaimFilter(role, lane) {
+  if (role !== 'worker' || !lane) return null;
+  let rec = null;
+  try { rec = require('./lanes.js').laneById(lane); } catch (e) {
+    if (!laneListWarned) { laneListWarned = true; process.stderr.write(`pool-projects: cannot read lane ${lane}'s taskClasses (${e && e.message}); counting its premium work as for a lane without a list\n`); }
+    return null;
+  }
+  if (!rec || !Array.isArray(rec.taskClasses) || rec.provider === 'cloud') return null;
+  return (task, pipelineDir, instancesDir) => {
+    let source = null;
+    try { source = require('./task-source-registry.js').resolveSourceName(task); } catch { return true; }
+    if (typeof source !== 'string' || !source) return true;
+    if (require('./lanes.js').laneAllowsSource(rec, source)) return true;
+    return probeWouldOffer(rec, task, source, pipelineDir, instancesDir);
+  };
+}
+
+// The capability probe as next-claimable-task.js runs it. Outside enforce mode a probed task is only logged, never offered. Any error means not offered.
+function probeWouldOffer(lane, task, source, pipelineDir, instancesDir) {
+  try {
+    const capRouting = require('./capability-routing.js');
+    const cfg = capRouting.routingConfig();
+    if (!cfg || cfg.mode !== 'enforce') return false;
+    const rows = capRouting.cachedScorecard(pipelineDir, cfg);
+    const degraded = require('./lane-health.js').laneDegraded(instancesDir, lane.id);
+    return !!capRouting.probeSelected({ task, source, registered: require('./task-source-registry.js').getRegisteredSource(source), lane, lanes: require('./lanes.js').getLanes(), rows, cfg, degraded });
+  } catch { return false; }
+}
+
+function stageHasPremium(pipelineDir, stage, dir, names, read, open = null, allow = null) {
   const cache = new Map();
   for (const name of names) {
     const { task } = read(path.join(dir, name));
     if (!task || task.premiumPriority !== true) continue;
-    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task, cache)) continue;   // gated premium work does not hold the tie
+    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task, cache)) continue;
+    if (allow && !allow(task)) continue;   // the lane's own job list (laneClaimFilter): a task it may not claim does not hold the tie
+    if (open && !open(name)) continue;   // a reviewer does not take a draft another live reviewer has claimed   // gated premium work does not hold the tie
     return true;
   }
   return false;
@@ -272,19 +321,23 @@ function stageHasPremium(pipelineDir, stage, dir, names, read) {
 // (queue-cache.js): a tick that finds the directory unchanged reads no task file. Measured on wok 2026-10-28: pending/ held 3576 files / 58 MB and a
 // cold-cache pass over them took 44 s. A task edited in place (rather than added or removed) is noticed within the cache's REVALIDATE_MS. If the cache
 // layer itself throws, that stage is read directly, as it was before the cache existed.
-function hasPremium(pipelineDir, { role = 'worker', lane = null } = {}) {
+function hasPremium(pipelineDir, { role = 'worker', lane = null, instancesDir = null, claimFilter = undefined } = {}) {
+  const open = role === 'reviewer' ? reviewerFreeCheck(pipelineDir, instancesDir || process.env.AGENT_MANAGER_INSTANCES_DIR || null) : null;
   if (!pipelineDir) return false;
+  // The lane's job list is read once here (not once per task); claimFilter is passed in by premiumProjects so it is read once per pool call.
+  const filter = claimFilter === undefined ? laneClaimFilter(role, lane) : claimFilter;
+  const allow = filter ? (task) => filter(task, pipelineDir, instancesDir || process.env.AGENT_MANAGER_INSTANCES_DIR || null) : null;
   for (const stage of premiumStageDirs(role, lane)) {
     const dir = path.join(pipelineDir, 'queue', stage);
     let found = false;
     try {
       const cache = openQueueCache(dir);
-      found = stageHasPremium(pipelineDir, stage, dir, cache.names(), (full) => readTaskCached(cache, full));
+      found = stageHasPremium(pipelineDir, stage, dir, cache.names(), (full) => readTaskCached(cache, full), open, allow);
       cache.save();
     } catch {
       try {
         const names = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
-        found = stageHasPremium(pipelineDir, stage, dir, names, (full) => readTaskCached(null, full));
+        found = stageHasPremium(pipelineDir, stage, dir, names, (full) => readTaskCached(null, full), open, allow);
       } catch { found = false; }   // an unreadable stage holds no premium work
     }
     if (found) return true;
@@ -298,13 +351,16 @@ function premiumRoleKey(role = 'worker', lane = null) {
 }
 
 // -> registered projects (active excluded) holding a premium task for `role` (and `lane`), least-recently-premium-borrowed first.
-function premiumProjects({ role = 'worker', lane = null, projectsPath = PROJECTS_PATH, active, stateFile = statePath(), now = new Date(), includeBackedOff = false } = {}) {
+function premiumProjects({ role = 'worker', lane = null, projectsPath = PROJECTS_PATH, active, stateFile = statePath(), now = new Date(), includeBackedOff = false, instancesDir = null } = {}) {
   if (!premiumReachEnabled()) return [];
   const state = readState(stateFile);
   const key = premiumRoleKey(role, lane);
+  const claimFilter = laneClaimFilter(role, lane);   // the lane's job list, read once for this pool call
+  // The claims are always in the HOME instances dir: an explicit option, else AGENT_MANAGER_INSTANCES_DIR, else <AGENT_MANAGER_PIPELINE_DIR>/instances (the scripts/orc-common.sh default). Never a per-project folder.
+  const claimsDir = instancesDir || process.env.AGENT_MANAGER_INSTANCES_DIR || (process.env.AGENT_MANAGER_PIPELINE_DIR ? path.join(process.env.AGENT_MANAGER_PIPELINE_DIR, 'instances') : null);
   const out = eligibleEntries({ projectsPath, active, requirePool: false })
     .filter((p) => includeBackedOff || !backedOff(state, key, p.pipe, now))
-    .filter((p) => hasPremium(p.pipelineDir, { role, lane }));
+    .filter((p) => hasPremium(p.pipelineDir, { role, lane, instancesDir: claimsDir, claimFilter }));
   return orderByLastBorrowed(out, state, key);
 }
 

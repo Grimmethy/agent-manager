@@ -1734,7 +1734,7 @@ test('empty deep_dive draft + ZERO harness hits -> deterministic block, no revie
   assert.equal(result.verdict, 'blocked');
   assert.equal(result.blockedStage, 'review');
   assert.equal(task.reviewProvider, 'deterministic-empty-fail');
-  assert.match(result.blockedReason, /zero hits/i);
+  assert.match(result.blockedReason, /implementResponse is empty AND the harness search that fed this task found zero hits/);
   assert.equal(captured.length, 0, 'no reviewer vote spent on a mechanically-decidable empty+zero-hit outcome');
 });
 
@@ -1996,7 +1996,7 @@ test('executed verification: a genuinely failed check blocks before any vote, na
   assert.equal(task.reviewProvider, 'deterministic-executed-verification');
   assert.match(result.blockedReason, /executed verification failed/);
   assert.match(result.blockedReason, /src\/a\.test\.js/);
-  assert.match(result.blockedReason, /the helper adds; the helper subtracts/);
+  assert.match(result.blockedReason, /the helper adds, the helper subtracts/);
   assert.match(result.blockedReason, /claimed PASS for `node --test src\/a\.test\.js` but it exits 1/);
   assert.equal(captured.length, 0, 'no vote is spent on a draft whose own tests fail');
   assert.equal(task.executedVerification.status, 'failed');
@@ -2274,6 +2274,8 @@ test('executed verification: a stacked hub sub-task is verified against its shar
     git(['init', '--bare', '-b', 'main', origin], dir);
     git(['clone', origin, work], dir);
     git(['checkout', '-b', 'main'], work);
+    fs.mkdirSync(path.join(work, 'src'));
+    fs.writeFileSync(path.join(work, 'src', 'a.js'), 'a\n');
     fs.writeFileSync(path.join(work, 'f.txt'), 'base\n');
     git(['add', '-A'], work); git(['commit', '-m', 'base'], work); git(['push', 'origin', 'main'], work);
     git(['checkout', '-b', 'agent/decompose-hub-x'], work);
@@ -2359,6 +2361,40 @@ test('with no executed-verification result the prompt is exactly what it was bef
   for (const junk of [undefined, null, {}, { status: 'weird' }, 'passed', 42]) assert.equal(formatExecutedVerificationSection(junk), '', String(junk));
 });
 
+test('a passed test file and an unfinished dependent file are each stated on their own line, and the unfinished line does not say the passed file did not finish', () => {
+  const { formatExecutedVerificationSection } = require('./review-task.js');
+  const section = formatExecutedVerificationSection({
+    status: 'passed', reasons: [], commands: [],
+    tests: { ran: ['test/test_context_panel_watcher.py'], passed: true, failures: [], passedFiles: ['test/test_context_panel_watcher.py'], dependentsUnverified: ['test_chat_edits_enforcement.py'] },
+  });
+  assert.ok(section.includes('Covering test files that ran to completion and PASSED (1): test/test_context_panel_watcher.py. Every file listed on this line ran to completion.'), 'passed line states every listed file finished');
+  assert.ok(section.includes('Dependent test files (they only import a changed module) that did NOT finish in the review budget, so they are unverified -- NOT a failure and not a reason to reject on their own: test_chat_edits_enforcement.py. Only the files named on this line did not finish.'), 'unfinished line states only its own files did not finish');
+});
+
+test('a file that did not finish within the per-run cap is stated with the only-named-files sentence', () => {
+  const { formatExecutedVerificationSection } = require('./review-task.js');
+  const section = formatExecutedVerificationSection({
+    status: 'passed', reasons: [], commands: [],
+    tests: { ran: ['b.test.js'], passed: true, failures: [], passedFiles: [], timedOutFiles: ['b.test.js'] },
+  });
+  assert.ok(section.includes('that did NOT finish within the review\'s per-run cap, so the REST of their tests are unverified -- not a failure and not a reason to reject by itself: b.test.js. Only the files named on this line did not finish.'), 'timed-out line states only its own files did not finish');
+});
+
+test('a cut list of unfinished files does not say that only the named files did not finish', () => {
+  const { formatExecutedVerificationSection } = require('./review-task.js');
+  const names = (kind) => Array.from({ length: 9 }, (_, i) => `${kind}-${i}.test.js`);
+  const section = formatExecutedVerificationSection({
+    status: 'passed', reasons: [], commands: [],
+    tests: { ran: ['b.test.js'], passed: true, failures: [], timedOutFiles: names('slow'), dependentsUnverified: names('dep') },
+  });
+  const unfinished = section.split('\n').filter((l) => l.includes('did NOT finish'));
+  assert.equal(unfinished.length, 2, section);
+  for (const line of unfinished) {
+    assert.ok(line.includes('-7.test.js (+1 more). More files did not finish than the ones named here.'), line);
+    assert.ok(!line.includes('Only the files named on this line'), line);
+  }
+});
+
 test('the section stays small: file, test-name and reason lists are capped', () => {
   const { formatExecutedVerificationSection } = require('./review-task.js');
   const section = formatExecutedVerificationSection({
@@ -2430,10 +2466,11 @@ function replayTask(id, rawDiff, check) {
 async function runReplay(task, work, domainsPath) {
   const captured = [];
   process.env.AGENT_MANAGER_REVIEW_EXECUTED_VERIFY = 'true';
+  let result;
   try {
-    await reviewTask(task, { repoRoot: work, domainsPath, localMajorityVote: fakeApprove(captured), recordModelOutcome: () => {} });
+    result = await reviewTask(task, { repoRoot: work, domainsPath, localMajorityVote: fakeApprove(captured), recordModelOutcome: () => {} });
   } finally { process.env.AGENT_MANAGER_REVIEW_EXECUTED_VERIFY = 'false'; }
-  return captured;
+  return { captured, result };
 }
 
 // Replay of HUB0068-02: a diff whose only content is a NEW test file. The voters called the new path fabricated ("does not exist") and
@@ -2441,11 +2478,11 @@ async function runReplay(task, work, domainsPath) {
 test('replay: a diff that creates a new passing test file is seen by the voters as a create target whose claimed command the harness CONFIRMED', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
   await withReplayRepo({ 'src/a.js': 'module.exports = { add: (x, y) => x + y };\n' }, async ({ work, domainsPath }) => {
     const task = replayTask('replay-create', newFileDiff('src/a.test.js', REPLAY_TEST_SRC), 'node --test src/a.test.js');
-    const captured = await runReplay(task, work, domainsPath);
+    const { captured } = await runReplay(task, work, domainsPath);
     assert.equal(captured.length, 1, 'a passing change must reach the vote');
     assert.equal(task.executedVerification.status, 'passed');
     const prompt = captured[0];
-    assert.match(prompt, /"claimedPath":"src\/a\.test\.js","exists":false,"resolvedPath":null,"resolvedVia":null,"isCreateTarget":true/);
+    assert.match(prompt, /"claimedPath":"src\/a\.test\.js","exists":false,"resolvedPath":null,"resolvedVia":null,"candidates":\[\],"isCreateTarget":true/);
     assert.match(prompt, /Result: PASSED\./);
     assert.match(prompt, /Covering test files run \(1\): src\/a\.test\.js -- all PASSED\./);
     assert.match(prompt, /re-ran and CONFIRMED \(they exited 0\): `node --test src\/a\.test\.js`/);
@@ -2455,32 +2492,33 @@ test('replay: a diff that creates a new passing test file is seen by the voters 
 
 // A path the diff only MODIFIES (never creates) and that is not on the base is still flagged: the create-target fix must not turn
 // every missing path into a pass.
-test('replay: a path the diff modifies but the base does not contain is still flagged missing-file, and nothing is called PASSED', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
+test('replay: a diff that does not apply to the base (a path it modifies that is missing) is stopped before the vote as blocked, and the reason names the file', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
   await withReplayRepo({ 'src/a.js': 'module.exports = { add: (x, y) => x + y };\n' }, async ({ work, domainsPath }) => {
     const diff = 'diff --git a/src/ghost.js b/src/ghost.js\n--- a/src/ghost.js\n+++ b/src/ghost.js\n@@ -1 +1 @@\n-old\n+new\n';
     const task = replayTask('replay-ghost', diff, 'node --test src/ghost.test.js');
-    const captured = await runReplay(task, work, domainsPath);
-    assert.equal(captured.length, 1);
-    const prompt = captured[0];
-    assert.match(prompt, /"type":"missing-file","detail":"src\/ghost\.test\.js"/, 'the test file the draft claims to run does not exist anywhere');
-    assert.doesNotMatch(prompt, /"claimedPath":"[^"]*ghost[^"]*","exists":false,"resolvedPath":null,"resolvedVia":null,"isCreateTarget":true/, 'nothing here is a create target');
-    assert.notEqual(task.executedVerification.status, 'passed');
-    assert.doesNotMatch(prompt, /Result: PASSED\./);
+    const { captured, result } = await runReplay(task, work, domainsPath);
+    assert.equal(captured.length, 0, 'a diff that does not apply is stopped before the vote');
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(result.blockedStage, 'review');
+    assert.match(result.blockedReason, /does not apply to the scratch worktree/);
+    assert.match(result.blockedReason, /src\/ghost\.js/);
+    assert.notEqual((task.executedVerification || {}).status, 'passed');
   });
 });
 
-// Replay of the dependent-slice rejection: slice 2 edits a file only slice 1 (unmerged) creates. The diff cannot apply to the base,
-// which is "cannot tell", never "failed" -- the review must reach the vote instead of hard-blocking.
-test('replay: a slice that depends on an unmerged sibling is INCONCLUSIVE -- it is not blocked, and the voters are told not to count it either way', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
+// Replay of the dependent-slice rejection: slice 2 edits a file only slice 1 (unmerged) creates. A slice is not drafted until its dependsOn
+// is merged, so a diff that does not apply is a real stop: blocked before any vote.
+test('replay: a slice that depends on an unmerged sibling is stopped before the vote as blocked, and the reason names the sibling file', { skip: !HAS_BWRAP && 'bwrap unavailable' }, async () => {
   await withReplayRepo({ 'src/a.js': 'module.exports = { add: (x, y) => x + y };\n' }, async ({ work, domainsPath }) => {
     const diff = 'diff --git a/src/sibling.js b/src/sibling.js\n--- a/src/sibling.js\n+++ b/src/sibling.js\n@@ -1,2 +1,3 @@\n keep\n-old\n+new\n+more\n';
     const task = replayTask('replay-dependent', diff, 'node --test src/a.test.js');
-    const captured = await runReplay(task, work, domainsPath);
-    assert.equal(captured.length, 1, 'inconclusive must not block');
-    assert.equal(task.executedVerification.status, 'inconclusive');
-    assert.notEqual(task.status, 'blocked');
-    assert.match(captured[0], /Result: INCONCLUSIVE\./);
-    assert.match(captured[0], /INCONCLUSIVE is neither a pass nor a failure/);
+    const { captured, result } = await runReplay(task, work, domainsPath);
+    assert.equal(captured.length, 0, 'a diff that does not apply is stopped before the vote');
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(result.blockedStage, 'review');
+    assert.match(result.blockedReason, /does not apply to the scratch worktree/);
+    assert.match(result.blockedReason, /src\/sibling\.js/);
+    assert.notEqual((task.executedVerification || {}).status, 'passed');
   });
 });
 
@@ -2555,7 +2593,7 @@ test('replay: the real verification engine reports the hunk the new test does no
     const diff = git(['diff', '--cached', '--full-index', '--binary']);
     git(['reset', '-q', '--hard']);
     const task = replayTask('replay-unpinned', diff, 'node --test src/add.test.js');
-    const captured = await runReplay(task, work, domainsPath);
+    const { captured } = await runReplay(task, work, domainsPath);
     assert.equal(captured.length, 1);
     assert.equal(task.executedVerification.status, 'passed');
     assert.equal(task.executedVerification.unpinned.hunks.length, 1);
@@ -3445,4 +3483,35 @@ test('checkBlockSymbols: a refusal whose only point is a disproved claim is appr
   checkBlockSymbols(task, result, '/unused', verifyDisprovesAdd);
   assert.equal(result.verdict, 'approved');
   assert.equal(task.blockedReason, undefined);
+});
+
+// --- Out-of-scope diff check (SUBTASK 4) ---
+// A diff that deletes a file outside the task's Files list must be blocked at review,
+// with blockedReason naming that path. Uses fixtures only, no model or network calls.
+test('a diff that deletes a file outside the task Files list produces a blocked verdict naming that path', async () => {
+  const { repoRoot, secondBrainDir, domainsPath } = makeFixture();
+  const outOfScopeFile = 'src/orphan-deleted.js';
+  const task = baseTask({
+    files: ['src/in-scope.js'],
+    rawDiff: [
+      'diff --git a/src/orphan-deleted.js b/src/orphan-deleted.js',
+      'deleted file mode 100644',
+      'index 0000000..0000000',
+      '--- a/src/orphan-deleted.js',
+      '+++ /dev/null',
+      '@@ -1,3 +0,0 @@',
+      '-const orphan = true;',
+      '-module.exports = orphan;',
+      '',
+    ].join('\n'),
+  });
+  const result = await reviewTask(task, {
+    repoRoot, secondBrainDir, domainsPath,
+    localMajorityVote: async () => { throw new Error('vote must not be called for an out-of-scope diff'); },
+    recordModelOutcome: () => {},
+  });
+  assert.equal(result.succeeded, true);
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(result.blockedStage, 'review');
+  assert.match(result.blockedReason, new RegExp(`diff touches file\\(s\\) not in the task's Files list: ${outOfScopeFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
 });

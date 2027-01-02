@@ -171,7 +171,7 @@
   .stale-timer { color: var(--bad); font-size: 12px; font-variant-numeric: tabular-nums; }
   .state-timer { color: var(--muted, #8b949e); font-size: 12px; font-variant-numeric: tabular-nums; }
   .worker-card { background: var(--panel); border: 2px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 12px; }
-  .worker-card .row { display: flex; justify-content: space-between; align-items: center; }
+  .worker-card .row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
   .worker-card .id { font-weight: 600; }
   .worker-model-select { margin-left: 12px; margin-right: auto; font-size: 12px; max-width: 220px; }
   .worker-model-fixed { margin: 0 auto 0 12px; }
@@ -537,12 +537,15 @@
 <script src="{{ url_for('static', filename='js/lib/deep-dive.js') }}"></script>
 <script src="{{ url_for('static', filename='js/analytics-and-discovery.js') }}"></script>
 <script src="{{ url_for('static', filename='js/lib/discovery.js') }}"></script>
+<script src="{{ url_for('static', filename='js/lib/tokenfold.js') }}"></script>
+<script src="{{ url_for('static', filename='js/lib/forge.js') }}"></script>
 <script src="/static/js/models-tab.js"></script>
 <script src="/static/js/concepts-and-adhoc-tab.js"></script>
 <script src="/static/js/premium-provenance.js"></script>
 <script src="/static/js/critical-control.js"></script>
 <script src="/static/js/hub-retire.js"></script>
 <script src="/static/js/plan-principles.js"></script>
+<script src="/static/js/repeat-hold.js"></script>
 <script src="/static/js/task-detail-modal.js"></script>
 <script src="/static/js/work-queue/row-model.js"></script>
 <script src="/static/js/work-queue/list-renderer.js"></script>

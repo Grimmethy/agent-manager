@@ -193,14 +193,20 @@ function workerRestartState(inst, pending) {
   return { done: false, oldPid: p.oldPid };
 }
 
+// The standing reviewer ('reviewer', 'reviewer-<n>') has no switch; its restart route sends a stop signal and it leaves after its current review.
+const REVIEWER_LANE_RE = /^reviewer(-\d+)?$/;
+
 function buildWorkerRestartHtml(inst, pending) {
-  if (!inst || inst.switchable !== true || !String(inst.instanceId || '').startsWith('worker-')) return '';
+  if (!inst) return '';
+  const reviewer = REVIEWER_LANE_RE.test(String(inst.instanceId || ''));
+  if (!reviewer && (inst.switchable !== true || !String(inst.instanceId || '').startsWith('worker-'))) return '';
   if (inst.provider === 'script') return ''; // a script lane is not a local-worker.sh daemon: the restart route would refuse it
   const id = workerSwitchEsc(inst.instanceId);
   const state = workerRestartState(inst, pending === undefined ? workerRestartPending : pending);
   const busy = inst.status === 'working';
-  const title = 'Restarts this lane onto the current code: the watchdog starts it again within about a minute.'
-    + (busy ? ' It is working: the draft in flight stops now and the task resumes after the restart.' : '');
+  const title = reviewer ? 'Restarts the reviewer onto the current code: it finishes its current review first.'
+    : 'Restarts this lane onto the current code: the watchdog starts it again within about a minute.'
+      + (busy ? ' It is working: the draft in flight stops now and the task resumes after the restart.' : '');
   const note = state
     ? (state.done ? '<span class="badge ok worker-restart-note">restarted: pid ' + workerSwitchEsc(state.pid) + '</span>'
       : '<span class="badge warn worker-restart-note">restarting (was pid ' + workerSwitchEsc(state.oldPid) + ')…</span>')
@@ -220,12 +226,14 @@ async function restartWorkerLane(instanceId) {
     showToast('Could not restart ' + instanceId + ': ' + e.message);
     return false;
   }
-  if (!res.ok || !body.ok) {
+  const reviewer = REVIEWER_LANE_RE.test(instanceId);
+  if (!res.ok || (reviewer ? body.ok === false : !body.ok)) {
     showToast('Could not restart ' + instanceId + ': ' + (body.error || body.description || 'HTTP ' + res.status));
     return false;
   }
-  workerRestartPending[instanceId] = { oldPid: body.pid, at: Date.now() };
-  showToast(instanceId + ': restart sent (was pid ' + body.pid + '); the watchdog starts it within about a minute', 'success');
+  if (body.pid != null) workerRestartPending[instanceId] = { oldPid: body.pid, at: Date.now() };
+  showToast(reviewer ? instanceId + ': ' + (body.note || 'the reviewer restarts after its current review')
+    : instanceId + ': restart sent (was pid ' + body.pid + '); the watchdog starts it within about a minute', 'success');
   await renderWorkers();
   return true;
 }

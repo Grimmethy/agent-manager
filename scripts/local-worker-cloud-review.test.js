@@ -309,3 +309,48 @@ test('critical cross-project: a lane pinned to a draft does only that draft', ()
   assert.equal(t.status, 0, t.stderr);
   assert.equal(c.calls().length, 0);
 });
+
+// node_review_tick (scripts/agent-manager-common.sh): the drafts waiting in queue/node-review/ on a node. A fake src/node-review-run.js logs its arguments.
+function nodeReviewCalls(id, env = {}, { waiting = true, pinned = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-review-tick-'));
+  for (const d of ['queue/node-review', 'src', 'pins']) fs.mkdirSync(path.join(root, d), { recursive: true });
+  if (waiting) fs.writeFileSync(path.join(root, 'queue/node-review/a.json'), '{}');
+  if (pinned) fs.writeFileSync(path.join(root, 'pins', `${id}.json`), '{}');
+  fs.writeFileSync(path.join(root, 'src/node-review-run.js'), 'console.error("stderr line"); require("fs").appendFileSync(process.env.CALLS, process.argv.slice(2).join(" ") + "\\n"); process.exit(1);');
+  const calls = path.join(root, 'calls');
+  const log = path.join(root, 'lane.log');
+  const script = `set -u; source "${COMMON}"; write_heartbeat_file() { echo "heartbeat $1 $2 $5" >> "$CALLS"; }; node_review_tick ${id}; echo "rc=$?"`;
+  const r = spawnSync('bash', ['-c', script], { encoding: 'utf8', timeout: 60000, env: { PATH: process.env.PATH, HOME: root, CALLS: calls, LOG_FILE: log, PIPELINE_DIR: root, PACKAGE_SRC_DIR: path.join(root, 'src'), AGENT_MANAGER_PINNED_LANES_DIR: path.join(root, 'pins'), AGENT_MANAGER_NODE_REVIEWS: 'shadow', ...env } });
+  assert.equal(r.stdout, 'rc=0\n', r.stderr);   // a failing run never fails the tick
+  if (!fs.existsSync(calls)) return [];
+  assert.match(fs.readFileSync(log, 'utf8'), /stderr line/);
+  return fs.readFileSync(calls, 'utf8').trim().split('\n').map((l) => l.replace(root, 'PIPE'));
+}
+
+test('node review: a cloud lane that may review writes a review heartbeat and reviews; every other lane only hands on', () => {
+  assert.deepEqual(nodeReviewCalls('worker-cloud2'), ['heartbeat worker-cloud2 working review', 'PIPE']);
+  assert.deepEqual(nodeReviewCalls('worker-cloud', { AGENT_MANAGER_NODE_REVIEWS: 'on' }).length, 2);
+  assert.deepEqual(nodeReviewCalls('worker-3090'), ['PIPE --hand-on']);
+  assert.deepEqual(nodeReviewCalls('worker-cloud2', { LANE_RULES_CLOUD_REVIEWS: 'false' }), ['PIPE --hand-on']);
+});
+
+test('node review: nothing is started with the switch off, with no draft waiting, or in a tick that exists for one task', () => {
+  for (const value of ['', 'off', 'yes']) assert.deepEqual(nodeReviewCalls('worker-cloud2', { AGENT_MANAGER_NODE_REVIEWS: value }), [], value);
+  assert.deepEqual(nodeReviewCalls('worker-cloud2', {}, { waiting: false }), []);
+  assert.deepEqual(nodeReviewCalls('worker-cloud2', {}, { pinned: true }), []);
+  assert.deepEqual(nodeReviewCalls('worker-cloud2', { AGENT_MANAGER_DISPATCH_TASK_ID: 't' }), []);
+  assert.deepEqual(nodeReviewCalls('worker-cloud2', { LOCAL_WORKER_PIN_ONLY: '1' }), []);
+});
+
+test('node review: a real tick moves a waiting draft on only with the switch on, and a premium-only tick leaves it', () => {
+  const s = sandbox();
+  const box = (name) => path.join(s.A, 'queue', name, 'n1.json');
+  fs.mkdirSync(path.dirname(box('node-review')));
+  fs.writeFileSync(box('node-review'), '{"id":"n1"}');
+  const off = s.tick('worker-cloud3');
+  assert.deepEqual([off.status, fs.existsSync(box('node-review'))], [0, true], off.stderr);
+  s.tick('worker-cloud3', { AGENT_MANAGER_NODE_REVIEWS: 'on', AGENT_MANAGER_PREMIUM_ONLY_TICK: 'true' });
+  assert.equal(fs.existsSync(box('node-review')), true);
+  const on = s.tick('worker-cloud3', { AGENT_MANAGER_NODE_REVIEWS: 'on' });
+  assert.deepEqual([on.status, fs.existsSync(box('node-review')), fs.existsSync(box('node-outbox'))], [0, false, true], on.stderr);
+});

@@ -365,6 +365,17 @@ test('the held list is capped at 5000 ids, and non-strings, empty strings and id
   assert.deepEqual((await heldSeen('nope')).held, []);
 });
 
+test('the in-flight ids of a claim reach the claim, cleaned; without a list it is empty', async () => {
+  const seen = [];
+  const s = await start({ server: { claimNext: (args) => { seen.push(args.inflight); return null; } } });
+  try {
+    for (const inflight of [['t1', 2, '', 'x'.repeat(301)], undefined, 'nope']) {
+      assert.equal((await s.post({ id: 'grimm', inflight }, s.auth, '/claim')).status, 200);
+    }
+    assert.deepEqual(seen, [['t1'], [], []]);
+  } finally { await s.close(); }
+});
+
 test('a heartbeat body over 128 KB is refused as too large, and a claim body over the claim cap is refused too', async () => {
   const s = await start();
   try {
@@ -735,5 +746,30 @@ test('a dispatch-node claim falls back to the fixed reason when blockedDetails i
     assert.deepEqual(blocked, [
       { pipelineDirs: [], taskId: 't1', nodeId: 'grimm', reason: 'blocked on the node' },
     ]);
+  } finally { await s.close(); }
+});
+
+test('a heartbeat reporting pullState gave-up stores pullSince and pullReason on the record', async () => {
+  const s = await start();
+  try {
+    const r = await s.post({ id: 'grimm', state: 'up', pullState: 'gave-up', pullSince: '2026-12-01T00:00:00.000Z', pullReason: 'ECONNREFUSED: connect' }, s.auth);
+    assert.equal(r.status, 200);
+    const rec = loadNodes(s.env).grimm;
+    assert.equal(rec.pullState, 'gave-up');
+    assert.equal(rec.pullSince, '2026-12-01T00:00:00.000Z');
+    assert.equal(rec.pullReason, 'ECONNREFUSED: connect');
+  } finally { await s.close(); }
+});
+
+test('a heartbeat without pull state leaves the previous pull fields untouched', async () => {
+  const s = await start();
+  try {
+    await s.post({ id: 'grimm', state: 'up', pullState: 'ok', pullSince: '2026-12-01T00:00:00.000Z', pullReason: null }, s.auth);
+    const r = await s.post({ id: 'grimm', state: 'up' }, s.auth);
+    assert.equal(r.status, 200);
+    const rec = loadNodes(s.env).grimm;
+    assert.equal(rec.pullState, 'ok');
+    assert.equal(rec.pullSince, '2026-12-01T00:00:00.000Z');
+    assert.equal(rec.pullReason, null, 'null pullReason is kept');
   } finally { await s.close(); }
 });

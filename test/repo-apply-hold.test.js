@@ -201,6 +201,15 @@ test('getRepoApplyHold returns null when no record exists', () => {
   assert.equal(getRepoApplyHold(tmpRepo()), null);
 });
 
+test('clearRepoApplyHold rethrows an unlink error other than a missing file', () => {
+  const { clearRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const fs = require('fs');
+  const path = require('path');
+  const repo = tmpRepo();
+  fs.mkdirSync(path.join(repo, '.git', 'agent-manager-repo-apply-hold.json'));
+  assert.throws(() => clearRepoApplyHold(repo), (err) => err.code === 'EISDIR' || err.code === 'EPERM');
+});
+
 test('clearRepoApplyHold on a repo with no hold does not throw', () => {
   const { clearRepoApplyHold, getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
   const repo = tmpRepo();

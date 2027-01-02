@@ -415,6 +415,29 @@ test('a task stamped for the claimant is offered even when the node holds it (es
   assert.strictEqual(r.lease.nodeId, 'node-a');
 });
 
+test('a task stamped for the claimant is not lent again while the node still has it in flight, also after its lease ran out', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'escalated', { pinnedWorker: 'node-a' }, 100);
+  const base = { claimant: 'node-a', pipelineDirs: [pipe], env, readRemote: () => '' };
+  const t0 = Date.now();
+  assert.strictEqual(claimNext({ ...base, now: t0 }).task.id, 'escalated', 'the first claim is lent');
+  const later = t0 + 2 * 3600000; // past the one hour lease; the node's finished draft still waits to be sent
+  const skipped = [];
+  assert.strictEqual(claimNext({ ...base, now: later, held: ['escalated'], inflight: ['escalated'], skipped }), null);
+  assert.deepEqual(skipped, [{ taskId: 'escalated', reason: 'node-holds-it' }]);
+  assert.strictEqual(readJson(path.join(pending, 'escalated.json')).leasedTo, undefined, 'the record is not stamped');
+  const again = claimNext({ ...base, now: later, held: ['escalated'], inflight: [] });
+  assert.strictEqual(again.task.id, 'escalated', 'an ended copy on the node still does not stop an escalation');
+});
+
+test('a stamped task in flight does not stop the claim from taking the next task', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'escalated', { pinnedWorker: 'node-a' }, 200);
+  writeTask(pending, 'next-one', {}, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), readRemote: () => '', held: ['escalated'], inflight: ['escalated'] });
+  assert.strictEqual(r.task.id, 'next-one');
+});
+
 test('a held task stamped for another node is still not offered', () => {
   const { pipe, pending, env } = setup();
   writeTask(pending, 'theirs', { pinnedWorker: 'node-b' }, 100);

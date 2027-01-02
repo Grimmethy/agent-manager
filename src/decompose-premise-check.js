@@ -282,6 +282,15 @@ function relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors }) {
   return false;
 }
 
+// The files the split's SHARED CONTRACT paragraph names. It is the same text in every step and lists what each step defines, also the steps that come
+// after this one, so a file named there may not exist yet and is no sign that the codebase moved on. The paragraph ends at a blank line or at the
+// step's own Files:/Run:/Expected: line, so a step's own file is never read as contract text.
+function sharedContractFiles(rawText) {
+  const m = /^SHARED CONTRACT\b[\s\S]*?(?=\n\s*\n|\n[ \t]*(?:Files|Run|Expected):|$(?![\s\S]))/m.exec(rawText);
+  if (!m || !/DEFINED BY SUBTASK \d/.test(m[0])) return [];
+  return [...m[0].matchAll(new RegExp(PATH_RE.source, 'g'))].map((x) => x[1]);
+}
+
 function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, textFn = readRealFileText, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
   if (!isEnabled()) return null;
   const pc = (task && task.promptContext) || {};
@@ -295,7 +304,7 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   // its siblings create. Used to suppress "missing-file" findings for paths that are
   // expected to be created (by this task or a sibling) rather than truly missing.
   const createdFiles = new Set(context.createdFiles || []);
-  const siblingCreatedFiles = new Set(context.siblingCreatedFiles || []);
+  const siblingCreatedFiles = new Set([...(context.siblingCreatedFiles || []), ...sharedContractFiles(rawText)]);
 
   const pathMap = new Map();
   let pm;
@@ -648,4 +657,32 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   };
 }
 
-module.exports = { detectStaleDecomposePremise, citedFileOnHub, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath, feedbackFilePaths };
+// Paths a decomposed sub-task says it will CREATE: the same path tokens and create-verb
+// guard the staleness check uses (createVerbFor), so a path returned here is exactly a path
+// the check would suppress as "expected to be created". Pure: no I/O.
+function createIntentFiles(rawText) {
+  const text = String(rawText || '');
+  const pathMap = new Map();
+  const pre = new RegExp(PATH_RE.source, 'g');
+  let pm;
+  while ((pm = pre.exec(text))) if (!pathMap.has(pm[1])) pathMap.set(pm[1], pm.index);
+  const paths = [...pathMap.entries()].map(([relPath, index]) => ({ relPath, index, bare: false }));
+  const bareRe = new RegExp(BARE_FILE_RE.source, 'g');
+  const bare = [];
+  let bm;
+  while ((bm = bareRe.exec(text))) {
+    const name = bm[1];
+    if (!name.includes('/')) {
+      const covered = paths.some((p) => p.index <= bm.index + name.length && p.index + p.relPath.length >= bm.index);
+      if (!covered) bare.push({ relPath: name, index: bm.index, bare: true });
+    }
+  }
+  const allPaths = [...paths, ...bare].sort((a, b) => a.index - b.index);
+  const out = [];
+  for (const p of allPaths) {
+    if (createVerbFor(text, p.index, allPaths) && !out.includes(p.relPath)) out.push(p.relPath);
+  }
+  return out;
+}
+
+module.exports = { detectStaleDecomposePremise, citedFileOnHub, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath, feedbackFilePaths, createIntentFiles };

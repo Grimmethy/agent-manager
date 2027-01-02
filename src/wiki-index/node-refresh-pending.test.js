@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { add, pendingFor, pendingFile } = require('./node-refresh-pending.js');
+const { add, pendingFor, pendingFile, skippedFile, skippedRows } = require('./node-refresh-pending.js');
 const { runOnMerge } = require('./on-merge.js');
 
 function world(t) {
@@ -39,6 +39,41 @@ test('a pending file that is not JSON makes add throw and is left unchanged', (t
   fs.writeFileSync(pendingFile(w.env), '{not json');
   assert.throws(() => add('sample-repo', w.env));
   assert.strictEqual(fs.readFileSync(pendingFile(w.env), 'utf8'), '{not json');
+});
+
+test('skippedRows returns only skipped entries, each with nodeId, repo and reason', (t) => {
+  const w = world(t);
+  fs.mkdirSync(w.env.WIKI_INDEX_STATE_DIR, { recursive: true });
+  fs.writeFileSync(skippedFile(w.env), JSON.stringify({
+    'node-a': { 'repo-x': { status: 'skipped', reason: 'no clean copy' }, 'repo-y': { status: 'ok', reason: '' } },
+    'node-b': { 'repo-x': { status: 'skipped', reason: 'dirty' } },
+  }));
+  assert.deepStrictEqual(skippedRows(w.env), [
+    { nodeId: 'node-a', repo: 'repo-x', reason: 'no clean copy' },
+    { nodeId: 'node-b', repo: 'repo-x', reason: 'dirty' },
+  ]);
+});
+
+test('skippedRows returns [] when the skipped file is missing', (t) => {
+  const w = world(t);
+  assert.deepStrictEqual(skippedRows(w.env), []);
+});
+
+test('skippedRows returns [] and does not throw when the skipped file is not JSON', (t) => {
+  const w = world(t);
+  fs.mkdirSync(w.env.WIKI_INDEX_STATE_DIR, { recursive: true });
+  fs.writeFileSync(skippedFile(w.env), '{not json');
+  assert.deepStrictEqual(skippedRows(w.env), []);
+});
+
+test('skippedRows ignores entries that are not objects', (t) => {
+  const w = world(t);
+  fs.mkdirSync(w.env.WIKI_INDEX_STATE_DIR, { recursive: true });
+  fs.writeFileSync(skippedFile(w.env), JSON.stringify({
+    'node-a': 'oops',
+    'node-b': { 'repo-x': null, 'repo-y': { status: 'skipped', reason: 'r' } },
+  }));
+  assert.deepStrictEqual(skippedRows(w.env), [{ nodeId: 'node-b', repo: 'repo-y', reason: 'r' }]);
 });
 
 test('a failing add is a row on the merge, and the merge stays ok', async (t) => {

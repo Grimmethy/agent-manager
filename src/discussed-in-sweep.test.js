@@ -163,6 +163,15 @@ test('the machine directory is excluded from the brain-dump walk', () => {
 
 const bulletLines = (text) => text.split('\n').filter((l) => l.startsWith('- [['));
 
+test('three consecutive runs leave exactly one START marker and one bullet per session', () => {
+  withBrain((root) => {
+    for (let i = 0; i < 3; i++) rebuildDiscussedIn(sessionA(root));
+    const text = fs.readFileSync(entryPath(root), 'utf8');
+    assert.equal(text.split(START).length - 1, 1);
+    assert.equal(bulletLines(text).length, 2);
+  });
+});
+
 test('gate off: unset or not "1" returns gated-off with no writes', () => {
   for (const value of [undefined, '0', 'true']) {
     withBrain((root) => {

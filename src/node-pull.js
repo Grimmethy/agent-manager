@@ -27,7 +27,7 @@ const HELD_IDS_DEFAULT = 1000;
 // Bound on the claim POST so a stuck server cannot hang a pull forever.
 const CLAIM_TIMEOUT_MS = 30000;
 const SAFETY_RECHECK_MS = 10 * 60 * 1000;
-const WATCHED_QUEUES = ['adhoc', 'pending', 'blocked', 'review', 'node-outbox'];
+const WATCHED_QUEUES = ['adhoc', 'pending', 'blocked', 'review', 'node-review', 'node-outbox'];
 const DRAFTING_DIR = 'drafting';
 
 function defaultLog(message) {
@@ -421,6 +421,17 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
 
 // Targeted pull (FF-10): claim and fetch exactly one named task now. No debounce, no backoff state, no worker-free gate, no timer.
 // Returns { taskId, result, reason }: 'found' (written to queue/adhoc/ stamped leasedTo), 'held' (already held here or already queued), or 'refused' (wok or the request refused it; reason is the reason). Never throws.
+// Named refusals held in memory for this process: task id -> { reason, until }. A refused id is not sent again while the refusal stands. Checked on the existing pull; no timer.
+const refusedNamed = new Map();
+
+// A refusal with a reason is held until retryAfterSec has passed, or until restart when the answer carries no retryAfterSec. A null task with no reason is not held.
+function rememberRefusal(taskId, body, now) {
+  if (!body || typeof body.reason !== 'string' || !body.reason.trim()) return;
+  const sec = Number(body.retryAfterSec);
+  const finite = body.retryAfterSec !== undefined && body.retryAfterSec !== null && Number.isFinite(sec) && sec >= 0;
+  refusedNamed.set(taskId, { reason: body.reason, until: finite ? now + sec * 1000 : Infinity });
+}
+
 async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
   const d = resolveDeps(deps);
   const refused = (reason) => ({ taskId, result: 'refused', reason });
@@ -446,6 +457,11 @@ async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
     }
     const drift = checkDrift({ codeSha: d.codeSha, masterSha: d.masterSha, maxBehind: readMaxBehind(), countBehind: d.countBehind });
     if (drift.allow === false) return refused(drift.message);
+    const hold = refusedNamed.get(taskId);
+    if (hold) {
+      if (hold.until === Infinity || d.now() < hold.until) return refused(hold.reason);
+      refusedNamed.delete(taskId);
+    }
     const res = await d.fetch(claimUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -455,7 +471,10 @@ async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
     if (!res || !res.ok) return refused(`claim request failed with HTTP ${res ? res.status : 'no response'}`);
     const body = await res.json();
     if (!body || body.ok !== true) return refused((body && body.reason) || 'claim response was not ok');
-    if (!body.task) return refused(body.reason || `wok did not hand out task ${taskId}`);
+    if (!body.task) {
+      rememberRefusal(taskId, body, d.now());
+      return refused(body.reason || `wok did not hand out task ${taskId}`);
+    }
     if (body.task.id !== taskId) {
       // wok lent a different task for a claim naming taskId: release only the task that came, then log and refuse.
       await releaseLease(d, claimUrl, token, nodeId, body.task.id);
@@ -664,6 +683,10 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   };
 
   if (pipelineDir) {
+    // queue/node-review is made by the first draft that lands there; a watch on a missing folder fails and is not retried, so it is made here.
+    if (fs.existsSync(path.join(pipelineDir, 'queue'))) {
+      try { fs.mkdirSync(path.join(pipelineDir, 'queue', 'node-review'), { recursive: true }); } catch (e) { d.log(`node-pull: cannot make queue/node-review: ${errorMessage(e)}`); }
+    }
     for (const name of WATCHED_QUEUES) {
       const handle = watchDir(path.join(pipelineDir, 'queue', name), `queue/${name}`, onWatch);
       if (handle) queueWatchers.push(handle);

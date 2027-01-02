@@ -561,7 +561,7 @@ function hasLeaseIn(dir) {
   try { return fs.readdirSync(dir).some((f) => f.endsWith('.json')); } catch (e) { return false; }
 }
 
-test('the daemon watches exactly the six queue dirs under the pipeline dir', async (t) => {
+test('the daemon watches exactly the seven queue dirs under the pipeline dir', async (t) => {
   const { env, pipelineDir } = setup(t);
   const server = await claimServer(t, [{ body: { ok: true, task: null, retryAfterSec: 0 } }]);
   const timers = fakeTimers();
@@ -573,7 +573,7 @@ test('the daemon watches exactly the six queue dirs under the pipeline dir', asy
   t.after(() => daemon.stop());
   await waitForRequests(server, 1);
   const got = w.watched.map((x) => x.dir).sort();
-  const want = ['adhoc', 'pending', 'blocked', 'review', 'node-outbox', 'drafting'].map((name) => path.join(pipelineDir, 'queue', name)).sort();
+  const want = ['adhoc', 'pending', 'blocked', 'review', 'node-review', 'node-outbox', 'drafting'].map((name) => path.join(pipelineDir, 'queue', name)).sort();
   assert.deepEqual(got, want);
 });
 
@@ -859,6 +859,72 @@ test('pullTaskOnce refuses a claim that hands out a different task than the one 
   } });
   assert.deepEqual(out, { taskId: 'HUB0005', result: 'refused', reason: 'wok did not hand out task HUB0005' });
   assert.equal(written.length, 0);
+});
+
+test('pullTaskOnce hold: a named refusal with retryAfterSec is not sent again while it stands, and is sent again once it has passed', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = 5000000;
+  let sent = 0;
+  const deps = {
+    heldIds: () => [],
+    now: () => now,
+    fetch: async () => { sent += 1; return { ok: true, status: 200, json: async () => ({ ok: true, task: null, reason: 'leased to another node', retryAfterSec: 60 }) }; },
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: () => true,
+    log: () => {},
+  };
+  const env = taskEnv(t, dir);
+  const first = await pullTaskOnce({ taskId: 'HOLD-A', env, deps });
+  assert.equal(first.reason, 'leased to another node');
+  assert.equal(sent, 1);
+  now += 59000;
+  const second = await pullTaskOnce({ taskId: 'HOLD-A', env, deps });
+  assert.equal(second.reason, 'leased to another node');
+  assert.equal(sent, 1, 'not re-sent while the refusal stands');
+  now += 1000;
+  await pullTaskOnce({ taskId: 'HOLD-A', env, deps });
+  assert.equal(sent, 2, 'sent again once retryAfterSec has passed');
+});
+
+test('pullTaskOnce hold: a task null answer with no reason is not held, so the id is sent again', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let sent = 0;
+  const deps = {
+    heldIds: () => [],
+    now: () => 7000000,
+    fetch: async () => { sent += 1; return { ok: true, status: 200, json: async () => ({ ok: true, task: null, retryAfterSec: 60 }) }; },
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: () => true,
+    log: () => {},
+  };
+  const env = taskEnv(t, dir);
+  await pullTaskOnce({ taskId: 'HOLD-B', env, deps });
+  await pullTaskOnce({ taskId: 'HOLD-B', env, deps });
+  assert.equal(sent, 2, 'nothing was stored, so the second ask goes out');
+});
+
+test('pullTaskOnce hold: a refusal with no retryAfterSec holds the id until restart', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = 8000000;
+  let sent = 0;
+  const deps = {
+    heldIds: () => [],
+    now: () => now,
+    fetch: async () => { sent += 1; return { ok: true, status: 200, json: async () => ({ ok: true, task: null, reason: 'pinned-to-another-worker' }) }; },
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: () => true,
+    log: () => {},
+  };
+  const env = taskEnv(t, dir);
+  const first = await pullTaskOnce({ taskId: 'HOLD-C', env, deps });
+  assert.equal(first.reason, 'pinned-to-another-worker');
+  now += 24 * 3600 * 1000;
+  const later = await pullTaskOnce({ taskId: 'HOLD-C', env, deps });
+  assert.equal(later.reason, 'pinned-to-another-worker');
+  assert.equal(sent, 1, 'no expiry: the id is not sent again in this process');
 });
 
 test('pullTaskOnce refuses a claim with no repo.remoteUrl and writes nothing', async (t) => {

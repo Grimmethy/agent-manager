@@ -9,7 +9,41 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { beginDraftAttempt, recordTier, finalizeDraftAttempt, collapseOldAttempts } = require('./draft-attempt-record.js');
-const { recordFirstBuildHead } = require('./first-build.js');
+const { recordFirstBuildHead, setDraftDiff, diffBaseOf, summarizeDiffStat, binaryDiffPaths } = require('./first-build.js');
+
+test('summarizeDiffStat keeps only the text section and binaryDiffPaths only the binary one', () => {
+  const diff = [
+    'diff --git a/x.js b/x.js',
+    'index 1..2 100644',
+    '--- a/x.js',
+    '+++ b/x.js',
+    '@@ -1 +1,2 @@',
+    '+one',
+    '+two',
+    '-old',
+    'diff --git a/x.png b/x.png',
+    'index 3..4 100644',
+    'Binary files a/x.png and b/x.png differ',
+  ].join('\n');
+  assert.deepEqual(summarizeDiffStat(diff), [{ path: 'x.js', added: 2, removed: 1 }]);
+  assert.deepEqual(binaryDiffPaths(diff), ['x.png']);
+});
+
+test('a rename diff reports the new path', () => {
+  const diff = [
+    'diff --git a/old.js b/new.js',
+    'similarity index 90%',
+    'rename from old.js',
+    'rename to new.js',
+    'index 1..2 100644',
+    '--- a/old.js',
+    '+++ b/new.js',
+    '@@ -1 +1 @@',
+    '+a',
+    '-b',
+  ].join('\n');
+  assert.deepEqual(summarizeDiffStat(diff), [{ path: 'new.js', added: 1, removed: 1 }]);
+});
 
 const diffOf = (file, lines = ['+a']) => `diff --git a/${file} b/${file}\nindex 1..2 100644\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${lines.join('\n')}\n`;
 
@@ -149,6 +183,60 @@ test('the branch head is filled once, and only when the pushed change is the fir
   recordFirstBuildHead(task, 'h2');
   assert.equal(task.firstBuild.headSha, 'h1');
   recordFirstBuildHead({}, 'h3'); // no first build: nothing happens
+});
+
+const SHA = 'a'.repeat(40);
+
+test('a captured diff is on the record with the commit it was made on, through the end of the attempt and for a redraft too', () => {
+  const task = { id: 't' };
+  for (const [file, sha] of [['a.js', SHA], ['b.js', 'b'.repeat(40)]]) {
+    const attempt = beginDraftAttempt(task);
+    task._draftBaseSha = sha;
+    setDraftDiff(task, diffOf(file));
+    finalizeDraftAttempt(task, attempt, { succeeded: true });
+    assert.equal(task.rawDiff, diffOf(file));
+    assert.equal(diffBaseOf(task), sha);
+  }
+});
+
+test('no base is read for a diff written some other way, for an empty diff, or when the worktree\'s commit was not known', () => {
+  const task = { id: 't', _draftBaseSha: SHA };
+  setDraftDiff(task, diffOf('a.js'));
+  assert.equal(diffBaseOf({ ...task, rawDiff: diffOf('other.js') }), null);
+  setDraftDiff(task, '');
+  assert.deepEqual([task.rawDiff, task.draftBase, diffBaseOf(task)], ['', undefined, null]);
+  delete task._draftBaseSha;
+  setDraftDiff(task, diffOf('a.js'));
+  assert.equal(diffBaseOf(task), null);
+  assert.equal(diffBaseOf({ rawDiff: diffOf('a.js') }), null);
+});
+
+test('the two deterministic drafts put the commit of their worktree on the record', () => {
+  const { runOnePassStyleDraft, tryRegisteredDeterministicDraft } = require('./deterministic-draft-registry.js');
+  require('./script-extract.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-base-'));
+  const g = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const repo = path.join(root, 'repo');
+  g(root, 'init', '-q', '-b', 'master', 'up');
+  fs.writeFileSync(path.join(root, 'up', 'page.html'), '<html><body><script>\nfunction one() {\n  return 1;\n}\nfunction two() {\n  return one();\n}\n</script></body></html>\n');
+  g(path.join(root, 'up'), 'add', '.');
+  g(path.join(root, 'up'), 'commit', '-q', '-m', 'page');
+  g(root, 'clone', '-q', 'up', 'repo');
+  const saved = { root: process.env.AGENT_MANAGER_REPO_ROOT, pipe: process.env.AGENT_MANAGER_PIPELINE_DIR };
+  process.env.AGENT_MANAGER_REPO_ROOT = repo;
+  process.env.AGENT_MANAGER_PIPELINE_DIR = root;
+  try {
+    const moved = { id: 'move', promptContext: { deterministicApply: 'script-extract', sourceFile: 'page.html', newFile: 'one.js', symbols: ['one'] } };
+    tryRegisteredDeterministicDraft(moved, beginDraftAttempt(moved));
+    const onePass = { id: 'pass', promptContext: { sourceFile: 'page.html' } };
+    runOnePassStyleDraft(onePass, beginDraftAttempt(onePass), () => ({ ok: true, changes: [{ mode: 'create', file: 'n.js', content: 'x\n' }] }), () => ({ label: 'one pass', plan: 'p', implementNote: 'n', implementEvent: 'e' }));
+    for (const task of [moved, onePass]) {
+      assert.match(task.rawDiff || '', /^diff --git/, JSON.stringify(task.history));
+      assert.equal(diffBaseOf(task), g(repo, 'rev-parse', 'HEAD'), task.id);
+    }
+  } finally {
+    for (const [name, value] of [['AGENT_MANAGER_REPO_ROOT', saved.root], ['AGENT_MANAGER_PIPELINE_DIR', saved.pipe]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+  }
 });
 
 // ---- the real callers ------------------------------------------------------------------------------------------------------------------------------------------------

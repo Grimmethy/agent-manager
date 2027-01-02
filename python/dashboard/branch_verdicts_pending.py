@@ -18,6 +18,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from verdict_store import VerdictStoreCorruptError
+
 logger = logging.getLogger(__name__)
 
 PENDING_DIR = "pending_verdicts"
@@ -111,6 +113,20 @@ def get_pending_verdict(qdir, branch):
         return _with_defaults(data)
     except (OSError, ValueError):
         return None
+
+
+def parked_for_supersede(qdir, branch):
+    """The parked record the supersede check reads. None when nothing is parked. A parked file that exists but cannot be read raises, so the caller refuses and nothing is written over it."""
+    pending_path = _pending_path(qdir, branch)
+    if not pending_path.exists():
+        return None
+    try:
+        data = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise VerdictStoreCorruptError(f"the parked verdict for '{branch}' cannot be read ({exc}); it was not overwritten") from exc
+    if not isinstance(data, dict):
+        raise VerdictStoreCorruptError(f"the parked verdict for '{branch}' is not a JSON object; it was not overwritten")
+    return _with_defaults(data)
 
 
 def remove_pending_verdict(qdir, branch):

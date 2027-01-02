@@ -166,7 +166,7 @@ function hasOriginRemote(run) {
 // Build hold text for a repo that has no 'origin' remote. Used with setRepoApplyHold
 // so the message appears under ONE hold per repo (the existing guard deduplicates).
 function buildNoOriginHoldText(repo) {
-  return `Repo has no 'origin' remote (only: legacy or other). Cannot push a fix branch. Confirm with the repo owner.`;
+  return `Repo has no origin remote (remotes present: legacy or other). Cannot push a fix branch. Confirm with the repo owner.`;
 }
 
 module.exports = { isGeneratedPath, isCandidateCommitPath, classifyStatus, healGeneratedDirt, healMode, classifyDirtyPaths, restoreKnownPaths, buildRuntimeDataHoldText, hasOriginRemote, buildNoOriginHoldText, KNOWN_RECOVERABLE_PREFIXES };

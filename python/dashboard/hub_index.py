@@ -6,6 +6,7 @@ The index lists the hub files in a fixed order (coordinating, then done, then do
 the FIRST file that names it. lookup() answers with the earliest file that matches the branch or any of the task ids, which is exactly what scanning the files in order and stopping at the first
 match gave. A file is parsed again only when its (modification time, size) changed; the folder scan is one scandir per folder. A file that is unreadable or not JSON is left out (it is looked at again
 when it changes). Kill switch: AGENT_MANAGER_HUB_INDEX=false scans the files the old way on every call."""
+import contextlib
 import fnmatch
 import os
 import threading
@@ -97,6 +98,25 @@ def scan(qdir):
     return out
 
 
+_held = threading.local()  # .entries: {str(qdir) -> index entry} while this thread is inside one_listing()
+
+
+@contextlib.contextmanager
+def one_listing():
+    """Inside this block the calling thread checks the hub files once per queue and answers every lookup from that one look.
+
+    2026-12-27: a refresh of the Branches list made 1,100 lookups and each stat'ed all ~540 hub files: 597,000 stats, half of the refresh. A hub file changed
+    meanwhile is seen by the next refresh. Other threads, and lookups outside the block, look at the files every time as before."""
+    if getattr(_held, "entries", None) is not None:
+        yield
+        return
+    _held.entries = {}
+    try:
+        yield
+    finally:
+        _held.entries = None
+
+
 def _build(qdir, listing, read_json, previous):
     old_files = previous["files"] if previous else {}
     files = {}
@@ -144,17 +164,23 @@ def lookup(qdir, branch, task_ids, read_json):
 
 def lookup_with_piece(qdir, branch, task_ids, read_json):
     """(record, state, piece_id) of the first hub file matching the branch (own branch or a piece branch) or any task id; piece_id is the piece's id when the winning hit was a piece branch, and None for the hub's own branch or task-only hits."""
-    listing = scan(qdir)
-    sig = tuple((p, s, k) for p, s, k in listing)
     key = str(qdir)
+    held = getattr(_held, "entries", None)
+    entry = held.get(key) if held is not None else None
     with _lock:
         _stats["lookups"] += 1
-        entry = _cache.get(key)
-    if entry is None or entry["sig"] != sig:
-        entry = _build(qdir, listing, read_json, entry)
+    if entry is None:
+        listing = scan(qdir)
+        sig = tuple((p, s, k) for p, s, k in listing)
         with _lock:
-            _stats["builds"] += 1
-            _cache[key] = entry
+            entry = _cache.get(key)
+        if entry is None or entry["sig"] != sig:
+            entry = _build(qdir, listing, read_json, entry)
+            with _lock:
+                _stats["builds"] += 1
+                _cache[key] = entry
+        if held is not None:
+            held[key] = entry
     best = entry["by_branch"].get(branch)
     best_piece = None
     try:

@@ -257,3 +257,85 @@ test('buildSummary counts empty attempts per lane/model by end class, even for a
   assert.equal(o.turns, 0);
   assert.deepEqual(audit.buildSummary([{ type: 'turn-end', lane: 'a', model: 'b', endClass: 'stop', doneReason: 'stop' }])[0].emptyAttempts, { total: 0, byEndClass: {} });
 });
+
+// --- isAuditEnabled --------------------------------------------------------------------
+
+test('isAuditEnabled: defaults to on, respects off/0/false, falls back to on for unknown values', () => {
+  withAuditEnv(undefined, () => assert.equal(audit.isAuditEnabled(), true));
+  withAuditEnv('on', () => assert.equal(audit.isAuditEnabled(), true));
+  withAuditEnv('OFF', () => assert.equal(audit.isAuditEnabled(), false));
+  withAuditEnv('0', () => assert.equal(audit.isAuditEnabled(), false));
+  withAuditEnv('false', () => assert.equal(audit.isAuditEnabled(), false));
+  withAuditEnv('random', () => assert.equal(audit.isAuditEnabled(), true));
+});
+
+// --- classifyTurnEnd: empty string done_reason ------------------------------------------
+
+test('classifyTurnEnd: an empty string done_reason maps to unknown (not null/undefined)', () => {
+  assert.equal(audit.classifyTurnEnd({ doneReason: '', toolCallCount: 0, content: 'x' }).endClass, 'unknown');
+});
+
+// --- tagWorkerInfraFault ----------------------------------------------------------------
+
+test('tagWorkerInfraFault: tags a record when classify returns worker-infra-fault, passes through otherwise', () => {
+  const classify = (record) => 'worker-infra-fault';
+  const record = { toolSessionTelemetry: { toolFailureReason: 'OOM' } };
+  const result = audit.tagWorkerInfraFault(record, classify);
+  assert.equal(result, 'worker-infra-fault');
+  assert.equal(record.blockerType, 'worker-infra-fault');
+  assert.equal(record.blockerTag, 'BLOCKER-TYPE=worker-infra-fault');
+  assert.equal(record.countsAgainstRetryBudget, false);
+  assert.deepEqual(record.workerHealthAlert, { kind: 'worker-infra-fault', toolFailureReason: 'OOM' });
+});
+
+test('tagWorkerInfraFault: passes through non-worker-infra-fault classifications unchanged', () => {
+  const classify = (record) => 'task-failure';
+  const record = { toolSessionTelemetry: { toolFailureReason: 'timeout' } };
+  const result = audit.tagWorkerInfraFault(record, classify);
+  assert.equal(result, 'task-failure');
+  assert.equal(record.blockerType, undefined);
+  assert.equal(record.blockerTag, undefined);
+  assert.equal(record.countsAgainstRetryBudget, undefined);
+  assert.equal(record.workerHealthAlert, undefined);
+});
+
+// --- buildTurnEndEntry: timing ----------------------------------------------------------
+
+test('buildTurnEndEntry: optional timing fields are added when finite, omitted when not', () => {
+  const ctx = { source: 't', taskId: 't1', stage: 's', lane: 'l', model: 'm', turn: 0, phase: 'p' };
+  const e = audit.buildTurnEndEntry(ctx, { message: { content: '' }, usage: {}, doneReason: 'stop' }, { modelCallMs: 100, toolExecMs: 50 });
+  assert.equal(e.modelCallMs, 100);
+  assert.equal(e.toolExecMs, 50);
+  const e2 = audit.buildTurnEndEntry(ctx, { message: { content: '' }, usage: {}, doneReason: 'stop' }, { modelCallMs: Infinity, toolExecMs: NaN });
+  assert.equal(e2.modelCallMs, undefined);
+  assert.equal(e2.toolExecMs, undefined);
+});
+
+// --- buildToolOutcomeEntries: matchStrategy, matchProbe, non-tool exclusion --------------
+
+test('buildToolOutcomeEntries: records matchStrategy and matchProbe for edit_file, contentChars for write_file, skips other tools', () => {
+  const ctx = { source: 't', taskId: 't1', stage: 's', lane: 'l', model: 'm', turn: 0, phase: 'p' };
+  const entries = audit.buildToolOutcomeEntries(ctx, [
+    { tool: 'edit_file', args: { find: 'x', replace: 'y' }, result: { matchStrategy: 'tiered', matchProbe: 'probe-1' } },
+    { tool: 'write_file', args: { content: 'hello world' }, result: { written: true } },
+    { tool: 'read_file', args: { path: 'a.txt' }, result: { content: 'x' } },
+  ]);
+  assert.equal(entries.length, 2, 'read_file is skipped');
+  assert.equal(entries[0].tool, 'edit_file');
+  assert.equal(entries[0].matchStrategy, 'tiered');
+  assert.equal(entries[0].matchProbe, 'probe-1');
+  assert.equal(entries[1].tool, 'write_file');
+  assert.equal(entries[1].contentChars, 11);
+});
+
+// --- buildSummary: matchProbe counting --------------------------------------------------
+
+test('buildSummary: counts matchProbe per tool', () => {
+  const rows = audit.buildSummary([
+    { type: 'tool-outcome', lane: 'l', model: 'm', tool: 'edit_file', outcome: 'applied', matchProbe: 'probe-1' },
+    { type: 'tool-outcome', lane: 'l', model: 'm', tool: 'edit_file', outcome: 'applied', matchProbe: 'probe-1' },
+    { type: 'tool-outcome', lane: 'l', model: 'm', tool: 'edit_file', outcome: 'not-found', matchProbe: 'probe-2' },
+  ]);
+  const r = rows[0];
+  assert.deepEqual(r.tools.edit_file.probes, { 'probe-1': 2, 'probe-2': 1 });
+});

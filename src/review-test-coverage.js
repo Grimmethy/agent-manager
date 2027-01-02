@@ -63,9 +63,11 @@ function hasTestsForKind(filePath, repoRoot, listFiles) {
     const subFiles = listFiles(`${repoRoot}/${sub}`);
     return subFiles.some((n) => /^test_.*\.py$/.test(n));
   }
-  if (ext === '.js' || ext === '.ts') {
+  if (ext === '.js' || ext === '.ts' || ext === '.mjs') {
     const files = listFiles(folder);
-    return files.some((n) => extOf(n) === ext && /\.test\./.test(n));
+    if (files.some((n) => extOf(n) === ext && /\.test\./.test(n))) return true;
+    // code-characters layout: viewer/<name>.mjs keeps its tests in the repo's tests/ folder as tests/<name>.test.mjs
+    return ext === '.mjs' && listFiles('tests').some((n) => /\.test\.mjs$/.test(n));
   }
   return false;
 }
@@ -78,6 +80,8 @@ function isCoveredByExistingTest(filePath, folder, listFiles) {
   if (extOf(filePath) === '.py') {
     return ['tests', 'test'].some((d) => listFiles(d).some((n) => n === `test_${nameWithoutExt}.py` || n === `${nameWithoutExt}_test.py`));
   }
+  // code-characters layout: viewer/<name>.mjs is covered by tests/<name>.test.mjs in the repo's tests/ folder
+  if (extOf(filePath) === '.mjs' && listFiles('tests').some((n) => n === `${nameWithoutExt}.test.mjs`)) return true;
   const files = listFiles(folder);
   return files.some((n) => {
     if (!/\.test\./.test(n)) return false;

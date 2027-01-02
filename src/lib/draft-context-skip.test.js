@@ -100,3 +100,58 @@ test('a split without tests-only pieces is passed on unchanged', async () => {
   assert.equal(result, true, 'gate must return true (decomposed)');
   assert.deepEqual(task.subTaskProposals, subs);
 });
+
+// Do NOT split: the gate skips the size check (no decompose call), records the skip with the directive's line.
+const { decomposeDraftRefusal, refuseDecomposeDraft } = require('./draft-context.js');
+const { MAX_LOCAL_REJECT_RETRIES } = require('../reject-retry-check.js');
+
+test('an unquoted Do NOT split line skips the size check and names the line in history', async () => {
+  const task = { id: 'HUB0007-fixture', promptContext: { raisedFrom: 'adhoc:human-filed-task', rawText: 'Goal\nDo NOT split this.' } };
+  const ctx = makeMockCtx();
+  const result = await runPreliminaryDecomposeGate(task, ctx);
+  assert.equal(result, false, 'gate must return false (build whole)');
+  assert.equal(ctx.calls.length, 0, 'decompose pass must not run');
+  const lines = (task.history || []).filter((h) => /do-not-split \(line 2\)/.test(h.detail || ''));
+  assert.equal(lines.length, 1, 'exactly one do-not-split skip line naming line 2');
+});
+
+test('a Do NOT split mention only inside quotation marks behaves as today: the split is still applied', async () => {
+  const subs = [GRILL_CODE, GRILL_WIRE];
+  const task = { id: 'HUB0008-fixture', promptContext: { raisedFrom: 'adhoc:human-filed-task', rawText: 'He wrote "Do NOT split" in the notes' } };
+  const result = await runPreliminaryDecomposeGate(task, splitCtx(subs));
+  assert.equal(result, true, 'gate must return true (decomposed, as today)');
+  assert.deepEqual(task.subTaskProposals, subs);
+  assert.equal((task.history || []).filter((h) => /do-not-split/.test(h.detail || '')).length, 0, 'no do-not-split skip line');
+});
+
+test('a Do NOT split mention only inside backticks writes no do-not-split skip line', async () => {
+  const subs = [GRILL_CODE, GRILL_WIRE];
+  const task = { id: 'HUB0012-fixture', promptContext: { raisedFrom: 'adhoc:human-filed-task', rawText: 'Use the `Do NOT split` marker in the notes' } };
+  await runPreliminaryDecomposeGate(task, splitCtx(subs));
+  assert.equal((task.history || []).filter((h) => /do-not-split/.test(h.detail || '')).length, 0, 'no do-not-split skip line');
+});
+
+test('decomposeDraftRefusal: forbidden text gives its line, quoted-only text gives null', () => {
+  assert.deepEqual(decomposeDraftRefusal({ promptContext: { rawText: 'Goal\nDo NOT split.' } }), { line: 2 });
+  assert.equal(decomposeDraftRefusal({ promptContext: { rawText: 'Use the `Do NOT split` marker' } }), null);
+});
+
+test('a refused decompose draft records a reason that names the line and stays on the lane', () => {
+  const task = { id: 'HUB0009-fixture', history: [] };
+  const out = refuseDecomposeDraft(task, { line: 3 });
+  assert.equal(out, false, 'first refusal builds the task whole');
+  const lines = task.history.filter((h) => /Do NOT split at line 3 \(refusal 1\//.test(h.detail || ''));
+  assert.equal(lines.length, 1, 'refusal history line names line 3');
+});
+
+test('after the refusal limit the task stops with a question to the operator, and tasks keep separate counts', () => {
+  const a = { id: 'HUB0010-fixture', history: [] };
+  const b = { id: 'HUB0011-fixture', history: [] };
+  let last = false;
+  for (let i = 0; i < MAX_LOCAL_REJECT_RETRIES && !(last && last.needsClarification); i++) last = refuseDecomposeDraft(a, { line: 2 });
+  assert.equal(last.needsClarification, true, 'limit reached: needsClarification');
+  assert.equal(a.needsClarification.reason, 'design-decision');
+  refuseDecomposeDraft(b, { line: 2 });
+  const bRefusals = b.history.filter((h) => /Do NOT split at line 2 \(refusal 1\//.test(h.detail || ''));
+  assert.equal(bRefusals.length, 1, 'task B has its own count: refusal 1');
+});

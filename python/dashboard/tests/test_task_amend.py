@@ -1,4 +1,5 @@
 """Tests for routes/task_amend.py (amend + insert-piece). Run: python3 python/dashboard/tests/test_task_amend.py"""
+import ast
 import importlib.util
 import json
 import os
@@ -12,6 +13,8 @@ from unittest import mock
 from flask import Flask, jsonify
 
 ROUTE_FILE = Path(__file__).resolve().parents[1] / "routes" / "task_amend.py"
+# The route imports sibling modules (prerequisite_repoint, app) from python/dashboard; put that folder on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # Stub the existing requeue view so the amend route can be tested without the full dashboard.
 _stub = types.ModuleType("routes.task")
@@ -26,6 +29,13 @@ def _fake_requeue(state, task_id):
 _stub.api_task_requeue = _fake_requeue
 _stub._qdir_for_request = lambda body=None, queue_only=False: ((Path(os.environ["AGENT_MANAGER_PIPELINE_DIR"]) / "queue") if os.environ.get("AGENT_MANAGER_PIPELINE_DIR") else None, None)
 _stub._hub_project_for_request = lambda body=None: (None, None, None)
+# The clean-slate helper and its field list come from routes/task.py itself (same list as the blocked path), not a copy.
+_TASK_TREE = ast.parse((Path(__file__).resolve().parents[1] / "routes" / "task.py").read_text(encoding="utf-8"))
+_CLEAN_NAMES = {"_NC_READMIT_CLEAN_SLATE_FIELDS", "_clean_slate_for_fresh_adhoc_attempt"}
+_CLEAN_NODES = [n for n in _TASK_TREE.body if (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in _CLEAN_NAMES for t in n.targets)) or (isinstance(n, ast.FunctionDef) and n.name in _CLEAN_NAMES)]
+_CLEAN_NS = {}
+exec(compile(ast.Module(body=_CLEAN_NODES, type_ignores=[]), "routes/task.py", "exec"), _CLEAN_NS)
+_stub._clean_slate_for_fresh_adhoc_attempt = _CLEAN_NS["_clean_slate_for_fresh_adhoc_attempt"]
 sys.modules["routes.task"] = _stub
 
 spec = importlib.util.spec_from_file_location("task_amend_under_test", ROUTE_FILE)
@@ -69,6 +79,16 @@ class AmendRouteTests(unittest.TestCase):
         other = json.loads(self.other.read_text(encoding="utf-8"))
         self.assertEqual(other["blockedReason"], "same blocker")
         self.assertNotIn("history", other)
+
+    def test_rawtext_amend_records_replaced_text_in_history(self):
+        rec = json.loads(self.target.read_text(encoding="utf-8"))
+        rec["promptContext"]["rawText"] = "Do the thing.\nBUILD IT WHOLE, do not split\nFiles: a.py"
+        self.target.write_text(json.dumps(rec), encoding="utf-8")
+        r = self.client.post("/api/task/blocked/T1/amend", json={"reason": "fixed", "rawText": "New text."})
+        self.assertEqual(r.status_code, 200)
+        out = json.loads(self.target.read_text(encoding="utf-8"))
+        amended = [h for h in out["history"] if h["stage"] == "amended"][-1]
+        self.assertIn("BUILD IT WHOLE, do not split", amended["previousRawText"])
 
     def test_rejects_done_and_archived_without_writing(self):
         for state in ("done", "archived"):
@@ -202,6 +222,54 @@ class NodeLeaseHoldTests(unittest.TestCase):
         self.assertEqual(r.status_code, 409)
         self.assertIn("cannot be read", r.get_json()["error"])
         self.assertEqual(f.read_bytes(), before)
+
+
+class AmendCleanSlateTests(unittest.TestCase):
+    STALE = {"priorPartialDiff": "diff --git a/x b/x", "isAgenticContinuation": True, "agenticContinuationCount": 2, "premiseReadmitCount": 1}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pdir = Path(self.tmp.name)
+        for st in ("adhoc", "pending"):
+            (self.pdir / "queue" / st).mkdir(parents=True)
+        self.env = mock.patch.dict(os.environ, {"AGENT_MANAGER_PIPELINE_DIR": str(self.pdir)})
+        self.env.start()
+        app = Flask(__name__)
+        app.register_blueprint(mod.task_amend_bp)
+        self.client = app.test_client()
+        _stub.requeued.clear()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _write(self, state, tid, extra):
+        rec = {"id": tid, "promptContext": {"rawText": "Old text."}, "history": [{"stage": "queued", "at": "2026-12-01T00:00:00+00:00"}]}
+        rec.update(extra)
+        f = self.pdir / "queue" / state / f"{tid}.json"
+        f.write_text(json.dumps(rec), encoding="utf-8")
+        return f
+
+    def test_new_rawtext_strips_stale_plan_fields_in_pending_and_adhoc(self):
+        for state, tid in (("pending", "S1"), ("adhoc", "S2")):
+            f = self._write(state, tid, dict(self.STALE))
+            r = self.client.post(f"/api/task/{state}/{tid}/amend", json={"reason": "rewritten", "rawText": "New text."})
+            self.assertEqual(r.status_code, 200, state)
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            for field in self.STALE:
+                self.assertNotIn(field, rec, f"{state}: {field}")
+            self.assertEqual(rec["promptContext"]["rawText"], "New text.")
+            self.assertEqual(rec["history"][0]["stage"], "queued")
+            self.assertEqual(rec["history"][-1]["stage"], "amended")
+
+    def test_text_free_amend_keeps_stale_plan_fields(self):
+        f = self._write("pending", "S3", dict(self.STALE))
+        r = self.client.post("/api/task/pending/S3/amend", json={"reason": "file list fix", "files": ["b.py"]})
+        self.assertEqual(r.status_code, 200)
+        rec = json.loads(f.read_text(encoding="utf-8"))
+        for field, value in self.STALE.items():
+            self.assertEqual(rec[field], value, field)
+        self.assertEqual(rec["history"][-1]["stage"], "amended")
 
 
 class BlocksAmendTests(unittest.TestCase):

@@ -26,6 +26,8 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { reachFile } = require('./wiki-index/reach.js');
 const { mapStatusFile } = require('./wiki-index/map-status.js');
+const { skippedRows } = require('./wiki-index/node-refresh-pending.js');
+const { machineCard } = require('./wiki-index/machine-card.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..');
 const MAP_REL = path.join('docs', 'agents', 'codebase-map.md');
@@ -50,6 +52,7 @@ function config(env = process.env) {
     maps: mapStatusFile(env),
     repo: env.WIKILINK_MAP_REPO || PACKAGE_ROOT,
     skillsFrom: env.WIKILINK_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills'),
+    env,
   };
 }
 
@@ -96,7 +99,7 @@ function card(cfg = config()) {
     if (last !== pageStamp(cfg)) check(cfg);
   }
   const answer = readCard(cfg);
-  return answer.ok === true ? { ...answer, repos: repoCounts(cfg), maps: mapCounts(cfg) } : answer;
+  return answer.ok === true ? { ...answer, repos: repoCounts(cfg), maps: mapCounts(cfg), skipped: skippedCopies(cfg), machines: machineCard(cfg.env) } : answer;
 }
 
 // The counts per repo that src/wiki-index/reach.js stored: numbers, names and link slugs only, no file text and no file list.
@@ -133,6 +136,15 @@ function mapCounts(cfg) {
     };
   } catch (e) {
     return { state: 'unknown', reason: e.code === 'ENOENT' ? 'no map status has been recorded yet' : `the map status cannot be read: ${e.message.slice(0, 200)}` };
+  }
+}
+
+// The copies the refresh step last recorded as skipped, one { nodeId, repo, reason } per copy, read only. [] when the store cannot be read.
+function skippedCopies(cfg) {
+  try {
+    return skippedRows(cfg.env);
+  } catch {
+    return [];
   }
 }
 

@@ -13,7 +13,7 @@
 //   401 missing or wrong token, 403 the request does not come from AGENT_MANAGER_LENDER_ADDRESS (when that is set), 404 any other path,
 //   405 any other method on /status.
 //
-// The /status endpoint answers where a task is in the pipeline without modifying anything. 'in-progress' means the record is in queue/drafting, review, approved, node-outbox or coordinating. A copy only in queue/adhoc or queue/pending is 'unknown'. 'merged' means the record is in queue/done with a mergedAt, or its history has an 'applied' stage
+// The /status endpoint answers where a task is in the pipeline without modifying anything. 'in-progress' means the record is in queue/drafting, review, approved, node-review, node-outbox or coordinating. A copy only in queue/adhoc or queue/pending is 'unknown'. 'merged' means the record is in queue/done with a mergedAt, or its history has an 'applied' stage
 // and its branch is an ancestor of origin/<base> (checked via an injectable git function, default git merge-base --is-ancestor). Anything else is 'unknown'.
 //
 // The record is written, stamped with `leasedTo: <lease.nodeId>`, atomically into <AGENT_MANAGER_PIPELINE_DIR>/queue/adhoc/<id>.json.
@@ -94,13 +94,13 @@ function validateStatusBody(body) {
 }
 
 // Detects where a task is in the pipeline without modifying anything.
-// 'in-progress' = record is in queue/drafting, review, approved, node-outbox or coordinating. A copy only in queue/adhoc or queue/pending is 'unknown'.
+// 'in-progress' = record is in queue/drafting, review, approved, node-review, node-outbox or coordinating. A copy only in queue/adhoc or queue/pending is 'unknown'.
 // 'merged' = record is in queue/done with mergedAt, OR history has applied stage and branch is ancestor of origin/<base>.
 // 'blocked' = record is in queue/blocked or queue/needs-clarification (and is not merged): the node cannot go on with it, so wok should take it back.
 // 'unknown' = anything else (awaiting-confirm, absent).
 function detectTaskState(taskId, pipelineDir, gitFn, repoDir = process.cwd(), { env = process.env, baseGitFn = defaultBaseGitFn } = {}) {
   const queueDir = path.join(pipelineDir, 'queue');
-  const inProgressStates = ['drafting', 'review', 'approved', 'node-outbox', 'coordinating'];
+  const inProgressStates = ['drafting', 'review', 'approved', 'node-review', 'node-outbox', 'coordinating'];
   for (const state of inProgressStates) {
     const file = path.join(queueDir, state, `${taskId}.json`);
     if (fs.existsSync(file)) return 'in-progress';
@@ -348,6 +348,78 @@ function createServer({ env = process.env, gitFn, repoDir = process.cwd() } = {}
   });
 }
 
+// Binds the intake and survives an address that is not assigned yet (a LAN address handed out by DHCP after boot). Up to BIND_MAX_ATTEMPTS listen calls, one retry every
+// BIND_RETRY_MS after EADDRNOTAVAIL. On the last failed attempt: state bind-failed, one report to the registry, then exit(1) so the service supervisor restarts the intake
+// (the unit has Restart=on-failure). Any other bind error: one log line and exit(1). Defaults are the real log, exit, timer and writers; tests inject fakes.
+const BIND_MAX_ATTEMPTS = 12;
+const BIND_RETRY_MS = 5000;
+const REGISTRY_POST_TIMEOUT_MS = 5000;
+
+function listenWithRetry({ server, host, port, timers = { setTimeout }, registry, registryUrl = '', writeState, log = (m) => process.stderr.write(m + '\n'), exit = (code) => process.exit(code), now = () => new Date(), maxAttempts = BIND_MAX_ATTEMPTS, retryMs = BIND_RETRY_MS }) {
+  let attempts = 0;
+  const writeStatus = (status) => {
+    try { writeState({ host, port, status, timestamp: now().toISOString() }); } catch (e) { log(`node intake cannot write its state file: ${e.message}`); }
+  };
+  const attempt = () => { attempts += 1; server.listen(port, host); };
+  server.on('listening', () => {
+    writeStatus('listening');
+    log(`node intake listening on ${host}:${port}`);
+  });
+  server.on('error', async (err) => {
+    const code = err && err.code;
+    if (code === 'EADDRNOTAVAIL' && attempts < maxAttempts) {
+      log(`node intake waiting for ${host} to be assigned (attempt ${attempts} of ${maxAttempts})`);
+      timers.setTimeout(attempt, retryMs);
+      return;
+    }
+    if (code !== 'EADDRNOTAVAIL') {
+      log(`node intake cannot listen on ${host}:${port}: ${err && err.message}`);
+      exit(1);
+      return;
+    }
+    writeStatus('bind-failed');
+    log(`node intake cannot bind ${host}:${port} after ${attempts} attempts; reporting bind-failed`);
+    if (!registryUrl) {
+      log('AGENT_MANAGER_NODES_REGISTRY_URL is not set; bind-failed was not reported');
+    } else {
+      try {
+        await registry.post(registryUrl, { host, port, status: 'bind-failed', timestamp: now().toISOString() });
+      } catch (e) {
+        log(`node intake could not report bind-failed: ${e.message}`);
+      }
+    }
+    exit(1);
+  });
+  attempt();
+}
+
+// Production registry client: POST the report as JSON to the registry URL. The payload carries only host, port, status and timestamp.
+function postJson(urlText, payload) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlText);
+    const body = JSON.stringify(payload);
+    const lib = url.protocol === 'https:' ? require('https') : http;
+    const req = lib.request(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }, timeout: REGISTRY_POST_TIMEOUT_MS }, (res) => {
+      res.resume();
+      if (res.statusCode >= 200 && res.statusCode < 300) resolve();
+      else reject(new Error(`registry answered ${res.statusCode}`));
+    });
+    req.on('timeout', () => req.destroy(new Error('registry timed out')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+// Production state writer: state/node-intake-status.json under the working directory, written through a temp file then renamed.
+function writeIntakeState(state) {
+  const dir = path.resolve('state');
+  fs.mkdirSync(dir, { recursive: true });
+  const target = path.join(dir, 'node-intake-status.json');
+  const tmp = `${target}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+  fs.renameSync(tmp, target);
+}
+
 if (require.main === module) {
   const host = String(process.env.AGENT_MANAGER_INTAKE_BIND || '').trim() || '127.0.0.1';
   const port = Number(process.env.AGENT_MANAGER_INTAKE_PORT) || 7472;
@@ -358,7 +430,7 @@ if (require.main === module) {
     process.stderr.write(`node intake: ${e.message}\n`);
     process.exit(2);
   }
-  server.listen(port, host, () => process.stdout.write(`node intake listening on ${host}:${port}\n`));
+  listenWithRetry({ server, host, port, registry: { post: postJson }, registryUrl: String(process.env.AGENT_MANAGER_NODES_REGISTRY_URL || '').trim(), writeState: writeIntakeState, log: (m) => process.stdout.write(m + '\n'), exit: (code) => process.exit(code) });
 }
 
-module.exports = { createServer, blockedReasonOf, normalizeIp, bearer, sameToken, writeAdhoc, promoteLeasedAdhoc, TASK_ID_RE, MAX_BODY_BYTES, validateStatusBody, detectTaskState, defaultGitFn, resolveBase, defaultBaseGitFn };
+module.exports = { createServer, listenWithRetry, blockedReasonOf, normalizeIp, bearer, sameToken, writeAdhoc, promoteLeasedAdhoc, TASK_ID_RE, MAX_BODY_BYTES, validateStatusBody, detectTaskState, defaultGitFn, resolveBase, defaultBaseGitFn };

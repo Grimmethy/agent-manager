@@ -67,6 +67,32 @@ test('extractLiveRepoGrounding truncates a file over the per-file char cap', () 
   assert.match(found[0].content, /\.\.\.\[truncated\]$/);
 });
 
+test('extractLiveRepoGrounding bounds a fetched file to exactly the per-file char cap plus the truncation marker', () => {
+  const repoRoot = makeRepoWithFile('src/huge.js', 'x'.repeat(20000));
+  const found = extractLiveRepoGrounding('mentions src/huge.js', repoRoot);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].content, `${'x'.repeat(4000)}\n...[truncated]`);
+});
+
+test('extractLiveRepoGrounding refuses a REAL file outside repoRoot even when the path matches the allowed shape', () => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-test-repo-'));
+  const name = `grounding-outside-${process.pid}-${Date.now()}.md`;
+  const outside = path.join(path.dirname(repoRoot), name);
+  fs.writeFileSync(outside, 'SECRET_OUTSIDE_CONTENT\n');
+  try {
+    const found = extractLiveRepoGrounding(`see src/../../${name} for details`, repoRoot);
+    assert.equal(found.length, 0, 'a real file outside repoRoot must never be returned as grounding');
+  } finally {
+    fs.rmSync(outside, { force: true });
+  }
+});
+
+test('extractLiveRepoGrounding skips a nonexistent cited path and still returns the real file beside it', () => {
+  const repoRoot = makeRepoWithFile('src/real.js', 'real\n');
+  const found = extractLiveRepoGrounding('src/missing.js and src/real.js', repoRoot);
+  assert.deepEqual(found.map((f) => f.path), ['src/real.js']);
+});
+
 test('extractLiveRepoGrounding caps the number of files fetched', () => {
   const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-test-repo-'));
   fs.mkdirSync(path.join(repoRoot, 'src'));
@@ -78,6 +104,40 @@ test('extractLiveRepoGrounding caps the number of files fetched', () => {
   }
   const found = extractLiveRepoGrounding(names.join(' '), repoRoot);
   assert.equal(found.length, 5);
+});
+
+test('extractLiveRepoGrounding returns all five files when exactly five real files are named (cap is inclusive)', () => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-test-repo-'));
+  fs.mkdirSync(path.join(repoRoot, 'src'));
+  const names = [];
+  for (let i = 0; i < 5; i++) {
+    const name = `src/five${i}.js`;
+    fs.writeFileSync(path.join(repoRoot, name), `// five ${i}\n`);
+    names.push(name);
+  }
+  const found = extractLiveRepoGrounding(names.join(' '), repoRoot);
+  assert.equal(found.length, 5);
+});
+
+test('extractLiveRepoGrounding returns a file of exactly the per-file char cap unchanged, with no truncation marker', () => {
+  const body = 'y'.repeat(4000);
+  const repoRoot = makeRepoWithFile('src/exact.js', body);
+  const found = extractLiveRepoGrounding('mentions src/exact.js', repoRoot);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].content, body);
+});
+
+test('extractLiveRepoGrounding truncates a file one char over the per-file cap, with the marker', () => {
+  const repoRoot = makeRepoWithFile('src/over.js', 'y'.repeat(4001));
+  const found = extractLiveRepoGrounding('mentions src/over.js', repoRoot);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].content, `${'y'.repeat(4000)}\n...[truncated]`);
+});
+
+test('extractLiveRepoGrounding keeps a real in-repo file even when a traversal-shaped path is cited beside it', () => {
+  const repoRoot = makeRepoWithFile('src/real2.js', 'real2\n');
+  const found = extractLiveRepoGrounding('src/../../../../etc/passwd.md and src/real2.js', repoRoot);
+  assert.deepEqual(found.map((f) => f.path), ['src/real2.js']);
 });
 
 test('extractLiveRepoGrounding returns nothing when repoRoot is not provided (fails open, does not throw)', () => {
@@ -689,10 +749,38 @@ test('CLI end-to-end: adhoc TEST_EXIT in a non-rawText field is still in the gro
   assert.match(stdout, /The TEST_EXIT field is missing from the exit handler/);
 });
 
+test('tiersOfCurrentAttempt: a node tier is judged by receivedAt, not at', () => {
+  const history = [
+    { stage: 'draft-started', at: '2026-12-26T10:00:00Z' },
+    { stage: 'node-draft-received', at: '2026-12-26T16:20:06Z' },
+  ];
+  const tiers = [
+    { n: 'old-local', at: '2026-12-26T10:30:00Z', finalMessage: 'OLD_ATTEMPT_TEXT' },
+    { n: 'node-late-received', at: '2026-12-26T16:00:00Z', receivedAt: '2026-12-26T16:20:06Z', finalMessage: 'NODE_LABEL_PRESENT' },
+  ];
+  const kept = tiersOfCurrentAttempt(tiers, history);
+  assert.deepEqual(kept.map((t) => t.n), ['node-late-received'], 'node tier kept by receivedAt; older tier with no receivedAt dropped');
+  assert.equal(kept[0].finalMessage, 'NODE_LABEL_PRESENT');
+});
+
 test('tiersOfCurrentAttempt: a draft handed in by a node drops the older attempts made here, and a later draft here counts again', () => {
   const tiers = [{ n: 'old1', at: '2026-12-26T07:31:47Z' }, { n: 'old2', at: '2026-12-26T16:03:22Z' }, { n: 'new', at: '2026-12-26T17:10:00Z' }];
   const received = { stage: 'node-draft-received', at: '2026-12-26T16:20:06Z' };
   assert.deepEqual(tiersOfCurrentAttempt(tiers.slice(0, 2), [received, { stage: 'review-started', at: '2026-12-26T16:20:56Z' }]), []);
   assert.deepEqual(tiersOfCurrentAttempt(tiers, [received, { stage: 'draft-started', at: '2026-12-26T17:00:00Z' }]).map((t) => t.n), ['new']);
   assert.deepEqual(tiersOfCurrentAttempt(tiers.slice(0, 2), [{ stage: 'draft-started', at: '2026-12-26T07:00:00Z' }, received]), []);
+});
+
+test('an empty (null) field anywhere in promptContext does not lose the grounding source (run through main)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grounding-null-'));
+  const taskPath = path.join(dir, 'task.json');
+  fs.writeFileSync(taskPath, JSON.stringify({
+    id: 'null-field-task-1', domain: 'adhoc', source: 'derived_task',
+    promptContext: { rawText: 'the request in the words of the asker', derivedFrom: { conceptId: null }, parent: null, list: [null, 'a listed value'] },
+  }));
+  const stdout = execFileSync('node', [path.join(__dirname, 'get-grounding-source.js'), taskPath], {
+    encoding: 'utf8', env: { ...process.env, AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir },
+  });
+  assert.ok(stdout.includes('the request in the words of the asker'));
+  assert.ok(stdout.includes('a listed value'));
 });

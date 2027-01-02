@@ -67,6 +67,7 @@ function append(pipelineDir, event, { fs = realFs, now = () => new Date(), maxBy
       stage: event.stage || null,
       reason: event.reason || null,
       since: event.since || null,
+      fromTask: Array.isArray(event.fromTask) ? event.fromTask : undefined,
     };
   } else {
     rec = {

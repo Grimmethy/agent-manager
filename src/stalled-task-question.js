@@ -21,6 +21,11 @@ const { readBaseSha } = require('./base-ref-sha.js');
 const { taskIdOfBranch } = require('./branch-defect-readmit-sweep.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { execFileSync, spawnSync } = require('child_process');
+const { rankForTask } = require('./feature-rank.js');
+const { onPieceFinished } = require('./manager-check.js');
+const { closeSettled } = require('./question-settled.js');
+const { fileDesignQuestion } = require('./design-question-file.js');
+const { triageMode, isDesignPark } = require('./design-question-settle.js');
 
 const CONSUMER = 'stalled-task-question';
 // The general developer role (src/chain.js): holds a failure case when the stalled task has no entry developer.
@@ -33,6 +38,8 @@ const WAIT_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification'];
 const ALL_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification', 'review', 'approved', 'coordinating', 'done'];
 // Verdict sources that are a person's (src/queue-events.js and python/dashboard/branch_verdicts.py HUMAN_SOURCES); any other source is the system.
 const HUMAN_SOURCES = ['chat', 'manual'];
+// The dev manager's top-feature limit N: a non-critical stall of a task whose feature rank is <= N is asked about. Unset, empty, non-numeric or <= 0 means off.
+const TOP_FEATURES_ENV = 'AGENT_MANAGER_DEV_MANAGER_TOP_FEATURES';
 
 function readTask(fs, file) {
   let raw;
@@ -175,6 +182,20 @@ function pass(pipelineDir, deps = {}) {
     const mergedTask = typeof ev.taskId === 'string' ? ev.taskId : '';
     if (!mergedTask) continue;
     const eventId = `${ev.at || ''}|${mergedTask}`;
+    // The manager check of the finished piece (src/manager-check.js). A failure is answered through deps.onCheckFailed; the next-step check below runs either way.
+    try {
+      onPieceFinished({ pipelineDir, taskId: mergedTask, fs });
+    } catch (e) {
+      log(`stalled-task-question: manager check of ${mergedTask} in ${pipelineDir} failed: ${e.message}`);
+      if (deps.onCheckFailed) {
+        try {
+          deps.onCheckFailed({ pipelineDir, taskId: mergedTask, error: e });
+        } catch (callbackError) {
+          log(`stalled-task-question: manager check failure of ${mergedTask} in ${pipelineDir} not filed: ${callbackError.message}`);
+          allHandled = false;
+        }
+      }
+    }
     try {
       const openTasks = readOpenTasks(fs, pipelineDir);
       const dependents = openTasks.filter((t) => t.dependsOn.includes(mergedTask));
@@ -233,6 +254,34 @@ function start(opts = {}) {
   const homeDir = opts.homeDir || process.env.AGENT_MANAGER_PIPELINE_DIR || path.join(__dirname, '..');
   const folders = [];
   const seenPipelines = new Set();
+  // Settling of filed questions runs after the pass (the checks are async); one attempt per event.
+  const pendingSettles = new Set();
+  const settleAttempted = new Set();
+  // The rank reader: feature-rank.js rankForTask unless a test injects one (opts.rankForTask).
+  const rankOf = opts.rankForTask || rankForTask;
+  let topFeatureSettingLogged = false;
+  // The top-feature limit N, read once per pass (criticalScope runs once per pass). opts.topFeatures wins over the environment. 0 = off.
+  function topFeatureLimit() {
+    const raw = opts.topFeatures !== undefined ? opts.topFeatures : process.env[TOP_FEATURES_ENV];
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return 0;
+    const n = Number(s);
+    if (Number.isFinite(n) && n > 0) return n;
+    if (!topFeatureSettingLogged) {
+      topFeatureSettingLogged = true;
+      log(`stalled-task-question: ${TOP_FEATURES_ENV} is not a positive number (${s}); top-feature questions are off`);
+    }
+    return 0;
+  }
+  // The rank of the task's feature, read the way next-claimable-task.js calls rankForTask: { state: 'read', rank } | { state: 'unknown' } | { state: 'threw', error }.
+  function topFeatureRank(pipelineDir, record) {
+    try {
+      const rank = rankOf(record, undefined, { pipelineDir, cache: new Map() });
+      return typeof rank === 'number' ? { state: 'read', rank } : { state: 'unknown' };
+    } catch (e) {
+      return { state: 'threw', error: (e && e.message) || String(e) };
+    }
+  }
 
   // The record of one task in the first of these folders that holds it: { rec } | { missing: true } | { error }.
   function findTask(pipelineDir, id, names) {
@@ -344,7 +393,7 @@ function start(opts = {}) {
         if (typeof dep === 'string' && dep && !ids.has(dep)) { ids.add(dep); queue.push(dep); }
       }
     }
-    return { list, ids, slugs: new Set(list.filter((item) => item.type === 'feature').map((item) => item.id)) };
+    return { list, ids, slugs: new Set(list.filter((item) => item.type === 'feature').map((item) => item.id)), topN: topFeatureLimit() };
   }
 
   // Every skipped stall is written to the pipeline's dismissal log: the code, the reason's length, a hash of the full reason and, for a not-critical stall, the rules checked.
@@ -357,7 +406,9 @@ function start(opts = {}) {
     }
   }
 
-  function bodyOf(pipelineDir, taskId, stage, reason, record, key) {
+  function bodyOf(pipelineDir, taskId, stage, reason, record, key, fromTask) {
+    // Paths the plan does not name, only the task text does (plan-target-guard.js fromTask). Missing or malformed: no line.
+    const taskOnly = Array.isArray(fromTask) ? fromTask.filter((p) => typeof p === 'string' && p) : [];
     const history = Array.isArray(record.history) ? record.history.slice(-HISTORY_LINES) : [];
     const waiting = waitingOn(pipelineDir, taskId);
     return [
@@ -368,6 +419,7 @@ function start(opts = {}) {
       'History (last five):',
       ...history.map((h) => `- ${h.at || ''} | ${h.stage || ''} | ${oneLine(h.detail || '')}`),
       `Tasks waiting on this task: ${waiting.length ? waiting.join(', ') : 'none'}`,
+      ...(taskOnly.length ? [`These file names stand only in the task text, not in the plan: ${taskOnly.join(', ')}`] : []),
       key,
     ].join('\n');
   }
@@ -399,6 +451,90 @@ function start(opts = {}) {
     return matches[0] || null;
   }
 
+  // The open question file that no lane holds, as { file, record }; null when it is gone or a lane holds it (a file in drafting/).
+  function readUnclaimedQuestion(id) {
+    const queue = path.join(homeDir, 'queue');
+    let lanes = [];
+    try { lanes = fs.readdirSync(path.join(queue, 'drafting')); } catch { lanes = []; }
+    for (const lane of lanes) {
+      if (fs.existsSync(path.join(queue, 'drafting', lane, `${id}.json`))) return null;
+    }
+    for (const dir of ['adhoc', 'pending', 'questions']) {
+      const file = path.join(queue, dir, `${id}.json`);
+      const r = readTask(fs, file);
+      if (r.rec && r.rec.question) return { file, record: r.rec };
+    }
+    return null;
+  }
+
+  // The same nothing-to-do check handleQuestion (src/question-handler.js) makes: answered, held by the owner, or no longer waiting.
+  function nothingToDo(record) {
+    const q = record.question;
+    return q.state === 'answered' || q.holder === 'owner' || q.state !== 'waiting';
+  }
+
+  // After a question is filed or restarted: the moved-on check, then the plain rules. A settled question is saved where its new state belongs.
+  // One attempt per event: any failure is logged and the question is left waiting for a lane, unchanged on disk.
+  async function settleFiled(pipelineDir, ev, id) {
+    const key = `${pipelineDir}|${JSON.stringify(ev)}`;
+    if (settleAttempted.has(key)) return;
+    settleAttempted.add(key);
+    const open = readUnclaimedQuestion(id);
+    if (!open || nothingToDo(open.record)) return;
+    const record = open.record;
+    const stalled = record.question.stalledTask;
+    if (!stalled) return;
+    let failed = null;
+    try {
+      const handler = require('./question-handler.js');
+      const takeIt = opts.takeAction || require('./manager-action.js').takeAction;
+      const ctx = {
+        pipelineDir: homeDir,
+        projects,
+        takeAction: async (...args) => {
+          let r;
+          try { r = await takeIt(...args); } catch (e) { failed = (e && e.message) || String(e); throw e; }
+          if ((!r || r.ok !== true) && !(r && r.movedOn === true)) failed = (r && r.reason) || 'refused';
+          return r;
+        },
+        ...(opts.find ? { find: opts.find } : {}),
+        ...(opts.actionRoutes ? { actionRoutes: opts.actionRoutes } : {}),
+        ...(opts.ruleFacts ? { ruleFacts: opts.ruleFacts } : {}),
+      };
+      const out = {};
+      let result = await handler.settleMovedOn(record.question, record, ctx, out);
+      if (result === 'pending') {
+        const same = (a, b) => Boolean(a) && Boolean(b) && path.resolve(a) === path.resolve(b);
+        const project = projects.find((p) => p && (same(p.pipelineDir, stalled.project) || same(p.repoRoot, stalled.project)));
+        if (!project) return;
+        result = await handler.settleStalledByRule(record, stalled, ctx, project);
+      }
+      if (failed !== null) {
+        log(`stalled-task-question: ${id} for ${stalled.id}: the rule action failed (${failed}); the question waits for a lane`);
+        return;
+      }
+      if (result !== 'closed') return;
+    } catch (e) {
+      log(`stalled-task-question: ${id} for ${stalled.id}: settling failed (${(e && e.message) || e}); the question waits for a lane`);
+      return;
+    }
+    // A lane may have claimed it while the checks ran: then the lane's copy stands.
+    const again = readUnclaimedQuestion(id);
+    if (!again || nothingToDo(again.record)) {
+      log(`stalled-task-question: ${id} was claimed or answered while it was settled; left as the lane has it`);
+      return;
+    }
+    (questions.place || questionStore.place)(homeDir, record, open.file, { pipelineDir: homeDir });
+  }
+
+  function settleSoon(pipelineDir, ev, id) {
+    if (typeof id !== 'string' || !id) return;
+    const p = settleFiled(pipelineDir, ev, id)
+      .catch((e) => log(`stalled-task-question: ${id}: settling failed (${(e && e.message) || e}); the question waits for a lane`))
+      .then(() => { pendingSettles.delete(p); });
+    pendingSettles.add(p);
+  }
+
   // Handles one task_stalled event. true = asked or dismissed; false = not handled, so the pass is not committed.
   function handleStall(pipelineDir, ev, scope) {
     const taskId = typeof ev.taskId === 'string' ? ev.taskId : '';
@@ -418,20 +554,43 @@ function start(opts = {}) {
       namedByBlocks: namedBlocks(record).some((n) => scope.ids.has(n) || scope.slugs.has(n)),
       namedByParent: parent.named,
     };
-    if (!Object.values(rules).some(Boolean)) {
+    // The sixth rule, only when no critical rule fired and the setting is on: the feature's rank is within N. The rank is read only here.
+    let top = null;
+    if (!Object.values(rules).some(Boolean) && scope.topN > 0) {
+      const read = topFeatureRank(pipelineDir, record);
+      if (read.state === 'read' && read.rank <= scope.topN) top = { rank: read.rank };
+      else if (read.state !== 'read') {
+        dismiss(pipelineDir, ev, read.state === 'threw' ? 'top-feature-rank-threw' : 'top-feature-rank-unreadable', reason, read.error ? { ...rules, error: read.error } : rules);
+        return true;
+      }
+    }
+    if (!top && !Object.values(rules).some(Boolean)) {
       openNoNextStepCase(pipelineDir, taskId, stage, reason, record);
+      if (triageMode() !== 'off' && stage === 'needs-clarification' && isDesignPark(record)) {
+        // One question per parked task: one that waits or that a lane holds is enough.
+        if (questions.listOpen({ pipelineDir: homeDir }).some((q) => q.stalledTask && q.stalledTask.id === taskId)) { dismiss(pipelineDir, ev, 'already-asked', reason); return true; }
+        const filed = fileDesignQuestion({
+          stalledTask: { id: taskId, project: pipelineDir, stage, reason, designQuestion: true, folder: found.folder, lastHistoryAt: lastHistoryAt(record) },
+          blockerType: 'design-question',
+          dirs: homeDir,
+        });
+        if (!filed.ok) log(`stalled-task-question: design question for ${taskId} in ${pipelineDir} not filed: ${filed.error}`);
+        return filed.ok;
+      }
       dismiss(pipelineDir, ev, 'not-critical', reason, parent.notRead ? { ...rules, parentNotRead: parent.notRead } : rules);
       return true;
     }
-    const key = stallKey(taskId, stage, reason);
+    // A top-only question has its own dedupe key, so it never blocks, or is blocked by, a critical question for the same stall.
+    const key = top ? `${stallKey(taskId, stage, reason)} | top-feature` : stallKey(taskId, stage, reason);
     if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(key))) {
       dismiss(pipelineDir, ev, 'already-asked', reason);
       return true;
     }
-    const body = bodyOf(pipelineDir, taskId, stage, reason, record, key);
+    const body = bodyOf(pipelineDir, taskId, stage, reason, record, key, ev.fromTask);
     // The task as it stands when asked: its folder and the time of its last dated history entry (null when it has none). The claim compares them.
     const snapshot = { folder: found.folder, lastHistoryAt: lastHistoryAt(record) };
-    const stalledTask = { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, critical: true, ...snapshot };
+    const flag = top ? { topFeature: true, rank: top.rank } : { critical: true };
+    const stalledTask = { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, ...flag, ...snapshot };
     const waiting = findWaitingForTask(taskId);
     // A question no lane has started yet takes the new stall in place. One a lane holds gets a new question, as before.
     if (waiting && ['adhoc', 'pending', 'questions'].includes(waiting.folder)) {
@@ -440,14 +599,16 @@ function start(opts = {}) {
         log(`stalled-task-question: ${waiting.id} for ${taskId} not restarted: ${r && r.reason ? r.reason : 'no result'}`);
         return false;
       }
+      settleSoon(pipelineDir, ev, waiting.id);
       return true;
     }
-    questions.fileQuestion({
+    const filedQuestion = questions.fileQuestion({
       fromRole: 'overseer',
-      title: `Stalled critical task: ${record.title || taskId}`,
+      title: `${top ? 'Stalled top-feature task' : 'Stalled critical task'}: ${record.title || taskId}`,
       body,
       stalledTask,
-    }, { pipelineDir: homeDir });
+    }, { pipelineDir: homeDir, stalledTask: { id: taskId, project: pipelineDir } });
+    settleSoon(pipelineDir, ev, filedQuestion && filedQuestion.id);
     return true;
   }
 
@@ -487,7 +648,7 @@ function start(opts = {}) {
         fromRole: 'overseer',
         title: `Verdict on critical task: ${found.rec.title || taskId}`,
         body: [`Task: ${taskId}`, `Project folder: ${pipelineDir}`, 'Stage: merge', `Verdict: ${verdict} (${source || 'unknown source'})`, `Branch: ${ev.branch || ''}`, `Reason: ${reason}`, marker].join('\n'),
-      }, { pipelineDir: homeDir });
+      }, { pipelineDir: homeDir, stalledTask: { id: taskId, project: pipelineDir } });
       return true;
     } catch (e) {
       log(`stalled-task-question: verdict question for ${taskId} in ${pipelineDir} not filed: ${e.message}`);
@@ -513,7 +674,17 @@ function start(opts = {}) {
       if (!ok) allHandled = false;
     }
     if (allHandled) drained.commit();
-    runNextSteps(pipelineDir, { events, fs, log });
+    runNextSteps(pipelineDir, { events, fs, log, onCheckFailed });
+    try { closeSettled(homeDir, { fs, log }); } catch (e) { log(`stalled-task-question: ended questions not closed: ${e.message}`); }
+  }
+
+  // P-4: a failed manager check files one question for the dev manager. The marker names the task and the error, so the same failure while its question is open files nothing more.
+  function onCheckFailed({ pipelineDir, taskId, error }) {
+    const message = oneLine(error && error.message ? error.message : error);
+    const marker = `Manager check key: ${taskId} | ${message}`;
+    if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(marker))) return;
+    const body = [`Task: ${taskId}`, `Project folder: ${pipelineDir}`, `Error: ${message}`, marker].join('\n');
+    questions.fileQuestion({ fromRole: 'overseer', title: `Manager check failed: ${taskId}`, body }, { pipelineDir: homeDir });
   }
 
   function closeWatcher(folder) {
@@ -554,6 +725,8 @@ function start(opts = {}) {
 
   return {
     folders,
+    // Resolves when every settle started so far has finished (for tests and a clean stop).
+    async settled() { while (pendingSettles.size) await Promise.all([...pendingSettles]); },
     stop() { for (const f of folders) closeWatcher(f); },
   };
 }
@@ -562,5 +735,6 @@ module.exports = { start, stallKey, pass, lastHistoryAt };
 
 if (require.main === module) {
   const s = start({});
+  require('./exit-on-new-code.js').exitOnNewCode({ name: 'stalled-task-question' });
   console.error(`stalled-task-question: watching ${s.folders.length} folder(s)`);
 }

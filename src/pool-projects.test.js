@@ -423,6 +423,29 @@ test('premiumProjects: premium-holding registered projects only, least-recently-
   } finally { delete process.env.AGENT_MANAGER_PREMIUM_REACH; }
 });
 
+test('CLI --premium-projects reviewer: with only AGENT_MANAGER_PIPELINE_DIR set, a draft claimed by a live owner in the HOME instances dir is not free; a dead owner leaves it free', () => {
+  const fx = fixture([{ name: 'active' }, { name: 'plain', grepDirs: 'src' }]);
+  const [act, plain] = fx.list;
+  writeTask(plain.pipelineDir, 'review', 'r1', { id: 'r1', premiumPriority: true });
+  const claim = path.join(act.pipelineDir, 'instances', 'review-claims', 'r1.json.d');
+  fs.mkdirSync(claim, { recursive: true });
+  const env = { ...process.env, AGENT_MANAGER_REPO_ROOT: act.repoRoot, AGENT_MANAGER_PIPELINE_DIR: act.pipelineDir, AGENT_MANAGER_POOL_STATE_PATH: fx.stateFile };
+  delete env.AGENT_MANAGER_INSTANCES_DIR;
+  delete env.AGENT_MANAGER_PREMIUM_REACH;
+  const dir = path.join(fx.root, 'pkg');
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  for (const f of ['pool-projects.js', 'pipeline-history.js', 'hub-prerequisites.js', 'queue-cache.js', 'dependency-release.js', 'silent-noop.js', 'review-unclaimed.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));
+  copyLib(dir);
+  fs.copyFileSync(fx.projectsPath, path.join(dir, 'projects.json'));
+  const cli = path.join(dir, 'src', 'pool-projects.js');
+  const premium = () => execFileSync('node', [cli, '--premium-projects', 'reviewer'], { env, encoding: 'utf8' }).trim();
+  const deadPid = require('child_process').spawnSync('node', ['-e', ''], { encoding: 'utf8' }).pid;
+  fs.writeFileSync(path.join(claim, 'owner'), `${process.pid} live\n`);
+  assert.equal(premium(), '', 'a live claim in the home instances dir takes the only premium draft');
+  fs.writeFileSync(path.join(claim, 'owner'), `${deadPid} dead\n`);
+  assert.equal(premium(), plain.pipelineDir, 'a dead owner leaves the draft free');
+});
+
 test('CLI: --env-args resolves a non-pool project, --has-premium exits 0/1, --premium-projects lists, --mark-premium writes one home history event', () => {
   const fx = fixture([{ name: 'active' }, { name: 'plain', grepDirs: 'src' }]);
   const [act, plain] = fx.list;
@@ -870,4 +893,74 @@ test('the stalled note keeps one claim per record: a fresh claim blocks a second
   fs.rmSync(path.join(w.other, 'queue', 'review', 'b.json'));
   noteStalledReviews({ ...base, reason: '4', now: new Date(Date.now() + 62 * 60000) });
   assert.equal(fs.readdirSync(claims).length, 1, 'the claim of the record that left review/ is removed');
+});
+
+// Reviewer premium lookup skips a draft with a LIVE review claim in the home instances dir (src/review-unclaimed.js rule); a dead claim still counts.
+const DEAD_PID = 2147483646;
+function writeClaim(instancesDir, name, pid) {
+  const d = path.join(instancesDir, 'review-claims', `${name}.d`);
+  fs.rmSync(d, { recursive: true, force: true });
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'owner'), `${pid} other-reviewer\n`);
+}
+
+test('reviewer hasPremium: a premium review with a live claim is not counted; no claim or a dead claim is', () => {
+  const { hasPremium } = require('./pool-projects.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rev-claim-'));
+  const pipe = path.join(root, 'pipe');
+  const inst = path.join(root, 'instances');
+  fs.mkdirSync(path.join(pipe, 'queue', 'review'), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'review', 'HUB1-01.json'), JSON.stringify({ premiumPriority: true }));
+  try {
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), true, 'no claim');
+    writeClaim(inst, 'HUB1-01.json', process.pid);
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), false, 'live claim');
+    writeClaim(inst, 'HUB1-01.json', DEAD_PID);
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), true, 'dead claim');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('reviewer hasPremium: one claimed and one unclaimed premium review in a project is true; both claimed is false', () => {
+  const { hasPremium } = require('./pool-projects.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rev-mix-'));
+  const pipe = path.join(root, 'pipe');
+  const inst = path.join(root, 'instances');
+  fs.mkdirSync(path.join(pipe, 'queue', 'review'), { recursive: true });
+  for (const n of ['mix-a.json', 'mix-b.json']) fs.writeFileSync(path.join(pipe, 'queue', 'review', n), JSON.stringify({ premiumPriority: true }));
+  try {
+    writeClaim(inst, 'mix-a.json', process.pid);
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), true, 'one unclaimed');
+    writeClaim(inst, 'mix-b.json', process.pid);
+    assert.equal(hasPremium(pipe, { role: 'reviewer', instancesDir: inst }), false, 'both claimed');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('reviewer premiumProjects leaves out a project whose only premium review is live-claimed, and lists one whose claim is dead', () => {
+  const { premiumProjects } = require('./pool-projects.js');
+  const fx = fixture([{ name: 'active' }, { name: 'live' }, { name: 'dead' }]);
+  const active = { repoRoot: fx.list[0].repoRoot, pipelineDir: fx.list[0].pipelineDir };
+  const inst = path.join(fx.root, 'instances');
+  fs.mkdirSync(path.join(fx.list[1].pipelineDir, 'queue', 'review'), { recursive: true });
+  fs.writeFileSync(path.join(fx.list[1].pipelineDir, 'queue', 'review', 'live-1.json'), JSON.stringify({ premiumPriority: true }));
+  fs.mkdirSync(path.join(fx.list[2].pipelineDir, 'queue', 'review'), { recursive: true });
+  fs.writeFileSync(path.join(fx.list[2].pipelineDir, 'queue', 'review', 'dead-1.json'), JSON.stringify({ premiumPriority: true }));
+  writeClaim(inst, 'live-1.json', process.pid);
+  writeClaim(inst, 'dead-1.json', DEAD_PID);
+  const labels = premiumProjects({ role: 'reviewer', projectsPath: fx.projectsPath, stateFile: fx.stateFile, active, now: new Date(), instancesDir: inst }).map((p) => p.label);
+  assert.deepEqual(labels, ['dead']);
+});
+
+test('worker hasPremium gives the same answer with and without a review claim directory', () => {
+  const { hasPremium } = require('./pool-projects.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-claim-'));
+  const pipe = path.join(root, 'pipe');
+  const inst = path.join(root, 'instances');
+  fs.mkdirSync(path.join(pipe, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'pending', 'w-1.json'), JSON.stringify({ premiumPriority: true }));
+  try {
+    const without = hasPremium(pipe, { role: 'worker', instancesDir: inst });
+    writeClaim(inst, 'w-1.json', process.pid);
+    assert.equal(hasPremium(pipe, { role: 'worker', instancesDir: inst }), without);
+    assert.equal(without, true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

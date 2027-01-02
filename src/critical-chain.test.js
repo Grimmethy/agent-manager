@@ -147,6 +147,17 @@ test('clearIfTaskFinished: a chain of two replacements is followed to its end; a
   assert.deepEqual(listedIds(dir), []);
 }));
 
+test('clearIfTaskFinished: a replacement archived with no action does not clear the item; a merged one still does', () => withInstances((dir) => {
+  const q = chainPipe();
+  q.put('done/adhoc-n-1', { ...link('adhoc-n-2'), stacked: null });
+  q.put('done/_archived_no_action/adhoc-n-2', { status: 'done' });
+  cs.setCritical(owner('adhoc-n-1'), dir, NOW);
+  assert.equal(tick(dir, q.pipe), false, 'the replacement did nothing');
+  assert.deepEqual(listedIds(dir), ['adhoc-n-1']);
+  q.put('done/adhoc-n-1', { mergedAt: '2026-12-28T00:00:00Z' });
+  assert.equal(tick(dir, q.pipe), true, 'the listed task itself is merged');
+}));
+
 test('clearIfTaskFinished: a loop of replacements does not clear the item', () => withInstances((dir) => {
   const q = chainPipe();
   q.put('pending/adhoc-l-1', link('adhoc-l-2'));
@@ -183,4 +194,52 @@ test('clearIfTaskFinished: returns false when the checked item is open, even if 
   cs.setCritical(owner('adhoc-h-2'), dir, NOW);
   assert.equal(tick(dir, q.pipe), false, 'the head item is still open');
   assert.deepEqual(listedIds(dir), ['adhoc-h-1']);
+}));
+
+test('replacedById returns null when links is an object, not an array', () => {
+  assert.equal(replacedById({ links: { kind: 'replaced-by', taskId: 'X' } }), null);
+});
+
+test('the cap refuses a third critical item when the max is 2, and the second is accepted', () => withInstances((dir) => {
+  const prev = process.env.AGENT_MANAGER_CRITICAL_MAX;
+  process.env.AGENT_MANAGER_CRITICAL_MAX = '2';
+  try {
+    assert.equal(cs.setCritical(owner('cap-1'), dir, NOW).ok, true);
+    assert.equal(cs.setCritical(owner('cap-2'), dir, NOW).ok, true);
+    const third = cs.setCritical(owner('cap-3'), dir, NOW);
+    assert.equal(third.ok, false);
+    assert.equal(third.refused, true);
+    assert.match(third.error, /cap-1/);
+    assert.match(third.error, /cap-2/);
+    assert.deepEqual(listedIds(dir), ['cap-1', 'cap-2']);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_CRITICAL_MAX; else process.env.AGENT_MANAGER_CRITICAL_MAX = prev;
+  }
+}));
+
+test('a set request from a caller other than the owner is recorded as a suggestion and not added', () => withInstances((dir) => {
+  const res = cs.setCritical({ type: 'task', id: 'gate-1', setBy: 'some-agent' }, dir, NOW);
+  assert.equal(res.ok, false);
+  assert.equal(res.suggested, true);
+  assert.deepEqual(listedIds(dir), []);
+  assert.ok(cs.readSuggestions(dir).some((s) => s.id === 'gate-1'));
+}));
+
+test('setCritical audit line names the project label, not the repo root', () => withInstances((dir) => {
+  const alphaPipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-chain-alpha-'));
+  fs.mkdirSync(path.join(alphaPipe, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(alphaPipe, 'queue', 'pending', 'adhoc-n-1.json'), JSON.stringify({ id: 'adhoc-n-1' }));
+  const alphaRoot = path.join(os.tmpdir(), 'alpha-repo-root-audit-test');
+  const pp = require('./pool-projects.js');
+  const prev = pp.registeredProjects;
+  pp.registeredProjects = () => [{ label: 'alpha', pipelineDir: alphaPipe, repoRoot: alphaRoot }];
+  try {
+    const res = cs.setCritical({ type: 'task', id: 'adhoc-n-1', setBy: 'operator-ui', project: 'beta' }, dir, NOW);
+    assert.equal(res.ok, true);
+    const log = fs.readFileSync(path.join(dir, 'critical-claim-audit.log'), 'utf8');
+    assert.match(log, /requested=beta found=alpha id=adhoc-n-1/);
+    assert.equal(log.includes(alphaRoot), false, 'the audit line must not carry the repo root');
+  } finally {
+    pp.registeredProjects = prev;
+  }
 }));

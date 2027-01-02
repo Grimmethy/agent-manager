@@ -337,6 +337,7 @@ function renderTaskDetailModal(task) {
   }
   html += `<div class="field-label">Domain / Source</div><div>${task.domain || ''} / ${task.source || ''}</div>`;
   if (task.blockedReason) html += `<div class="field-label">Blocked Reason</div><div style="color:var(--bad)">${escapeHtmlBright(task.blockedReason)}</div>`;
+  if (typeof repeatHoldHtml === 'function') html += repeatHoldHtml(task, escapeHtmlBright);
   if (task.branch) html += `<div class="field-label">Branch</div><div>${task.branch}</div>`;
   if (task.promptContext && task.promptContext.prefetchedPaths && task.promptContext.prefetchedPaths.length) {
     html += `<div class="field-label">Prefetched Paths</div><div>${task.promptContext.prefetchedPaths.map(p => `<code>${escapeHtml(p)}</code>`).join('<br>')}</div>`;
@@ -898,7 +899,7 @@ async function answerNeedsClarification(taskId, answer) {
     const res = await fetch(`/api/task/needs-clarification/${encodeURIComponent(taskId)}/answer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ answer }),
+      body: JSON.stringify({ answer, from: 'owner-screen' }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));

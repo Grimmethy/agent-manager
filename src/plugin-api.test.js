@@ -137,3 +137,87 @@ test('plugin API: a script handler registered through the documented API is read
 test('plugin API: task-sources.js re-exports the very taskPriority that lib/task-priority.js defines (a plugin may use either)', () => {
   assert.equal(require('./task-sources.js').taskPriority, require('./lib/task-priority.js').taskPriority);
 });
+
+// Brain-dump close hook contract (apply-core.js seams). Fixtures live in os.tmpdir(); the live brain-dump.json is never touched.
+const { describe, beforeEach, afterEach } = require('node:test');
+
+describe('plugin API: brain-dump close hook contract', () => {
+  const hookFs = require('fs');
+  const hookOs = require('os');
+  const hookPath = require('path');
+  const { applyTask } = require('./apply-task.js');
+  const { setHook, resetHooks } = require('./lib/apply-core.js');
+
+  let tmp;
+  beforeEach(() => {
+    resetHooks();
+    tmp = hookFs.mkdtempSync(hookPath.join(hookOs.tmpdir(), 'plugin-api-hook-'));
+  });
+  afterEach(() => {
+    resetHooks();
+    hookFs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const researchTask = (id) => ({
+    id,
+    domain: 'research',
+    researchDoc: 'Some findings.',
+    promptContext: { secondBrainPath: `research/${id}.md`, brainDumpEntryId: 'BD-1' },
+  });
+  const runApply = (task, brainDumpPath) =>
+    applyTask(task, { repoRoot: tmp, pipelineDir: tmp, secondBrainDir: tmp, brainDumpPath, gitRunner: {} });
+  const writeFixture = (p) =>
+    hookFs.writeFileSync(p, JSON.stringify({ entries: [{ id: 'BD-1', rawText: 'Fixture entry', status: 'open' }] }, null, 2));
+
+  test('default taskResolved hook closes the fixture entry for a resolved task', () => {
+    const bd = hookPath.join(tmp, 'brain-dump.json');
+    writeFixture(bd);
+    const result = runApply(researchTask('hook-default-1'), bd);
+    assert.equal(result.succeeded, true);
+    const entry = JSON.parse(hookFs.readFileSync(bd, 'utf8')).entries[0];
+    assert.equal(entry.status, 'actioned');
+  });
+
+  test('a replacement taskResolved receives task, brainDumpPath and note', () => {
+    const calls = [];
+    setHook('taskResolved', (args) => calls.push(args));
+    const bd = hookPath.join(tmp, 'brain-dump.json');
+    const task = researchTask('hook-replace-1');
+    runApply(task, bd);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].task, task);
+    assert.equal(calls[0].brainDumpPath, bd);
+    assert.match(calls[0].note, /-- Task: hook-replace-1$/);
+  });
+
+  test('a replacement storeAdapter is used and the default fixture file is untouched', () => {
+    const closeCalls = [];
+    setHook('storeAdapter', { closeEntry: (args) => closeCalls.push(args) });
+    const bd = hookPath.join(tmp, 'brain-dump.json');
+    writeFixture(bd);
+    const before = hookFs.readFileSync(bd, 'utf8');
+    runApply(researchTask('hook-store-1'), bd);
+    assert.equal(closeCalls.length, 1);
+    assert.equal(closeCalls[0].brainDumpEntryId, 'BD-1');
+    assert.equal(hookFs.readFileSync(bd, 'utf8'), before);
+  });
+
+  test('a throwing taskResolved replacement does not fail the apply and is logged', () => {
+    setHook('taskResolved', () => { throw new Error('boom'); });
+    const logged = [];
+    const origError = console.error;
+    console.error = (...a) => logged.push(a.join(' '));
+    let result;
+    try {
+      result = runApply(researchTask('hook-throw-1'), hookPath.join(tmp, 'brain-dump.json'));
+    } finally {
+      console.error = origError;
+    }
+    assert.equal(result.succeeded, true);
+    assert.ok(logged.some((l) => /taskResolved hook/.test(l) && /hook-throw-1/.test(l) && /boom/.test(l)), `logged: ${logged.join(' | ')}`);
+  });
+
+  test('setHook rejects an unknown hook name', () => {
+    assert.throws(() => setHook('noSuchHook', () => {}), /unknown hook "noSuchHook"/);
+  });
+});

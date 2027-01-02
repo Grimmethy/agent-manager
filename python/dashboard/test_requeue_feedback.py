@@ -342,6 +342,72 @@ class RequeueFeedbackTest(unittest.TestCase):
         self.assertEqual(pending.get("priorRejectionFeedback"), ["clarified"])
         self.assertNotIn("priorCorrections", pending)
 
+    def _requeued_event(self, pending):
+        return next(ev for ev in pending["history"] if isinstance(ev, dict) and ev.get("stage") == "requeued")
+
+    def test_feedback_at_cap_is_kept_whole(self):
+        """Exactly REQUEUE_FEEDBACK_MAX_CHARS characters are stored unchanged."""
+        task_id = "adhoc-requeue-feedback-cap-exact"
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "history": [{"stage": "created", "at": "1"}],
+        })
+        resp = self._requeue("blocked", task_id, {"feedback": "a" * 2000})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        pending = self._read_pending(task_id)
+        self.assertEqual(len(pending["priorCorrections"][-1]["text"]), 2000)
+        self.assertEqual(len(self._requeued_event(pending)["requeueFeedback"]), 2000)
+
+    def test_feedback_one_over_cap_is_cut_to_2000(self):
+        """2001 characters are cut to the cap, in the mark and in the history event."""
+        task_id = "adhoc-requeue-feedback-cap-over"
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "history": [{"stage": "created", "at": "1"}],
+        })
+        resp = self._requeue("blocked", task_id, {"feedback": "a" * 2001})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        pending = self._read_pending(task_id)
+        self.assertEqual(len(pending["priorCorrections"][-1]["text"]), 2000)
+        self.assertEqual(len(self._requeued_event(pending)["requeueFeedback"]), 2000)
+
+    def test_control_chars_removed_and_surrounding_whitespace_trimmed(self):
+        """Control characters are deleted and the result is trimmed."""
+        task_id = "adhoc-requeue-feedback-controls"
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "history": [{"stage": "created", "at": "1"}],
+        })
+        resp = self._requeue("blocked", task_id, {"feedback": "\x01 hello\x7f\t"})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        self.assertEqual(self._read_pending(task_id)["priorCorrections"][-1]["text"], "hello")
+
+    def test_feedback_of_only_control_chars_and_whitespace_stores_nothing(self):
+        """Feedback that is only control characters and whitespace stores no mark and no history feedback."""
+        task_id = "adhoc-requeue-feedback-only-controls"
+        self._write_task("blocked", task_id, {
+            "id": task_id, "domain": "adhoc", "source": "manual", "title": "T",
+            "history": [{"stage": "created", "at": "1"}],
+        })
+        resp = self._requeue("blocked", task_id, {"feedback": "\x00\x1f \t"})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        pending = self._read_pending(task_id)
+        self.assertNotIn("priorCorrections", pending)
+        self.assertNotIn("priorRejectionFeedback", pending)
+        self.assertNotIn("requeueFeedback", self._requeued_event(pending))
+
+    def test_needs_clarification_feedback_appends_after_existing_entries(self):
+        """Feedback from needs-clarification is appended after the existing priorRejectionFeedback entries, in order."""
+        task_id = "adhoc-requeue-feedback-ordered"
+        self._write_task("needs-clarification", task_id, {
+            "id": task_id, "domain": "default", "source": "observability_fix", "title": "T",
+            "history": [{"stage": "created", "at": "1"}],
+            "priorRejectionFeedback": ["one", "two"],
+        })
+        resp = self._requeue("needs-clarification", task_id, {"feedback": "three"})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        self.assertEqual(self._read_pending(task_id).get("priorRejectionFeedback"), ["one", "two", "three"])
+
 
 def _build_whole_requeue_test(self):
         """A requeue of a task whose promptContext.rawText carries a build-whole directive keeps that line in the fresh record's rawText."""
@@ -460,7 +526,7 @@ class RequeueCallerTest(unittest.TestCase):
 
     def test_answer_keeps_named_caller(self):
         self._clarification_task("caller-answer-1")
-        resp = self._answer("caller-answer-1", {"answer": "option B", "caller": "person-jo"})
+        resp = self._answer("caller-answer-1", {"answer": "option B", "caller": "person-jo", "from": "owner-screen"})
         self.assertEqual(resp.status_code, 200, resp.get_json())
         record = self._read("adhoc", "caller-answer-1")
         ev = self._event(record, "needs-clarification-resolved")
@@ -474,6 +540,22 @@ class RequeueCallerTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_json())
         ev = self._event(self._read("adhoc", "caller-answer-2"), "needs-clarification-resolved")
         self.assertEqual(ev.get("caller"), "unknown")
+
+    def test_padded_caller_is_stored_trimmed(self):
+        self._blocked_task("caller-requeue-4")
+        resp = self._requeue("caller-requeue-4", {"caller": "  alice  "})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        ev = self._event(self._read("pending", "caller-requeue-4"), "requeued")
+        self.assertEqual(ev.get("caller"), "alice")
+
+    def test_blank_caller_is_recorded_as_unknown(self):
+        for i, blank in enumerate(("", "   ")):
+            task_id = f"caller-blank-{i}"
+            self._blocked_task(task_id)
+            resp = self._requeue(task_id, {"caller": blank})
+            self.assertEqual(resp.status_code, 200, resp.get_json())
+            ev = self._event(self._read("pending", task_id), "requeued")
+            self.assertEqual(ev.get("caller"), "unknown")
 
 
 if __name__ == "__main__":

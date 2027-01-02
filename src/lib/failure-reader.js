@@ -81,19 +81,35 @@ const CATEGORIES = [
   ['unreliable-grounding', /unreliable-grounding \(harness-side\)/i],
   ['missing-code-diff', /missing-code-diff/i],
   ['external-state-needed', /requires external-state operation/i],
+  // the six stuck-record categories (step 1 of 4). The drain entry reads the record's runs; the others match the text.
+  ['drain-failing-every-run', (rec) => { try { const runs = rec && rec.runs; return Array.isArray(runs) && runs.length > 0 && runs.every((r) => r !== null && typeof r === 'object' && r.ok === false); } catch { return false; } }],
+  ['done-pointing ledger row', /ledger row[^\n]*\b(done|finished)\b/i],
+  ['needs-clarification', /needs[- ]clarification/i],
+  ['parked', /\bparked\b/i],
+  ['stalled', /\bstalled\b/i],
+  ['blocked', /\bblocked\b/i],
 ];
 // A needs-clarification event usually has no detail of its own: its reason is on the record (needsClarification.reason / openQuestions). An event with no text
 // anywhere is 'no-reason-given' (the request's 'needs-clarification events that carry no reason at all').
 const NO_REASON = 'no-reason-given';
+
+// A function matcher reads the record; a throw counts as no match.
+function matchesRecord(m, rec) { try { return m(rec) === true; } catch { return false; } }
 
 function classify(detail, rec) {
   let text = typeof detail === 'string' ? detail : (detail == null ? '' : JSON.stringify(detail));
   if (!text.trim() && rec && typeof rec === 'object') {
     const nc = rec.needsClarification && typeof rec.needsClarification === 'object' ? rec.needsClarification : {};
     text = [nc.reason, nc.openQuestions, rec.blockedReason].filter((x) => typeof x === 'string' && x.trim()).join(' ');
-    if (!text.trim()) return NO_REASON;
+    if (!text.trim()) {
+      // no text anywhere: only a record-based matcher (drain) can name the event
+      for (const [cause, m] of CATEGORIES) if (typeof m === 'function' && matchesRecord(m, rec)) return cause;
+      return NO_REASON;
+    }
   }
-  for (const [cause, re] of CATEGORIES) if (re.test(text)) return cause;
+  for (const [cause, m] of CATEGORIES) {
+    if (typeof m === 'function' ? matchesRecord(m, rec) : m.test(text)) return cause;
+  }
   return 'unclassified';
 }
 
@@ -121,7 +137,16 @@ function recordFiles(qdir) {
 }
 
 function loadRecords(projectsPath) {
-  const projects = readJson(projectsPath);
+  return loadRecordsForProjects(readJson(projectsPath));
+}
+
+// The records of one pipelineDir's queue, for the sweep: the same reader as loadRecords, with a single project whose queue is <pipelineDir>/queue.
+// A pipelineDir with no queue/ folder gives an empty map (recordFiles reads nothing), not an error.
+function loadRecordsFromPipelineDir(pipelineDir) {
+  return loadRecordsForProjects([{ repoRoot: pipelineDir, pipelineDir }]);
+}
+
+function loadRecordsForProjects(projects) {
   const seenQueues = new Set();
   const byId = new Map();
   for (const p of Array.isArray(projects) ? projects : []) {
@@ -312,4 +337,4 @@ async function readDraftingReport(opts = {}) {
   return { from: new Date(since).toISOString().slice(0, 10), to: new Date(until).toISOString().slice(0, 10), ...grouped };
 }
 
-module.exports = { readFailures, readFailureReport, readDraftingReport, classify, CATEGORIES, FAIL_STAGES, NO_REASON };
+module.exports = { readFailures, readFailureReport, readDraftingReport, loadRecordsFromPipelineDir, classify, CATEGORIES, FAIL_STAGES, NO_REASON };

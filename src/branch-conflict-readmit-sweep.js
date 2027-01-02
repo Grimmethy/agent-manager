@@ -44,6 +44,7 @@ const { liveSiblingsOnBranch, buildQueueSnapshot, bare } = require('./lib/shared
 const queueEvents = require('./queue-events.js');
 const { requeueBlockedTask } = require('./chat-task-requeue.js');
 const { readBaseSha } = require('./base-ref-sha.js');
+const finishedRecords = require('./finished-records.js');
 
 const SETTLE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 1;
@@ -146,7 +147,7 @@ function priorVerdictFor(task, branch, sha, files, mainBranch, nowIso, attempt) 
 // { pipelineDir, repoRoot, mainBranch?, now?, dryRun?, git?, requeue?, fetch?, modeOverride? } -> Promise<summary>
 async function sweepBranchConflicts({
   pipelineDir, repoRoot, mainBranch = 'main', now = Date.now(), dryRun = false,
-  git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs, allowHumanPrioritised = false,
+  git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs, allowHumanPrioritised = false, indexDir = null, runId = String(now),
 } = {}) {
   const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], requeued: [], exhausted: [], cleared: [], skipped: [], errors: 0, journal: { events: journalOn(env), fullScan: false, mergeRun: false, pendingRun: false, idle: false, corrections: 0 } };
   if (summary.mode === 'off' || !pipelineDir || !repoRoot) return summary;
@@ -159,7 +160,21 @@ async function sweepBranchConflicts({
   const state = prevState || {};
   const nextState = {};
   const doneDir = path.join(queueDir, 'done');
-  const listDone = () => { try { return fsImpl.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch { return []; } };
+  const listDone = () => {
+    if (indexDir) {
+      let handle = null;
+      try {
+        handle = finishedRecords.openFinishedRecords({ indexDir, projects: { [doneDir]: doneDir }, runId, readRecord: (p) => readJson(p, fsImpl) });
+      } catch (err) {
+        if (!err || err.code !== 'FINISHED_RECORDS_OPEN') throw err;
+        console.error(`branch-conflict-readmit: finished-records index unavailable (run ${runId}); reading ${doneDir} directly: ${err.message}`);
+      }
+      if (handle) {
+        try { return handle.readFactsByProject(doneDir).filter((f) => f.terminalDisposition === 'pending-merge').map((f) => f.file); } finally { handle.close(); }
+      }
+    }
+    try { return fsImpl.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch { return []; }
+  };
   const writeScan = (data) => {
     fsImpl.mkdirSync(path.dirname(scanStatePath(pipelineDir)), { recursive: true });
     fsImpl.writeFileSync(scanStatePath(pipelineDir), JSON.stringify(data));
@@ -338,11 +353,7 @@ if (require.main === module) {
   const { detectDefaultBranch } = require('./git-runner.js');
   const cfg = getConfig();
   const dryRun = process.argv.includes('--dry-run');
-  // Publish the node code bundle first (FF-13): this run is the watchdog's "a remote ref changed" trigger. It only publishes, and a failure never stops the sweep.
-  const publish = dryRun ? Promise.resolve(null) : require('./live-checkout-sync.js').publishFromSweep(cfg.repoRoot, cfg.pipelineDir).then((r) => {
-    if (r.action !== 'skipped') console.error(`code-publish: ${JSON.stringify(r)}`);
-  }).catch((e) => console.error(`code-publish: ${(e && e.message) || e}`));
-  publish.then(() => sweepBranchConflicts({ pipelineDir: cfg.pipelineDir, repoRoot: cfg.repoRoot, mainBranch: detectDefaultBranch(cfg.repoRoot), dryRun })).then((s) => {
+  sweepBranchConflicts({ pipelineDir: cfg.pipelineDir, repoRoot: cfg.repoRoot, mainBranch: detectDefaultBranch(cfg.repoRoot), dryRun, indexDir: cfg.doneRecordIndexDir }).then((s) => {
     const ids = (a) => (a.length ? ` [${a.map((x) => x.id).join(', ')}]` : '');
     process.stdout.write(`mode=${s.mode} checked=${s.checked} observed=${s.observed.length} settling=${s.settling.length} requeued=${s.requeued.length}${ids(s.requeued)} exhausted=${s.exhausted.length}${ids(s.exhausted)} cleared=${s.cleared.length} errors=${s.errors} superseded=${superseded}${dryRun ? ' (dry run)' : ''}\n`);
   }).catch((e) => { console.error('[branch-conflict-readmit]', (e && e.stack) || e); process.exit(1); });

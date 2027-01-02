@@ -18,6 +18,13 @@ MIN_AVAIL_MB = 10240   # same limits as src/forge-mode.js (MIN_AVAIL_MB, MAX_IO_
 MAX_IO_SOME10 = 50
 VM_FREES_MB = 4300     # what shutting the P40 VM down gives back (src/forge-mode.js FORGE_MODE_VM_MB default)
 
+# Limits (shared with src/forge-mode.js):
+#   ACQUIRE_LIMIT_MS = 1020000  (acquire 1020 s)
+#   PromptForge start limit = 300 s  (named in comments only)
+#   Window run ENTER_WAIT = 900 s  (named in comments only)
+# Required ordering: 900 < 1020 < 1080
+GPU_ON_LIMIT_S = 1080
+
 
 def run_script(args, timeout=60):
     """-> (exit code, stdout). A missing node, a timeout or any OS error is exit 1 with the message as stdout."""
@@ -70,7 +77,7 @@ def record_transition(args):
 
 
 def run_then_record(args):
-    code, _ = run_script(args, 600)
+    code, _ = run_script(args, GPU_ON_LIMIT_S)
     if code == 0:
         record_transition(args)
 

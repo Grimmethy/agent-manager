@@ -192,3 +192,57 @@ test('the yield line carries the marker reason and the numbers', () => {
   const c = world({ marker: marker('critical', { reason: 'io stall full 47.63%', numbers: calm({ io_full: 47.63 }) }) }).run('mem_pressure_high');
   assert.match(c.log, /host memory pressure critical \(broker marker\): io stall full 47\.63%; avail 5379 MB/);
 });
+
+// Checks brain-dump/mem-tight-stalls-io-some-open-decision.md against the real io_some default in scripts/agent-manager-common.sh.
+const NOTE_PATH = path.join(__dirname, '..', 'brain-dump', 'mem-tight-stalls-io-some-open-decision.md');
+const IO_SOME = 'AGENT_MANAGER_TIGHT_YIELD_IO_SOME';
+const NOT_CHANGED = 'This note does not change the default.';
+
+// Pure: returns a list of failed claims; an empty list means the note is consistent with the code. No file I/O.
+function checkIoSomeNote(noteText, codeText) {
+  const failures = [];
+  if (!noteText.includes(IO_SOME)) failures.push('note does not name ' + IO_SOME);
+  const noteDefault = new RegExp(IO_SOME + '` [(]default ([0-9]+)').exec(noteText);
+  const codeDefault = new RegExp(IO_SOME + ':-([0-9]+)[}]').exec(codeText);
+  if (!codeDefault) failures.push('code default for ' + IO_SOME + ' not found');
+  if (!noteDefault) failures.push('note does not state a default for ' + IO_SOME);
+  else if (codeDefault && noteDefault[1] !== codeDefault[1]) failures.push('note default ' + noteDefault[1] + ' differs from code default ' + codeDefault[1]);
+  if (!noteText.includes(NOT_CHANGED)) failures.push('note lost the does-not-change-the-default statement');
+  return failures;
+}
+
+test('the io_some note matches the code default and keeps its claims (real files)', () => {
+  const note = fs.readFileSync(NOTE_PATH, 'utf8');
+  const code = fs.readFileSync(COMMON_SH, 'utf8');
+  assert.deepEqual(checkIoSomeNote(note, code), []);
+});
+
+test('mutant M1: a stated default that differs from the code default fails', () => {
+  const note = fs.readFileSync(NOTE_PATH, 'utf8');
+  const code = fs.readFileSync(COMMON_SH, 'utf8');
+  const mutant = note.replace('(default 20, line 439)', '(default 25, line 439)');
+  assert.notEqual(mutant, note, 'mutant M1 did not change the note');
+  const failures = checkIoSomeNote(mutant, code);
+  assert.ok(failures.length >= 1);
+  assert.match(failures.join('\n'), /differs from code default 20/);
+});
+
+test('mutant M2: a note without the env var name fails', () => {
+  const note = fs.readFileSync(NOTE_PATH, 'utf8');
+  const code = fs.readFileSync(COMMON_SH, 'utf8');
+  const mutant = note.split(IO_SOME).join('REMOVED_NAME');
+  assert.notEqual(mutant, note, 'mutant M2 did not change the note');
+  const failures = checkIoSomeNote(mutant, code);
+  assert.ok(failures.length >= 1);
+  assert.match(failures.join('\n'), /does not name/);
+});
+
+test('mutant M3: a note that drops its does-not-change-the-default statement fails', () => {
+  const note = fs.readFileSync(NOTE_PATH, 'utf8');
+  const code = fs.readFileSync(COMMON_SH, 'utf8');
+  const mutant = note.replace(NOT_CHANGED, '');
+  assert.notEqual(mutant, note, 'mutant M3 did not change the note');
+  const failures = checkIoSomeNote(mutant, code);
+  assert.ok(failures.length >= 1);
+  assert.match(failures.join('\n'), /lost the does-not-change/);
+});
