@@ -121,7 +121,18 @@ function checkKnownLeads(task, worktreeDir) {
 function knownLeadPromptNote(task) {
   const n = knownCount(task);
   if (!n) return '';
-  return 'Already known leads: ' + n + ' URLs are on the known list. Do not hand in any of them again.';
+  const ctx = (task && task.promptContext) || {};
+  const knownUrls = Array.isArray(ctx.knownUrls) ? ctx.knownUrls : [];
+  let note = 'Already known leads: ' + n + ' URLs are on the known list.';
+  if (knownUrls.length > 0) {
+    note += ' First known URL: ' + knownUrls[0] + '.';
+  }
+  note += ' Do not hand in any of them again.';
+  // Cap at 4000 characters to fit in the prompt context
+  if (note.length > 4000) {
+    note = note.slice(0, 3990) + '... (truncated)';
+  }
+  return note;
 }
 
 function knownLeadFollowUpNote(task) {

@@ -121,6 +121,27 @@ test('knownLeadPromptNote states the size of the known list when there is one', 
   assert.match(lead.knownLeadFollowUpNote({ id: 't7', promptContext: { knownUrls: KNOWN } }), /942 known URLs/);
 });
 
+test('knownLeadPromptNote includes the first URL but not the last URL, and stays under 4000 chars', () => {
+  const note = lead.knownLeadPromptNote({ id: 't8', promptContext: { knownUrls: KNOWN } });
+  // Should contain the first URL
+  assert.ok(note.includes('https://github.com/o/repo0'), 'prompt note should include the first URL');
+  // Should NOT contain the last URL (repo941)
+  assert.ok(!note.includes('https://github.com/o/repo941'), 'prompt note should NOT include the last URL');
+  // Should be at most 4000 characters
+  assert.ok(note.length <= 4000, 'prompt note should be at most 4000 characters, got ' + note.length);
+});
+
+test('checkKnownLeads matches a URL near the end of a 942-entry list', () => {
+  withRepo(['intro'], (dir) => {
+    fs.appendFileSync(path.join(dir, 'leads.md'), '- found https://github.com/o/repo941\n');
+    const r = lead.checkKnownLeads({ id: 't9', promptContext: { knownUrls: KNOWN } }, dir);
+    assert.equal(r.known, 942);
+    assert.equal(r.handedIn, 1);
+    assert.deepEqual(r.matches, ['https://github.com/o/repo941']);
+    assert.match(lead.knownLeadResultLine(r), /^FAIL: 1 handed-in lead\(s\) already known/);
+  });
+});
+
 test('handedInUrls ignores removed lines and keeps only what the draft adds', () => {
   const diff = [
     'diff --git a/leads.md b/leads.md',
