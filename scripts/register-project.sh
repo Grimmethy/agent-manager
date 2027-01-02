@@ -9,16 +9,25 @@
 # (/api/second-brain/projects) -- missing either one silently breaks a different part of
 # the dashboard (this session already hit that gap once).
 #
-# Usage: scripts/register-project.sh <name> <repo_dir> <pipeline_dir>
+# Usage: scripts/register-project.sh [--pool] <name> <repo_dir> <pipeline_dir>
 set -euo pipefail
 
-NAME="${1:?usage: $0 <name> <repo_dir> <pipeline_dir>}"
-REPO_DIR="${2:?usage: $0 <name> <repo_dir> <pipeline_dir>}"
-PIPELINE_DIR="${3:?usage: $0 <name> <repo_dir> <pipeline_dir>}"
+POOL=""
+POSARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --pool) POOL=1 ;;
+    --*) echo "usage: $0 [--pool] <name> <repo_dir> <pipeline_dir>" >&2; exit 1 ;;
+    *) POSARGS+=("$arg") ;;
+  esac
+done
+NAME="${POSARGS[0]:?usage: $0 [--pool] <name> <repo_dir> <pipeline_dir>}"
+REPO_DIR="${POSARGS[1]:?usage: $0 [--pool] <name> <repo_dir> <pipeline_dir>}"
+PIPELINE_DIR="${POSARGS[2]:?usage: $0 [--pool] <name> <repo_dir> <pipeline_dir>}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-PROJECTS_JSON="$PACKAGE_ROOT/projects.json"
+PROJECTS_JSON="${AGENT_MANAGER_PROJECTS_JSON:-$PACKAGE_ROOT/projects.json}"
 SECOND_BRAIN_DIR="${SECOND_BRAIN_DIR:-/media/wok/model-cache/SecondBrain}"
 
 echo "[register-project] ensuring task-domains.json has every standard domain"
@@ -38,10 +47,11 @@ else
 fi
 
 echo "[register-project] registering in projects.json"
-python3 - "$PROJECTS_JSON" "$REPO_DIR" "$PIPELINE_DIR" "$NAME" <<'PYEOF'
+python3 - "$PROJECTS_JSON" "$REPO_DIR" "$PIPELINE_DIR" "$NAME" "$POOL" <<'PYEOF'
 import json, sys, os
 
-projects_json, repo_dir, pipeline_dir, name = sys.argv[1:5]
+projects_json, repo_dir, pipeline_dir, name, pool_arg = sys.argv[1:6]
+pool_flag = pool_arg == "1"
 try:
     with open(projects_json) as f:
         entries = json.load(f)
@@ -55,13 +65,17 @@ if not isinstance(entries, list):
     sys.exit(1)
 
 norm = os.path.normpath(repo_dir)
+prior_pool = any(e.get("pool") is True for e in entries if os.path.normpath(e.get("repoRoot", "")) == norm)
 entries = [e for e in entries if os.path.normpath(e.get("repoRoot", "")) != norm]
-entries.insert(0, {
+new_entry = {
     "repoRoot": repo_dir,
     "pipelineDir": pipeline_dir,
     "domainsPath": f"{pipeline_dir}/task-domains.json",
     "label": name,
-})
+}
+if pool_flag or prior_pool:
+    new_entry["pool"] = True
+entries.insert(0, new_entry)
 
 with open(projects_json, "w") as f:
     json.dump(entries, f, indent=2)
