@@ -220,6 +220,13 @@ function hasSelfProjectSignal(checkText, selfLabel) {
   return hasChangeVerb && selfSubject;
 }
 
+// A note proposing an entirely NEW standalone product/plugin is not a change to an existing
+// project even if that project's name appears in it. Restored from commit 7f13f23 (dropped
+// when the self-recovery path was reworked). Used as a guard term on the self-recovery if.
+function standaloneNewNote(text) {
+  return /\bplugin\b/i.test(text) && /\b(build|new|standalone|separate|create a|spin ?up|its own)\b/i.test(text);
+}
+
 // Recovers `belongsToProject` when the classifier left it null (or set a label that isn't
 // tracked) for a note that is plainly a concrete change to this pipeline's own codebase --
 // the dominant failure of the blocked backlog. Returns { belongsToProject, actionable }
@@ -306,7 +313,7 @@ function deriveBelongsToProject(parsed, promptContext = {}) {
   }
 
   // Self-project recovery for a concrete change to this pipeline itself.
-  if (selfLabel && !parsed.requiresResearch && hasSelfProjectSignal(text, selfLabel)) {
+  if (selfLabel && !parsed.requiresResearch && hasSelfProjectSignal(text, selfLabel) && !standaloneNewNote(text)) {
     return { belongsToProject: selfLabel, actionable: true };
   }
 

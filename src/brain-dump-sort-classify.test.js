@@ -104,6 +104,22 @@ test('deriveBelongsToProject does NOT recover for a standalone-plugin idea', () 
   assert.equal(r.belongsToProject, null);
 });
 
+test('deriveBelongsToProject does NOT self-recover a standaloneNew note that carries a self signal', () => {
+  const r = deriveBelongsToProject(
+    { belongsToProject: null, actionable: true },
+    { ...SELF, rawText: 'Fix the pipeline dashboard retry loop and build the plugin wrapper' },
+  );
+  assert.equal(r.belongsToProject, null);
+});
+
+test('deriveBelongsToProject still self-recovers a non-standalone note with the same self signal', () => {
+  const r = deriveBelongsToProject(
+    { belongsToProject: null, actionable: true },
+    { ...SELF, rawText: 'Fix the pipeline dashboard retry loop so drafts persist' },
+  );
+  assert.equal(r.belongsToProject, 'agent-manager');
+});
+
 test('deriveBelongsToProject does NOT recover when requiresResearch', () => {
   const r = deriveBelongsToProject(
     { belongsToProject: null, requiresResearch: true },
