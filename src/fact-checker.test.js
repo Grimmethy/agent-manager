@@ -22,6 +22,24 @@ const { execFileSync } = require('child_process');
 // Matching assertions compare only the matching key (type, detail); record-shape fields are checked separately.
 const brief = (list) => list.map(({ type, detail }) => ({ type, detail }));
 
+// --- groundingFailed option on checkGroundedValues (step 1 of 2): with no grounding text, a
+// not-requested check returns [], and a failed grounding build reports one unverified finding.
+test('checkGroundedValues returns [] when grounding was not requested (no sourceText, no options)', () => {
+  const draft = 'The endpoint is https://made-up-host.example.com/v1/items and the field is widgetCount.';
+  assert.deepEqual(checkGroundedValues(draft, undefined, null, undefined, new Set()), []);
+  assert.deepEqual(checkGroundedValues(draft, '', null, undefined, new Set(), undefined, undefined, {}), []);
+});
+
+test('checkGroundedValues with groundingFailed and no sourceText reports one unverified ungrounded-field finding', () => {
+  const draft = 'The endpoint is https://made-up-host.example.com/v1/items.';
+  const flags = checkGroundedValues(draft, undefined, null, undefined, new Set(), undefined, undefined, { groundingFailed: true });
+  assert.equal(flags.length, 1);
+  assert.equal(flags[0].type, 'ungrounded-field');
+  assert.deepEqual(Object.keys(flags[0]).sort(), ['citedValue', 'detail', 'groundingExcerpt', 'groundingSource', 'type']);
+  assert.equal(flags[0].citedValue, null);
+  assert.equal(flags[0].groundingSource, null);
+});
+
 // --- printed-and-read marker exemption (2026-12-22): a capital-letter marker that the draft's
 // own added lines print (echo/printf) AND read back (a regex literal, or a line calling
 // grep/match/matchAll) is a script artifact, not a claimed value. Print and read must sit on
