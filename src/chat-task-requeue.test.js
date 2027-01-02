@@ -152,9 +152,56 @@ test('requeueBlockedTask (Chat): a sibling check that fails once and then finds 
     () => answers.shift(),
     (chat) => chat.requeueBlockedTask(dir, dir, 'c2', { state: 'blocked' }),
   );
-  assert.equal(result.ok, true);
+  assert.deepEqual(result, { ok: true, id: 'c2' });
   assert.equal(exists(at(dir, 'pending', 'c2.json')), true);
   assert.equal(exists(at(dir, 'blocked', 'c2.json')), false);
+});
+
+test('requeueBlockedTask (Chat): a sibling check that fails twice returns the exact refusal literal with the branch name and error', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'c1', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/c1-branch' }] });
+  const result = await withStubbedSiblingCheck(
+    () => ({ siblings: [], error: 'timed out after 20s' }),
+    (chat) => chat.requeueBlockedTask(dir, dir, 'c1', { state: 'blocked' }),
+  );
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.error, 'sibling check failed twice for agent/c1-branch: timed out after 20s; nothing was changed, try again');
+  assert.equal(exists(at(dir, 'blocked', 'c1.json')), true, 'the record stays in blocked/');
+  assert.equal(exists(at(dir, 'pending', 'c1.json')), false, 'nothing is moved to pending/');
+});
+
+test('requeueBlockedTask (Chat): an applied branch with no siblings is deleted (not kept), proving the appliedBranch && short-circuit', async () => {
+  const dir = makePipeline();
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-keep-bare-'));
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+  fs.writeFileSync(path.join(dir, 'README.md'), 'x\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: dir });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+  execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: dir });
+  execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: dir });
+  execFileSync('git', ['push', '-q', 'origin', 'main:agent/c3-branch'], { cwd: dir });
+  write(dir, 'blocked', { id: 'c3', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x',
+    history: [{ stage: 'applied', at: 'x', detail: 'agent/c3-branch' }] });
+  const result = await withStubbedSiblingCheck(
+    () => ({ siblings: [] }),
+    (chat) => chat.requeueBlockedTask(dir, dir, 'c3', { state: 'blocked' }),
+  );
+  assert.deepEqual(result, { ok: true, id: 'c3' });
+  const moved = read(at(dir, 'pending', 'c3.json'));
+  const stages = moved.history.map((h) => h.stage);
+  assert.ok(!stages.includes('branch-kept'), 'no branch-kept entry when there are no siblings');
+  assert.ok(stages.includes('abandoned'), 'an abandoned entry is added');
+});
+
+test('requeueBlockedTask: success returns { ok: true, id } exactly on a minimal blocked requeue', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 't-ok', domain: 'core', source: 'adhoc', title: 'x', promptContext: { rawText: 'x' }, createdAt: 'x', history: [] });
+  const result = await requeueBlockedTask(dir, dir, 't-ok', { state: 'blocked' });
+  assert.deepEqual(result, { ok: true, id: 't-ok' });
 });
 
 // --- answerNeedsClarification -----------------------------------------------------------
