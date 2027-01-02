@@ -57,6 +57,49 @@ function checkStructure(implementResponse) {
   return { ok: true };
 }
 
+// Bounded structured verdict over the same required-section rules checkStructure applies.
+// Pure: reads only the text it is given. Each location carries `at` (artifactPath:line),
+// the candidate id and the finding type -- never candidate text.
+const VERDICT_LOCATION_CAP = 20;
+
+function structureVerdict(implementResponse, { artifactPath = '', locationCap = VERDICT_LOCATION_CAP } = {}) {
+  const text = String(implementResponse ?? '').trim();
+  if (isEffectivelyEmptyResponse(text)) {
+    return { status: 'empty', total: 0, byType: {}, locations: [], truncated: false };
+  }
+
+  const lines = text.split('\n');
+  const headings = [];
+  lines.forEach((line, i) => {
+    const m = /^###\s+(AC-\d+)/.exec(line);
+    if (m) headings.push({ id: m[1], index: i });
+  });
+
+  const findings = [];
+  if (headings.length === 0) findings.push({ type: 'no-candidate-headings', line: 1, id: null });
+
+  headings.forEach((h, k) => {
+    const end = k + 1 < headings.length ? headings[k + 1].index : lines.length;
+    const body = lines.slice(h.index + 1, end).join('\n');
+    for (const section of ['Problem', 'Solution', 'Benefits']) {
+      if (!new RegExp(`^${section}:`, 'im').test(body)) {
+        findings.push({ type: `missing-${section}`, line: h.index + 1, id: h.id });
+      }
+    }
+  });
+
+  const byType = {};
+  for (const f of findings) byType[f.type] = (byType[f.type] || 0) + 1;
+  const total = findings.length;
+  return {
+    status: total > 0 ? 'errors_found' : 'success',
+    total,
+    byType,
+    locations: findings.slice(0, locationCap).map((f) => ({ at: `${artifactPath}:${f.line}`, id: f.id, type: f.type })),
+    truncated: total > locationCap,
+  };
+}
+
 // Matches queue-watchdog.ps1's own local-model reject-retry limit (a total of 3 failures
 // before giving up) -- same tolerance, different failure axis.
 const MAX_STRUCT_FAILURES = 3;
@@ -147,4 +190,4 @@ if (require.main === module) {
   process.stdout.write(JSON.stringify(result));
 }
 
-module.exports = { checkStructure, recordArchDiscoveryStructFailure, recordArchImportStructFailure };
+module.exports = { checkStructure, structureVerdict, recordArchDiscoveryStructFailure, recordArchImportStructFailure };
