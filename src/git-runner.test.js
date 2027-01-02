@@ -121,7 +121,7 @@ test('shared checkout: an untracked file that origin/main also has is stashed by
   assert.ok(logOutput.some(l => /stashed by name/.test(l) && /notes\.txt/.test(l)), 'notice names notes.txt');
 });
 
-test('resetToMain auto-stashes an untracked file too (stash -u), then pops it back', () => {
+test('shared checkout: an untracked file not on origin/main is left in place (no -u used)', () => {
   const { repoDir } = makeRepoWithOrigin();
   const runner = createRealGitRunner(repoDir);
 
