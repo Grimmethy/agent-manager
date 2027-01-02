@@ -141,7 +141,7 @@ function positiveNumber(value, name) {
 
 // Known capability keys and their allowed values. Anything else is dropped silently so a future field does not poison an old record.
 const CAPABILITY_KEYS = ['reviewCapable'];
-const CAPABILITY_BOOL_RE = /^(true|false)$/;
+const CAPABILITY_BOOL_RE = /^(true|false|shadow)$/;
 
 // Normalizes a capabilities payload: keeps only known keys, coerces to boolean strings, falls back to previous for any missing key. Returns {} when nothing
 // usable is provided (never returns undefined or null).
