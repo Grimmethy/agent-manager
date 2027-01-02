@@ -369,19 +369,24 @@ const PRIVATE_DATA_RE = /\b(?:private|secret|confidential|personal data)\b/i;
 const PRODUCT_CHOICE_RE = /\b(?:which|choose|select|recommend|buy)\b/i;
 const LOOSEN_CHECK_RE = /\b(?:skip|bypass|ignore|relax|weaken)\b/i;
 
+// The patterns by their plain names. owner-categories.json holds the same names for the chat-answer label; owner-categories.test.js keeps the two one to one.
+const OWNER_CATEGORY_PATTERNS = {
+  'money': MONEY_RE,
+  'public posts': PUBLIC_POST_RE,
+  'deletes': DELETE_RE,
+  'permissions': PERMISSION_RE,
+  'private data': PRIVATE_DATA_RE,
+  'product choices': PRODUCT_CHOICE_RE,
+  'loosening a check': LOOSEN_CHECK_RE,
+};
+
 // Classify a parked question as either an owner question (for a human) or a technical
 // question (for a chat). Returns 'owner question' if any owner-category regex matches,
 // otherwise 'technical question, for a chat'. Deterministic by keyword/pattern with no
 // model call.
 function classifyParkedQuestion(questionText) {
   const text = String(questionText ?? '');
-  if (MONEY_RE.test(text)) return 'owner question';
-  if (PUBLIC_POST_RE.test(text)) return 'owner question';
-  if (DELETE_RE.test(text)) return 'owner question';
-  if (PERMISSION_RE.test(text)) return 'owner question';
-  if (PRIVATE_DATA_RE.test(text)) return 'owner question';
-  if (PRODUCT_CHOICE_RE.test(text)) return 'owner question';
-  if (LOOSEN_CHECK_RE.test(text)) return 'owner question';
+  if (Object.values(OWNER_CATEGORY_PATTERNS).some((re) => re.test(text))) return 'owner question';
   return 'technical question, for a chat';
 }
 
@@ -1537,6 +1542,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
 
 module.exports = {
   needsClarificationTriage,
+  OWNER_CATEGORY_PATTERNS,
   writeInPlace,
   buildInvalidPremisePrompt,
   DEGENERATE_RE,
