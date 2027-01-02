@@ -37,6 +37,11 @@ const { applyProductSpecOutline, OUTLINE_DOC_TITLE } = require('./product-spec-a
 const { applyAdhocDiff } = require('./apply-adhoc-diff.js');
 const { isOnline } = require('./connectivity-check.js');
 const { appendHistoryEvent } = require('./task-history.js');
+
+// Node-only: unleased generated tasks this process refused to write to pending/ (a node cannot claim them).
+let skippedUnclaimableGen = 0;
+// The unleased-pending report runs once per process (feeder startup).
+let unleasedReportRan = false;
 const { DEFAULT_HUB_ORDER } = require('./hub-priority.js');
 const { unmetPrerequisiteHubs } = require('./hub-prerequisites.js');
 const derivedGate = require('./derived-gate.js');
@@ -3150,6 +3155,8 @@ if (require.main === module) {
   // Count of tasks in flight (drafting/ across every instance + pending/). The throttle is
   // bounded by the number of live lanes -- see generation-throttle.js.
   const inFlightFiles = [];
+  // Node-only: pending/ files this node can never claim (see the node branch below). 0 on the wok branch.
+  let unclaimableIgnored = 0;
   if (fs.existsSync(draftingDir)) {
     for (const entry of fs.readdirSync(draftingDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -3168,16 +3175,36 @@ if (require.main === module) {
       const { claimableOnNode } = require('./node-affinity.js');
       const { laneAllowsSource, getLanes } = require('./lanes.js');
       const localLanes = getLanes().filter((lane) => lane.local);
+      const localLaneIds = Array.isArray(localLanes) ? localLanes.map((lane) => lane.id) : [];
+      const unclaimableNames = [];
       inFlightFiles.push(...pendingFiles.filter((file) => {
         let task;
         try { task = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return true; }
         if (task === null || typeof task !== 'object') return true;
-        if (!claimableOnNode(task, nodeId)) return false;
-        return Array.isArray(localLanes) && localLanes.some((lane) => laneAllowsSource(lane, task.source));
+        if (!claimableOnNode(task, nodeId)) { unclaimableNames.push(path.basename(file)); return false; }
+        // Mirrors the claim path's skips (next-claimable-task.js): a task whose own hold is active, a task pinned to a lane not on this node,
+        // and a task no local lane may take (laneAllowsSource) are not work this node will do, so they must not block generation.
+        const heldHere = !!(task.hold && task.hold.active === true && task.hold.id === task.id);
+        const pinnedElsewhere = !!task.pinnedWorker && !localLaneIds.includes(task.pinnedWorker);
+        const laneOk = Array.isArray(localLanes) && localLanes.some((lane) => laneAllowsSource(lane, task.source));
+        if (heldHere || pinnedElsewhere || !laneOk) { unclaimableNames.push(path.basename(file)); return false; }
+        return true;
       }));
+      unclaimableIgnored = unclaimableNames.length;
+      if (unclaimableIgnored > 0) {
+        const LOG_NAME_CAP = 5;
+        const shown = unclaimableNames.slice(0, LOG_NAME_CAP).join(', ');
+        const more = unclaimableIgnored > LOG_NAME_CAP ? ` (+${unclaimableIgnored - LOG_NAME_CAP} more)` : '';
+        console.log(`pending: ignoring ${unclaimableIgnored} unclaimable file(s) for node ${nodeId}: ${shown}${more}`);
+      }
     } else {
       inFlightFiles.push(...require('./pending-in-flight.js').claimablePendingFiles(pendingFiles));
     }
+  }
+  // One-time unleased-pending report at feeder startup (read-only; logs files older than 24h with no leasedTo).
+  if (!unleasedReportRan) {
+    unleasedReportRan = true;
+    try { require('./unleased-pending-report.js').listUnleasedOld(pendingDir); } catch (err) { console.warn('[unleased-pending-report] failed:', err && err.message); }
   }
   const instancesDir = sharedInstancesDir(pipelineDir);
   const alreadyPending = generationThrottled(inFlightFiles.length, instancesDir);
@@ -3317,6 +3344,17 @@ if (require.main === module) {
       console.log(`${task.id} is already queued, not writing it again`);
     } else {
       require('./node-generated-lease.js').applyGeneratedLease(task);
+      // On a node (AGENT_MANAGER_NODE_ID set, not the ledger owner), an unleased task is one this node can never claim:
+      // do not write it. The task is not persisted, and the skip is recorded on the task object and logged. Returning here
+      // also keeps the adhoc/research source file in place (its unlink below is never reached).
+      const { workerNode: nodeOf, LEDGER_OWNER: ledgerOwner } = require('./node-affinity.js');
+      const generatingNode = process.env.AGENT_MANAGER_NODE_ID ? nodeOf(process.env.AGENT_MANAGER_NODE_ID) : null;
+      if (generatingNode && generatingNode !== ledgerOwner && !task.leasedTo) {
+        skippedUnclaimableGen++;
+        appendHistoryEvent(task, 'skipped-unclaimable', `source ${task.source}, finding key ${task.id}: node ${generatingNode} cannot claim it unleased, not written`);
+        console.log(`generation skipped: ${task.id} (source ${task.source}) is unleased on node ${generatingNode}; ${skippedUnclaimableGen} skipped this process`);
+        return { unclaimableIgnored, skippedUnclaimableGen };
+      }
       const file = writeTask(task);
       console.log(`queued: ${file}`);
       if (task.source === 'pipeline_self_audit') markPipelineSelfAuditReported(task);
@@ -3338,4 +3376,5 @@ if (require.main === module) {
       }
     }
   }
+  return { unclaimableIgnored };
 }

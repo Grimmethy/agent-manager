@@ -171,3 +171,47 @@ test('run listed tests: a Python test gets the reviewer command from pythonTestA
   const expected = `python3 ${pythonTestArgs(['pkg/test_thing.py']).join(' ')}`;
   assert.ok(r.coveringTests.split('\n').includes(expected), r.coveringTests);
 });
+
+test('an edit to a file no test requires adds no covering-test note', () => {
+  const root = makeRepoWith((r) => {
+    seedFiles(r);
+    fs.writeFileSync(path.join(r, 'src', 'lonely.js'), 'exports.lonely = 1;\n');
+  });
+  const h = handlersFor(root);
+  const r = h.edit_file({ path: 'src/lonely.js', find: 'lonely = 1', replace: 'lonely = 2' });
+  assert.strictEqual(r.edited, true);
+  assert.deepStrictEqual(expectedNames(root, ['src/lonely.js']), []);
+  assert.strictEqual('coveringTests' in r, false, r.coveringTests);
+});
+
+test('a second identical write in the same session shows no covering-test note', () => {
+  const root = makeRepo();
+  const h = handlersFor(root);
+  const content = 'exports.value = 2;\n';
+  const first = h.write_file({ path: 'src/mod.js', content });
+  assert.strictEqual(first.written, true);
+  assert.ok(first.coveringTests, 'the first write should show the note');
+  const second = h.write_file({ path: 'src/mod.js', content });
+  assert.strictEqual(second.written, true);
+  assert.strictEqual('coveringTests' in second, false, second.coveringTests);
+});
+
+test('a diff touching a JS and a Python module gives one command per covering file, each with its own runner', () => {
+  const pyTest = 'import unittest\nfrom mod import value\n\nclass T(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(value(), 1)\n';
+  const root = makeRepoWith((r) => {
+    seedFiles(r);
+    fs.mkdirSync(path.join(r, 'python'), { recursive: true });
+    fs.writeFileSync(path.join(r, 'python', 'mod.py'), 'def value():\n    return 1\n');
+    fs.writeFileSync(path.join(r, 'python', 'test_mod.py'), pyTest);
+  });
+  const h = handlersFor(root);
+  h.edit_file({ path: 'src/mod.js', find: 'value = 1', replace: 'value = 2' });
+  const r = h.edit_file({ path: 'python/mod.py', find: 'return 1', replace: 'return 2' });
+  assert.strictEqual(r.edited, true);
+  assert.deepStrictEqual([...namesOf(r)].sort(), ['python/test_mod.py', 'src/widget-spec.test.js']);
+  const commands = r.coveringTests.split('\n').filter((l) => l.startsWith('node --test ') || l.includes(' -m unittest '));
+  assert.deepStrictEqual(commands.sort(), [
+    'node --test src/widget-spec.test.js',
+    `python3 ${pythonTestArgs(['python/test_mod.py'], () => pyTest).join(' ')}`,
+  ].sort());
+});

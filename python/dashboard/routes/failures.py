@@ -82,6 +82,8 @@ def _acquire_lock(lock_file=None):
     Returns True on success, False if another process holds a fresh lock.
     """
     lock_file = lock_file or _LOCK_FILE
+    # The state dir may not exist yet on a fresh machine; create it so the open below cannot fail with FileNotFoundError.
+    os.makedirs(os.path.dirname(lock_file), exist_ok=True)
     try:
         fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         os.close(fd)

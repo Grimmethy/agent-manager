@@ -35,6 +35,13 @@ test('a requeue note or an answer in an empty rawText comes after the item, not 
   }
 });
 
+test("a chat's answer in an empty request comes after the item, and is kept whole behind a long one", () => {
+  const note = 'ANSWER FROM A CHAT (c, t): use B THE-END';
+  const own = shown({ rawText: note, itemTitle: 'Port the helper' });
+  assert.ok(own.indexOf('Item: Port the helper') > 0 && own.indexOf('Item: Port the helper') < own.indexOf(note));
+  assert.ok(shown({ rawText: `${'START '.padEnd(9000, 'b')}\n\n${note}` }).includes(note));
+});
+
 test('a request that only ENDS with a note is shown as before', () => {
   const text = shown({ rawText: 'the request\n\nNOTE (automatic requeue, x): y', itemTitle: 'other' });
   assert.ok(text.includes('the request') && !text.includes('Item: other'));

@@ -445,20 +445,25 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 }
 
 // The P- answers a person wrote in a request: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
-// Lines written after a HUMAN DESIGN DECISION heading come first, so a corrected line in an answer wins over the old one.
+// Lines written after a HUMAN DESIGN DECISION heading come first, then lines of a chat's answer (ANSWER FROM A CHAT), then the request's own: a corrected line in an
+// answer wins over the old one, the newest first, and a chat's never wins over a person's.
 const NO_ANSWER_RE = /^P-\d+\s*:\s*(<[^>]*>|n\/?a|not applicable|todo|tbd)?[\s.]*$/i;
 function requestLines(rawText) {
   const older = [];
   const decided = [];
-  let fenced = false;
-  let answered = false;
+  const chat = [];
+  let fence = null;   // indent of the line that opened the code block; a deeper ``` inside it (a diff's context line) does not close it
+  let into = older;
   for (const l of String(rawText || '').split('\n')) {
-    if (/^\s*```/.test(l)) fenced = !fenced;
-    if (fenced) continue;
-    if (/^HUMAN DESIGN DECISION\b/.test(l)) answered = true;
-    if (/^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l)) (answered ? decided : older).push(l);
+    // An answer is appended under this heading at column 0, which no diff line can start with: it is never inside a block left open above it.
+    if (/^HUMAN DESIGN DECISION\b/.test(l)) { into = decided; fence = null; }
+    else if (/^ANSWER FROM A CHAT \(/.test(l)) { into = chat; fence = null; }
+    const mark = /^(\s*)```/.exec(l);
+    if (fence !== null) { if (mark && mark[1].length <= fence) fence = null; continue; }
+    if (mark) { fence = mark[1].length; continue; }
+    if (/^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l)) into.push(l);
   }
-  return [...decided.reverse(), ...older];
+  return [...decided.reverse(), ...chat.reverse(), ...older];
 }
 
 // The problem with the P-4 and P-5 lines a text already holds, as the plan check words it; a line it lacks is no problem. null when none.

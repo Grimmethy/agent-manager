@@ -40,3 +40,14 @@ test('a search stays inside its root', (t) => {
   for (const dir of ['../sib', '../sib/.env', 'other', 'src/../../sib']) assert.match(grepCodebase({ query: 'MARK', root: wt, dir }).error, /outside the repo/, dir);
   for (const dir of [undefined, '.', 'src', 'src/a.js']) assert.equal(grepCodebase({ query: 'MARK', root: wt, dir }).length, 1, String(dir));
 });
+
+test('a configured folder that is absent does not fail a search of a repo reached through a link', (t) => {
+  const { wt } = setup(t);
+  const linked = path.join(path.dirname(wt), 'linked');
+  fs.symlinkSync(wt, linked);
+  const prev = [process.env.AGENT_MANAGER_REPO_ROOT, process.env.AGENT_MANAGER_GREP_DIRS];
+  process.env.AGENT_MANAGER_REPO_ROOT = linked;
+  process.env.AGENT_MANAGER_GREP_DIRS = 'src,docs';
+  t.after(() => ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_GREP_DIRS'].forEach((k, i) => { if (prev[i] === undefined) delete process.env[k]; else process.env[k] = prev[i]; }));
+  assert.equal(grepCodebase({ query: 'MARK' }).length, 1);
+});

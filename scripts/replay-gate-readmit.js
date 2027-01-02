@@ -17,6 +17,7 @@ const fs = require('fs');
 const path = require('path');
 const { planTargetNoLongerBlocks, ungroundedUrlsAreTestFixtures, PLAN_TARGET_REASON_RE, UNGROUNDED_REASON_RE } = require('../src/lib/gate-readmit.js');
 const { planTargetGuard } = require('../src/plan-target-guard.js');
+const { exactPatchOf } = require('../src/lib/exact-patch.js');
 
 const arg = (n) => { const i = process.argv.indexOf(`--${n}`); return i === -1 ? null : process.argv[i + 1]; };
 const pipeline = arg('pipeline');
@@ -36,8 +37,10 @@ for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.json'))) {
   const p = planTargetNoLongerBlocks(t, repo);
   const q = ungroundedUrlsAreTestFixtures(t);
   // tripwire: a task the current guard STILL blocks must never be reported as P.
-  const stillBlocked = PLAN_TARGET_REASON_RE.test(reason) && (t.planResponse || t.lastGoodPlan) && planTargetGuard(t, t.planResponse || t.lastGoodPlan, repo, []).blocked === true;
-  if (p && stillBlocked) mistakes += 1;
+  const verdict = PLAN_TARGET_REASON_RE.test(reason) && (t.planResponse || t.lastGoodPlan) ? planTargetGuard(t, t.planResponse || t.lastGoodPlan, repo, []) : null;
+  const stillBlocked = Boolean(verdict && (verdict.blocked === true || verdict.revise));   // a first-time miss is `revise` with blocked:false
+  // A finished patch is re-admitted on its own files (gate-readmit.js), whatever the guard says about its stored plan: not a mistake.
+  if (p && stillBlocked && !exactPatchOf(t, repo)) mistakes += 1;
   rows.push(`${p ? 'P     ' : q ? 'Q     ' : 'stays '} ${f.slice(0, 84)}`);
 }
 console.log(rows.join('\n') || '(no task is blocked by either gate)');

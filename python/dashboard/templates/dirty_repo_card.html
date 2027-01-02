@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dirty repos</title>
+<style>
+  /* One column; the buttons stack at 375 px. */
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { background: #15171c; color: #e6e8ec; font: 15px/1.4 system-ui, sans-serif; margin: 0; padding: 10px; overflow-wrap: anywhere; }
+  h1 { font-size: 1.2em; margin: 0 0 8px; }
+  .card { border: 1px solid #e0a030; border-radius: 10px; padding: 10px; margin: 8px 0; max-width: 720px; }
+  .meta { color: #9aa3b2; font-size: 0.9em; margin: 4px 0; }
+  .row { font-family: ui-monospace, monospace; font-size: 0.85em; white-space: pre-wrap; margin: 2px 0; }
+  .bad { color: #ff8080; white-space: pre-wrap; margin: 6px 0; }
+  .ok { color: #80d090; margin: 6px 0; }
+  .buttons { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  button { font: inherit; font-size: 16px; color: inherit; background: #20242c; border: 1px solid #3a4150; border-radius: 8px; min-height: 44px; padding: 8px 14px; }
+</style>
+</head>
+<body>
+<h1>Dirty repos</h1>
+<div id="notice"></div>
+<div id="cards"><div class="meta">Loading...</div></div>
+<div class="buttons"><button type="button" id="refresh">Refresh</button></div>
+<script>
+(function () {
+  'use strict';
+  var cards = document.getElementById('cards');
+  var notice = document.getElementById('notice');
+  function el(tag, text, cls) {
+    var node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  }
+  function say(text, cls) {
+    notice.textContent = '';
+    if (text) notice.appendChild(el('div', text, cls || 'bad'));
+  }
+  function when(text) {
+    var t = Date.parse(text);
+    return isNaN(t) ? String(text || 'unknown') : new Date(t).toLocaleString();
+  }
+  function act(path, repo, label) {
+    say('');
+    fetch('/api/dirty-repos/' + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'dirty-repo-card' },
+      body: JSON.stringify({ repoId: repo.repoId })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.ok === true) { load(label + ': ' + (d.message || 'done')); } else { load(null, label + ' failed: ' + (d.error || 'refused')); }
+      })
+      .catch(function (e) { say(label + ' could not be sent: ' + e.message); });
+  }
+  function card(repo) {
+    var box = el('div', undefined, 'card');
+    box.appendChild(el('strong', repo.name));
+    if (repo.error) box.appendChild(el('div', 'Hold record unreadable: ' + repo.error, 'bad'));
+    box.appendChild(el('div', 'Last writer: ' + (repo.lastWriter || 'unknown'), 'meta'));
+    box.appendChild(el('div', 'Held since ' + when(repo.at) + (repo.reason ? ' (' + repo.reason + ')' : ''), 'meta'));
+    (repo.files || []).forEach(function (f) { box.appendChild(el('div', f, 'row')); });
+    if (!(repo.files || []).length) box.appendChild(el('div', 'No files recorded', 'meta'));
+    var row = el('div', undefined, 'buttons');
+    [['stash', 'Stash'], ['commit', 'Commit'], ['requeue', 'Requeue blocked']].forEach(function (p) {
+      var b = el('button', p[1]);
+      b.type = 'button';
+      b.addEventListener('click', function () { act(p[0], repo, p[1]); });
+      row.appendChild(b);
+    });
+    box.appendChild(row);
+    return box;
+  }
+  // Loads on page load and after an action; there is no timer.
+  function load(okText, badText) {
+    fetch('/api/dirty-repos')
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        cards.textContent = '';
+        if (!d.ok) { say(d.error || 'the list could not be read'); return; }
+        if (okText) say(okText, 'ok'); else if (badText) say(badText); else say('');
+        if (!d.repos.length) cards.appendChild(el('div', 'No dirty repos', 'meta'));
+        d.repos.forEach(function (r) { cards.appendChild(card(r)); });
+      })
+      .catch(function (e) { say('the list could not be loaded: ' + e.message); });
+  }
+  document.getElementById('refresh').addEventListener('click', function () { load(); });
+  load();
+})();
+</script>
+</body>
+</html>

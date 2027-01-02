@@ -10,6 +10,8 @@ const { PLAN_LINES: POLL_PLAN_LINES, IMPLEMENT_LINES: POLL_IMPLEMENT_LINES } = r
 const { PLAN_LINES: IO_PLAN_LINES, IMPLEMENT_LINES: IO_IMPLEMENT_LINES } = require('./lib/io-avoidance-lines.js');
 
 const path = require('path');
+const { groundingBlockForTask } = require('./prompt-grounding.js');
+const { requestText, requestJson } = require('./lib/request-text.js');
 
 // Builds the actual prompt text handed to the local model for each task domain/source.
 // Kept in Node (not shell string interpolation) deliberately: prompts embed raw file
@@ -354,7 +356,7 @@ function adhocPlanPrompt(task) {
     '',
     `Title: ${task.title}`,
     '',
-    truncate(JSON.stringify(ctx), 4000),
+    requestJson(ctx),
     '',
     ...brainDumpDirective,
     ...decomposeMoveDirective,
@@ -1298,7 +1300,7 @@ function pipelineDebriefImplementPrompt(task, planText) {
 // same shape, not a new apply path.
 function adhocHarnessSearchPlanPrompt(task) {
   const ctx = task.promptContext || {};
-  const rawText = ctx.rawText || truncate(JSON.stringify(ctx), 4000);
+  const rawText = requestText(ctx);
   // 2026-09-06, root-caused live: a file-decompose "move these symbols" sub-task names its
   // exact symbols in backticks, yet the harness-search tier picked the SOURCE file's own
   // path as its query instead -- a path mentioned in dozens of unrelated tests/docs/scripts
@@ -1343,7 +1345,7 @@ function adhocHarnessSearchImplementPrompt(task, planText) {
     '',
     `Title: ${task.title || ''}`,
     '',
-    ctx.rawText || truncate(JSON.stringify(ctx), 4000),
+    requestText(ctx),
     '',
     anchorFilesPromptBlock(task),
     'The harness ran those searches against this repo\'s real, current content, AND any loaded plugin repo\'s (e.g. agent-manager-hygiene) -- a hit tagged `[repo-name]` is from that OTHER repo, not this one; see the note on any such file below before proposing a diff. Real matches:',
@@ -1881,7 +1883,15 @@ function buildRevisionPrompt(task) {
     '',
     critiqueText ? `=== CRITIQUE (flagged problems) ===\n${critiqueText}\n=== END CRITIQUE ===\n` : '',
     feedbackBlock,
-  ].join('\n');
+  ].join('\n') + targetGroundingSuffix(task);
+}
+
+// Optional: when a task names target paths, append their ground-truth constant lines so the
+// model quotes real names. Empty (no change to the prompt) when no targets are set.
+function targetGroundingSuffix(task) {
+  const targets = Array.isArray(task.targetPaths) ? task.targetPaths : [];
+  if (targets.length === 0) return '';
+  return '\n\n' + groundingBlockForTask(task.repoRoot || process.cwd(), targets);
 }
 
 module.exports = {

@@ -14,7 +14,7 @@ const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
-const { exactPatchOf } = require('./lib/exact-patch.js');
+const { exactPatchOf, applyExactPatch } = require('./lib/exact-patch.js');
 const { detectDefaultBranch } = require('./git-runner.js');
 const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { copyNodeModules, copyPythonVenv } = require('./lib/draft-sandbox.js');
@@ -86,8 +86,10 @@ function buildChoiceNote(question) {
 }
 
 const { healAfterGitError, describeHeal } = require('./lib/git-empty-files.js');
+const { registerDraftWorktree, draftGitCall } = require('./lib/draft-git.js');
 function runGit(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS });
+  const call = draftGitCall(args, cwd, GIT_ENV);
+  return execFileSync('git', call.args, { cwd, encoding: 'utf8', env: call.env, timeout: GIT_TIMEOUT_MS });
 }
 
 // Renders the prior-review-rejection block for an implement prompt, if any.
@@ -299,7 +301,14 @@ function toolCallFailed(entry) {
   if (!entry) return false;
   if (entry.error) return true;
   const r = entry.result;
-  return !!(r && typeof r === 'object' && !Array.isArray(r) && typeof r.error === 'string' && r.error);
+  if (!(r && typeof r === 'object' && !Array.isArray(r))) return false;
+  if (typeof r.error === 'string' && r.error) return true;
+  // A bash/run_bash result carries exitCode and stderr. exitCode 0 is never a failure. exitCode null means the process never ran (a sandbox spawn failure), and a non-zero exit with stderr, or stderr naming a sandbox-spawn failure (spawnSync ... ETIMEDOUT, bwrap, EAGAIN), is a failure too.
+  if (!Object.prototype.hasOwnProperty.call(r, 'exitCode')) return false;
+  if (r.exitCode === 0) return false;
+  if (r.exitCode === null) return true;
+  const stderr = typeof r.stderr === 'string' ? r.stderr : '';
+  return stderr.trim() !== '' || /spawnSync .* ETIMEDOUT|\bbwrap\b|\bEAGAIN\b/.test(stderr);
 }
 
 // The error text of the LAST tool call when that call failed, else ''. A refusal such as 'root is not an accessible repo' is evidence of a missing or misdirected target.
@@ -308,7 +317,9 @@ function lastToolFailureText(toolCallLog) {
   const last = log[log.length - 1];
   if (!toolCallFailed(last)) return '';
   const raw = last.error || (last.result && last.result.error);
-  return typeof raw === 'string' ? raw : String((raw && raw.message) || '');
+  if (raw) return typeof raw === 'string' ? raw : String(raw.message || '');
+  // A failed bash call that wrote no error text (a sandbox spawn failure): its stderr is the evidence.
+  return last.result && typeof last.result.stderr === 'string' ? last.result.stderr : '';
 }
 
 function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
@@ -388,6 +399,9 @@ const MISSING_TARGET_SIGNALS = [
   /not inside any accessible (repo|root)\b/i,
   /refusing to read:/i,
   /call list_roots\b/i,
+  /\b(repo|repository|path|root)\b[^.\n]{0,60}\b(refused|not accessible)\b/i,
+  /\b(tool|command|binary)\b[^.\n]{0,60}\bnot installed\b/i,
+  /\b(input|inputs|file|files)\b[^.\n]{0,60}\bnot reachable\b/i,
 ];
 
 function detectMissingTargetReport(summary) {
@@ -655,6 +669,7 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   }
   try {
     runGit(['worktree', 'add', worktreeDir, '-b', branchName, base], resolvedRepoRoot);
+    if (!registerDraftWorktree(resolvedRepoRoot, worktreeDir)) throw new Error('the new worktree is not listed by the repository');
   } catch (e) {
     return { ok: false, reason: `could not create adhoc scratch worktree: ${e.message}` };
   }
@@ -806,8 +821,16 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
     }
-    const result = await runInWorktree(worktreeDir, { partialDiff, venv: prep.venv });
-    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
+    // A finished patch needs no model. Its change goes through the same checks as a model's.
+    const exact = applyExactPatch(task, worktreeDir);
+    if (exact) appendHistoryEvent(task, 'implement-started', `applied the exact patch ${exact.sha} (no model call)`);
+    const result = exact
+      ? { response: 'Applied the exact patch in the request.\nRESOLUTION: implemented', toolCallLog: [], turnsUsed: 0 }
+      : await runInWorktree(worktreeDir, { partialDiff, venv: prep.venv });
+    const verdict = resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
+    // No tools ran by design: without this an empty tool log reads as a broken worker (infra-fault-detector.js).
+    if (exact) verdict.toolSessionTelemetry = { toolsEnabled: false, toolClientInitialized: false, toolCallCount: 0, toolResultCount: 0, toolFailureReason: null };
+    return verdict;
   } finally {
     cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName);
   }
@@ -1345,6 +1368,37 @@ function resolveNeedsHuman(ctx) {
         needsClarification: true,
       };
     }
+    // A sandbox spawn failure on the last tool call (the process never ran), with no partial work: requeue it through the same
+    // continuation counter, and once that is spent hand it to a person with the stderr attached. No timer or poll is added.
+    const infraLog = (result && result.toolCallLog) || [];
+    const lastInfraCall = Array.isArray(infraLog) ? infraLog[infraLog.length - 1] : null;
+    const lastInfraResult = lastInfraCall && lastInfraCall.result;
+    const sandboxSpawnFailed = !capturedDiff && toolCallFailed(lastInfraCall)
+      && !!lastInfraResult && typeof lastInfraResult === 'object' && !Array.isArray(lastInfraResult)
+      && (lastInfraResult.exitCode === null || /spawnSync .* ETIMEDOUT|\bbwrap\b|\bEAGAIN\b/.test(String(lastInfraResult.stderr || '')));
+    if (sandboxSpawnFailed) {
+      const sandboxText = (lastToolFailureText(infraLog).trim() || 'the sandbox spawn failed with no stderr text').slice(0, 400);
+      if (continuations < MAX_AGENTIC_CONTINUATIONS) {
+        task.agenticContinuationCount = continuations + 1;
+        task.retryableDraftBlock = true;
+        const sandboxRequeue = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call (${sandboxText.slice(0, 300)}) with no partial work -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`;
+        appendHistoryEvent(task, 'blocked', sandboxRequeue);
+        return { succeeded: true, blocked: true, blockedReason: sandboxRequeue, ...meta, capturedDiff: undefined };
+      }
+      const sandboxHandoff = `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- sandbox spawn failure on the last tool call, still failing after ${continuations} continuation(s); stderr: ${sandboxText}`;
+      task.blockedStage = 'needs-clarification';
+      task.blockedReason = sandboxHandoff;
+      appendHistoryEvent(task, 'blocked', sandboxHandoff);
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedStage: 'needs-clarification',
+        blockedReason: sandboxHandoff,
+        ...meta,
+        capturedDiff: undefined,
+        needsClarification: true,
+      };
+    }
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       task.agenticContinuationCount = continuations + 1;
       task.agenticContinuationNote = summary;
@@ -1791,6 +1845,7 @@ function summariseInvestigation(responseText, toolCallLog) {
 }
 
 module.exports = {
+  resolveNeedsHuman,
   GIT_ENV, GIT_TIMEOUT_MS, runGit, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
   agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff, applyPartialDiffWithReconcile,
@@ -1802,6 +1857,7 @@ module.exports = {
   detectMissingTargetReport,
   buildInfraErrorDetail,
   lastToolFailureText,
+  toolCallFailed,
   MISSING_TARGET_SIGNALS,
   detectPrematureStop, NO_TOOLS_CLAIM_RE,
   BUILD_CHOICE_RE, askBackAllowed, buildChoiceNote,

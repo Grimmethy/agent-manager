@@ -65,6 +65,27 @@ test('resolveAcceptanceCriteria: git show | git apply -- a plan criterion naming
   assert.deepEqual(r.scopeDropped, [{ criterion: '`src/z.js` has bar', rule: 'diff of abc123' }]);
 });
 
+test('resolveAcceptanceCriteria: git show | git apply -- a file named in the task text but not in the ref is kept (2026-12-26, task 1798244486930)', () => {
+  const task = {
+    promptContext: { rawText: 'Apply the change with `git show abc123 | git apply`. Also run `node --test src/branch-defect-readmit-sweep.test.js` to verify.' },
+    planResponse: '1. apply\n\nCRITERIA:\n- `src/branch-defect-readmit-sweep.test.js` passes\n- `src/phantom.js` has bar',
+  };
+  const r = resolveAcceptanceCriteria(task, { refFiles: () => ['src/real.js'] });
+  assert.deepEqual(r.criteria, ['`src/branch-defect-readmit-sweep.test.js` passes']);
+  assert.deepEqual(r.scopeDropped, [{ criterion: '`src/phantom.js` has bar', rule: 'diff of abc123' }]);
+});
+
+test('resolveAcceptanceCriteria: git show | git apply -- a file named in neither the task text nor the ref is dropped', () => {
+  const task = {
+    promptContext: { rawText: 'Apply the change with `git show abc123 | git apply`.' },
+    planResponse: '1. apply\n\nCRITERIA:\n- `src/phantom.js` has foo\n- `src/also-phantom.js` has bar',
+  };
+  const r = resolveAcceptanceCriteria(task, { refFiles: () => ['src/real.js'] });
+  assert.deepEqual(r.criteria, []);
+  assert.equal(r.scopeDropped.length, 2);
+  assert.deepEqual(r.scopeDropped.map((d) => d.rule), ['diff of abc123', 'diff of abc123']);
+});
+
 test('resolveAcceptanceCriteria: a list written on the task is never scope-dropped', () => {
   const task = {
     promptContext: { rawText: 'Change nothing else. Edit src/x.js.', acceptanceCriteria: ['`src/other.js` has foo'] },

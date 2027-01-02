@@ -40,4 +40,11 @@ function exitAliasNameFromCommand(call) {
   return exitAliasName(binary);
 }
 
-module.exports = { exitAliasName, exitAliasLines, exitAliasNameFromCommand };
+// Tool-name fallback, used only when neither the stage nor the executed command yields an alias.
+// Sanitises call.tool exactly as exitAliasName sanitises a stage. Returns null for a missing or 'unknown' tool.
+function exitAliasNameFromTool(call) {
+  const tool = call && typeof call === 'object' ? call.tool : undefined;
+  return exitAliasName(tool);
+}
+
+module.exports = { exitAliasName, exitAliasLines, exitAliasNameFromCommand, exitAliasNameFromTool };

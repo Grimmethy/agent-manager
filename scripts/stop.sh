@@ -109,6 +109,10 @@ sweep_orphans() {
 }
 
 
+# The queue watchdog's user service (if any) is asked to stop FIRST, so the service manager does not start it again while the pipeline stops.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+bash "${SCRIPT_DIR}/watchdog-service.sh" stop
+
 if [[ ! -d "$PID_DIR" ]]; then
   mark_stopped
   sweep_orphans

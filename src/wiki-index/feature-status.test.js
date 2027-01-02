@@ -122,6 +122,29 @@ test('the announcement survives between processes: run 1 is silent, run 2 announ
   assert.deepStrictEqual(run3.announced, []);
 });
 
+test('only the move from open to complete emits the completion event, and it emits once', (t) => {
+  const w = world(t);
+  const seen = [];
+  t.after(subscribeFeatureCompleted((slug) => seen.push(slug)));
+  // first run: no previous status, so nothing is announced
+  writeFeatureStatus({ env: w.env, repos: [] });
+  assert.deepStrictEqual(seen, []);
+  // open -> complete: announced once
+  put(w.features, { 'feat-001/checklist.md': '- [x] one\n- [x] two\n- [x] three\n' });
+  writeFeatureStatus({ env: w.env, repos: [] });
+  assert.deepStrictEqual(seen, ['feat-001']);
+  // complete -> complete: no new announcement
+  writeFeatureStatus({ env: w.env, repos: [] });
+  assert.deepStrictEqual(seen, ['feat-001']);
+  // complete -> open: no announcement
+  put(w.features, { 'feat-001/checklist.md': '- [x] one\n- [ ] two\n- [x] three\n' });
+  writeFeatureStatus({ env: w.env, repos: [] });
+  assert.deepStrictEqual(seen, ['feat-001']);
+  // open -> open: no announcement
+  writeFeatureStatus({ env: w.env, repos: [] });
+  assert.deepStrictEqual(seen, ['feat-001']);
+});
+
 test('a state file that is not JSON announces nothing', (t) => {
   const w = world(t);
   put(w.features, { 'feat-002/checklist.md': '- [x] a\n' });

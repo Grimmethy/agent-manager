@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plan usage</title>
+<style>
+  body { margin: 0; background: #1b1d22; color: #e6e6e6; font-family: system-ui, sans-serif; }
+  .plan-usage-card { display: block; width: 100%; max-width: 375px; box-sizing: border-box; padding: 12px; background: #24272e; border-radius: 8px; display: flex; flex-direction: column; gap: 10px; }
+  .plan-usage-card .gauge { display: flex; flex-direction: column; gap: 4px; }
+  .plan-usage-card .gauge-label { font-weight: 600; }
+  .plan-usage-card .gauge-percent { font-size: 1.4em; }
+  .plan-usage-card .gauge-reset { font-size: 0.9em; color: #a9adb6; }
+  .plan-usage-card .stat { display: flex; justify-content: space-between; gap: 8px; }
+  .plan-usage-card .model-list { list-style: none; margin: 0; padding: 0; }
+  .plan-usage-card .model-list li { display: flex; justify-content: space-between; min-height: 44px; align-items: center; }
+  .plan-usage-card .message { color: #f0b35a; }
+  .plan-usage-card .hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="plan-usage-card" class="plan-usage-card" aria-live="polite">
+  <div class="message message-no-data hidden">no usage data</div>
+  <div class="message message-unavailable hidden">live update unavailable</div>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  var card = document.getElementById('plan-usage-card');
+  var source = new EventSource('/api/stream');
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function gauge(label, g) {
+    var block = el('div', 'gauge');
+    block.appendChild(el('div', 'gauge-label', label));
+    block.appendChild(el('div', 'gauge-percent', g.percent + '%'));
+    block.appendChild(el('div', 'gauge-reset', 'Resets ' + g.resetsAt));
+    return block;
+  }
+
+  function stat(label, value) {
+    var row = el('div', 'stat');
+    row.appendChild(el('span', 'stat-label', label));
+    row.appendChild(el('span', 'stat-value', value));
+    return row;
+  }
+
+  function render(data) {
+    var children = [];
+    children.push(gauge('Five-hour', data.fiveHour));
+    children.push(gauge('Weekly', data.weekly));
+    children.push(stat('Burn rate', data.burnRatePerHour + '%/h'));
+    children.push(stat('Projected time to full', data.projectedFullAt));
+
+    var heading = el('div', 'gauge-label', 'By model');
+    children.push(heading);
+    var list = el('ul', 'model-list');
+    (data.byModel || []).forEach(function (m) {
+      var item = el('li');
+      item.appendChild(el('span', 'model-name', m.model));
+      item.appendChild(el('span', 'model-percent', m.percent + '%'));
+      list.appendChild(item);
+    });
+    children.push(list);
+
+    var noData = el('div', 'message message-no-data hidden', 'no usage data');
+    var unavailable = el('div', 'message message-unavailable hidden', 'live update unavailable');
+    children.push(noData);
+    children.push(unavailable);
+
+    while (card.firstChild) card.removeChild(card.firstChild);
+    children.forEach(function (c) { card.appendChild(c); });
+    if (!data.fiveHour || !data.weekly) {
+      noData.classList.remove('hidden');
+    }
+  }
+
+  source.onmessage = function (event) {
+    var data;
+    try {
+      data = JSON.parse(event.data);
+    } catch (err) {
+      return; // keep the last good render
+    }
+    if (!data || (!data.fiveHour && !data.weekly)) {
+      showOnly('no-data');
+      return;
+    }
+    render(data);
+  };
+
+  source.onerror = function () {
+    showOnly('unavailable');
+  };
+
+  function showOnly(which) {
+    var nodes = card.querySelectorAll('.message');
+    for (var i = 0; i < nodes.length; i++) {
+      var isNoData = nodes[i].classList.contains('message-no-data');
+      var show = (which === 'no-data' && isNoData) || (which === 'unavailable' && !isNoData);
+      nodes[i].classList.toggle('hidden', !show);
+    }
+  }
+})();
+</script>
+</body>
+</html>

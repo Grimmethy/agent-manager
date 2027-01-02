@@ -23,6 +23,7 @@
 </head>
 <body>
 <h1>Wiki links</h1>
+<a href="/wiki-page" style="display:inline-block;color:#8ab4ff;min-height:44px;line-height:44px">Machine index pages</a>
 <div id="errors"></div>
 <div class="card" id="card"><div class="meta">Loading...</div></div>
 <div class="buttons"><button type="button" id="refresh">Refresh</button></div>
@@ -127,6 +128,24 @@
       box.appendChild(el('div', 'Skipped: node ' + r.nodeId + ', repo ' + r.repo + ': ' + r.reason, 'bad'));
     });
   }
+  // One row per machine the system index lists.
+  function machines(box, m) {
+    box.appendChild(el('h2', 'Machines'));
+    if (!m || m.state === 'unknown') {
+      box.appendChild(el('div', 'Which machines are indexed is unknown: ' + (m ? m.reason : 'it is not in the card answer'), 'bad'));
+      return;
+    }
+    if (m.state !== 'known') {
+      box.appendChild(el('div', 'No machine is listed in the system index yet.', 'meta'));
+      return;
+    }
+    m.rows.forEach(function (r) {
+      var said = !r.indexed ? 'not indexed yet'
+        : (r.folders === null ? 'number of folders unknown' : r.folders + ' folders indexed')
+          + ', last indexed ' + (r.indexedAt ? when(r.indexedAt) : 'date unknown');
+      box.appendChild(el('div', r.name + ': ' + said));
+    });
+  }
   function draw(data) {
     card.textContent = '';
     var repos = Array.isArray(data.repos) ? data.repos : null;
@@ -140,6 +159,7 @@
     else if (!repos.length) card.appendChild(el('div', 'No repo has been counted yet.', 'meta'));
     else repos.forEach(function (r) { card.appendChild(repo(r)); });
     maps(card, data.maps);
+    machines(card, data.machines);
     skippedLines(card, data.skipped);
     card.appendChild(el('h2', 'Callers still on the old link code'));
     card.appendChild(el('div', data.callers.length ? data.callers.join(', ') : 'none recorded'));

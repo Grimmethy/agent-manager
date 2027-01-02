@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import json
-import subprocess, drain_registry, stale_branch_lookup, reload_hold   # drain_registry: the detached plugin drains (python/dashboard/drain_registry.py); edits here stay line-neutral, the functions below are size-ratcheted
+import subprocess, drain_registry, stale_branch_lookup, reload_hold, drafted_env   # drain_registry: the detached plugin drains (python/dashboard/drain_registry.py); edits here stay line-neutral, the functions below are size-ratcheted
 
 # The app.py helpers these views call (ENV_FILE_PATH, _COMMIT_LOG_FIELD_SEP, _COMMIT_LOG_RECORD_SEP, _TASK_TRAILER_RE, _acquire_apply_lock, _archive_task_file, _find_task_log_anywhere, _find_task_record_anywhere, _invalidate_branch_cache, _pipeline_running, _pipeline_stoppable, _release_apply_lock, _run_git, _start_pipeline, _stop_pipeline, _summarize_task_record, _sync_live_checkout, get_active_repo_root, get_hub_data_provider, get_pipeline_dir, list_unmerged_branches, logger, queue_dir, read_env_file, read_json_safe) are
 # imported lazily inside each view: app.py imports THIS module to register the
@@ -75,15 +75,7 @@ def _run_project_tests(worktree_path: str, tests_command: str) -> dict:
     import subprocess
     
     try:
-        result = subprocess.run(
-            tests_command,
-            shell=True,
-            cwd=worktree_path,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=300,  # 5 minute timeout
-        )
+        result = drafted_env.run(tests_command, worktree_path)  # 5 minute timeout
         combined = (result.stdout or "") + (result.stderr or "")
         return {
             "passed": result.returncode == 0,
@@ -168,6 +160,33 @@ def _record_held_merge_history(repo_root: Path, branch: str, main_branch: str):
         hub_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     except (OSError, json.JSONDecodeError):
         pass
+
+
+def _record_stuck_copy_after_merge(repo_root: Path, pipeline_dir, logger):
+    """After a merge, record whether this repo's running copy is stuck (ahead AND behind) via src/stuck-copies.js.
+    Read-only on git. Best-effort: a failure is logged and never fails the merge; an unreadable copy is recorded as unknown by the script."""
+    script = Path(__file__).resolve().parents[3] / "src" / "stuck-copies.js"
+    try:
+        res = subprocess.run(
+            ["node", str(script), "record", repo_root.name, str(repo_root), str(pipeline_dir)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if res.returncode != 0:
+            logger.warning("stuck-copies record failed for %s: %s", repo_root, (res.stderr or "").strip()[:300])
+    except Exception as e:
+        logger.warning("stuck-copies record could not run for %s: %s", repo_root, e)
+
+
+def _read_stuck_copies(pipeline_dir) -> list:
+    """Records in <pipeline_dir>/stuck-copies.json, sorted by repo. A missing file is an empty list; a malformed one raises."""
+    path = Path(pipeline_dir) / "stuck-copies.json"
+    if not path.is_file():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entries = data.get("entries") if isinstance(data, dict) and data.get("version") == 1 else None
+    if not isinstance(entries, dict):
+        raise ValueError(f"malformed stuck-copies state file: {path}")
+    return [entries[k] for k in sorted(entries)]
 
 
 @pipeline_1_more_bp.route("/api/git/held-hub-branches/<path:branch>/merge-early", methods=["POST"])
@@ -307,6 +326,10 @@ def api_git_merge_held_hub_branch_early(branch):
                     except RuntimeError:
                         pass
                     shutil.rmtree(update_tmp_dir, ignore_errors=True)
+
+            # Record whether the running copy of this repo is now stuck (ahead and behind) after the merge.
+            from app import get_pipeline_dir
+            _record_stuck_copy_after_merge(repo_root, get_pipeline_dir(), logger)
 
             # Record history on the owning hub
             _record_held_merge_history(repo_root, branch, main_branch)
@@ -565,6 +588,13 @@ def api_git_held_hub_branches():
     resp.headers["X-Branch-Cache-Age"] = str(held_hub_cache_age())
     resp.headers["X-Branch-Refreshing"] = "1" if branch_list_refreshing() else "0"
     return resp
+
+
+@pipeline_1_more_bp.route("/api/git/stuck-copies")
+def api_git_stuck_copies():
+    """Running copies stuck by an unpushed commit (ahead AND behind) and unreadable ones, from the state written after each merge."""
+    from app import get_pipeline_dir
+    return jsonify(_read_stuck_copies(get_pipeline_dir()))
 
 
 @pipeline_1_more_bp.route("/api/git/branches/<path:branch>/commits")

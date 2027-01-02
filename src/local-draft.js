@@ -100,6 +100,7 @@ const { localOllamaLockKey, writeTaskJson, researchClaudeStatus, isResearchDomai
 const { candidateSplitToHubEnabled } = require('./lib/candidate-split-route.js');
 const { isCandidateFulfillmentSource, refreshCandidateFetchedFiles, isEmptyApprovalSource, isAdvisoryProseSource, parseHarnessQueries, runHarnessSearch, extractCandidateSnippet, distinctiveLine, findEditFarFromAnchor } = require('./lib/harness-search.js');
 const { isOnline } = require('./connectivity-check.js');
+const { checkCargoOnce } = require('./lib/cargo-check.js');
 const { usesGroupB } = require('./lib/apply-core.js');
 const { canonicalizeEdits } = require('./lib/find-canonicalize.js');
 const { resolveDraftContext, runStalenessFastpath, draftAdhocBranch, draftResearchBranch, runUiVisibilityFastpath } = require('./lib/draft-context.js');
@@ -1177,6 +1178,8 @@ function reusePriorPlanForContinuation(task, attempt) {
   const reuseRepoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
   const read = readPrinciples({ repoRoot: reuseRepoRoot });
   const knownIds = read && read.principles.length ? read.principles.map((p) => p.id) : undefined;
+  // A reused plan holding a bad P- line goes through the plan pass: an answer cannot replace a line inside the plan, so it would park every time.
+  if (knownIds && citedLineProblem(plan, knownIds)) return false;
   const fromPlan = parsePrinciplesSection(plan, knownIds).principles;
   const principles = mergeAnswers(fromPlan, answersForSkippedPlan(task));
   task.plan = { ...(task.plan || {}), principles };
@@ -1276,8 +1279,8 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   return true;
 }
 
-// A request that carries an exact patch is not planned (lib/exact-patch.js): the patch is the plan. Only a review that refused a
-// plan for not citing a principle, which no text answers, still sends it to the plan pass.
+// A request that carries an exact patch is not planned (lib/exact-patch.js): the patch is the plan. A review that refused a
+// plan for not citing a principle, which no text answers, parks it (parkUnansweredExactPatch).
 function skipPlanForExactPatch(task, attempt) {
   if (resolveSourceName(task) !== 'adhoc' || !exactPatchOf(task) || refusedPrinciples(task).length) return false;
   const { criteria } = resolveAcceptanceCriteria(task);
@@ -1290,6 +1293,18 @@ function skipPlanForExactPatch(task, attempt) {
   recordPlan(attempt, { text: planText, seededFromPrior: false });
   appendHistoryEvent(task, 'plan-done', 'skipped plan pass: exact patch');
   return true;
+}
+
+// A refused exact patch that lacks the P-n answer is parked, not planned: a plan call cannot change the patch, and on a long
+// patch request it ends "truncated" and the patch is never built. Seen 2026-12-31, merge rule step 1.
+function parkUnansweredExactPatch(task) {
+  if (resolveSourceName(task) !== 'adhoc') return null;
+  const ids = refusedPrinciples(task);
+  if (!ids.length || !exactPatchOf(task)) return null;
+  const want = ids.map((id) => `'${id}: <answer>'`).join(' and ');
+  task.needsClarification = { reason: 'principle-answer-missing', openQuestions: `The review refused this finished patch because nothing answers ${ids.join(', ')}. A plan cannot change the patch. In your answer, start a line with ${want}; the patch is then built as it is.` };
+  appendHistoryEvent(task, 'needs-clarification', `principle-answer-missing: the exact patch is not planned; no line answers ${ids.join(', ')}`);
+  return { blocked: false, needsClarification: true };
 }
 
 // A skipped plan passed no gate, so the P- lines it carries go through it here: a bad one parks before the build, not at review after it.
@@ -1307,6 +1322,8 @@ async function runPlanPass(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt,
   runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn, orientReuseFn = decideOrientReuse,
 }) {
+  const parked = parkUnansweredExactPatch(task);
+  if (parked) return parked;
   const skipped = skipPlanForExactPatch(task, attempt) || reusePriorPlanForContinuation(task, attempt)
     || skipPlanForDeterministicChecklist(task, attempt) || applyNamedChangePlanSkip(task, attempt, fileExistsFn);
   if (skipped) return parkBadCitedLine(task) || { blocked: false };
@@ -1986,7 +2003,7 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   // gate it goes through the normal reject-retry loop (no reviewInconclusive). A throwing gate is advisory and never blocks a draft.
   let decomposeGate = null;
   try {
-    decomposeGate = require('./decompose-structure-check.js').runDecomposeStructureCheck(task, task.implementResponse);
+    decomposeGate = require('./decompose-structure-check.js').runDecomposeStructureCheck(task, task.implementResponse, { coverageByCaller: true });   // coverage is judged below, after one re-ask
   } catch (e) {
     decomposeGate = null;
   }
@@ -2593,7 +2610,8 @@ async function runDraftPasses(task, attempt, {
       // source's plan legitimately proposes a not-yet-real or external-repo target (see
       // the pre-critique guard's own scoping comment further below for the full
       // reasoning) -- adhoc always targets THIS repo's own files.
-      if (resolveSourceName(task) === 'adhoc' && typeof task.planResponse === 'string' && task.planResponse) {
+      // A finished patch (lib/exact-patch.js) names its own files and applies to main, so other names in the text are not judged.
+      if (resolveSourceName(task) === 'adhoc' && typeof task.planResponse === 'string' && task.planResponse && !exactPatchOf(task)) {
         const { repoRoot, grepAllowedDirs } = getConfig();
         // A stacked task builds on its chain branch tip, not the shared checkout's working tree (null for every non-stacked task).
         const guardRef = resolveGroundingRef(task, repoRoot);
@@ -2896,6 +2914,14 @@ async function main() {
   } catch (e) {
     // Best-effort: a conflict check failure must never break the draft
     console.error(`Conflict check failed: ${e.message}`);
+  }
+
+  // FF-2/2a: the first claim of a task in a Rust repo checks for cargo once and records it
+  // (src/lib/cargo-check.js). A missing cargo is a task-log line only; the draft is not failed.
+  try {
+    for (const msg of checkCargoOnce({ repoRoot, pipelineDir })) appendHistoryEvent(task, 'toolchain-check', msg);
+  } catch (e) {
+    console.error(`Toolchain check failed: ${e.message}`);
   }
 
   // Defense-in-depth (2026-09-07): scripts/local-worker.sh's own claim step already

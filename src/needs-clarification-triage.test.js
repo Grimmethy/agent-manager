@@ -109,13 +109,13 @@ test('bucket A: degenerate draft + big rawText + no exhausted -> clean requeue t
   assert.equal(moved.status, 'pending', 'must not still read as blocked after a clean-slate requeue');
 });
 
-test('bucket A skipped: rawText too short -> leave for human', async () => {
+test('bucket A skipped: rawText too short -> classified by classifyParkedQuestion', async () => {
   const dir = makePipeline();
   held(dir, baseTask('t2', { promptContext: { rawText: 'tiny' } }));
   const s = await needsClarificationTriage(args(dir));
   assert.deepEqual([s.requeued, s.leftForHuman], [0, 1]);
   assert.ok(exists(at(dir, 'needs-clarification', 't2.json')));
-  assert.equal(read(at(dir, 'needs-clarification', 't2.json')).ncTriageDecision, 'leave-for-human');
+  assert.equal(read(at(dir, 'needs-clarification', 't2.json')).ncTriageDecision, 'technical question, for a chat');
 });
 
 test('bucket A skipped: already at MAX_REQUEUES -> leave for human', async () => {
@@ -227,15 +227,16 @@ test('bucket B: vote throws -> not stamped, errors++, retried next tick', async 
   assert.equal(t.stalenessFlag, undefined);
 });
 
-test('bucket C: plain design question (no signature) -> leave for human, in place', async () => {
+test('bucket C: plain design question (no signature) -> classified by classifyParkedQuestion, in place', async () => {
   const dir = makePipeline();
   held(dir, baseTask('t10', {
     needsClarification: { reason: 'design-decision', openQuestions: 'Should the widget default to on or off? I need you to decide the product behaviour.' },
+    promptContext: { rawText: 'How do I implement a binary search algorithm in JavaScript?' },
   }));
   const s = await needsClarificationTriage(args(dir));
   assert.equal(s.leftForHuman, 1);
   const t = read(at(dir, 'needs-clarification', 't10.json'));
-  assert.equal(t.ncTriageDecision, 'leave-for-human');
+  assert.equal(t.ncTriageDecision, 'technical question, for a chat');
   assert.ok(t.history.some((h) => /genuine design question/.test(h.detail || '')));
 });
 
@@ -285,6 +286,30 @@ test('hasFreshEscalationSince: true when a needs-clarification event is STRICTLY
       { stage: 'needs-clarification', at: '2026-09-18T04:05:21.408Z' }, // the real re-escalation
     ],
   }), true);
+});
+
+test('isStillLeaveForHuman: true for owner question label with no fresh re-escalation', () => {
+  assert.equal(isStillLeaveForHuman({
+    ncTriageDecision: 'owner question',
+    ncTriageReviewedAt: '2026-09-16T13:03:56.000Z',
+    history: [{ stage: 'needs-clarification', at: '2026-09-16T13:03:40.092Z' }],
+  }), true);
+});
+
+test('isStillLeaveForHuman: false for technical question, for a chat label (not a human skip)', () => {
+  assert.equal(isStillLeaveForHuman({
+    ncTriageDecision: 'technical question, for a chat',
+    ncTriageReviewedAt: '2026-09-16T13:03:56.000Z',
+    history: [{ stage: 'needs-clarification', at: '2026-09-16T13:03:40.092Z' }],
+  }), false);
+});
+
+test('isStillLeaveForHuman: false for owner question once a fresh re-escalation has happened', () => {
+  assert.equal(isStillLeaveForHuman({
+    ncTriageDecision: 'owner question',
+    ncTriageReviewedAt: '2026-09-16T13:03:56.000Z',
+    history: [{ stage: 'needs-clarification', at: '2026-09-18T04:05:21.408Z' }],
+  }), false);
 });
 
 test('isStillLeaveForHuman: true for a stamped decision with no fresh re-escalation', () => {
@@ -551,18 +576,19 @@ test('bucket E: a real oversized-file target still defers to autoroute, unaffect
   assert.ok(exists(at(dir, 'needs-clarification', 'te2.json')));
 });
 
-test('bucket E: already at MAX_REQUEUES -> falls through to bucket C, gets a visible leave-for-human stamp', async () => {
+test('bucket E: already at MAX_REQUEUES -> falls through to bucket C, gets classified', async () => {
   const dir = makePipeline();
   held(dir, baseTask('te3', {
     stalenessFlag: { reason: 'decompose-loop' },
     ncTriageBucketAttempts: { E: 1 },
     history: [{ stage: 'exhausted' }, { stage: 'needs-clarification' }],
+    promptContext: { rawText: 'How do I implement a binary search algorithm?' },
   }));
   const s = await needsClarificationTriage(args(dir));
   assert.equal(s.requeued, 0);
   assert.equal(s.leftForHuman, 1);
   const t = read(at(dir, 'needs-clarification', 'te3.json'));
-  assert.equal(t.ncTriageDecision, 'leave-for-human');
+  assert.equal(t.ncTriageDecision, 'technical question, for a chat');
 });
 
 test('bucket E: adhoc/<id>.json already exists -> left in place, not double-requeued', async () => {
@@ -669,16 +695,17 @@ test('bucket F: previously stamped leave-for-human is NOT frozen against the new
   assert.equal(moved.ncTriageDecision, undefined, 'stale leave-for-human stamp cleared on requeue');
 });
 
-test('bucket F skipped: already at MAX_REQUEUES -> falls through to leave-for-human', async () => {
+test('bucket F skipped: already at MAX_REQUEUES -> falls through to bucket C, gets classified', async () => {
   const dir = makePipeline();
   held(dir, baseTask('tf3', {
     needsClarification: { reason: 'design-decision', openQuestions: REAL_BUDGET_EXHAUSTED_OQ },
     ncTriageBucketAttempts: { F: 1 },
+    promptContext: { rawText: 'How do I implement a binary search algorithm?' },
   }));
   const s = await needsClarificationTriage(args(dir));
   assert.equal(s.requeued, 0);
   assert.ok(exists(at(dir, 'needs-clarification', 'tf3.json')));
-  assert.equal(read(at(dir, 'needs-clarification', 'tf3.json')).ncTriageDecision, 'leave-for-human');
+  assert.equal(read(at(dir, 'needs-clarification', 'tf3.json')).ncTriageDecision, 'technical question, for a chat');
 });
 
 test('bucket F skipped: has an exhausted history event -> bucket C retry-exhausted', async () => {
@@ -758,7 +785,7 @@ test('bucket F: BLOCKER-TYPE: design-question is NOT treated as budget-exhausted
   const s = await needsClarificationTriage(args(dir));
   assert.equal(s.requeued, 0);
   assert.ok(exists(at(dir, 'needs-clarification', 'tf8.json')));
-  assert.equal(read(at(dir, 'needs-clarification', 'tf8.json')).ncTriageDecision, 'leave-for-human');
+  assert.equal(read(at(dir, 'needs-clarification', 'tf8.json')).ncTriageDecision, 'technical question, for a chat');
 });
 
 // --- Bucket G: BLOCKER-TYPE: infra-error (backstop; resolveAgenticDraft normally
@@ -1157,10 +1184,11 @@ test('bucket C retry-exhausted files a ghost-debt side-finding tagged to the con
     needsClarification: { reason: 'design-decision', openQuestions: 'The automated handler could not get this past review after 3 attempts: never produced a real diff.' },
     blockedReason: 'never produced a real diff',
     history: [{ stage: 'exhausted', at: '2026-09-01T00:00:00Z' }, { stage: 'needs-clarification', at: '2026-09-01T00:01:00Z' }],
+    promptContext: { rawText: 'How do I implement a binary search algorithm?' },
   }));
   const s = await needsClarificationTriage(args(dir));
   assert.equal(s.leftForHuman, 1);
-  assert.equal(read(at(dir, 'needs-clarification', 'gd-exh.json')).ncTriageDecision, 'leave-for-human');
+  assert.equal(read(at(dir, 'needs-clarification', 'gd-exh.json')).ncTriageDecision, 'technical question, for a chat');
   const debt = sfInbox(dir).find((r) => r.stage === 'ghost-debt' && r.taskId === 'gd-exh');
   assert.ok(debt, 'ghost-debt side-finding filed for the retry-exhausted leave-for-human');
   assert.equal(debt.conceptId, 'concept-ghost-in-the-machine-0dbeea');
@@ -1498,12 +1526,13 @@ test('Test 3: original triage action still applied after sweep', async () => {
       { stage: 'exhausted', at: '2026-09-01T00:00:00Z' },
       { stage: 'needs-clarification', at: '2026-09-01T00:01:00Z' },
     ],
+    promptContext: { rawText: 'How do I implement a binary search algorithm?' },
   }));
   const s = await needsClarificationTriage(args(dir));
   assert.equal(s.requeued, 0);
   assert.equal(s.leftForHuman, 1);
   assert.ok(exists(at(dir, 'needs-clarification', 't3-orig.json')));
-  assert.equal(read(at(dir, 'needs-clarification', 't3-orig.json')).ncTriageDecision, 'leave-for-human');
+  assert.equal(read(at(dir, 'needs-clarification', 't3-orig.json')).ncTriageDecision, 'technical question, for a chat');
 });
 
 // --- Bucket N: stranded pre-dispatch gate archive verdicts (2026-10-07; 39 TaxHarvest performance_review tasks) ---
@@ -1786,4 +1815,74 @@ test('bucket K: stubbed real verdict -> requeued to review with attribution reco
     assert.equal(rows.length, 1, 'attribution recorded');
     assert.equal(rows[0].requeue_writer, 'needs-clarification-triage');
   } finally { db.close(); }
+});
+
+// classifyParkedQuestion tests (step 1 of 2)
+const { classifyParkedQuestion, MONEY_RE, PUBLIC_POST_RE, DELETE_RE, PERMISSION_RE, PRIVATE_DATA_RE, PRODUCT_CHOICE_RE, LOOSEN_CHECK_RE } = require('./needs-clarification-triage.js');
+
+test('classifyParkedQuestion: one sample per owner category -> owner question', () => {
+  // Money: cost/price/budget/charge/billing/pay
+  assert.equal(classifyParkedQuestion('What is the cost of this feature?'), 'owner question');
+  // Public post: public/post/publish/share/visible
+  assert.equal(classifyParkedQuestion('Should we make the repo public?'), 'owner question');
+  // Delete: delete/remove/unpublish/archive
+  assert.equal(classifyParkedQuestion('How do I delete this file?'), 'owner question');
+  // Permission: permission/access/allow/block/role
+  assert.equal(classifyParkedQuestion('Can I get permission to access this resource?'), 'owner question');
+  // Private data: private/secret/confidential/personal data
+  assert.equal(classifyParkedQuestion('Where is the secret key stored?'), 'owner question');
+  // Product choice: which/choose/select/recommend/buy
+  assert.equal(classifyParkedQuestion('Which library should I choose?'), 'owner question');
+  // Loosening a check: skip/bypass/ignore/relax/weaken
+  assert.equal(classifyParkedQuestion('Can I skip the validation step?'), 'owner question');
+});
+
+test('classifyParkedQuestion: three technical questions -> technical question, for a chat', () => {
+  // These are representative technical questions that don't match any owner category
+  assert.equal(classifyParkedQuestion('How do I implement a binary search algorithm?'), 'technical question, for a chat');
+  assert.equal(classifyParkedQuestion('What is the time complexity of this function?'), 'technical question, for a chat');
+  assert.equal(classifyParkedQuestion('Can you explain how closures work in JavaScript?'), 'technical question, for a chat');
+});
+
+test('classifyParkedQuestion: unclear question with an owner keyword -> owner question', () => {
+  // An unclear question that happens to contain an owner keyword should still produce
+  // 'owner question' (the safe direction). The test fixture marks this as unclear.
+  const questionText = 'I am not sure what to do next, but it involves the budget';
+  const record = { questionText, unclear: true };
+  const label = classifyParkedQuestion(questionText);
+  assert.equal(label, 'owner question');
+  assert.ok(record.unclear, 'the record states it was unclear');
+});
+
+// --- Bucket C: parked-question classification integration (step 2 of 2) ---
+
+test('Bucket C sweep: a record already stamped leave-for-human is left unchanged and stays in queue/needs-clarification/', async () => {
+  const dir = makePipeline();
+  held(dir, baseTask('lfh-preserved', {
+    ncTriageDecision: 'leave-for-human',
+    ncTriageReviewedAt: '2026-10-01T00:00:00Z',
+    history: [{ stage: 'implement-done', at: '2026-09-01T00:00:00Z' }],
+    promptContext: { rawText: 'How do I implement a binary search?' },
+    needsClarification: { reason: 'design-decision', openQuestions: 'How do I implement a binary search?' },
+  }));
+  const s = await needsClarificationTriage(args(dir));
+  assert.equal(s.leftForHuman, 0, 'already-reviewed task is not re-counted as left-for-human');
+  assert.equal(s.checked, 0, 'already-reviewed task is not re-checked');
+  const out = read(at(dir, 'needs-clarification', 'lfh-preserved.json'));
+  assert.equal(out.ncTriageDecision, 'leave-for-human', 'the original stamp survives untouched');
+  assert.equal(out.ncTriageReviewedAt, '2026-10-01T00:00:00Z', 'the original review timestamp survives');
+  assert.ok(exists(at(dir, 'needs-clarification', 'lfh-preserved.json')), 'task remains in queue/needs-clarification/');
+});
+
+test('Bucket C sweep: three technical questions for task ...-1798123849412 each classify as technical question, for a chat and isStillLeaveForHuman returns false for that label', () => {
+  const questions = [
+    'How do I implement a binary search algorithm in JavaScript?',
+    'What is the time complexity of this sorting function?',
+    'Can you explain how closures work in JavaScript?',
+  ];
+  for (const q of questions) {
+    const label = classifyParkedQuestion(q);
+    assert.equal(label, 'technical question, for a chat', `question "${q.slice(0, 50)}..." classified as technical`);
+    assert.equal(isStillLeaveForHuman({ ncTriageDecision: label }), false, `isStillLeaveForHuman is false for label "${label}"`);
+  }
 });

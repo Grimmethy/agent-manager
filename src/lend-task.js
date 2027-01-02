@@ -18,6 +18,7 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { httpPost } = require('./review-package.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { hasLiveDispatchClaim } = require('./dispatch-hold.js');
+const { isOnHold } = require('./next-claimable-task.js');
 
 const POST_TIMEOUT_MS = 15000;
 const QUEUES = ['pending', 'adhoc'];
@@ -57,6 +58,7 @@ async function lendTask({ taskId, nodeId, pipelineDir, url, tokenFile, post = ht
   const record = readJson(file);
   if (!record || typeof record !== 'object') return { ok: false, reason: 'the task record is not readable' };
   if (record.leasedTo) return { ok: false, reason: `task ${taskId} is already leased to ${record.leasedTo}` };
+  if (isOnHold(record)) return { ok: false, reason: `task ${taskId} is on hold: release the hold first` };
   const token = readToken(tokenFile);
   if (!token) return { ok: false, reason: 'the lender token file is missing or empty' };
   const lease = lendLease(taskId, nodeId, { now, env });

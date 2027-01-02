@@ -708,7 +708,8 @@ function adhocDiffSubstanceProblem(task, rawDiff, summary = '') {
 
   // 2. Deletes a file the task never asked to delete.
   const deletes = files.filter((f) => f.kind === 'delete');
-  if (deletes.length && !DELETE_INTENT_RE.test(rawText)) {
+  // The chat-answer label names "deletes" as an owner matter (chat-task-requeue.js answerReachLine); that line asks for nothing.
+  if (deletes.length && !DELETE_INTENT_RE.test(rawText.replace(/^What this answer is good for: .*$/gm, ''))) {
     const list = deletes.map((d) => d.path).join(', ');
     return {
       code: 'unrequested-delete',

@@ -25,7 +25,7 @@ const { createRealGitRunner } = require('./git-runner.js');
 const { ungatedMainPushAllowed } = require('./lib/main-push-policy.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { liveRecordFor } = require('./task-live-record.js');
-const { recordFirstBuildHead } = require('./first-build.js');
+const { recordFirstBuildHead } = require('./first-build.js'), { announceReader } = require('./reader-announce.js');
 const { isNoopApplyDetail } = require('./task-disposition.js');
 const { newestReviewVerdict, CODE_DOMAINS } = require('./silent-noop.js');
 const { writeTaskLogFile, taskComputeForLog } = require('./task-log-store.js');
@@ -143,7 +143,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       } catch (pendingErr) {
         return pushFailureResult(kept, pendingErr, `push still failing for the kept branch ${kept}`);
       }
-      recordFirstBuildHead(task, gitRunner.headSha?.(kept));
+      recordFirstBuildHead(task, gitRunner.headSha?.(kept)); announceReader(task, kept, gitRunner.headSha?.(kept));
       return { succeeded: true, branch: kept, pushed: true };
     }
     // 2026-12-06: an adhoc record whose NEWEST review verdict is 'blocked' was refused by review and is never applied
@@ -629,7 +629,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       return pushFailureResult(branchName, pushErr, 'push failed after commit succeeded (kept local, not rolled back)');
     }
     // task.firstBuild (first-build.js): the branch head, when the pushed change is the first build.
-    recordFirstBuildHead(task, gitRunner.headSha?.(branchName));
+    recordFirstBuildHead(task, gitRunner.headSha?.(branchName)); announceReader(task, branchName, gitRunner.headSha?.(branchName));
     if (!skipPush) {
       gitRunner.checkoutMain();
     }

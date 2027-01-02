@@ -471,6 +471,32 @@ def api_task_drafting_stop(task_id):
     return jsonify(current)
 
 
+@task_bp.route("/tasks/<task_id>/retire-superseded", methods=["POST"])
+def api_task_retire_superseded(task_id):
+    """Retire a stuck task as superseded by a merged task or branch (HUB0501 2/4).
+
+    POST /tasks/<id>/retire-superseded?project=<repoRoot> with JSON body {"replacement": "<id or branch>"}. The queue folder is resolved
+    like the archive route (_qdir_for_request, queue_only). Only the exact record in queue/needs-clarification/ or queue/blocked/ moves;
+    the replacement rules live in retire_superseded.py. 200 {"ok": true, "task_id", "replacement"}. A missing or non-object body, or a
+    missing replacement, is 400 and writes nothing. A refused retire is 400 {"ok": false, "error"}, the record stays where it was, and the
+    refusal is appended to queue/retire-refused.jsonl.
+    """
+    from retire_superseded import retire_as_superseded
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
+    replacement = body.get("replacement")
+    if not isinstance(replacement, str) or not replacement.strip():
+        return jsonify({"ok": False, "error": "replacement must be a non-empty task id or branch"}), 400
+    qdir, _scope = _qdir_for_request(body, queue_only=True)
+    if not qdir:
+        abort(404)
+    result = retire_as_superseded(qdir, task_id, replacement.strip(), "dashboard")
+    if not result.get("ok"):
+        return jsonify(result), 400
+    return jsonify(result)
+
+
 @task_bp.route("/api/task/<state>/<task_id>/archive", methods=["POST"])
 def api_task_archive(state, task_id):
     """Manual archive (Job Status > Blocked/Done tabs, per-row button): moves the task file
@@ -1569,6 +1595,7 @@ def api_task_answer_clarification(task_id):
     clarification branch), just without ever opening a session.
     Body: {"answer": "<free text, or the clicked option's label+description>"}."""
     from app import _record_manual_requeue, read_json_safe, read_project_registry
+    from clarification_text import OWNER_SCREEN, chat_answer_block
     body = request.get_json(silent=True) or {}
 
     # Extract project name using clear multi-line logic to avoid malformed ternary
@@ -1624,6 +1651,12 @@ def api_task_answer_clarification(task_id):
         f"This answer resolves the open question(s) above -- implement against it "
         f"directly rather than re-asking for clarification."
     )
+    # Whose words these are: only the owner's screen says so. A chat or a session may name itself ("by"); without a name it is still a chat's.
+    owner = body.get("from") == OWNER_SCREEN
+    sender = body.get("by") or body.get("caller")
+    data["needsClarification"]["answeredBy"] = "owner" if owner else str(sender or "unnamed sender")[:60]
+    if not owner:
+        decision = chat_answer_block(answer, datetime.now(timezone.utc).isoformat(), sender)
     has_request = isinstance(prior, str) and bool(prior.strip())
     prior_feedback = data.get("priorRejectionFeedback")
     if has_request:

@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const cp = require('child_process');
-const { nextDerivedRecheckTask, defaultBranchReader, hashCited, logPathFor } = require('./derived-recheck-source.js');
+const { nextDerivedRecheckTask, handleRecheckTask, defaultBranchReader, hashCited, logPathFor } = require('./derived-recheck-source.js');
 
 delete process.env.AGENT_MANAGER_MAIN_BRANCH;
 
@@ -109,5 +109,89 @@ test('a failing listing makes next return null and moves nothing', () => {
   assert.equal(lines.length, 1);
   assert.match(lines[0], /f0/);
   assert.deepEqual(snapshot(path.join(queueDir, 'derived')), before);
+  assert.equal(fs.existsSync(logPath), false);
+});
+
+// Plain in-memory reader: unlike defaultBranchReader it sees changes made during the test.
+const memReader = (contents, state = {}) => (file) => {
+  if (state.broken) throw new Error('unreadable');
+  return contents[file];
+};
+
+const verdictFor = (queueDir, extra = {}) => ({ promptContext: { findingId: 'f0', findingFile: path.join(queueDir, 'derived', 'f0.json') }, title: 'Finding 0', ...extra });
+
+test('a cited file that changes during the model read is held, not written', async () => {
+  const { queueDir, logPath } = makeQueue([finding(0)]);
+  const contents = { 'src/f0.js': 'const v0 = 0;\n' };
+  const ask = async () => {
+    contents['src/f0.js'] = 'const v0 = 99;\n';
+    return 'VERDICT: STILL_TRUE\nPROOF: const v0 = 0;';
+  };
+  const out = await handleRecheckTask(verdictFor(queueDir), { queueDir, readFile: memReader(contents), ask, log: () => {}, env: {} });
+  assert.equal(out.ok, false);
+  assert.equal(out.decision, 'hold');
+  assert.match(out.reason, /changed or vanished/);
+  assert.equal(fs.existsSync(logPath), false);
+});
+
+test('a finding that vanishes during the model read is held, not written', async () => {
+  const { queueDir, logPath } = makeQueue([finding(0)]);
+  const contents = { 'src/f0.js': 'const v0 = 0;\n' };
+  const ask = async () => {
+    fs.unlinkSync(path.join(queueDir, 'derived', 'f0.json'));
+    return 'VERDICT: STILL_TRUE\nPROOF: const v0 = 0;';
+  };
+  const out = await handleRecheckTask(verdictFor(queueDir), { queueDir, readFile: memReader(contents), ask, log: () => {}, env: {} });
+  assert.equal(out.ok, false);
+  assert.equal(out.decision, 'hold');
+  assert.match(out.reason, /changed or vanished/);
+  assert.equal(fs.existsSync(logPath), false);
+});
+
+test('a cited file that cannot be read after the model call is held, not written', async () => {
+  const { queueDir, logPath } = makeQueue([finding(0)]);
+  const contents = { 'src/f0.js': 'const v0 = 0;\n' };
+  const state = { broken: false };
+  const ask = async () => {
+    state.broken = true;
+    return 'VERDICT: STILL_TRUE\nPROOF: const v0 = 0;';
+  };
+  const out = await handleRecheckTask(verdictFor(queueDir), { queueDir, readFile: memReader(contents, state), ask, log: () => {}, env: {} });
+  assert.equal(out.ok, false);
+  assert.equal(out.decision, 'hold');
+  assert.match(out.reason, /changed or vanished/);
+  assert.equal(fs.existsSync(logPath), false);
+});
+
+test('an unchanged finding during the model read is still written (control)', async () => {
+  const { queueDir, logPath } = makeQueue([finding(0)]);
+  const contents = { 'src/f0.js': 'const v0 = 0;\n' };
+  const ask = async () => 'VERDICT: STILL_TRUE\nPROOF: const v0 = 0;';
+  const out = await handleRecheckTask(verdictFor(queueDir), { queueDir, readFile: memReader(contents), ask, log: () => {}, env: {} });
+  assert.equal(out.ok, true);
+  assert.equal(out.decision, 'would stamp');
+  assert.equal(fs.readFileSync(logPath, 'utf8').trim().split('\n').length, 1);
+});
+
+test('a finding that cites an unreadable file only after the first load is held, not written', async () => {
+  const gate = require('./derived-gate.js');
+  const { queueDir, logPath } = makeQueue([{ id: 'f0', source: 'derived_task', title: 'Finding 0', promptContext: { rawText: 'a remark with no file' } }]);
+  const realRead = gate.readJson;
+  let calls = 0;
+  gate.readJson = (file) => {
+    calls += 1;
+    const v = realRead(file);
+    return calls === 2 ? { ...v, promptContext: { rawText: 'src/gone.js:1 has a stale branch' } } : v;
+  };
+  let out;
+  try {
+    const readFile = () => undefined;
+    readFile.hashOf = () => { throw new Error('listing failed'); };
+    out = await handleRecheckTask(verdictFor(queueDir), { queueDir, readFile, ask: async () => { throw new Error('should not be asked'); }, log: () => {}, env: {} });
+  } finally { gate.readJson = realRead; }
+  assert.equal(calls, 2);
+  assert.equal(out.ok, false);
+  assert.equal(out.decision, 'hold');
+  assert.match(out.reason, /changed or vanished/);
   assert.equal(fs.existsSync(logPath), false);
 });

@@ -281,6 +281,69 @@ test('end to end with the real requeue: branch deleted and abandoned, fresh pend
 });
 
 
+// ---- mode pinning via AGENT_MANAGER_CONFLICT_READMIT (no modeOverride) ----
+function withEnv(vars, fn) {
+  const saved = {};
+  for (const k of Object.keys(vars)) { saved[k] = process.env[k]; process.env[k] = vars[k]; }
+  return Promise.resolve().then(fn).finally(() => {
+    for (const k of Object.keys(saved)) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  });
+}
+
+test('AGENT_MANAGER_CONFLICT_READMIT=dry-run: state file and summary are written, no task file changes, no requeue', () => withEnv({ AGENT_MANAGER_CONFLICT_READMIT: 'dry-run' }, async () => {
+  const w = conflictWorld();
+  const before = fs.readFileSync(path.join(w.pipelineDir, 'queue', 'done', 't1.json'), 'utf8');
+  const t0 = Date.now();
+  const calls = [];
+  const requeue = async (...a) => { calls.push(a); return { ok: true }; };
+  const first = await sweepBranchConflicts({ pipelineDir: w.pipelineDir, repoRoot: w.repo, mainBranch: 'main', now: t0, requeue });
+  assert.equal(first.mode, 'dry-run');
+  assert.equal(fs.existsSync(path.join(w.pipelineDir, 'queue', STATE_FILE)), true);
+  assert.equal(readState(w.pipelineDir)['agent/t1'].taskId, 't1');
+  const s = await sweepBranchConflicts({ pipelineDir: w.pipelineDir, repoRoot: w.repo, mainBranch: 'main', now: t0 + SETTLE_MS + 1000, requeue });
+  assert.equal(s.mode, 'dry-run');
+  assert.equal(s.requeued.length, 1); assert.equal(s.requeued[0].dryRun, true); assert.equal(calls.length, 0);
+  assert.equal(fs.readFileSync(path.join(w.pipelineDir, 'queue', 'done', 't1.json'), 'utf8'), before);
+  assert.equal(fs.existsSync(path.join(w.pipelineDir, 'queue', 'pending', 't1.json')), false);
+}));
+
+test('AGENT_MANAGER_CONFLICT_READMIT=off: nothing is written, no task file changes', () => withEnv({ AGENT_MANAGER_CONFLICT_READMIT: 'off' }, async () => {
+  const w = conflictWorld();
+  const before = fs.readFileSync(path.join(w.pipelineDir, 'queue', 'done', 't1.json'), 'utf8');
+  const t0 = Date.now();
+  const calls = [];
+  const requeue = async (...a) => { calls.push(a); return { ok: true }; };
+  const first = await sweepBranchConflicts({ pipelineDir: w.pipelineDir, repoRoot: w.repo, mainBranch: 'main', now: t0, requeue });
+  const s = await sweepBranchConflicts({ pipelineDir: w.pipelineDir, repoRoot: w.repo, mainBranch: 'main', now: t0 + SETTLE_MS + 1000, requeue });
+  assert.equal(first.mode, 'off'); assert.equal(s.checked, 0); assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(path.join(w.pipelineDir, 'queue', STATE_FILE)), false);
+  assert.equal(fs.existsSync(path.join(w.pipelineDir, 'queue-events', 'conflict-readmit.scan.json')), false);
+  assert.equal(fs.readFileSync(path.join(w.pipelineDir, 'queue', 'done', 't1.json'), 'utf8'), before);
+}));
+
+// ---- skip gate: a reconcile-due run with nothing moved is deferred until 2 x AGENT_MANAGER_EVENTS_RECONCILE_SECS ----
+test('skip gate: unchanged base, no merge event and no pending sighting defers the reconcile and counts it in skipped; the deadline forces a full scan', () => withEnv({ AGENT_MANAGER_EVENTS_RECONCILE_SECS: '10' }, async () => {
+  const w = quietWorld();
+  const t0 = Date.now();
+  const first = await run(w, t0, {});
+  assert.equal(first.journal.fullScan, true);
+  const skip = await run(w, t0 + 12_000, {});
+  assert.equal(skip.journal.fullScan, false); assert.equal(skip.checked, 0);
+  const scan = JSON.parse(fs.readFileSync(path.join(w.pipelineDir, 'queue-events', 'conflict-readmit.scan.json'), 'utf8'));
+  assert.equal(scan.skipped, 1); assert.equal(scan.lastSkipAt, t0 + 12_000);
+  const due = await run(w, t0 + 21_000, {});
+  assert.equal(due.journal.fullScan, true);
+}));
+
+test('skip gate: a moved base forces a full scan at once, even inside the deferral window', () => withEnv({ AGENT_MANAGER_EVENTS_RECONCILE_SECS: '10' }, async () => {
+  const w = quietWorld();
+  const t0 = Date.now();
+  await run(w, t0, {});
+  w.commitOnMain('b.txt', 'moved\n');
+  const moved = await run(w, t0 + 12_000, {});
+  assert.equal(moved.journal.fullScan, true);
+}));
+
 // ---- ADR-0024: driven by the queue-events journal (HUB0330 piece 6) ----
 const OFF = { AGENT_MANAGER_QUEUE_EVENTS: 'off' };
 function countingFs() {

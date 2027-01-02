@@ -18,7 +18,7 @@ const { findDiffs, exactPatchOf, splitForbidden } = require('./exact-patch.js');
 const { resolveAcceptanceCriteria } = require('../acceptance-criteria.js');
 const { setDecomposePassRunner, runDecomposePassIfAvailable } = require('../decompose-pass-route.js');
 const { resolveAgenticDraft } = require('../agentic-draft-common.js');
-const { skipPlanForExactPatch } = require('../local-draft.js');
+const { skipPlanForExactPatch, runPlanPass } = require('../local-draft.js');
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -87,4 +87,24 @@ test('lines the task carries still count', () => {
   const t = good();
   t.promptContext.acceptanceCriteria = ['the new line is there'];
   assert.deepStrictEqual(resolveAcceptanceCriteria(t).criteria, ['the new line is there']);
+});
+
+test('a refused exact patch with no P-n answer is parked, not planned; the answer lets the patch through', async (t) => {
+  const file = path.join(root, '.git', 'principles.md');
+  fs.writeFileSync(file, '## P-9. A limit has a source.\nPlan question: where does the limit come from?\nReview check: a new limit names its source.\n');
+  const before = process.env.AGENT_MANAGER_PRINCIPLES_PATH;
+  process.env.AGENT_MANAGER_PRINCIPLES_PATH = file;
+  t.after(() => { if (before === undefined) delete process.env.AGENT_MANAGER_PRINCIPLES_PATH; else process.env.AGENT_MANAGER_PRINCIPLES_PATH = before; });
+  const rec = good();
+  rec.history.push({ stage: 'needs-work', detail: 'Principle review: P-9 new limit (the plan did not cite P-9)' });
+  const noModel = () => assert.fail('a model was called');
+  const deps = { attempt: {}, maybeLocked: noModel, resolvedLocalCall: noModel, runOrientPassFn: noModel };
+  assert.deepStrictEqual(await runPlanPass(rec, deps), { blocked: false, needsClarification: true });
+  assert.strictEqual(rec.needsClarification.reason, 'principle-answer-missing');
+  assert.match(rec.needsClarification.openQuestions, /'P-9: <answer>'/);
+  delete rec.needsClarification;
+  rec.promptContext.rawText += '\n\nHUMAN DESIGN DECISION\nP-9: the bound the other local call uses.\n';
+  assert.deepStrictEqual(await runPlanPass(rec, deps), { blocked: false });
+  assert.match(rec.planResponse, /P-9: the bound the other local call uses\./);
+  assert.match(rec.planResponse, /Apply the exact patch/);
 });

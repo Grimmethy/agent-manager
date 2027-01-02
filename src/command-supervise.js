@@ -10,11 +10,15 @@
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const STUCK = 'command-supervise: ended as stuck: no output and no I/O across one window';
+const LOOPING = 'command-supervise: ended as looping: same output (modulo digits, times, hex ids) across %d consecutive windows';
 const ENDED_STATUS = 124;
 // Bytes the tree must have written in one window to count as progress; a timer's few bytes stay under it.
 const WRITE_FLOOR_BYTES = 4096;
+// Bounded set of normalized-line hashes kept for the looping rule; older entries drop off first.
+const SEEN_HASHES_CAP = 200;
 
 // Window log (measurement only, 2026-12-29): one line per window so that a later rule can be picked from real runs. It never changes what is ended.
 // Path: AGENT_MANAGER_SUPERVISE_LOG, else <AGENT_MANAGER_PIPELINE_DIR>/instances/command-supervise.jsonl, else no log. At the size cap the file becomes
@@ -122,7 +126,54 @@ function advanced(last, now) {
   return now.wrote - last.wrote >= WRITE_FLOOR_BYTES;
 }
 
-function supervise({ command, args, windowMs, out = process.stdout, err = process.stderr, spawn = childProcess.spawn, read = readTree, timers = { set: setTimeout, clear: clearTimeout }, log = windowLogger(),
+// Normalize a line for looping comparison: strip decimal numbers, ISO-ish timestamps, and hex ids (8+ hex chars). The result of two lines that only differ in
+// those vary parts is the same string, so hashing it groups them together. Digits, times and hex ids do not count as progress for this rule.
+function normalizeLine(line) {
+  return String(line)
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?/g, '___TIME___')
+    .replace(/\b[0-9a-fA-F]{8,}\b/g, '___HEX___')
+    .replace(/\d+/g, '___N___');
+}
+
+// Hash a normalized line for storage in the bounded set. Short, stable, case-sensitive.
+function hashLine(line) {
+  return crypto.createHash('sha256').update(String(line || '')).digest('hex').slice(0, 16);
+}
+
+// Bounded set of hashes: an insertion pushes oldest off the front when over cap. Kept for the looping rule so memory does not grow with the run.
+function boundedHashes() {
+  const items = [];
+  const set = new Set();
+  return {
+    add(h) {
+      if (set.has(h)) return;
+      if (items.length >= SEEN_HASHES_CAP) {
+        const old = items.shift();
+        set.delete(old);
+      }
+      items.push(h);
+      set.add(h);
+    },
+    has(h) { return set.has(h); },
+    clear() { items.length = 0; set.clear(); },
+  };
+}
+
+// Check whether every line in this window was already seen (after normalization). null when there is no output at all (counts as repeated too). Returns
+// { repeated: bool, lastLine: string|false } -- lastLine is the last raw line of the window when repeated, false otherwise.
+function checkLooping(windowLines, seen) {
+  if (windowLines.length === 0) return { repeated: true, lastLine: false };
+  const hashes = windowLines.map((l) => hashLine(normalizeLine(l)));
+  const allSeen = hashes.every((h) => seen.has(h));
+  if (allSeen) {
+    for (const h of hashes) seen.add(h);
+    return { repeated: true, lastLine: windowLines[windowLines.length - 1] };
+  }
+  for (const h of hashes) seen.add(h);
+  return { repeated: false, lastLine: false };
+}
+
+function supervise({ command, args, windowMs, out = process.stdout, err = process.stderr, spawn = childProcess.spawn, read = readTree, timers = { set: setTimeout, clear: clearTimeout }, log = windowLogger(), loopingThreshold,
   // Only a child this file really started has its tree ended: a stand-in's made-up pid may belong to someone else.
   endDescendants = spawn === childProcess.spawn ? killDescendants : () => {} }) {
   read = read || readTree;
@@ -131,11 +182,28 @@ function supervise({ command, args, windowMs, out = process.stdout, err = proces
     let bytes = 0;
     let last = null;
     let stuck = false;
+    let looping = false;
     let timer = null;
     let windows = 0;
     const seenCmds = new Set();
     const what = String((args || [])[(args || []).length - 1] || command).slice(0, 160);
-    for (const [from, to] of [[child.stdout, out], [child.stderr, err]]) from.on('data', (d) => { bytes += d.length; to.write(d); });
+    const seenNormalized = boundedHashes();
+    let consecutiveRepeatWindows = 0;
+    let lastRepeatedLine = '';
+    let windowStart = Date.now();
+    const windowLines = [];
+    // Buffer data arriving this window so the looping rule can compare normalized lines; the bytes counter still counts everything for the STUCK rule.
+    const onData = (d, stream) => {
+      bytes += d.length;
+      stream.write(d);
+      const text = String(d);
+      const parts = text.split('\n');
+      // Split may leave a trailing empty string when text ends with \n; drop that so a final line without newline is not lost as "".
+      if (parts.length > 0 && text.endsWith('\n')) parts.pop();
+      for (const p of parts) if (p.length > 0) windowLines.push(p);
+    };
+    child.stdout.on('data', (d) => onData(d, out));
+    child.stderr.on('data', (d) => onData(d, err));
     // poll-ok: no event says "this process stopped progressing"; one reading per window, only while this one child runs.
     const arm = () => {
       timer = timers.set(() => {
@@ -149,6 +217,26 @@ function supervise({ command, args, windowMs, out = process.stdout, err = proces
         windows += 1;
         const pids = r ? r.pids : [];
         try { log({ at: new Date().toISOString(), run: child.pid, window: windows, windowMs, pids: pids.slice(0, LOG_PIDS), pidCount: pids.length, printed: bytes, written: now.wrote, piped: now.piped, read: r ? r.read || 0 : 0, ended, command: what }); } catch { /* measurement only */ }
+        // Looping rule: only when a threshold is set; unset keeps today's behavior (P-4).
+        if (!looping && ended === false && loopingThreshold && Number.isInteger(loopingThreshold) && loopingThreshold > 0) {
+          const check = checkLooping(windowLines, seenNormalized);
+          if (check.repeated) {
+            consecutiveRepeatWindows += 1;
+            lastRepeatedLine = check.lastLine ? String(check.lastLine).slice(0, 200) : '';
+          } else {
+            consecutiveRepeatWindows = 0;
+            lastRepeatedLine = '';
+          }
+          if (consecutiveRepeatWindows >= loopingThreshold) {
+            looping = true;
+            const runMs = Date.now() - windowStart;
+            endDescendants(child.pid);
+            child.kill('SIGKILL');
+            for (const s of [child.stdout, child.stderr]) if (s && s.destroy) s.destroy();
+            err.write(`\n${LOOPING.replace('%d', loopingThreshold)} (${Math.round(runMs / 1000)} s, ${now.wrote} bytes moved, last: ${lastRepeatedLine})\n`);
+            return;
+          }
+        }
         if (ended) {
           stuck = true;
           endDescendants(child.pid);
@@ -158,6 +246,7 @@ function supervise({ command, args, windowMs, out = process.stdout, err = proces
           return;
         }
         last = now;
+        windowLines.length = 0;
         arm();
       }, windowMs);
     };
@@ -165,7 +254,7 @@ function supervise({ command, args, windowMs, out = process.stdout, err = proces
     const done = (status) => {
       timers.clear(timer);
       if (stuck) err.write(`\n${STUCK} (${Math.round(windowMs / 1000)} s)\n`);
-      resolve(stuck ? ENDED_STATUS : status);
+      resolve(looping ? ENDED_STATUS : (stuck ? ENDED_STATUS : status));
     };
     child.on('error', (e) => { err.write(`command-supervise: ${command} could not start: ${e.message}\n`); done(127); });
     child.on('close', (code) => done(typeof code === 'number' ? code : 1));
@@ -182,4 +271,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { killDescendants, windowLogger, supervise, readProgress, readTree, WRITE_FLOOR_BYTES, ioCounters, STUCK, ENDED_STATUS };
+module.exports = { killDescendants, windowLogger, supervise, readProgress, readTree, WRITE_FLOOR_BYTES, ioCounters, STUCK, LOOPING, ENDED_STATUS, normalizeLine, hashLine, boundedHashes, checkLooping, SEEN_HASHES_CAP };
