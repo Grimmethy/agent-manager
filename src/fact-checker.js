@@ -1386,6 +1386,10 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
 
 const { KNOWN_PRODUCT_NAMES, findBasenameInRepo } = require('./product-names.js');
 
+// A token inside a web address is not a file path: a URL with a scheme, or one starting with "//" (the address ends at whitespace, a quote, a bracket, a comma,
+// ";" or "|", so a path written after it is still checked). Only preValidateCitedPaths' bare-path pass skips them; every "path:NN" citation is checked as before.
+const WEB_ADDRESS_RE = /(?:\b[A-Za-z][A-Za-z0-9+.\-]*:\/\/|(?<![A-Za-z0-9_.\-/\\:])\/\/)[^\s"'`<>()[\]{},;|]*/g;
+
 // Pre-fact-check gate for project_search / arch_import (2026-09-08 brain-dump request):
 // those two sources' implement drafts are plain prose citing specific files and line
 // numbers as evidence for a claim, not a Group B diff -- checkDraft's own fabricated-path
@@ -1404,7 +1408,7 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = [], gitRef) {
   const createModeTargets = extractCreateModeTargets(draftText);
 
   const lineCitations = [...new Set((draftText.match(FILE_LINE_CITATION_RE) || []).filter((t) => !t.includes('://')))];
-  const barePaths = extractFilePaths(draftText);
+  const barePaths = extractFilePaths(draftText.replace(WEB_ADDRESS_RE, ' '));
   const seenPaths = new Set();
 
   for (const token of lineCitations) {
