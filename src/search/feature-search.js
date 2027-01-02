@@ -220,10 +220,22 @@ function parseQueries(text) {
   return out;
 }
 
+// The stats line of one result. npm rows carry repository, weekly downloads and last commit (no stars); every other
+// adapter keeps its stars line unchanged.
+function statsLine(row) {
+  const license = row.license || 'none';
+  const size = row.size == null ? 'unknown' : row.size;
+  if (row.source === 'npm') {
+    const downloads = row.downloads == null ? 'none' : `${row.downloads}/wk`;
+    return `  license: ${license} | repository: ${row.repository || 'none'} | downloads: ${downloads} | size: ${size} | last commit: ${row.lastCommit || 'none'}`;
+  }
+  return `  license: ${license} | stars: ${row.stars == null ? 'unknown' : row.stars} | size: ${size} | last commit: ${row.lastCommit || 'unknown'}`;
+}
+
 function describeRow(i, row) {
   return [
     `[${i}] ${row.name} ${row.url} (source ${row.source})`,
-    `  license: ${row.license || 'none'} | stars: ${row.stars == null ? 'unknown' : row.stars} | size: ${row.size == null ? 'unknown' : row.size} | last commit: ${row.lastCommit || 'unknown'}`,
+    statsLine(row),
     row.description ? `  description: ${oneLine(row.description)}` : null,
     row.readme ? `  README: ${oneLine(row.readme).slice(0, README_EXCERPT_CHARS)}` : null,
   ].filter(Boolean).join('\n');
@@ -838,6 +850,7 @@ module.exports = {
   extractChecklistItems,
   readFeatureText,
   parseQueries,
+  statsLine,
   answerText,
   defaultCallModel,
   overflowFor,
