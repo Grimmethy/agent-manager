@@ -536,12 +536,15 @@ def api_task_archive(state, task_id):
         data, resolved_state = _find_task_record_anywhere(qdir, task_id)
     except TaskLookupConflict as exc:
         return jsonify({"error": str(exc), "holdingLane": None}), 409
+    # queue/derived is not in QUEUE_STATES (that list feeds counts and screens), so the lookup above cannot see a derived task that waits to be claimed.
+    if not data and (qdir / "derived" / f"{task_id}.json").is_file():
+        data, resolved_state = read_json_safe(qdir / "derived" / f"{task_id}.json"), "derived"
     if not data:
         if task_id.startswith("question-") and (qdir / "questions" / f"{task_id}.json").is_file():
             from routes.concerns import close_held_question   # queue/questions/ holds what waits on the owner: it is closed, not archived
             return close_held_question(task_id, body.get("reason"), qdir.parent)
         from app import QUEUE_STATES
-        return jsonify({"error": f"task '{task_id}' not found", "taskId": task_id, "searchedFolders": ["drafting"] + list(QUEUE_STATES) + ["questions"], "holdingLane": None}), 404
+        return jsonify({"error": f"task '{task_id}' not found", "taskId": task_id, "searchedFolders": ["drafting"] + list(QUEUE_STATES) + ["derived", "questions"], "holdingLane": None}), 404
     
     # Refuse terminal folders: done/ and _archived_/* are not movable.
     if resolved_state in ("done", "archived", "superseded"):
@@ -569,7 +572,7 @@ def api_task_archive(state, task_id):
                 if lane.is_dir() and candidate.is_file():
                     src = candidate
                     break
-    elif resolved_state in ("blocked", "needs-clarification", "awaiting-confirm", "adhoc", "pending", "coordinating"):
+    elif resolved_state in ("blocked", "needs-clarification", "awaiting-confirm", "adhoc", "pending", "coordinating", "derived"):
         src = qdir / resolved_state / f"{task_id}.json"
     
     if not src:

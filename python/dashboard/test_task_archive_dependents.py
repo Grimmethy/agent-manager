@@ -92,6 +92,19 @@ class TestArchiveDependents(unittest.TestCase):
         self.put("adhoc", "adhoc-g-1797000000007", dependsOn="adhoc-a-1797000000001")   # not a list
         self.assertEqual(open_dependents(self.q, "adhoc-a-1797000000001"), ["adhoc-b-1797000000002", "adhoc-c-1797000000003"])
 
+    def test_a_derived_task_that_waits_to_be_claimed_can_be_archived(self):
+        self.put("derived", "adhoc-h-1797000000008")
+        r = self.archive("adhoc-h-1797000000008", state="derived", reason="duplicate")
+        self.assertEqual(r.get_json(), {"id": "adhoc-h-1797000000008", "archived": True, "disposition": "abandoned"})
+        self.assertFalse((self.q / "derived" / "adhoc-h-1797000000008.json").exists())
+        self.assertEqual(self.archived("adhoc-h-1797000000008")["manualArchive"]["from"], "derived")
+
+    def test_a_derived_task_others_wait_on_does_not_release_them(self):
+        self.put("derived", "adhoc-i-1797000000010")
+        self.put("pending", "adhoc-j-1797000000011", dependsOn=["adhoc-i-1797000000010"])
+        r = self.archive("adhoc-i-1797000000010", state="derived")
+        self.assertEqual((r.get_json()["disposition"], r.get_json()["dependents"]), (None, ["adhoc-j-1797000000011"]))
+
 
 if __name__ == "__main__":
     unittest.main()
