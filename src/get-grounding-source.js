@@ -57,6 +57,7 @@ const LIVE_FETCH_MAX_CHARS_PER_FILE = 4000;
 // (task-sources.js + ensureRegistered()).
 const { extractRequestObjectTokens } = require('./request-object-tokens.js');
 const { recordedToolOutputText } = require('./recorded-tool-output.js');
+const { allowedExitAliases, formatAllowedExitAliasesLine } = require('./allowed-exit-aliases.js');
 const MAX_HITS_PER_OBJECT = 4;
 
 // 2026-11-04 (HUB0XXX): adhoc draft cites a field (e.g. `TEST_EXIT`) that lives in the
@@ -497,6 +498,11 @@ function main() {
   // static files as "grounding" and missed values produced by commands run during the task.
   // This block extracts stdout, stderr, and exit codes from every tier's toolCallLog so
   // they are available for the fact-check to confirm against.
+  // Allowed exit-alias line: the <NAME>_EXIT=<N> aliases the recorded output can emit. Emitted
+  // even when draftAttempts is empty (the first-draft case), so the reviewer always sees the line.
+  if (Array.isArray(task.draftAttempts)) {
+    parts.push(formatAllowedExitAliasesLine(allowedExitAliases(task.draftAttempts)));
+  }
   if (task.draftAttempts) {
     const recordedOutputs = extractRecordedToolOutput(task.draftAttempts);
     if (recordedOutputs.length > 0) {
