@@ -45,7 +45,7 @@ const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 const { recordPlanCall } = require('./plan-call-record.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
-const { exactPatchOf } = require('./lib/exact-patch.js');
+const { exactPatchOf, heldExactPatch, parkExactPatchFailed } = require('./lib/exact-patch.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
 const { runOrientPass } = require('./orient-pass.js');
 const { decideOrientReuse } = require('./orient-reuse.js'); // a retry reuses orient notes that still hold
@@ -2296,6 +2296,11 @@ function selectDraftStrategy(task, injectedFns = {}) {
 }
 
 async function draftTask(task, deps = {}) {
+  // However it came back here (answer, requeue, sweep), an exact patch that failed its tests and was not changed gets no model (lib/exact-patch.js).
+  if (heldExactPatch(task)) {
+    parkExactPatchFailed(task);
+    return { succeeded: true, blocked: false, needsClarification: true };
+  }
   // Already on the base? (src/already-exists-check.js; AGENT_MANAGER_CLOSE_EXISTING = off | dry-run | on, default dry-run). Before any pass or model call.
   let existingRepoRoot = null;
   try { existingRepoRoot = getConfig().repoRoot; } catch (_) { /* no repo configured: the check simply does not run */ }
