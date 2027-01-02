@@ -235,9 +235,12 @@ function checkLinks(repoRoot, rows, { bin, skillsDir }) {
       if (fast.has(slug)) return { ok: true };
       if (known.has(slug)) return { ok: true };
       const r = spawnSync(bin, ['--registry', reg, ...roots, '--no-text', 'resolve', slug], { encoding: 'utf8' });
-      let j = {};
+      let j = null;
       try { j = JSON.parse(r.stdout); } catch { /* an unreadable answer is a failure below */ }
-      return r.status === 0 && j.ok !== false ? { ok: true } : { ok: false, error: j.error || String(r.stderr || '').trim() || 'no answer' };
+      const readable = j !== null && typeof j === 'object';
+      if (r.status === 0 && readable && j.ok !== false) return { ok: true };
+      if (r.status === 0 && !readable) return { ok: false, error: 'the wikilink command printed no readable answer' };
+      return { ok: false, error: (readable && j.error) || String(r.stderr || '').trim() || 'no answer' };
     };
     return { checked: true, unresolved: findUnresolvedContext(rows, resolve) };
   } finally {

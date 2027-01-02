@@ -151,3 +151,46 @@ test('one fault of one kind is enough to make a map not fresh', (t) => {
   ];
   for (const [row] of cases) assert.strictEqual(run(t, { [MAP]: table(row), 'src/a.js': 'a\n' }).answer.ok, false, row);
 });
+
+// A fake wikilink command: registry-build writes an empty registry; any other call prints `stdout` and exits with `status`.
+function resolveAnswerWikilink(dir, stdout, status) {
+  const bin = path.join(dir, 'resolve-answer-wikilink');
+  const source = [
+    '#!/usr/bin/env node',
+    `const fs = require('fs');`,
+    `const args = process.argv.slice(2);`,
+    `if (args.includes('registry-build')) { fs.writeFileSync(args[args.indexOf('--out') + 1], ''); process.exit(0); }`,
+    `process.stdout.write(${JSON.stringify(stdout)});`,
+    `process.exitCode = ${status};`,
+  ].join('\n') + '\n';
+  fs.writeFileSync(bin, source, { mode: 0o755 });
+  return bin;
+}
+
+function linksForResolveAnswer(t, stdout, status) {
+  const dir = tempDir(t, 'mapcheck-resolve');
+  const repo = makeRepo(path.join(dir, 'sample'), { [MAP]: table('| Thing | [[doc/x]] |') });
+  const bin = resolveAnswerWikilink(dir, stdout, status);
+  return checkCodebaseMap(repo, { env: {}, wikilinkBin: bin, skillsDir: '' }).links;
+}
+
+test('an unreadable resolve answer with exit 0 leaves the slug unresolved', (t) => {
+  const links = linksForResolveAnswer(t, 'not json', 0);
+  assert.strictEqual(links.checked, true);
+  assert.strictEqual(links.unresolved.length, 1);
+  assert.match(links.unresolved[0], /doc\/x/);
+  assert.match(links.unresolved[0], /printed no readable answer/);
+});
+
+test('a resolve answer of ok true with exit 0 leaves no unresolved slug', (t) => {
+  const links = linksForResolveAnswer(t, '{"ok":true}', 0);
+  assert.strictEqual(links.checked, true);
+  assert.deepStrictEqual(links.unresolved, []);
+});
+
+test('a resolve call that exits non-zero leaves the slug unresolved', (t) => {
+  const links = linksForResolveAnswer(t, '', 1);
+  assert.strictEqual(links.checked, true);
+  assert.strictEqual(links.unresolved.length, 1);
+  assert.match(links.unresolved[0], /doc\/x/);
+});
