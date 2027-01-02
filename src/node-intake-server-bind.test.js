@@ -81,6 +81,32 @@ test('twelve EADDRNOTAVAIL failures end in bind-failed, one report, exit 1', asy
   assert.equal(h.posts[0].payload.status, 'bind-failed');
 });
 
+test('eleven EADDRNOTAVAIL failures then success binds on the 12th attempt and reports nothing', async () => {
+  const h = harness(Array(11).fill('EADDRNOTAVAIL'));
+  await h.run();
+  assert.equal(h.server.listenCalls.length, 12);
+  assert.deepEqual(h.timers.delays, Array(11).fill(5000));
+  assert.equal(h.states.at(-1).status, 'listening');
+  assert.equal(h.posts.length, 0);
+  assert.deepEqual(h.exits, []);
+});
+
+test('EADDRINUSE is not retried: one attempt, no timer, no report, exit 1', async () => {
+  const h = harness(['EADDRINUSE']);
+  await h.run();
+  assert.equal(h.server.listenCalls.length, 1);
+  assert.deepEqual(h.timers.delays, []);
+  assert.equal(h.posts.length, 0);
+  assert.deepEqual(h.exits, [1]);
+});
+
+test('every listen call uses the configured host and port', async () => {
+  const h = harness(Array(3).fill('EADDRNOTAVAIL'));
+  await h.run();
+  assert.equal(h.server.listenCalls.length, 4);
+  for (const call of h.server.listenCalls) assert.deepEqual(call, [7472, '192.0.2.30']);
+});
+
 test('report payload has exactly host, port, status and timestamp', async () => {
   const h = harness(Array(12).fill('EADDRNOTAVAIL'));
   await h.run();
